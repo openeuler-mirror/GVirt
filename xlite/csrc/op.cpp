@@ -3199,24 +3199,38 @@ void XliteOpTranspose_1_2(XRuntime &rt, XTensor &input, XTensor &output)
                  input.shape[2]);
 }
 
+// Row stride and column count of a GDN page table. 1D tables (legacy resolved
+// indices) report one column with stride 1; widened 2D tables ([batch, C],
+// C >= 1) report their own geometry.
+static void GdnTableGeometry(const XTensor &indices, uint64_t &rowStride, uint32_t &columns)
+{
+    if (indices.shape.size() == 2) {
+        rowStride = indices.stride[0];
+        columns = static_cast<uint32_t>(indices.shape[1]);
+    } else {
+        rowStride = 1;
+        columns = 1;
+    }
+}
+
 static void CheckGdnPageMetadata(const XTensor &indices, const XTensor *cachedLens, uint32_t batch,
                                  uint32_t blockSize)
 {
-    bool valid = indices.dtype == INT32;
-    if (cachedLens == nullptr) {
-        valid = valid && indices.shape.size() == 1 && indices.numel >= batch &&
-                indices.stride == std::vector<size_t>{1};
-    } else {
-        valid = valid && blockSize != 0 && cachedLens->dtype == INT32 &&
+    const bool table1d = indices.shape.size() == 1 && indices.numel >= batch &&
+                         indices.stride == std::vector<size_t>{1};
+    const bool table2d = indices.shape.size() == 2 && indices.shape[0] >= batch &&
+                         indices.shape[1] > 0 && indices.shape[1] <= UINT32_MAX &&
+                         indices.stride.size() == 2 && indices.stride[1] == 1 &&
+                         indices.stride[0] >= indices.shape[1];
+    bool valid = indices.dtype == INT32 && (table1d || table2d);
+    if (cachedLens != nullptr) {
+        valid = valid && table2d && blockSize != 0 && cachedLens->dtype == INT32 &&
                 cachedLens->shape.size() == 1 && cachedLens->numel >= batch &&
-                cachedLens->stride == std::vector<size_t>{1} && indices.shape.size() == 2 &&
-                indices.shape[0] >= batch && indices.shape[1] > 0 &&
-                indices.shape[1] <= UINT32_MAX && indices.stride.size() == 2 &&
-                indices.stride[1] == 1 && indices.stride[0] >= indices.shape[1];
+                cachedLens->stride == std::vector<size_t>{1};
     }
     if (!valid) {
         throw std::runtime_error(
-            "GDN requires resolved indices or raw block tables with cached lens");
+            "GDN requires resolved 1D indices or raw block tables (2D, or 2D with cached lens)");
     }
 }
 
@@ -3250,11 +3264,12 @@ void XliteOpConv1dAndSiLUPaged(XRuntime &rt, XTensor &state, XTensor &input, XTe
         output.stride != std::vector<size_t>{channels, 1} ||
         weight.stride != (weight.shape.size() == 2 ? std::vector<size_t>{width, 1}
                                                    : std::vector<size_t>{width, width, 1}) ||
-        channels % 64 != 0 || state.shape.size() != 3 || state.shape[1] != width - 1 ||
+        channels == 0 || channels % 64 != 0 || state.shape.size() != 3 || state.shape[1] < width - 1 ||
         state.shape[0] < 2 || state.shape[0] > UINT32_MAX || state.shape[2] != stateChannels ||
         state.stride.size() != 3 || state.stride[2] != 1 || state.stride[1] != stateRowStride ||
-        state.stride[0] < (width - 1) * stateRowStride || stateIndices.dtype != INT32 ||
-        weight.shape[0] != channels || (stateLayout == 1 && chanOffset != 0)) {
+        state.stride[0] < state.shape[1] * stateRowStride || stateIndices.dtype != INT32 ||
+        weight.shape[0] != channels || (stateLayout == 1 && chanOffset != 0) ||
+        chanOffset > stateChannels - channels || chanOffset % 64 != 0) {
         throw std::runtime_error("conv: unsupported native SD page descriptor");
     }
     KERNEL_PTR_TYPE(conv1d_and_silu_paged) * launchKernel;
@@ -3269,12 +3284,13 @@ void XliteOpConv1dAndSiLUPaged(XRuntime &rt, XTensor &state, XTensor &input, XTe
     }
     void *stateBase = static_cast<uint8_t *>(state.ptr) +
                       static_cast<size_t>(chanOffset) * (XDtypeBit(state.dtype) / 8);
+    uint64_t tableRowStride;
+    uint32_t tableColumns;
+    GdnTableGeometry(stateIndices, tableRowStride, tableColumns);
     launchKernel(rt.aivNum, rt.stream, stateBase, input.ptr, weight.ptr, output.ptr,
                  static_cast<uint32_t>(input.shape[0]), channels, width, 1u, stateIndices.ptr,
                  state.stride[0], stateLayout, static_cast<uint32_t>(state.shape[0]),
-                 cachedLens == nullptr ? nullptr : cachedLens->ptr,
-                 cachedLens == nullptr ? 0 : stateIndices.stride[0],
-                 cachedLens == nullptr ? 0 : static_cast<uint32_t>(stateIndices.shape[1]),
+                 cachedLens == nullptr ? nullptr : cachedLens->ptr, tableRowStride, tableColumns,
                  stateBlockSize, aligned ? 1u : 0u);
 }
 
@@ -3401,13 +3417,14 @@ void XliteOpRecurrentGatedDeltaRulePaged(XRuntime &rt, XTensor &query, XTensor &
     } else {
         throw std::runtime_error("paged recurrent: unsupported activation dtype");
     }
+    uint64_t tableRowStride;
+    uint32_t tableColumns;
+    GdnTableGeometry(*stateIndices, tableRowStride, tableColumns);
     launchKernel(std::min(rt.aivNum, batch * vHeads), rt.stream, query.ptr, key.ptr, value.ptr,
                  beta.ptr, g.ptr, state.ptr, out.ptr, stateIndices->ptr, batch, kHeads, vHeads,
                  kDim, vDim, state.stride[0], static_cast<uint32_t>(state.shape[0]),
                  state.dtype == FP32 ? 1u : 0u, 1.0f / sqrtf(static_cast<float>(kDim)),
-                 cachedLens == nullptr ? nullptr : cachedLens->ptr,
-                 cachedLens == nullptr ? 0 : stateIndices->stride[0],
-                 cachedLens == nullptr ? 0 : static_cast<uint32_t>(stateIndices->shape[1]),
+                 cachedLens == nullptr ? nullptr : cachedLens->ptr, tableRowStride, tableColumns,
                  stateBlockSize, aligned ? 1u : 0u, g.dtype == FP32 ? 1u : 0u);
 }
 
@@ -3464,14 +3481,15 @@ void XliteOpRecurrentGatedDeltaRuleKdaPaged(
     } else {
         throw std::runtime_error("KDA paged recurrent: unsupported activation dtype");
     }
+    uint64_t tableRowStride;
+    uint32_t tableColumns;
+    GdnTableGeometry(*stateIndices, tableRowStride, tableColumns);
     launchKernel(std::min(rt.aivNum, batch * vHeads), rt.stream, query.ptr, key.ptr, value.ptr,
                  beta.ptr, gate.ptr, aLog.ptr, dtBias.ptr, state.ptr, out.ptr, stateIndices->ptr,
                  batch, kHeads, vHeads, kDim, vDim, state.stride[0],
                  static_cast<uint32_t>(state.shape[0]), state.dtype == FP32 ? 1u : 0u, scale,
                  lowerBound, normEps, cachedLens == nullptr ? nullptr : cachedLens->ptr,
-                 cachedLens == nullptr ? 0 : stateIndices->stride[0],
-                 cachedLens == nullptr ? 0 : static_cast<uint32_t>(stateIndices->shape[1]),
-                 stateBlockSize, aligned ? 1u : 0u);
+                 tableRowStride, tableColumns, stateBlockSize, aligned ? 1u : 0u);
 }
 
 void XliteOpEinsumMhtHdtMhd(XRuntime &rt, XTensor &mht, XTensor &hdt, XTensor &mhd, uint32_t m,
@@ -4095,12 +4113,16 @@ static void Conv1dPrefillImpl(XRuntime &rt, XTensor &state, XTensor &input, XTen
         weight.stride != (weight.shape.size() == 2 ? std::vector<size_t>{width, 1}
                                                    : std::vector<size_t>{width, width, 1}) ||
         channels == 0 || channels % 64 != 0 || state.shape.size() != 3 ||
-        state.shape[1] != width - 1 || state.shape[0] < 2 || state.shape[0] > UINT32_MAX ||
+        state.shape[1] < width - 1 || state.shape[0] < 2 || state.shape[0] > UINT32_MAX ||
         state.shape[2] != stateChannels || state.stride.size() != 3 || state.stride[2] != 1 ||
-        state.stride[1] != stateRowStride || state.stride[0] < (width - 1) * stateRowStride ||
-        stateIndices.dtype != INT32 || stateIndices.numel < batch ||
-        stateIndices.stride != std::vector<size_t>{1} || weight.shape[0] != channels ||
-        (stateLayout == 1 && chanOffset != 0)) {
+        state.stride[1] != stateRowStride || state.stride[0] < state.shape[1] * stateRowStride ||
+        stateIndices.dtype != INT32 || stateIndices.shape.size() != 2 ||
+        stateIndices.shape[0] < batch || stateIndices.shape[1] > UINT32_MAX ||
+        (stateIndices.shape[1] != 1 && stateIndices.shape[1] < 3) ||
+        stateIndices.stride != std::vector<size_t>{stateIndices.shape[1], 1} ||
+        weight.shape[0] != channels ||
+        (stateLayout == 1 && chanOffset != 0) ||
+        chanOffset > stateChannels - channels || chanOffset % 64 != 0) {
         throw std::runtime_error("conv: unsupported native SD page descriptor");
     }
     if (starts) {
@@ -4116,9 +4138,13 @@ static void Conv1dPrefillImpl(XRuntime &rt, XTensor &state, XTensor &input, XTen
         }
         void *stateBase = static_cast<uint8_t *>(state.ptr) +
                           static_cast<size_t>(chanOffset) * (XDtypeBit(state.dtype) / 8);
+        uint64_t tableRowStride;
+        uint32_t tableColumns;
+        GdnTableGeometry(stateIndices, tableRowStride, tableColumns);
         kernel(std::min(rt.aivNum, batch * (channels / 64)), rt.stream, stateBase, input.ptr,
-               weight.ptr, output.ptr, batch, channels, width, stateIndices.ptr, state.stride[0],
-               stateLayout, state.shape[0], starts->ptr, initial->ptr, input.shape[0]);
+               weight.ptr, output.ptr, batch, channels, width, stateIndices.ptr,
+               state.stride[0], stateLayout, state.shape[0], starts->ptr, initial->ptr,
+               tableRowStride, tableColumns, input.shape[0]);
         return;
     }
 }
@@ -4158,9 +4184,18 @@ static void RecurrentPrefillImpl(XRuntime &rt, XTensor &query, XTensor &key, XTe
         state.stride.size() != 4 || state.stride[3] != 1 || state.stride[2] != kDim ||
         state.stride[1] != vDim * kDim ||
         state.stride[0] < static_cast<uint64_t>(vHeads) * vDim * kDim || stateIndices == nullptr ||
-        stateIndices->dtype != INT32 || stateIndices->shape.size() != 1 ||
-        stateIndices->numel < batch || stateIndices->stride != std::vector<size_t>{1}) {
-        throw std::runtime_error("paged recurrent: unsupported native page descriptor");
+        stateIndices->dtype != INT32 ||
+        (stateIndices->shape.size() == 1 &&
+         (stateIndices->numel < batch || stateIndices->stride != std::vector<size_t>{1})) ||
+        (stateIndices->shape.size() == 2 &&
+         (stateIndices->shape[0] < batch || stateIndices->shape[1] > UINT32_MAX ||
+          (stateIndices->shape[1] != 1 && stateIndices->shape[1] < 4) ||
+          stateIndices->stride.size() != 2 || stateIndices->stride[1] != 1 ||
+          stateIndices->stride[0] != stateIndices->shape[1])) ||
+        (stateIndices->shape.size() != 1 && stateIndices->shape.size() != 2)) {
+        throw std::runtime_error(
+            "paged recurrent: unsupported native page descriptor (indices 1D, or 2D with "
+            "C == 1 / C >= 4 for MTP snapshot columns)");
     }
     if (g.dtype != query.dtype && g.dtype != FP32) {
         throw std::runtime_error("paged GDN: unsupported gate dtype");
@@ -4179,11 +4214,14 @@ static void RecurrentPrefillImpl(XRuntime &rt, XTensor &query, XTensor &key, XTe
         } else {
             throw std::runtime_error("GDN prefill: unsupported activation dtype");
         }
+        uint64_t tableRowStride;
+        uint32_t tableColumns;
+        GdnTableGeometry(*stateIndices, tableRowStride, tableColumns);
         kernel(std::min(rt.aivNum, batch * vHeads * (vDim / 64)), rt.stream, query.ptr, key.ptr,
                value.ptr, beta.ptr, g.ptr, state.ptr, out.ptr, stateIndices->ptr, batch, kHeads,
                vHeads, kDim, vDim, state.stride[0], state.shape[0], state.dtype == FP32 ? 1u : 0u,
                1.0f / sqrtf(static_cast<float>(kDim)), g.dtype == FP32 ? 1u : 0u, starts->ptr,
-               initial->ptr, tokens);
+               initial->ptr, tableRowStride, tableColumns, tokens);
         return;
     }
 }
@@ -4259,9 +4297,16 @@ void XliteOpRecurrentGatedDeltaRuleKdaPrefillPaged(XRuntime &rt, XTensor &query,
         state.stride.size() != 4 || state.stride[3] != 1 || state.stride[2] != kDim ||
         state.stride[1] != vDim * kDim ||
         state.stride[0] < static_cast<uint64_t>(vHeads) * vDim * kDim || indices.dtype != INT32 ||
-        indices.shape.size() != 1 || indices.numel < batch ||
-        indices.stride != std::vector<size_t>{1}) {
-        throw std::runtime_error("KDA paged recurrent: unsupported native page descriptor");
+        (indices.shape.size() == 1 &&
+         (indices.numel < batch || indices.stride != std::vector<size_t>{1})) ||
+        (indices.shape.size() == 2 &&
+         (indices.shape[0] < batch || indices.shape[1] > UINT32_MAX ||
+          (indices.shape[1] != 1 && indices.shape[1] < 4) || indices.stride.size() != 2 ||
+          indices.stride[1] != 1 || indices.stride[0] != indices.shape[1])) ||
+        (indices.shape.size() != 1 && indices.shape.size() != 2)) {
+        throw std::runtime_error(
+            "KDA paged recurrent: unsupported native page descriptor (indices 1D, or 2D "
+            "with C == 1 / C >= 4 for MTP snapshot columns)");
     }
     if (state.dtype != query.dtype && state.dtype != FP32) {
         throw std::runtime_error("KDA paged recurrent: unsupported state dtype");
@@ -4276,11 +4321,14 @@ void XliteOpRecurrentGatedDeltaRuleKdaPrefillPaged(XRuntime &rt, XTensor &query,
     } else {
         throw std::runtime_error("KDA GDN prefill: unsupported activation dtype");
     }
+    uint64_t tableRowStride;
+    uint32_t tableColumns;
+    GdnTableGeometry(indices, tableRowStride, tableColumns);
     kernel(std::min(rt.aivNum, batch * vHeads * (vDim / 64)), rt.stream, query.ptr, key.ptr,
            value.ptr, beta.ptr, gate.ptr, aLog.ptr, dtBias.ptr, state.ptr, out.ptr, indices.ptr,
            batch, kHeads, vHeads, kDim, vDim, state.stride[0], state.shape[0],
            state.dtype == FP32 ? 1u : 0u, scale, lowerBound, normEps, starts.ptr, initial.ptr,
-           tokens);
+           tableRowStride, tableColumns, tokens);
 }
 // HcMeanCollapse: y[m,hidden] = (1/hcMult) * Σ_{h} x[m, h*hidden + j]. Weight-free mean over
 // the hcMult MHC streams (GLM-5.3 head has no hc_head param). invHcMult is host-computed and

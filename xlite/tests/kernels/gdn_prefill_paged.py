@@ -35,6 +35,8 @@ def check_case(rt, dtype, state_dtype, lengths, kh=2, vh=6, kd=128, vd=128, fp32
     pages = [3, 1, 4, 0, -1][:batch]
     flags = [0, 1, 1, 0, 1][:batch]
     indices, starts, initial = [torch.tensor(x, dtype=torch.int32, device="npu") for x in (pages, bounds, flags)]
+    # Widened [B, C=3] conv table: col 0 page, col C-2 readRow, col C-1 writeRows.
+    locs = torch.tensor([[p, 0, 3] for p in pages], dtype=torch.int32, device="npu")
     raw, state, ref_raw, ref_state = page_tensor((batch + 4, vh, vd, kd), state_dtype)
     channels, width = 2 * kh * kd + vh * vd, 4
     cr, conv, ref_cr, ref_conv = page_tensor((batch + 4, width - 1, channels), dtype)
@@ -95,7 +97,7 @@ def check_case(rt, dtype, state_dtype, lengths, kh=2, vh=6, kd=128, vd=128, fp32
             v_dim=vd,
         )
         conv1d_and_silu_prefill_paged(
-            rt=rt, input=xn, state=conv, weight=wn, output=co, indices=indices, starts=starts, initial=initial
+            rt=rt, input=xn, state=conv, weight=wn, output=co, indices=locs, starts=starts, initial=initial
         )
         raw_cpu, cr_cpu = raw.cpu(), cr.cpu()
         torch.testing.assert_close(out.cpu(), expected.flatten(1), rtol=0.025, atol=0.001)
@@ -164,6 +166,8 @@ def check_case_layout2(rt, dtype, kh=2, vh=6, kd=128, vd=128):
     pages, flags = [3, 1], [1, 0]
     tokens, channels = sum(lengths), 2 * kh * kd + vh * vd
     indices, starts, initial = [torch.tensor(x, dtype=torch.int32, device="npu") for x in (pages, bounds, flags)]
+    # Widened [B, C=3] conv table: col 0 page, col C-2 readRow, col C-1 writeRows.
+    locs = torch.tensor([[p, 0, width - 1] for p in pages], dtype=torch.int32, device="npu")
     cr2, conv2, ref_cr2, ref_conv2 = page_tensor((batch + 2, width - 1, 3 * channels), dtype)
     streams = [
         ((torch.randn(tokens, channels) * 0.2).to(dtype), torch.randn(channels, width).to(dtype)) for _ in range(3)
@@ -194,7 +198,7 @@ def check_case_layout2(rt, dtype, kh=2, vh=6, kd=128, vd=128):
             state=conv2,
             weight=w_s.to("npu"),
             output=co,
-            indices=indices,
+            indices=locs,
             starts=starts,
             initial=initial,
             state_layout=2,
@@ -235,6 +239,8 @@ def check_rejections(rt):
     ids = torch.ones(1, dtype=torch.int32, device="npu")
     starts = torch.tensor([0, 2], dtype=torch.int32, device="npu")
     initial = torch.zeros(1, dtype=torch.int32, device="npu")
+    # Widened [B, C=3] conv table; conv prefill takes 2D indices only.
+    locs = torch.tensor([[1, 0, 3]], dtype=torch.int32, device="npu")
     # The bindings are keyword-only; the bad tensor is swapped by parameter name
     # so the invalid descriptor still reaches kernel validation (RuntimeError),
     # not a binding-layer TypeError.
@@ -244,7 +250,7 @@ def check_rejections(rt):
         state=conv,
         weight=weight,
         output=torch.empty_like(x),
-        indices=ids,
+        indices=locs,
         starts=starts,
         initial=initial,
     )
@@ -273,25 +279,39 @@ def check_rejections(rt):
         k_dim=64,
         v_dim=64,
     )
+    # Interleaved [3, 3, 3*192] SD pool: valid layout-2 descriptor whose
+    # chan_offset bounds/misalignment are still rejectable in both paths.
+    merged = torch.ones(3, 3, 576, dtype=x.dtype, device="npu")
+    merged_conv_args = dict(conv_args, state=merged, state_layout=2)
+    merged_decode_args = dict(decode_args, conv_state=merged, state_layout=2)
     cases = [
         (conv1d_and_silu_prefill_paged, conv_args, "starts", starts.long()),
         (conv1d_and_silu_prefill_paged, conv_args, "initial", initial.float()),
-        (conv1d_and_silu_prefill_paged, conv_args, "indices", ids.cpu()),
+        (conv1d_and_silu_prefill_paged, conv_args, "indices", locs.cpu()),
         (conv1d_and_silu_prefill_paged, conv_args, "output", x.T),
         (conv1d_and_silu_prefill_paged, conv_args, "state_layout", 2),
         (conv1d_and_silu_prefill_paged, conv_args, "chan_offset", 1),
         (linear_att_conv_and_silu_paged, decode_args, "state_layout", 2),
         (linear_att_conv_and_silu_paged, decode_args, "chan_offset", 1),
+        (conv1d_and_silu_prefill_paged, merged_conv_args, "chan_offset", 576),
+        (conv1d_and_silu_prefill_paged, merged_conv_args, "chan_offset", 1),
+        (linear_att_conv_and_silu_paged, merged_decode_args, "chan_offset", 576),
+        (linear_att_conv_and_silu_paged, merged_decode_args, "chan_offset", 1),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "starts", starts.long()),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "initial", initial.float()),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices", ids.cpu()),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "starts", starts[:1]),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "num_value_heads", 4097),
+        (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices",
+         torch.ones(1, 2, dtype=torch.int32, device="npu")),
+        (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices",
+         torch.ones(1, 4, dtype=torch.int32, device="npu").expand(2, 4)),
     ]
     for function, kwargs, name, bad_tensor in cases:
         kwargs = dict(kwargs)
         kwargs[name] = bad_tensor
         before_conv, before_state = conv.clone(), state.clone()
+        before_merged = merged.clone()
         try:
             function(**kwargs)
         except (RuntimeError, ValueError):
@@ -300,13 +320,140 @@ def check_rejections(rt):
             raise AssertionError(f"invalid descriptor accepted at argument {name}")
         assert torch.equal(conv, before_conv), "rejected call changed Conv state"
         assert torch.equal(state, before_state), "rejected call changed SSM state"
-    print("PASS 13 Prefill descriptor/device/layout rejections with unchanged state", flush=True)
+        assert torch.equal(merged, before_merged), "rejected call changed interleaved state"
+    print(
+        f"PASS {len(cases)} Prefill/decode descriptor/device/layout rejections with unchanged state",
+        flush=True,
+    )
+
+
+def check_verify_span(rt):
+    """Read the accepted snapshot; write every token and shifted conv history."""
+    span, rows, channels, dim = 3, 3, 192, 64
+    starts = torch.tensor([0, span], dtype=torch.int32, device="npu")
+    initial = torch.ones(1, dtype=torch.int32, device="npu")
+    # Widened [B, C=6] row: col 0 = read page 3, cols 1..3 = per-token
+    # snapshot pages (span 3), cols C-2/C-1 = conv readRow/writeRows (unused
+    # by the SSM op, kept zero).
+    indices = torch.tensor([[3, 1, 2, 3, 0, 0]], dtype=torch.int32, device="npu")
+    state = (torch.randn(5, 1, dim, dim) * 0.01).to("npu")
+    before = state.cpu().clone()
+    q, k, v = [torch.randn(span, dim) * 0.05 for _ in range(3)]
+    beta = torch.rand(span, 1)
+    g = -torch.rand(span, 1)
+    snapshots, expected = [], []
+    current = before[3, 0].clone()
+    for t in range(span):
+        current *= g[t].exp()
+        delta = (v[t] - current @ k[t]) * beta[t]
+        current += delta[:, None] * k[t][None, :]
+        snapshots.append(current.clone())
+        expected.append(current @ q[t] / math.sqrt(dim))
+    qn, kn, vn, bn, gn = [x.to("npu") for x in (q, k, v, beta, g)]
+    out = torch.empty_like(vn)
+    recurrent_gated_delta_rule_prefill_paged(
+        rt=rt,
+        query=qn,
+        key=kn,
+        value=vn,
+        beta=bn,
+        g=gn,
+        state=state,
+        out=out,
+        indices=indices,
+        starts=starts,
+        initial=initial,
+        num_key_heads=1,
+        num_value_heads=1,
+        k_dim=dim,
+        v_dim=dim,
+    )
+    torch.testing.assert_close(out.cpu(), torch.stack(expected), rtol=0.001, atol=1e-6)
+    torch.testing.assert_close(state[1:4, 0].cpu(), torch.stack(snapshots), rtol=0.001, atol=1e-6)
+    assert torch.equal(state[0].cpu(), before[0])
+    assert torch.equal(state[4].cpu(), before[4])
+
+    conv = torch.randn(5, rows + span - 1, channels, device="npu")
+    before_conv = conv.cpu().clone()
+    x, w = torch.randn(span, channels), torch.randn(channels, rows + 1)
+    staged = torch.cat((before_conv[1, 2 : 2 + rows], x))
+    expected_conv = torch.stack(
+        [torch.nn.functional.silu((staged[t : t + rows + 1] * w.T).sum(0)) for t in range(span)]
+    )
+    locs = torch.tensor([[1, 2, rows + span - 1]], dtype=torch.int32, device="npu")
+    output = torch.empty_like(x, device="npu")
+    conv1d_and_silu_prefill_paged(
+        rt=rt,
+        input=x.to("npu"),
+        state=conv,
+        weight=w.to("npu"),
+        output=output,
+        indices=locs,
+        starts=starts,
+        initial=initial,
+    )
+    torch.testing.assert_close(output.cpu(), expected_conv, rtol=0.001, atol=1e-5)
+    torch.testing.assert_close(conv[1].cpu(), staged[1:], rtol=0, atol=0)
+    assert torch.equal(conv[[0, 2, 3, 4]].cpu(), before_conv[[0, 2, 3, 4]])
+    print("PASS verify snapshots, acceptance read window, shift-by-one and page guards", flush=True)
+
+
+def check_verify_layout2(rt, dtype, span, offset):
+    """Interleaved MTP history, mixed spans, null pages and per-stream guards."""
+    rows, channels = 3, 64
+    capacity = rows + max(span - 1, offset)
+    lengths = [span, 2, 1]
+    bounds = [0, span, span + 2, span + 3]
+    raw, conv, reference, ref_conv = page_tensor((5, capacity, 3 * channels), dtype)
+    # Widened [B, C=6] rows: col 0 = page, cols 1..3 = SSM snapshot pages
+    # (unused by conv), col C-2 = readRow, col C-1 = writeRows.
+    locs = torch.tensor(
+        [[1, 0, 0, 0, offset, rows + span - 1], [2, 0, 0, 0, 0, rows], [0, 0, 0, 0, 0, rows]],
+        dtype=torch.int32,
+        device="npu",
+    )
+    starts = torch.tensor(bounds, dtype=torch.int32, device="npu")
+    initial = torch.ones(3, dtype=torch.int32, device="npu")
+    for stream in range(3):
+        channel_slice = slice(stream * channels, (stream + 1) * channels)
+        x = (torch.randn(sum(lengths), channels) * 0.2).to(dtype)
+        weight = torch.randn(channels, rows + 1).to(dtype)
+        expected = torch.zeros_like(x)
+        for req, page in enumerate((1, 2)):
+            start, end = bounds[req : req + 2]
+            read_row = offset if req == 0 else 0
+            history = ref_conv[page, read_row : read_row + rows, channel_slice].float().clone()
+            staged = torch.cat((history, x[start:end].float()))
+            for t in range(end - start):
+                expected[start + t] = torch.nn.functional.silu(
+                    (staged[t : t + rows + 1] * weight.float().T).sum(0).to(dtype).float()
+                ).to(dtype)
+            saved = staged[1:] if req == 0 else staged[-rows:]
+            ref_conv[page, : len(saved), channel_slice] = saved.to(dtype)
+        output = torch.empty_like(x, device="npu")
+        conv1d_and_silu_prefill_paged(
+            rt=rt,
+            input=x.to("npu"),
+            state=conv,
+            weight=weight.to("npu"),
+            output=output,
+            indices=locs,
+            starts=starts,
+            initial=initial,
+            state_layout=2,
+            chan_offset=stream * channels,
+        )
+        torch.testing.assert_close(output.cpu(), expected, rtol=0.025, atol=0.004)
+        # This compares other streams, untouched pages, row slack and storage guards too.
+        torch.testing.assert_close(raw.cpu(), reference, rtol=0, atol=0)
+    print(f"PASS layout2 verify {dtype}: span={span}, accepted_offset={offset}", flush=True)
 
 
 def main(device):
     torch.npu.set_device(device)
     torch.manual_seed(143)
     rt = Runtime(device, size=64)
+    check_verify_span(rt)
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         for state_dtype in dict.fromkeys((dtype, torch.float32)):
             for kd, vd in ((16, 64), (64, 128), (128, 128)):
@@ -315,10 +462,16 @@ def main(device):
         check_case(rt, torch.bfloat16, torch.float32, [length, 1], kh=1, vh=3)
     for dtype in (torch.bfloat16, torch.float16):
         check_case_layout2(rt, dtype, kd=16, vd=64)
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        check_verify_layout2(rt, dtype, span=3, offset=2)
+    check_verify_layout2(rt, torch.float32, span=67, offset=2)
+    for dtype in (torch.float32, torch.bfloat16):
+        check_verify_layout2(rt, dtype, span=1, offset=2)
     check_case(rt, torch.bfloat16, torch.float32, [1, 0, 65, 3, 7], fp32_gates=True)
     check_rejections(rt)
     print(
-        "PASS 21 packed prefill cases (2 interleaved), 38 continuation updates and 19 SSM + 19 Conv decode handoffs",
+        "PASS 21 packed prefill cases (2 interleaved), 38 continuation updates, 19 SSM + 19 Conv "
+        "decode handoffs, verify-span snapshots and 5 layout2 verify cases",
         flush=True,
     )
 

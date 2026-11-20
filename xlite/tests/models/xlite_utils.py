@@ -80,10 +80,12 @@ def prepare_xlite_attnmeta_v2(
         slot_mapping_2d = batch_indices * slot_stride + positions_per_sample
         slot_mapping.append(torch.from_numpy(slot_mapping_2d.reshape(-1)).to(tokens.device, non_blocking=True))
 
-    # Hybrid family-slot contract: block_tables[1] = mamba state indices
-    # [batch, 1] int32 (block id == state slot, page 0 reserved). The C++
-    # side derives the per-layer paged GDN operands from this, cachedLens
-    # and queryStartLoc — no separate gdn_* metadata fields anymore.
+    # Hybrid family-slot contract: block_tables[1] = mamba state descriptors
+    # [batch, C] int32 (block id == state slot, page 0 reserved). C == 1 is the
+    # non-speculative live-page table: kernels read col 0 and the span-final
+    # token commits back to it. MTP callers widen to C >= 4 (see
+    # hybrid_mtp_state_contract.md). The C++ side derives the per-layer paged
+    # GDN operands from this table, cachedLens and queryStartLoc.
     # NOTE: pybind def_readwrite assignment copies the list in — the table
     # list must be complete BEFORE assigning meta.block_tables.
     if gdn_state_pages is not None:

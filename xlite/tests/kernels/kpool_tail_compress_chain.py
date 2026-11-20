@@ -7,7 +7,8 @@ from xlite._C import Runtime, kpool_tail_compress_and_spill
 
 torch.manual_seed(0)
 DEV = "npu"
-POOL, D, CAP = 4, 128, 4
+POOL, D, NUM_SPEC = 4, 128, 1
+CAP = POOL + NUM_SPEC
 IBS = 32
 rt = Runtime(0, size=500)
 torch.npu.set_device(0)
@@ -148,7 +149,7 @@ def run_scenario_a(dtype, pitched=False):
     return check(f"S3A{'-PITCHED' if pitched else ''}/{dtype}", idx_c, tail_c, comp_ref, tail_ref, dtype)
 
 
-CAP_B = 4
+CAP_B = POOL + NUM_SPEC
 pos_b64 = torch.tensor([6, 7])
 q_start_loc_b = torch.tensor([0, 2], dtype=torch.int32)
 lens_b = torch.tensor([2], dtype=torch.int32)
@@ -158,7 +159,7 @@ k_b32 = torch.randn(2, D, dtype=torch.float32)
 gate_b32 = torch.randn(2, D, dtype=torch.float32)
 tail_block_b = torch.zeros(1, 1, dtype=torch.int32)
 idx_slot_b = torch.tensor([-1, 1], dtype=torch.int32)
-tail_slot_b = torch.tensor([2, 3], dtype=torch.int32)
+tail_slot_b = (pos_b64 % CAP_B).to(torch.int32)
 k_hist = torch.randn(CAP_B, D, dtype=torch.float32)
 g_hist = torch.randn(CAP_B, D, dtype=torch.float32)
 tail0_b = torch.zeros(1, CAP_B, 2 * D, dtype=torch.float32)

@@ -92,8 +92,10 @@ struct XModelAttnMeta {
     XTensor position;
 
     /* only for version 2 */
-    std::vector<XTensor> blockTables;  // family slots: [0]=main KV, [1]=mamba state indices
-                                       // (hybrid), [2]=tail ring (GLM only, when hasTailRing)
+    std::vector<XTensor> blockTables;  // family slots: [0]=main KV, [1]=mamba state
+                                       // descriptors [batch, C] (hybrid; C==1 legacy or
+                                       // C>=4 MTP, see hybrid_mtp_state_contract.md),
+                                       // [2]=tail ring (GLM only, when hasTailRing)
     std::vector<XTensor> slotMapping;  // single main-KV token slot table
     XTensor queryStartLoc;
     XTensor lens;

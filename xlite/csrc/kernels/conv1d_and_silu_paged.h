@@ -438,9 +438,20 @@ public:
         for (uint32_t task = GetBlockIdx(); task < batch * tiles; task += GetBlockNum()) {
             uint32_t b = task / tiles;
             uint64_t c0 = (task % tiles) * kChanTile;
+            // Widened table: conv owns a dedicated page column at C-3 (the
+            // live page) so its rolling window never follows acceptance; cols
+            // C-2/C-1 carry readRow and writeRows. C <= 4 (legacy/narrow)
+            // keeps the col-0 page with readRow 0 and K-1 rows.
+            uint64_t rowBase = (uint64_t)b * tableRowStride;
+            const uint32_t convPageCol = tableColumns > 4 ? tableColumns - 3 : 0;
             int32_t start = boundsGm.GetValue(b);
             int32_t end = boundsGm.GetValue(b + 1);
-            int32_t page = stateIndicesGm.GetValue(b);
+            int32_t page = stateIndicesGm.GetValue(rowBase + convPageCol);
+            int32_t readRow =
+                tableColumns > 1 ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
+            int32_t writeRows = tableColumns > 1
+                                    ? stateIndicesGm.GetValue(rowBase + tableColumns - 1)
+                                    : (int32_t)(K - 1);
             assert(start >= 0 && end >= start && (uint32_t)end <= tokens);
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
@@ -488,13 +499,13 @@ public:
             if (hasInitialGm.GetValue(b)) {
                 if constexpr (std::is_same<Dtype, float>::value) {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + r * stateRowStride + c0], y_f[r * kChanTile],
-                              kChanTile * sizeof(float));
+                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
+                              y_f[r * kChanTile], kChanTile * sizeof(float));
                     }
                 } else {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + r * stateRowStride + c0], s_raw[r * kChanTile],
-                              kChanTile * sizeof(Dtype));
+                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
+                              s_raw[r * kChanTile], kChanTile * sizeof(Dtype));
                     }
                     ConvUbToFloat(s_raw, rows * kChanTile, y_f);
                     XLITE_V_FENCE();
@@ -601,6 +612,31 @@ public:
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 
+                // Verify spans stage every shifted history row. Commit only
+                // after the whole input window
+                // is loaded, since source and destination may share a page.
+                if (writeRows > (int32_t)rows) {
+                    int32_t count = (int32_t)rows + T - 1;
+                    for (int32_t i = 0; i < count; ++i) {
+                        const auto src = y_f[(i + 1) * kChanTile];
+                        if constexpr (!std::is_same<Dtype, float>::value) {
+                            ConvertOutput(st_stage, src, 1);
+                            XLITE_V_FENCE();
+                        }
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        uint64_t dstRow = (uint64_t)(t0 - start + i);
+                        if constexpr (std::is_same<Dtype, float>::value) {
+                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
+                                                src, kChanTile * sizeof(float));
+                        } else {
+                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
+                                                st_stage, kChanTile * sizeof(Dtype));
+                        }
+                        FinishStore();
+                    }
+                }
+
                 // Carry the tail as the next block's history:
                 // y_f[0..rows-1] = y_f[T .. T+rows-1].
                 for (uint32_t r = 0; r < rows; ++r) {
@@ -610,6 +646,9 @@ public:
                 }
             }
 
+            if (writeRows > (int32_t)rows) {
+                continue;
+            }
             // Commit the final history y_f[0..rows-1] back to the page.
             if constexpr (!std::is_same<Dtype, float>::value) {
                 // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
@@ -728,16 +767,17 @@ private:
 #define CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                              \
     XliteCausalConv1dSiLUDecode<dtype> op;                                                     \
     op.Init(state, input, weight, output, batch, channels, kernelDim, 1u, indices, pageStride, \
-            stateLayout, pages, nullptr, 0, 0, 0, 0);                                          \
+            stateLayout, pages, nullptr, tableRowStride, tableColumns, 0, 0);                  \
     op.ProcessPrefill(starts, initial, tokens);
 #else
 #define CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)
 #endif
-#define CONV1D_AND_SILU_PREFILL_PAGED_FUNC_DEFINE(dtype)                                        \
-    extern "C" __global__ __aicore__ void conv1d_and_silu_prefill_paged_##dtype(                \
-        GM_ADDR state, GM_ADDR input, GM_ADDR weight, GM_ADDR output, uint32_t batch,           \
-        uint32_t channels, uint32_t kernelDim, GM_ADDR indices, uint64_t pageStride,            \
-        uint32_t stateLayout, uint32_t pages, GM_ADDR starts, GM_ADDR initial, uint32_t tokens) \
-    {                                                                                           \
-        CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                               \
+#define CONV1D_AND_SILU_PREFILL_PAGED_FUNC_DEFINE(dtype)                              \
+    extern "C" __global__ __aicore__ void conv1d_and_silu_prefill_paged_##dtype(      \
+        GM_ADDR state, GM_ADDR input, GM_ADDR weight, GM_ADDR output, uint32_t batch, \
+        uint32_t channels, uint32_t kernelDim, GM_ADDR indices, uint64_t pageStride,  \
+        uint32_t stateLayout, uint32_t pages, GM_ADDR starts, GM_ADDR initial,        \
+        uint64_t tableRowStride, uint32_t tableColumns, uint32_t tokens)              \
+    {                                                                                 \
+        CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                     \
     }

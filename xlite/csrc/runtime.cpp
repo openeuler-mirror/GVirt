@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -927,12 +928,24 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
     if (nMambaTables == 0) {
         throw std::runtime_error("hybrid forward requires at least one mamba state table");
     }
+    // Widened mamba state descriptors: [rows >= batch, C] int32 with contiguous
+    // rows (stride == {C, 1}). C == 1 is the non-speculative live-page table;
+    // C >= 5 is the MTP layout: col 0 = committed/read page, cols 1..C-4 =
+    // per-span-token SSM snapshot write pages, col C-3 = conv page (the live
+    // page, so the rolling window never follows acceptance), col C-2 = conv
+    // readRow, col C-1 = conv writeRows. C in {2, 3, 4} cannot address a
+    // snapshot column beside the conv page.
     for (size_t g = 0; g < nMambaTables; ++g) {
         const XTensor &tbl = attnMeta.blockTables[1 + g];
+        const size_t cols = tbl.shape.size() == 2 ? tbl.shape[1] : 0;
         if (tbl.dtype != INT32 || tbl.shape.size() != 2 || tbl.shape[0] < batch ||
-            tbl.shape[1] != 1 || tbl.ptr == nullptr) {
+            tbl.ptr == nullptr || cols > UINT32_MAX || tbl.stride.size() != 2 ||
+            tbl.stride[1] != 1 || tbl.stride[0] != cols || (cols != 1 && cols < 5)) {
             throw std::runtime_error(
-                "hybrid forward requires blockTables[1..] mamba state indices [batch, 1] int32");
+                std::string("hybrid forward requires blockTables[") + std::to_string(1 + g) +
+                "] mamba state descriptors [batch, C] int32, C == 1 (non-speculative) or "
+                "C >= 5 (MTP: read page + C-4 snapshot columns + conv page + "
+                "conv readRow/writeRows), contiguous rows");
         }
     }
     if (attnMeta.queryStartLoc.dtype != INT32 || attnMeta.queryStartLoc.shape.size() != 1 ||
@@ -944,7 +957,9 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
         attnMeta.cachedLens.shape[0] < batch || attnMeta.cachedLens.ptr == nullptr) {
         throw std::runtime_error("hybrid forward requires cachedLens [batch] int32");
     }
-    // Flatten [batch, 1] to 1D page ids; the explicit vector avoids the dim-resize overload.
+    // Keep each widened [batch, C] table intact; kernels resolve col 0 (read),
+    // cols 1..C-4 (snapshot writes), col C-3 (conv page) and cols C-2/C-1
+    // (conv window) themselves.
     size_t linearPos = 0;
     for (size_t i = 0; i < layerTypes.size(); ++i) {
         if (layerTypes[i] == XMODEL_LAYER_ATTN_FULL) {
@@ -955,13 +970,8 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
             _gdnSsmInitial.emplace_back();
             continue;
         }
-        XTensor statePages = attnMeta.blockTables[1 + linearPos % nMambaTables];
-        if (statePages.stride != std::vector<size_t>{1, 1}) {
-            throw std::runtime_error("hybrid mamba state table must be contiguous");
-        }
-        statePages.View(std::vector<size_t>{batch});
-        _gdnConvIndices.push_back(statePages);
-        _gdnSsmIndices.push_back(statePages);
+        _gdnConvIndices.push_back(attnMeta.blockTables[1 + linearPos % nMambaTables]);
+        _gdnSsmIndices.push_back(attnMeta.blockTables[1 + linearPos % nMambaTables]);
         _gdnQueryStarts.push_back(attnMeta.queryStartLoc);
         _gdnConvInitial.push_back(attnMeta.cachedLens);
         _gdnSsmInitial.push_back(attnMeta.cachedLens);
@@ -1349,6 +1359,7 @@ void XRuntime::ForwardThreadLoop()
             _fwdHandlers[task.kind](*this, task);
             RecordOutputEvent(task.seq);
         } catch (...) {
+            fprintf(stderr, "XFWD rank=%u fwd-thread exception\n", rankId());
             // The caller queued a wait on this slot's notify before submitting
             // (wait-before-signal). Signal completion even on failure, otherwise that
             // stream blocks forever and the error never surfaces.
@@ -1368,11 +1379,12 @@ void XRuntime::ForwardThreadLoop()
             try {
                 std::rethrow_exception(_fwdEx);
             } catch (const std::exception &e) {
-                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): %s\n", task.seq,
-                              e.what());
+                (void)fprintf(stderr, "xlite forward thread rank=%u (seq=%" PRIu64 "): %s\n",
+                              rankId(), task.seq, e.what());
             } catch (...) {
-                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): unknown exception\n",
-                              task.seq);
+                (void)fprintf(stderr,
+                              "xlite forward thread rank=%u (seq=%" PRIu64 "): unknown exception\n",
+                              rankId(), task.seq);
             }
             (void)fflush(stderr);
         }
