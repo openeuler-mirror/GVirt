@@ -83,7 +83,7 @@ def prepare_xlite_attnmeta_v2(
     # Hybrid family-slot contract: block_tables[1] = mamba state descriptors
     # [batch, C] int32 (block id == state slot, page 0 reserved). C == 1 is the
     # non-speculative live-page table: kernels read col 0 and the span-final
-    # token commits back to it. MTP callers widen to C >= 4 (see
+    # token commits back to it. MTP callers widen to C >= 5 (see
     # hybrid_mtp_state_contract.md). The C++ side derives the per-layer paged
     # GDN operands from this table, cachedLens and queryStartLoc.
     # NOTE: pybind def_readwrite assignment copies the list in — the table

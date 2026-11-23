@@ -332,9 +332,10 @@ def check_verify_span(rt):
     span, rows, channels, dim = 3, 3, 192, 64
     starts = torch.tensor([0, span], dtype=torch.int32, device="npu")
     initial = torch.ones(1, dtype=torch.int32, device="npu")
-    # Widened [B, C=6] row: col 0 = read page 3, cols 1..3 = per-token
-    # snapshot pages (span 3), cols C-2/C-1 = conv readRow/writeRows (unused
-    # by the SSM op, kept zero).
+    # Widened [B, C=6] row: col 0 = read page, cols 1..2 = snapshot pages
+    # for span tokens 0..1 (the span-final token commits to the col-0 page,
+    # mirrored at col 3), col C-3 = conv page, cols C-2/C-1 = conv
+    # readRow/writeRows (unused by the SSM op, kept zero).
     indices = torch.tensor([[3, 1, 2, 3, 0, 0]], dtype=torch.int32, device="npu")
     state = (torch.randn(5, 1, dim, dim) * 0.01).to("npu")
     before = state.cpu().clone()
@@ -405,10 +406,11 @@ def check_verify_layout2(rt, dtype, span, offset):
     lengths = [span, 2, 1]
     bounds = [0, span, span + 2, span + 3]
     raw, conv, reference, ref_conv = page_tensor((5, capacity, 3 * channels), dtype)
-    # Widened [B, C=6] rows: col 0 = page, cols 1..3 = SSM snapshot pages
-    # (unused by conv), col C-2 = readRow, col C-1 = writeRows.
+    # Widened [B, C=6] rows: col 0 = SSM read page, cols 1..2 = SSM snapshot
+    # pages (unused by conv), col C-3 = conv page, col C-2 = readRow,
+    # col C-1 = writeRows.
     locs = torch.tensor(
-        [[1, 0, 0, 0, offset, rows + span - 1], [2, 0, 0, 0, 0, rows], [0, 0, 0, 0, 0, rows]],
+        [[1, 0, 0, 1, offset, rows + span - 1], [2, 0, 0, 2, 0, rows], [0, 0, 0, 0, 0, rows]],
         dtype=torch.int32,
         device="npu",
     )

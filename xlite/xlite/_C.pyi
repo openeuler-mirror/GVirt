@@ -553,9 +553,10 @@ class AttnMetaV2:
             ``[rows >= batch, ceil(max_seq_len / block_size)]`` int32 buffers; entries
             beyond this step's lens are never read. Hybrid family slots: ``[0]``=main
             KV, ``[1..]``=mamba state descriptors ``[batch, C]`` (``C==1``
-            non-speculative live page; ``C>=4`` MTP: col 0 read page, cols
-            ``1..C-3`` snapshot write pages, cols ``C-2/C-1`` conv
-            readRow/writeRows — see hybrid_mtp_state_contract.md) plus an
+            non-speculative live page; ``C>=5`` MTP: col 0 read page, cols
+            ``1..C-4`` snapshot write pages, col ``C-3`` conv page, cols
+            ``C-2/C-1`` conv readRow/writeRows — see
+            hybrid_mtp_state_contract.md) plus an
             optional KDA tail ring; per-cache layouts: one table per blockSizes
             entry. For CXA, ``block_tables[2]`` (COMPRESS_KV) carries the
             compress_kv pool's own paged block table (read path); compressor
@@ -5077,10 +5078,10 @@ def recurrent_gated_delta_rule_prefill_paged(
     Hv with Hv <= 4096 (XLITE_GDN_GATE_CAP), K is a multiple of 16 up to 128,
     V is 64 or 128. Token recurrence is sequential within each state tile
     (not FLA chunked WY). Indices is INT32 1D [B] (legacy) or 2D [B,C] with
-    C == 1 or C >= 4: token t of span [start,end) writes col 1+(t-start)
-    while within [1,C-3] (zero page = null); the span-final token beyond
-    those columns commits to the col-0 page (1D keeps the legacy final-state
-    commit).
+    C == 1 or C >= 5: token t of span [start,end) writes col 1+(t-start)
+    while within [1,C-4] (zero page = null); col C-3 is reserved for the
+    conv page; the span-final token beyond those columns commits to the
+    col-0 page (1D keeps the legacy final-state commit).
     INT32 page IDs <= 0 produce zero output and never access/update state;
     empty segments leave the page untouched. Q/K must already be normalized.
     The binding synchronizes.
@@ -5102,8 +5103,9 @@ def conv1d_and_silu_prefill_paged(
 ) -> None:
     """Packed [T,C] Conv/SiLU on native [P,rows>=W-1,C] pages.
 
-    indices is INT32[B,C] (C==1 legacy or C>=3): page col 0, readRow col
-    C-2, writeRows col C-1 (C==1 defaults 0 and W-1). Verify spans commit
+    indices is INT32[B,C] (C==1 legacy or C>=3): page col 0 for C<=4, col
+    C-3 for C>=5 (dedicated MTP conv page), readRow col C-2, writeRows col
+    C-1 (C==1 defaults 0 and W-1). Verify spans commit
     staged[1:] for writeRows rows; page zero is a null sentinel.
     Layout 2 reads/writes interleaved [P,rows,3*C] pages using chan_offset
     and row stride 3*C; layout 1 uses row stride C and offset zero.
@@ -5178,9 +5180,10 @@ def recurrent_gated_delta_rule_kda_prefill_paged(
 
     Same packing contract as :func:`recurrent_gated_delta_rule_prefill_paged` (Q/K [T, Hk*K],
     value/out [T, Hv*V], beta [T, Hv], starts INT32[B+1], initial INT32[B]; indices follows
-    the widened MTP table contract: 1D [B] legacy or 2D [B,C] with C == 1 or C >= 4, token t
-    of span [start,end) snapshots to col 1+(t-start) while within [1,C-3] and the span-final
-    token beyond those columns commits to the col-0 page) with the KDA per-K-head raw gate:
+    the widened MTP table contract: 1D [B] legacy or 2D [B,C] with C == 1 or C >= 5, token t
+    of span [start,end) snapshots to col 1+(t-start) while within [1,C-4] (col C-3 is the
+    conv page) and the span-final token beyond those columns commits to the col-0 page) with
+    the KDA per-K-head raw gate:
     beta/decay derived in-kernel from FP32 ``a_log`` [Hk] / ``dt_bias`` [Hk*K] with
     ``lower_bound`` clamping and ``norm_eps`` L2 normalization. Token recurrence is
     sequential within each state tile (not FLA chunked WY). The binding synchronizes.

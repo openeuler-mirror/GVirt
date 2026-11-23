@@ -164,10 +164,12 @@ def check_handoff(rt, heads, state_dtype, rows):
         accepted,
     )
     output = torch.empty(4, channels, device="npu", dtype=q.dtype)
-    # Widened [B, C=5] rows: col 0 = read page, cols 1..2 = the two verify
-    # snapshots per request, cols C-2/C-1 = conv window (unused here).
-    table = torch.zeros(2, 5, dtype=torch.int32, device="npu")
+    # Widened [B, C=6] rows: col 0 = read page, cols 1..2 = the two verify
+    # snapshots per request, col C-3 = conv page (mirrors col 0), cols
+    # C-2/C-1 = conv window (unused here).
+    table = torch.zeros(2, 6, dtype=torch.int32, device="npu")
     table[:, 0], table[:, 1], table[:, 2] = ids, slots[:, 0], slots[:, 1]
+    table[:, 3] = ids
     initial = torch.ones(2, device="npu", dtype=torch.int32)
     torch.npu.synchronize()
     recurrent_gated_delta_rule_kda_prefill_paged(

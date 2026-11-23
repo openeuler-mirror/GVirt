@@ -4189,13 +4189,13 @@ static void RecurrentPrefillImpl(XRuntime &rt, XTensor &query, XTensor &key, XTe
          (stateIndices->numel < batch || stateIndices->stride != std::vector<size_t>{1})) ||
         (stateIndices->shape.size() == 2 &&
          (stateIndices->shape[0] < batch || stateIndices->shape[1] > UINT32_MAX ||
-          (stateIndices->shape[1] != 1 && stateIndices->shape[1] < 4) ||
+         (stateIndices->shape[1] != 1 && stateIndices->shape[1] < 5) ||
           stateIndices->stride.size() != 2 || stateIndices->stride[1] != 1 ||
           stateIndices->stride[0] != stateIndices->shape[1])) ||
         (stateIndices->shape.size() != 1 && stateIndices->shape.size() != 2)) {
         throw std::runtime_error(
             "paged recurrent: unsupported native page descriptor (indices 1D, or 2D with "
-            "C == 1 / C >= 4 for MTP snapshot columns)");
+            "C == 1 / C >= 5 for MTP snapshot columns)");
     }
     if (g.dtype != query.dtype && g.dtype != FP32) {
         throw std::runtime_error("paged GDN: unsupported gate dtype");
@@ -4301,12 +4301,12 @@ void XliteOpRecurrentGatedDeltaRuleKdaPrefillPaged(XRuntime &rt, XTensor &query,
          (indices.numel < batch || indices.stride != std::vector<size_t>{1})) ||
         (indices.shape.size() == 2 &&
          (indices.shape[0] < batch || indices.shape[1] > UINT32_MAX ||
-          (indices.shape[1] != 1 && indices.shape[1] < 4) || indices.stride.size() != 2 ||
+          (indices.shape[1] != 1 && indices.shape[1] < 5) || indices.stride.size() != 2 ||
           indices.stride[1] != 1 || indices.stride[0] != indices.shape[1])) ||
         (indices.shape.size() != 1 && indices.shape.size() != 2)) {
         throw std::runtime_error(
             "KDA paged recurrent: unsupported native page descriptor (indices 1D, or 2D "
-            "with C == 1 / C >= 4 for MTP snapshot columns)");
+            "with C == 1 / C >= 5 for MTP snapshot columns)");
     }
     if (state.dtype != query.dtype && state.dtype != FP32) {
         throw std::runtime_error("KDA paged recurrent: unsupported state dtype");
