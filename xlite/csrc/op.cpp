@@ -1688,6 +1688,135 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
     rt.PutTensor(groupQueryLens);
     rt.PutTensor(groupQueryStartLoc);
 }
+// Gather + MLA decode (dense path), fused tile kernel only. See XliteOpGatherMLAV2
+// in op.h for the design; small batches are routed by the GatherMLAV2 binding.
+void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pagedKCache,
+                        XTensor &pagedPeCache, XTensor &topkIndices, XTensor &blockTables,
+                        XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
+                        XTensor &kDense, XTensor &peDense, XTensor &qk, XTensor &oAbsorb,
+                        uint32_t batch, uint32_t indexTopK, uint32_t blockSize, uint32_t kvLoraRank,
+                        uint32_t ropeHeadDim, uint32_t nHeads, float scale, uint32_t compressRatio,
+                        uint32_t burstCopySize)
+{
+    const bool useK = pagedKCache.ptr != nullptr, usePe = pagedPeCache.ptr != nullptr;
+    if (IsDummyRuntime(rt)) {
+        return;
+    }
+    // The fused kernel binds K/PE positionally (no host-side channel swap):
+    // a single-sided call would hand it nullptr pointers and default strides.
+    if (!useK || !usePe) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": requires both pagedKCache and pagedPeCache (fused kernel "
+                                 "binds K/PE positionally)");
+    }
+    if (indexTopK == 0) {
+        throw std::runtime_error(std::string(__func__) + ": indexTopK must be > 0");
+    }
+    // indexTopK must fit the fused AIV softmax's static UB budget (MAX_TOPK_NUM).
+    // NOTE: stricter than the serial dense route (XliteOpMLAV2 has no
+    // indexTopK ceiling). The model call site (ForwardAttnMLAV2) routes a
+    // violating width to the serial sequence at ANY batch; the GatherMLAV2
+    // test binding (_C.cpp) routes only by batch, so a violating width throws
+    // here at batch >= the fused threshold -- this throw stays the fail-loud
+    // backstop for direct callers.
+    if (indexTopK > MAX_TOPK_NUM) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": indexTopK should be less than or "
+                                 "equal to " +
+                                 std::to_string(MAX_TOPK_NUM));
+    }
+    // The SV softmax fetches each qk row with 32B-block-aligned GM reads
+    // (CopyGmToUbufAligned: one UB_BLOCK_SIZE DMA block = 16 bf16 elements).
+    // The in-tensor tail is covered by the softmax's [calcLen, outN) zero-fill
+    // writeback alone (no route memsets qk; poison-locked in
+    // tests/kernels/gather_mla_v2.py), but a row whose calcLen tops out at
+    // maxSeqLen (== indexTopK) tail-fetches past the row end -- past the
+    // tensor on the last row -- unless the row width is 16-aligned. The serial
+    // dense route shares this exposure with no host guard (unaligned widths
+    // stay runnable, poison-verified via topk=72); guard it here for the
+    // fused path.
+    if (indexTopK % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0) {
+        throw std::runtime_error(std::string(__func__) + ": indexTopK (" +
+                                 std::to_string(indexTopK) + ") must be a multiple of " +
+                                 std::to_string(UB_BLOCK_SIZE / sizeof(uint16_t)) +
+                                 " (bf16 elements per 32B DMA block): the block-aligned "
+                                 "QK read would otherwise cross the qk row end");
+    }
+    // Fusion geometry contract: the gather emits indexTopK uncompressed dense
+    // tokens per query, and QK calcLen matches that width only when
+    // compressRatio == 1 -- both kernel consumers fold by the ratio otherwise
+    // (the softmax's compress-token causal masking, the gather's candidate
+    // counting), silently computing wrong geometry. Production and tests are
+    // always 1 (the op.h default); compressed gather belongs to the cxa route.
+    if (compressRatio != 1) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": compressRatio must be 1 on the fused path (uncompressed "
+                                 "dense gather), got " +
+                                 std::to_string(compressRatio));
+    }
+    if (blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP != 0) {
+        throw std::runtime_error(std::string(__func__) + ": blockSize (" +
+                                 std::to_string(blockSize) + ") must be a multiple of " +
+                                 std::to_string(GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
+    }
+    // K/PE geometry: the fused kernel binds K/PE positionally (no host-side
+    // channel swap), and the embedded gather requires the first channel to be
+    // the wider one -- kvLoraRank >= ropeHeadDim is only a device assert
+    // (compiled out under NDEBUG), so enforce it host-side, fail-closed. The
+    // serial two-op route swaps channels host-side instead
+    // (XliteOpGatherSparseKVCache) and still runs such configs.
+    if (kvLoraRank < ropeHeadDim) {
+        throw std::runtime_error(std::string(__func__) + ": kvLoraRank (" +
+                                 std::to_string(kvLoraRank) + ") < ropeHeadDim (" +
+                                 std::to_string(ropeHeadDim) +
+                                 "): the fused kernel binds K/PE positionally and cannot "
+                                 "swap channels host-side -- use the serial two-op path");
+    }
+    // MLA invariants (mirror XliteOpMLAV2)
+    if (nHeads > XLITE_MAX_M0) {
+        throw std::runtime_error(std::string(__func__) + ": nHeads (" + std::to_string(nHeads) +
+                                 ") > XLITE_MAX_M0 (" + std::to_string(XLITE_MAX_M0) +
+                                 "): one cube M0 tile cannot hold every head of a query token");
+    }
+    // Tile-batch geometry, the ONLY authoritative enforcement of the
+    // K*nHeads + 4 <= XLITE_MAX_M0 constraint documented at gather_mla_v2.h's
+    // TILE_K: the AIV softmax's sub-block scratch (expBuf) parks at rows
+    // [nHeads, nHeads+4) of each XLITE_MAX_M0-row qk slot, so a tile batch
+    // wider than that would let later rows' QK output overwrite the parked
+    // scratch -- silent wrong results, no device-side assert. The model call
+    // site (ForwardAttnMLAV2) routes failures of this check to the serial
+    // two-op path; the GatherMLAV2 binding routes by batch only, so this
+    // throws there at batch >= the fused threshold.
+    if (XLITE_GATHER_MLA_TILE_K * nHeads + 4 > XLITE_MAX_M0) {
+        throw std::runtime_error(std::string(__func__) + ": XLITE_GATHER_MLA_TILE_K (" +
+                                 std::to_string(XLITE_GATHER_MLA_TILE_K) + ") * nHeads (" +
+                                 std::to_string(nHeads) + ") + 4 > XLITE_MAX_M0 (" +
+                                 std::to_string(XLITE_MAX_M0) +
+                                 "): no softmax scratch parking room in the qk slot -- use the "
+                                 "serial two-op path");
+    }
+    blockTables.AtLeast2D();
+    if (!EachXDtype(BF16, qAbsorb, qr, oAbsorb) || (useK && pagedKCache.dtype != BF16) ||
+        (usePe && pagedPeCache.dtype != BF16)) {
+        std::string err_str = DBG_PREFIX + XT_STR(qAbsorb) + XT_STR(qr) + XT_STR(oAbsorb) +
+                              XT_STR(pagedKCache) + XT_STR(pagedPeCache);
+        throw std::runtime_error(err_str + " not supported!");
+    }
+
+    // Fused tile path only (no serial fallback): both call sites -- the
+    // GatherMLAV2 test binding (_C.cpp) and the model call site
+    // (ForwardAttnMLAV2) -- route small batches (and head counts failing the
+    // geometry check above) to the serial two-op path before calling in.
+    // maxSeqLen for the cube dense view == indexTopK (dense cache tokens per query);
+    // topK arg == indexTopK feeds gather's output width (gatherTopK).
+    aclrtlaunch_gather_mla_v2_bfloat16_t(
+        rt.aicNum, rt.stream, qAbsorb.ptr, qr.ptr, kDense.ptr, peDense.ptr, pagedKCache.ptr,
+        pagedPeCache.ptr, topkIndices.ptr, qk.ptr, oAbsorb.ptr, queryStartLoc.ptr, queryLens.ptr,
+        cachedLens.ptr, blockTables.ptr, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
+        static_cast<uint32_t>(blockTables.stride[0]), indexTopK, scale, indexTopK,
+        static_cast<uint32_t>(pagedKCache.stride[0]), static_cast<uint32_t>(pagedPeCache.stride[0]),
+        compressRatio, burstCopySize, rt._attnZeroBuffer.ptr);
+}
 
 void XliteOpRopeComplex(XRuntime &rt, uint32_t nLocalHeads, uint32_t stepDim, uint32_t outStepDim,
                         uint32_t ropeDim, uint32_t offset, uint32_t outOffset, XTensor &inputWithR,

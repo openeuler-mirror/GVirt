@@ -306,8 +306,16 @@ for name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_
             # wkvb (not these weights) and still runs.
             run_v2 = True
             if weight_nz:
+                # Cast the 3-D (h, t, d) view, NOT a 2-D (h*t, d) reshape:
+                # a 3-D cast yields per-head FRACTAL_NZ fractals concatenated
+                # in head order, which is exactly what einsum's per-head
+                # RebindGm (byte offset hIdx * t * d * sizeof) addresses. The
+                # 2-D whole-matrix cast produces a single column-block-major
+                # fractal that only coincides with the per-head layout when
+                # n_heads == 1 (verified: 3-D cast nd-vs-nz max_abs 0.0 vs
+                # 39.9 for 2-D, all four mla_v2 modes, 2026-11-26).
                 wukT_xlite = nd2nz_or_skip(
-                    wukT_xlite.reshape(n_heads * nope_head_dim, kv_lora_rank),
+                    wukT_xlite,
                     f"mla_v2 {name} work (batch={batch}, cached_lens={cached_lens_list}, "
                     f"query_lens={query_len_list}) wukT",
                 )
@@ -315,7 +323,7 @@ for name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_
                 # one SKIPPED notice per case (same and-shortcut as before)
                 if wukT_xlite is not None:
                     wuv_xlite = nd2nz_or_skip(
-                        wuv_xlite.reshape(n_heads * kv_lora_rank, v_head_dim),
+                        wuv_xlite,
                         f"mla_v2 {name} work (batch={batch}, cached_lens={cached_lens_list}, "
                         f"query_lens={query_len_list}) wuv",
                     )

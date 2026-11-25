@@ -57,6 +57,8 @@ work = [
     (1, [16384], [1]),
     (3, [32751] * 3, [1] * 3),
     (3, [2047, 8191, 45841], [1, 1, 1]),  # mixed: 2047 < topK=2048 => row 0 dense (template)
+    (3, [2047, 100, 8191], [1, 0, 1]),  # zero-query batch mid-sequence: no tiles, no
+    # topkIndices rows; the batch cursor must skip it (queryStartLoc still gaps)
     (4, [2047] * 4, [1] * 4),  # all rows dense (template) for topK=2048
     (1, [131071], [1]),
     (1, [127], [1]),  # dense for both topKs; only prefix [0, 128) gathered
@@ -128,19 +130,24 @@ def gen_topk_indices(valid_len, topK, clustered, order):
         ids = torch.randperm(valid_len)[:topK].tolist()
     else:
         # seed with ~topK/2 random ids, extend each into a short consecutive
-        # run (clamped to valid_len), dedup, then top up randomly.
+        # run (clamped to valid_len), dedup, then top up randomly. Run lengths
+        # and top-up ids are drawn in one vectorized call each -- the former
+        # per-run torch.randint().item() loop dominated profile time.
         chosen = set()
         seeds = torch.randperm(valid_len)[: topK // 2 + 1].tolist()
-        for t in seeds:
-            run = int(torch.randint(1, 9, (1,)).item())
+        runs = torch.randint(1, 9, (len(seeds),)).tolist()
+        for t, run in zip(seeds, runs):
             for u in range(t, min(t + run, valid_len)):
                 chosen.add(u)
                 if len(chosen) >= topK:
                     break
             if len(chosen) >= topK:
                 break
+        # top up in batches until full: when valid_len is barely above topK a
+        # fixed draw count cannot cover the domain (coupon-collector), so loop
+        # in vectorized chunks instead of one .item() call per draw
         while len(chosen) < topK:
-            chosen.add(int(torch.randint(0, valid_len, (1,)).item()))
+            chosen.update(torch.randint(0, valid_len, (topK,)).tolist())
         ids = list(chosen)[:topK]
     ids = torch.tensor(ids, dtype=torch.int32)
     if order == "asc":
@@ -224,12 +231,19 @@ def gather_chunk_groups(phys, off, chunk, cnt, burst_cnt):
     return groups
 
 
+def _sorted_byte_rows(t):
+    """Tensor (N, D) -> lexicographically sorted array of per-row byte strings
+    (vectorized form of the former per-row tobytes + Python sorted)."""
+    flat = np.ascontiguousarray(t.cpu().contiguous().view(torch.uint8).numpy().reshape(len(t), -1))
+    return np.sort(flat.view(f"S{flat.shape[1]}").reshape(-1))
+
+
 def assert_row_set(out_rows, expected_rows):
     """Order-independent multiset comparison of gathered token rows (raw bytes):
     membership must be exact, order within a row is unspecified."""
-    a = sorted(r.view(torch.uint8).numpy().tobytes() for r in out_rows)
-    b = sorted(r.view(torch.uint8).numpy().tobytes() for r in expected_rows)
-    assert a == b, "gathered rows are not the expected token-row multiset"
+    a = _sorted_byte_rows(out_rows)
+    b = _sorted_byte_rows(expected_rows)
+    assert len(a) == len(b) and bool((a == b).all()), "gathered rows are not the expected token-row multiset"
 
 
 def run_test(

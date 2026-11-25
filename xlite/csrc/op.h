@@ -146,6 +146,59 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
                            XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
                            uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t topK,
                            float scale);
+// Batch threshold the GatherMLAV2 binding (_C.cpp) uses to route between the
+// serial two-op path and the tile-level fused kernel: below it the per-row
+// gather ∥ softmax overlap cannot pay off at low row counts and the serial
+// path (standalone gather + dense MLA) runs instead; at or above it the
+// tile-level kernel's overlap wins. Tuned via profiling (see
+// xlite_prof_results/).
+#define XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD 12
+
+// K-row tile batching factor for the tile-level fused gather_mla_v2 kernel;
+// also the tile workspace size: 3*TILE_K*aicNum rows (triple-buffered -- the
+// 3-phase derivation lives in gather_mla_v2.h). gather_mla_v2.h's TILE_K
+// derives from this macro. 1 today: reachable callers are decode-shaped
+// (maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD), whose group-aligned row
+// count never exceeds 1, so K > 1 only inflates the tile workspace K-fold --
+// see gather_mla_v2.h's TILE_K comment for the re-enable checklist.
+#ifndef XLITE_GATHER_MLA_TILE_K
+#define XLITE_GATHER_MLA_TILE_K 1
+#endif
+#ifndef XLITE_GATHER_MLA_TILE_WS_PHASES
+#define XLITE_GATHER_MLA_TILE_WS_PHASES 3
+#endif
+// Gather + MLA decode (dense path): the tile-level fused kernel (gather_mla_v2),
+// tile-pipelined over query rows -- per-row gather DMA (MTE2/MTE3) overlaps with
+// per-row softmax V-compute on the AIV. The former chunk-level fused kernel only
+// saved the two-kernel launch gap (kernel-time parity with the serial path) and
+// was removed. Fused-only, no serial fallback: the model call site
+// (ForwardAttnMLAV2) routes batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD
+// (plus head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0 geometry check
+// below, plus violating widths -- see the next paragraph) to the serial two-op
+// path (XliteOpGatherSparseKVCache -> XliteOpMLAV2(dense)) before calling in;
+// the GatherMLAV2 binding (_C.cpp) routes by batch only, so its geometry and
+// width violations at batch >= the threshold throw inside the op instead.
+// Width preconditions (indexTopK <= MAX_TOPK_NUM, indexTopK % 16) throw inside
+// the op (op.cpp) as the fail-loud backstop for direct callers. The model call
+// site folds both into its routing predicate -- a violating width degrades to
+// the serial sequence at ANY batch (serial dense has neither ceiling; the
+// former "batch 11 runs, batch 12 throws" divergence is gone). The test
+// binding routes only by batch, so at batch >= the threshold a violating
+// width reaches the op throws.
+// pagedKCache/pagedPeCache are the paged source caches gather reads from; the
+// fused kernel binds K/PE positionally and requires BOTH. The
+// dense workspace (kDense/peDense) is allocated by the caller as the tile-local
+// triple buffer ([3*TILE_K*aicNum, topK, dim], O(1) in m). QK/softmax/SV math
+// is identical to XliteOpMLAV2(dense=true) per query row, so outputs are
+// bit-identical to the serial reference. indexTopK is both gather's output
+// width and the cube's maxSeqLen (dense cache tokens per query).
+void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pagedKCache,
+                        XTensor &pagedPeCache, XTensor &topkIndices, XTensor &blockTables,
+                        XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
+                        XTensor &kDense, XTensor &peDense, XTensor &qk, XTensor &oAbsorb,
+                        uint32_t batch, uint32_t indexTopK, uint32_t blockSize, uint32_t kvLoraRank,
+                        uint32_t ropeHeadDim, uint32_t nHeads, float scale,
+                        uint32_t compressRatio = 1, uint32_t burstCopySize = GM_UB_BURST_SIZE);
 void XliteOpAddBias(XRuntime &rt, XTensor &input, XTensor &weight, XTensor &output);
 void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor &norm,
                           float normEps, XTensor &out, const XTensor &normBias = XTensor());

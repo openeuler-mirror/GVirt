@@ -69,13 +69,13 @@ gather_sparse_kv_cache_<dtype>(kCache, peCache, blockTables, topkIndices, queryS
 | indexTopK | 标量 | - | uint32 | 每 query token 收集的 token 数上限,`> 0`(kernel 前置条件;kernel 内形参名为 `topK`,host/Python 侧称 `indexTopK`/`index_topk`);kernel 按 32 槽位分 chunk,任意正值均可。`2048`(`MAX_TOPK_NUM`,`csrc/kernels/kernel_param.h`)是上游 `indexer_topk` 的约定上限,本算子不作限制;测试覆盖 1/16/100/512/2048 |
 | blockSize | 标量 | - | uint32 | KV cache 块大小(128);须为 `CNT_ONE_LOOP=32` 的倍数(kernel 前置条件) |
 | blockTableStride | 标量 | - | uint32 | blockTables 的行跨度(元素数),host 取 `blockTables.stride[0]`,仅用于行寻址;gather 范围由 topkIndices/topK 约束 |
-| kvLoraRank / ropeHeadDim | 标量 | - | uint32 | 两通道向量宽,均须为 16 的倍数(每 token 字节 32B 对齐)且不超出 kernel 的 UB 容量(kernel 前置条件);kernel 要求第一通道不小于第二,host 保证:两通道都在且 `kvLoraRank < ropeHeadDim` 时换位传入,单通道时活动通道作第一通道 |
+| kvLoraRank / ropeHeadDim | 标量 | - | uint32 | 两通道向量宽,均须为 16 的倍数(每 token 字节 32B 对齐)且不超出 kernel 的 UB 容量(kernel 前置条件);kernel 要求第一通道不小于第二,host 保证:两通道都在且 `kvLoraRank < ropeHeadDim` 时换位传入,单通道时活动通道作第一通道;融合 gather_mla_v2 路径不换位,`XliteOpGatherMLAV2` 以 host 校验直接拒绝 `kvLoraRank < ropeHeadDim`(设备 assert 在 release 构建会被裁剪) |
 | kvHeads | 标量 | - | uint32 | KV 头数;host 限制 `kvHeads == 1`(`XliteOpGatherSparseKVCache`)。cache 的 dim-2 即 kvHeads |
 | kCacheStride / peCacheStride | 标量 | - | uint32 | 两通道 paged cache 的 dim-0 跨度(元素数),块基址 = 物理块号 × 跨度;连续时等于 blockSize×kvLoraRank / blockSize×ropeHeadDim,非连续时由宿主传入真实跨距。跨距随通道一同换位;nope 变体仅第一跨距有效,第二跨距传 0 |
 | compressRatio | 标量 | - | uint32 | 压缩比,`>= 1`(kernel 前置条件);默认 1。cxa dense 模式内部传入实际压缩比 |
 | burstCopySize | 标量 | - | uint32 | burst 拷入大小上限(字节),`GM_UB_BURST_SIZE` 的运行时替代,只能收紧、不能放大;详见下文 |
 
-任务粒度:每个 batch 的任务数 = `queryLens[b] * ceil(indexTopK / CNT_ONE_LOOP=32)`(decode 时 queryLen=1,退化为旧的 `seqNum * ceil(indexTopK/32)`),每任务处理一个 query token 的 32 个连续 top-k 槽位;launch grid 为 `min(aivNum, batch * ceil(indexTopK/32))`,kernel 内 `validIdx % block_num` grid-stride 分配(变长 query 时总任务可能超过 grid 大小,grid-stride 循环覆盖)。
+任务粒度:每个 batch 的 tile 数 = `queryLens[b] * ceil(indexTopK / CNT_ONE_LOOP=32)`(decode 时 queryLen=1,退化为旧的 `seqNum * ceil(indexTopK/32)`),每 tile 处理一个 query token 的 32 个连续 top-k 槽位;launch grid 为 `min(aivNum, batch * ceil(indexTopK/32))`(host 侧)。kernel 内为 dequant.h 式 grid-stride 分发:总 tile 数由 `TaskTilesInit` 扫 GM lens 求和,`Run` 以 `for (idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum())` 逐 tile 调 `RunTileByIdx`,后者用单调 cursor 把线性 idx 定位到 (batch, query token, chunk) 三元组。tile 写不相交(每 tile 独占 distinct (query token, topk offset) 输出区间),核间划分方式不影响输出。
 
 ## 支持的数据类型
 
@@ -91,6 +91,8 @@ BF16 分支的 kernel 在 `#ifdef __DAV_C220_VEC__` 下,非向量核平台为空
 **前置条件**:kernel 的设备端断言在 debug 构建中覆盖 `compressRatio >= 1`、`indexTopK > 0`、`blockSize % 32 == 0`、通道宽为 16 的倍数、2 份轮转缓冲加 cachedLens 窗口不超 192KB UB(C220;3510 的 UB 更宽但 kernel 为空实现,该界保守);release 构建中断言被 `-DNDEBUG` 编译掉,前置条件由调用方保证。host 侧仅检查 `kvHeads == 1`、BF16,以及通道输入 cache 与输出 dense cache 的空置状态一致(否则会在设备上写空指针或留下从未写入却被消费的输出)。`CNT_ONE_LOOP` 与 `GATHER_SPARSE_KV_CACHE_BUF_NUM` 定义于 `csrc/kernels/kernel_param.h`。
 
 ## 实现原理
+
+纯 AIV kernel。kernel 为 dequant.h 式类结构(`GatherSparseKVCache`):`Init` 做纯形状 setup(set_* 模式 + UB 布局 + burst 常量,尾参 `isFused` 选择融合模式),`SetFlags`/`WaitFlags` 按模式预 arm/drain 管道 flag(standalone:EVENT_ID0 × 2 缓冲;融合:EVENT_ID6/7 × 2 槽),`TaskTilesInit`(单签名,按 `Init` 置位的 `isFused` 分支)绑定 GM 指针:standalone 分支另绑 lens 并扫 GM lens 数 tile,fused 分支只绑收集源/宿、跳过计数(lens/batch 形参传入但不用,见下文融合路径)。`RunTileByIdx` 解码线性 tile 索引(空 tile 早退),`Run` 串起 grid-stride 主循环。chunk 原子统一为私有 `RunChunk`(standalone `RunTile` 与融合 `RunRow` 共用,路径差异——槽位缓冲 + flag 通道、rowBase——全部参数化)。BF16 路径的每 tile 流水四步与轮转缓冲见下文 `### BF16`;C8(INT8 K + FP32 scale 反量化)变体见 `### SFA-C8`。
 
 ### SFA-C8
 
@@ -109,7 +111,9 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 
 **burst 计数推导**:`burstSize = MIN(MIN(burstCopySize, GM_UB_BURST_SIZE=16KB), GM_UB_BURST_SIZE_TILING=8KB)`,`burstCopyCnt = CLAMP(burstSize / perKBytes, 1, MIN(CNT_ONE_LOOP, blockSize))`。`GM_UB_BURST_SIZE_TILING`(定义于 `csrc/kernels/gather_sparse_kv_cache.h`)是拷入的编译期最优值:每次 burst 只取被选中的 token,burst 也要足够小,以便与其它轮转缓冲上正在进行的拷出交错(单次过大拷入会独占 GM 带宽、阻塞拷出)。运行时 `burstCopySize` 只能收紧:glm5(kvLoraRank=512,BF16,perKBytes=1024)默认 16KB 被 TILING 压到 8KB,即每 burst 8 token;`burstCopySize <= perKBytes`(如 512)时 `burstCopyCnt == 1`,退化为逐 token 拷入——dense 行亦然,与移除 burst 窗口前的实现完全一致。
 
-**有效长度裁剪**:`cnt = min(32, min(numCandidates, topK) - offsetInTopk)`(`offsetInTopk` 为该 query token 在 dense cache 行内的 32-槽 chunk 偏移),`cnt <= 0` 的整 chunk(纯 dummy 槽位)直接跳过,输出尾部保持零初始化(测试按"槽位 ≥ 有效数不写"整张断言);批切换时从 GM 重新读该 batch 的 `queryStartLoc`/`queryLens`/`cachedLens` 并重算 `numCandidates`。三批元数据(queryStartLoc/queryLens/cachedLens)分窗 staging:窗口装满当前处理批次的长度(`maxBatchSize = (UB_SIZE - off) / 4`,按 UB 余量自适应),窗口耗尽才回 GM 续载(EVENT_ID4 同步)。
+**有效长度裁剪**:`cnt = min(32, min(numCandidates, topK) - offsetInTopk)`(`offsetInTopk` 为该 query token 在 dense cache 行内的 32-槽 chunk 偏移),`cnt <= 0` 的整 chunk(纯 dummy 槽位)是空 tile:`RunTileByIdx` 解码后早退,仍占 tile 序号以保证索引空间规整,输出尾部保持零初始化(测试按"槽位 ≥ 有效数不写"整张断言)。三批元数据(queryStartLoc/queryLens/cachedLens)经滚动窗口读取:窗口装满当前处理批次的长度(`maxBatchSize = (UB_SIZE - off) / 4`,按 UB 余量自适应),窗口耗尽才回 GM 续载(EVENT_ID4 同步);`TaskTilesInit` 数 tile 与 `RunTileByIdx` 定位共用同一 `LensAt(b, windowUb)` 单一访问器(调用方以窗口 UB 指针点名通道),计数遍历结束后窗口保持驻留——单窗口 launch 首次 `LensAt` 免重载,多窗口 launch 自动回滚重载。
+
+**融合路径(被 gather_mla_v2 嵌入)**:融合壳以 `Init(..., isFused=true)` 嵌入本类,不走 tile 索引空间,而是逐 query 行调 `RunRow(curBatch, offsetInQuery, queryStart, cachedLen, rowBase, kBuf, peBuf, topkBuf, slot)`——行的 chunk 按子核分裂(`sub % 2 == get_subblockid()`)、槽位缓冲来自 MLAV2 的融合 UB、rowBase 为共享的 `MlaTileWsRowBase` 公式(tile 局部三缓冲工作区);融合走单签名 `TaskTilesInit` 的 fused 分支(`isFused`),只绑收集源/宿指针(壳传入的 lens/batch 形参在该分支不使用,融合壳自己直读 lens 分行)、绝不触碰 standalone 的 UB(offset 0 起的 chunk 缓冲 + lens 窗口在融合核上属于 MLAV2 的 softmax 区)。flag 通道:融合模式 EVENT_ID6/7 × 2 槽(避开 standalone 的 ID0-3 与 MLA softmax 的 ID0-5)。完整约束见 `GatherSparseKVCache` 类注释的 "fused gather_mla_v2 shell contract" 一节。
 
 **UB 布局**:2 份 `kBufs`(每份 `ROUND_UP(32*perKBytes, 32B)`)+ 2 份 `peBufs` + 2 份 `topks`(32×uint32)+ queryStartLoc/queryLens/cachedLens 三批元数据窗口,总占用须在 192KB UB 内(kernel 断言仅 debug 构建生效);glm5 形状下数据及索引缓冲约 74KB(不含元数据窗口)。
 

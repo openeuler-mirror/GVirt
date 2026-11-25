@@ -2281,10 +2281,23 @@ void MLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache
             rt.GetTensor({_qWithQr.shape[0], topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
         XTensor &peDense =
             rt.GetTensor({_qWithQr.shape[0], topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
+        // No kDense/peDense zero-fill: poison-verified redundant (2026-11-24,
+        // calcLen-gap design; determinism lock lives in tests/kernels/
+        // gather_mla_v2.py's poison section). Under compressRatio=1 the read bound
+        // calcLen (mla_v2.h DenseTaskGeoAt) equals the gather write bound
+        // numCandidates row-for-row -- read ⊆ write, no stale lane is read back.
+        // Precondition: a caller passing compressRatio != 1 here breaks the
+        // equivalence (numCandidates divides by it, calcLen does not) -- do not
+        // add such a caller without restoring a zero-fill.
         XliteOpGatherSparseKVCache(rt, _kCache, _peCache, _blockTables, _topkIndices,
                                    _queryStartLoc, _lens, _cachedLens, kDense, peDense, batch, topK,
                                    blockSize, kvLoraRank, ropeHeadDim, 1, 1, GM_UB_BURST_SIZE,
                                    _kScaleCache);
+        // No qk zero-fill: poison-verified redundant (2026-11-24). RunAicSV's
+        // block-padded QK reads overread past kvLen (ROUND_UP(kRem, 16) columns),
+        // but the AIV softmax's writeback zeroes the tail and writes
+        // outN = ROUND_UP(calcLen, 4*svk0) wide, covering the overread
+        // (mla_v2.h "padded to 4*svk0"); same determinism lock as above.
         XTensor &qk =
             rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
         XliteOpMLAV2(rt, qAbsorb, _qr, kDense, peDense, qk, oAbsorb, _queryStartLoc, _lens,
@@ -2415,6 +2428,101 @@ void GatherSparseKVCache(XRuntime &rt, at::Tensor &kCache, at::Tensor &peCache,
                                blockSize, kvLoraRank, ropeHeadDim, kvHeads, compressRatio,
                                burstCopySize, _kScaleCache);
     rt.Synchronize();
+}
+
+// Gather + MLA decode (dense path). Mirrors the MLAV2(..., dense=true) entry so the
+// same inputs feed both for bit-exact A/B comparison: golden = MLAV2(dense=true)
+// (internally XliteOpGatherSparseKVCache + XliteOpMLAV2), test = GatherMLAV2 (this
+// binding routes serial/fused by batch size). Compare via `output` (post wuv
+// einsum); qk is not exposed.
+void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache,
+                 at::Tensor &peCache, at::Tensor &wukT, at::Tensor &wuv, at::Tensor &output,
+                 at::Tensor &queryStartLoc, at::Tensor &lens, at::Tensor &cachedLens,
+                 at::Tensor &blockTables, at::Tensor &topkIndices, uint32_t nHeads,
+                 uint32_t ropeHeadDim, uint32_t nopeHeadDim, uint32_t vHeadDim, uint32_t kvLoraRank,
+                 uint32_t blockSize, uint32_t batch, float scale, uint32_t topK, bool weightNz)
+{
+    (void)weightNz;  // deprecated no-op: nz is auto-detected from the weight format
+    XTensor _qWithQr, _qr, _kCache, _peCache, _wukT, _wuv, _output, _queryStartLoc, _lens,
+        _cachedLens, _blockTables, _topkIndices;
+    InitXTensor(_qWithQr, qWithQr, DBG_LOC);
+    InitXTensor(_qr, qr, DBG_LOC);
+    InitXTensor(_kCache, kCache, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_peCache, peCache, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_wukT, wukT, DBG_LOC);
+    InitXTensor(_wuv, wuv, DBG_LOC);
+    InitXTensor(_output, output, DBG_LOC);
+    InitXTensor(_queryStartLoc, queryStartLoc, DBG_LOC);
+    InitXTensor(_lens, lens, DBG_LOC);
+    InitXTensor(_cachedLens, cachedLens, DBG_LOC);
+    InitXTensor(_blockTables, blockTables, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_topkIndices, topkIndices, DBG_LOC);
+
+    XTensor &qAbsorb =
+        rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+    XliteOpEinsumMhtHtdMhd(rt, _qWithQr, _wukT, qAbsorb, _qWithQr.shape[0], nHeads, nopeHeadDim,
+                           kvLoraRank, static_cast<int>(nopeHeadDim + ropeHeadDim));
+
+    XTensor &oAbsorb =
+        rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+    if (batch < XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD) {
+        // Small-batch route: the serial reference sequence (the exact path
+        // mla_v2(dense=True) takes), paying ONE preamble. The threshold used to
+        // dispatch inside XliteOpGatherMLAV2, paying this binding's einsum +
+        // qk alloc/Memset AND the op's full [m, topK, dim] workspace preamble
+        // before falling back (1.5-2.66x wall vs direct mla_v2 on decode
+        // pairs) -- route here instead, gather_mla_v2 stays fused-only.
+        // Alloc order mirrors mla_v2's dense branch (kDense/peDense, then qk
+        // after gather): the pool hands out blocks by request order, and a
+        // different order landed different-cost blocks (ds_v3 prefill pairs
+        // 1.4-2.2x vs the golden path; the alpha experiment).
+        XTensor &kDense =
+            rt.GetTensor({_qWithQr.shape[0], topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+        XTensor &peDense =
+            rt.GetTensor({_qWithQr.shape[0], topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
+        // No kDense/peDense zero-fill: poison-verified redundant;
+        // read bound calcLen == write bound numCandidates under compressRatio=1
+        // (see ForwardAttnMLAV2's dense branch note). Determinism lock:
+        // tests/kernels/gather_mla_v2.py's poison section.
+        XliteOpGatherSparseKVCache(rt, _kCache, _peCache, _blockTables, _topkIndices,
+                                   _queryStartLoc, _lens, _cachedLens, kDense, peDense, batch, topK,
+                                   blockSize, kvLoraRank, ropeHeadDim, 1);
+        // No qk zero-fill: poison-verified redundant. RunAicSV's
+        // block-padded QK reads overread past kvLen (ROUND_UP(kRem, 16) columns),
+        // but the AIV softmax's writeback zeroes the tail and writes
+        // outN = ROUND_UP(calcLen, 4*svk0) wide, covering the overread
+        // (mla_v2.h "padded to 4*svk0"); same determinism lock as above.
+        XTensor &qk =
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
+        XliteOpMLAV2(rt, qAbsorb, _qr, kDense, peDense, qk, oAbsorb, _queryStartLoc, _lens,
+                     _cachedLens, _blockTables, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
+                     topK, scale, 0, XTensor(), /*dense=*/true);
+        rt.PutTensor(qk);
+        rt.PutTensor(peDense);
+        rt.PutTensor(kDense);
+    } else {
+        // No qk zero-fill: same rationale as the routes above (softmax outN
+        // writeback covers the SV overread; poison-verified redundant 2026-11-24).
+        const uint32_t tileWsRows =
+            XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_TILE_K * rt.aicNum;
+        XTensor &kDense = rt.GetTensor({tileWsRows, topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+        XTensor &peDense =
+            rt.GetTensor({tileWsRows, topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
+        XTensor &qk =
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
+        XliteOpGatherMLAV2(rt, qAbsorb, _qr, _kCache, _peCache, _topkIndices, _blockTables,
+                           _queryStartLoc, _lens, _cachedLens, kDense, peDense, qk, oAbsorb, batch,
+                           topK, blockSize, kvLoraRank, ropeHeadDim, nHeads, scale);
+        rt.PutTensor(qk);
+        rt.PutTensor(peDense);
+        rt.PutTensor(kDense);
+    }
+
+    XliteOpEinsumMhtHtdMhd(rt, oAbsorb, _wuv, _output, _qWithQr.shape[0], nHeads, kvLoraRank,
+                           vHeadDim);
+    rt.Synchronize();
+    rt.PutTensor(qAbsorb);
+    rt.PutTensor(oAbsorb);
 }
 
 void CXA(XRuntime &rt, at::Tensor &q, at::Tensor &swaKCache, at::Tensor &compressKCache,
@@ -5131,6 +5239,30 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("pe_cache"), torch::arg("output"), torch::arg("query_start_loc"),
               torch::arg("query_lens"), torch::arg("cached_lens"), torch::arg("block_tables"),
               torch::arg("topk_indices"), torch::arg("scale")})
+        .def("gather_mla_v2", op<&GatherMLAV2>,
+             {torch::arg("rt"),
+              torch::arg("q_with_qr"),
+              torch::arg("qr"),
+              torch::arg("k_cache"),
+              torch::arg("pe_cache"),
+              torch::arg("wuk_t"),
+              torch::arg("wuv"),
+              torch::arg("output"),
+              torch::arg("query_start_loc"),
+              torch::arg("lens"),
+              torch::arg("cached_lens"),
+              torch::arg("block_tables"),
+              torch::arg("topk_indices"),
+              torch::arg("n_heads"),
+              torch::arg("rope_head_dim"),
+              torch::arg("nope_head_dim"),
+              torch::arg("v_head_dim"),
+              torch::arg("kv_lora_rank"),
+              torch::arg("block_size"),
+              torch::arg("batch"),
+              torch::arg("scale"),
+              torch::arg("top_k"),
+              torch::arg("nz") = false})
         .def("gather_sparse_kv_cache", op<&GatherSparseKVCache>,
              {torch::arg("rt"), torch::arg("k_cache"), torch::arg("pe_cache"),
               torch::arg("block_tables"), torch::arg("topk_indices"), torch::arg("query_start_loc"),
