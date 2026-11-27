@@ -968,8 +968,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
         // XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD, for head counts failing the
         // fused kernel's TILE_K*nHeads+4 <= XLITE_MAX_M0 scratch-parking
         // geometry, or for widths violating the fused op's preconditions (see
-        // the topk note below). The GatherMLAV2 test binding routes by batch
-        // only -- its geometry/width violations throw inside the op. 910B3 decode
+        // the topk note below). 910B3 decode
         // A/B with forced fusion measured the fused kernel BEHIND serial at small
         // batch (b1 0.77-0.86x, b2 0.84x, b4 0.92-0.99x wall): the per-launch
         // gather-parallel-softmax overlap cannot pay off at low row counts.

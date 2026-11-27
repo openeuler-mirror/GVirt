@@ -3858,12 +3858,12 @@ def gather_mla_v2(
 
     Takes the same inputs as :func:`mla_v2` (``dense=True``) so both can be fed
     identically for bit-exact comparison: ``mla_v2(dense=True)`` runs
-    gather_sparse_kv_cache + dense mla_v2 as two ops, while this entry
-    dispatches internally -- small batches (< XLITE_GATHER_MLA_FUSED_BATCH_
-    THRESHOLD) take the same serial two-op sequence, larger batches take the
-    tile-pipelined fused gather_mla_v2 kernel (per-row gather DMA overlapped
-    with per-row softmax on the AIV). The result is written in place to
-    ``output``.
+    gather_sparse_kv_cache + dense mla_v2 as two ops, while this entry is
+    fused-only -- every batch reaches the tile-pipelined fused gather_mla_v2
+    kernel (per-row gather DMA overlapped with per-row softmax on the AIV);
+    there is no batch routing. Violating widths (top_k > MAX_TOPK_NUM or
+    top_k % 16) or head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0
+    geometry throw at any batch. The result is written in place to ``output``.
     """
     ...
 

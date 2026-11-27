@@ -1688,8 +1688,8 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
     rt.PutTensor(groupQueryLens);
     rt.PutTensor(groupQueryStartLoc);
 }
-// Gather + MLA decode (dense path), fused tile kernel only. See XliteOpGatherMLAV2
-// in op.h for the design; small batches are routed by the GatherMLAV2 binding.
+// Gather + MLA decode (dense path), fused tile kernel only. Design and the
+// fused-only/routing contract: XliteOpGatherMLAV2 in op.h.
 void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pagedKCache,
                         XTensor &pagedPeCache, XTensor &topkIndices, XTensor &blockTables,
                         XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
@@ -1712,13 +1712,9 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     if (indexTopK == 0) {
         throw std::runtime_error(std::string(__func__) + ": indexTopK must be > 0");
     }
-    // indexTopK must fit the fused AIV softmax's static UB budget (MAX_TOPK_NUM).
-    // NOTE: stricter than the serial dense route (XliteOpMLAV2 has no
-    // indexTopK ceiling). The model call site (ForwardAttnMLAV2) routes a
-    // violating width to the serial sequence at ANY batch; the GatherMLAV2
-    // test binding (_C.cpp) routes only by batch, so a violating width throws
-    // here at batch >= the fused threshold -- this throw stays the fail-loud
-    // backstop for direct callers.
+    // indexTopK must fit the fused AIV softmax's static UB budget (MAX_TOPK_NUM),
+    // stricter than the serial dense route (XliteOpMLAV2 has no indexTopK
+    // ceiling); see op.h for who routes around this throw.
     if (indexTopK > MAX_TOPK_NUM) {
         throw std::runtime_error(std::string(__func__) +
                                  ": indexTopK should be less than or "
@@ -1783,10 +1779,8 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     // TILE_K: the AIV softmax's sub-block scratch (expBuf) parks at rows
     // [nHeads, nHeads+4) of each XLITE_MAX_M0-row qk slot, so a tile batch
     // wider than that would let later rows' QK output overwrite the parked
-    // scratch -- silent wrong results, no device-side assert. The model call
-    // site (ForwardAttnMLAV2) routes failures of this check to the serial
-    // two-op path; the GatherMLAV2 binding routes by batch only, so this
-    // throws there at batch >= the fused threshold.
+    // scratch -- silent wrong results, no device-side assert (see op.h for
+    // who routes around this throw).
     if (XLITE_GATHER_MLA_TILE_K * nHeads + 4 > XLITE_MAX_M0) {
         throw std::runtime_error(std::string(__func__) + ": XLITE_GATHER_MLA_TILE_K (" +
                                  std::to_string(XLITE_GATHER_MLA_TILE_K) + ") * nHeads (" +
@@ -1803,10 +1797,7 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
         throw std::runtime_error(err_str + " not supported!");
     }
 
-    // Fused tile path only (no serial fallback): both call sites -- the
-    // GatherMLAV2 test binding (_C.cpp) and the model call site
-    // (ForwardAttnMLAV2) -- route small batches (and head counts failing the
-    // geometry check above) to the serial two-op path before calling in.
+    // Fused tile path only (no serial fallback; routing contract in op.h).
     // maxSeqLen for the cube dense view == indexTopK (dense cache tokens per query);
     // topK arg == indexTopK feeds gather's output width (gatherTopK).
     aclrtlaunch_gather_mla_v2_bfloat16_t(

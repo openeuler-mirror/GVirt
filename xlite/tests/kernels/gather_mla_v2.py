@@ -11,13 +11,14 @@ Gather + MLA decode (dense path) bit-exact A/B test.
 
 Golden:  mla_v2(..., dense=True)   -- two-op sequence XliteOpGatherSparseKVCache ->
                                         XliteOpMLAV2(dense) launched internally by mla_v2.
-Test:    gather_mla_v2(...)        -- the GatherMLAV2 binding routes by batch: small
-                                        batch (< threshold) takes the serial two-op path
-                                        (same op sequence as golden); large batch uses the
-                                        tile-level fused kernel (gather_mla_v2, tile-pipelined).
+Test:    gather_mla_v2(...)        -- the GatherMLAV2 binding is FUSED-ONLY: every batch
+                                        reaches the tile-level fused kernel (gather_mla_v2,
+                                        tile-pipelined); its geometry/width guards throw at
+                                        any batch (the small-batch serial routing lives in
+                                        the model call site only).
 
-Both take identical inputs, so any output divergence isolates to the tile-level fusion
-(small-batch cases exercise only the dispatch plumbing). The QK/softmax/SV
+Both take identical inputs, so any output divergence isolates to the tile-level fusion;
+fused coverage now extends to small batches too. The QK/softmax/SV
 math is line-for-line identical between both paths, and every query row's softmax is
 independent, so outputs must match bit-exactly (zero-tolerance assertion below).
 Mirrors tests/kernels/mla.py's dense-path fixture construction so golden and test share the
@@ -83,10 +84,10 @@ work = [
     (1, [127], [1], True),  # pitched cache
     (2, [4000] * 2, [1] * 2, True),  # pitched multi-batch
     (3, [2047, 100, 8191], [1, 0, 1]),  # zero-query batch (cursor skips, startLoc slot kept)
-    # batch >= XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD: the tile-level fused kernel
-    # (routed by the GatherMLAV2 binding; below the threshold golden and test run the
-    # same serial sequence, so these cases are where the fusion is actually A/B'd).
-    (12, [2047] * 12, [1] * 12),  # boundary: batch == threshold takes the tile kernel
+    # Large-batch decode through the tile-level fused kernel (the binding is
+    # fused-only: EVERY case above also reaches the same fused kernel in the
+    # test arm, so the A/B covers fusion at all batch sizes).
+    (12, [2047] * 12, [1] * 12),  # was the old serial/fused routing boundary
     (16, [4000] * 16, [1] * 16),  # large-batch decode
     (14, [8191, 127] * 7, [3] * 14),  # large batch + small prefill, mixed sparse/dense rows
     (16, [4000] * 16, [1] * 16, True),  # pitched paged caches through the tile kernel
@@ -126,6 +127,13 @@ for name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_
         for topk in topk_values:
             topk = min(topk, max(c + q for c, q in zip(cached_lens_list, query_len_list)))
             if topk <= 0:
+                continue
+            # The GatherMLAV2 binding is FUSED-ONLY: a clamped topk violating the
+            # fused op's %16 DMA-alignment precondition (e.g. tiny caches clamping
+            # topk to 1) would throw fail-loud at any batch instead of running;
+            # drop those cases here -- the bit-exact A/B only covers widths the
+            # fused kernel accepts (the clamp cannot exceed MAX_TOPK_NUM).
+            if topk % 16 != 0:
                 continue
 
             total_query_len = sum(query_len_list)
@@ -266,7 +274,7 @@ for name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_
                 dense=True,
             )
 
-            # ----- test: gather_mla_v2 (dispatches to serial or fused based on batch) -----
+            # ----- test: gather_mla_v2 (FUSED-ONLY binding: no batch routing) -----
             output_fused = torch.zeros(total_query_len, n_heads, v_head_dim, device="npu", dtype=test_dtype)
             torch.npu.synchronize()
             gather_mla_v2(
@@ -422,8 +430,8 @@ def poison_case(batch, cached, q_len, topk, mag):
 def poison_run(via, c):
     if via == "fused":
         # The victim AND the poison run both traverse the fused kernel (the
-        # binding routes batch >= XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD to the
-        # tile kernel): the poison's larger calcLen saturates topk and writes
+        # binding is fused-only: any batch reaches the tile kernel): the
+        # poison's larger calcLen saturates topk and writes
         # the tile-ring/qk lanes the victim leaves unwritten, with x100 values.
         gather_mla_v2(
             rt,

@@ -2281,23 +2281,10 @@ void MLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache
             rt.GetTensor({_qWithQr.shape[0], topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
         XTensor &peDense =
             rt.GetTensor({_qWithQr.shape[0], topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
-        // No kDense/peDense zero-fill: poison-verified redundant (2026-11-24,
-        // calcLen-gap design; determinism lock lives in tests/kernels/
-        // gather_mla_v2.py's poison section). Under compressRatio=1 the read bound
-        // calcLen (mla_v2.h DenseTaskGeoAt) equals the gather write bound
-        // numCandidates row-for-row -- read ⊆ write, no stale lane is read back.
-        // Precondition: a caller passing compressRatio != 1 here breaks the
-        // equivalence (numCandidates divides by it, calcLen does not) -- do not
-        // add such a caller without restoring a zero-fill.
         XliteOpGatherSparseKVCache(rt, _kCache, _peCache, _blockTables, _topkIndices,
                                    _queryStartLoc, _lens, _cachedLens, kDense, peDense, batch, topK,
                                    blockSize, kvLoraRank, ropeHeadDim, 1, 1, GM_UB_BURST_SIZE,
                                    _kScaleCache);
-        // No qk zero-fill: poison-verified redundant (2026-11-24). RunAicSV's
-        // block-padded QK reads overread past kvLen (ROUND_UP(kRem, 16) columns),
-        // but the AIV softmax's writeback zeroes the tail and writes
-        // outN = ROUND_UP(calcLen, 4*svk0) wide, covering the overread
-        // (mla_v2.h "padded to 4*svk0"); same determinism lock as above.
         XTensor &qk =
             rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
         XliteOpMLAV2(rt, qAbsorb, _qr, kDense, peDense, qk, oAbsorb, _queryStartLoc, _lens,
@@ -2433,8 +2420,16 @@ void GatherSparseKVCache(XRuntime &rt, at::Tensor &kCache, at::Tensor &peCache,
 // Gather + MLA decode (dense path). Mirrors the MLAV2(..., dense=true) entry so the
 // same inputs feed both for bit-exact A/B comparison: golden = MLAV2(dense=true)
 // (internally XliteOpGatherSparseKVCache + XliteOpMLAV2), test = GatherMLAV2 (this
-// binding routes serial/fused by batch size). Compare via `output` (post wuv
-// einsum); qk is not exposed.
+// binding is FUSED-ONLY: every batch reaches the tile-level fused kernel, so
+// XliteOpGatherMLAV2's geometry/width guards throw at any batch -- the small-batch
+// serial routing lives in the model call site (ForwardAttnMLAV2) only). Compare via
+// `output` (post wuv einsum); qk is not exposed.
+// compressRatio precondition: this binding reaches the fused kernel, which
+// requires compressRatio == 1 (XliteOpGatherMLAV2 throws otherwise). The
+// dense-gather compressRatio != 1 equivalence warnings (read ⊆ write breakage,
+// zero-fill must be restored before any such caller) live with the production
+// dense branch at ForwardAttnMLAV2 (model.cpp); a general-purpose caller of
+// THIS entry must not pass compressed caches.
 void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache,
                  at::Tensor &peCache, at::Tensor &wukT, at::Tensor &wuv, at::Tensor &output,
                  at::Tensor &queryStartLoc, at::Tensor &lens, at::Tensor &cachedLens,
@@ -2465,58 +2460,18 @@ void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &
 
     XTensor &oAbsorb =
         rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
-    if (batch < XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD) {
-        // Small-batch route: the serial reference sequence (the exact path
-        // mla_v2(dense=True) takes), paying ONE preamble. The threshold used to
-        // dispatch inside XliteOpGatherMLAV2, paying this binding's einsum +
-        // qk alloc/Memset AND the op's full [m, topK, dim] workspace preamble
-        // before falling back (1.5-2.66x wall vs direct mla_v2 on decode
-        // pairs) -- route here instead, gather_mla_v2 stays fused-only.
-        // Alloc order mirrors mla_v2's dense branch (kDense/peDense, then qk
-        // after gather): the pool hands out blocks by request order, and a
-        // different order landed different-cost blocks (ds_v3 prefill pairs
-        // 1.4-2.2x vs the golden path; the alpha experiment).
-        XTensor &kDense =
-            rt.GetTensor({_qWithQr.shape[0], topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
-        XTensor &peDense =
-            rt.GetTensor({_qWithQr.shape[0], topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
-        // No kDense/peDense zero-fill: poison-verified redundant;
-        // read bound calcLen == write bound numCandidates under compressRatio=1
-        // (see ForwardAttnMLAV2's dense branch note). Determinism lock:
-        // tests/kernels/gather_mla_v2.py's poison section.
-        XliteOpGatherSparseKVCache(rt, _kCache, _peCache, _blockTables, _topkIndices,
-                                   _queryStartLoc, _lens, _cachedLens, kDense, peDense, batch, topK,
-                                   blockSize, kvLoraRank, ropeHeadDim, 1);
-        // No qk zero-fill: poison-verified redundant. RunAicSV's
-        // block-padded QK reads overread past kvLen (ROUND_UP(kRem, 16) columns),
-        // but the AIV softmax's writeback zeroes the tail and writes
-        // outN = ROUND_UP(calcLen, 4*svk0) wide, covering the overread
-        // (mla_v2.h "padded to 4*svk0"); same determinism lock as above.
-        XTensor &qk =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
-        XliteOpMLAV2(rt, qAbsorb, _qr, kDense, peDense, qk, oAbsorb, _queryStartLoc, _lens,
-                     _cachedLens, _blockTables, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
-                     topK, scale, 0, XTensor(), /*dense=*/true);
-        rt.PutTensor(qk);
-        rt.PutTensor(peDense);
-        rt.PutTensor(kDense);
-    } else {
-        // No qk zero-fill: same rationale as the routes above (softmax outN
-        // writeback covers the SV overread; poison-verified redundant 2026-11-24).
-        const uint32_t tileWsRows =
-            XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_TILE_K * rt.aicNum;
-        XTensor &kDense = rt.GetTensor({tileWsRows, topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
-        XTensor &peDense =
-            rt.GetTensor({tileWsRows, topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
-        XTensor &qk =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
-        XliteOpGatherMLAV2(rt, qAbsorb, _qr, _kCache, _peCache, _topkIndices, _blockTables,
-                           _queryStartLoc, _lens, _cachedLens, kDense, peDense, qk, oAbsorb, batch,
-                           topK, blockSize, kvLoraRank, ropeHeadDim, nHeads, scale);
-        rt.PutTensor(qk);
-        rt.PutTensor(peDense);
-        rt.PutTensor(kDense);
-    }
+
+    const uint32_t tileWsRows =
+        XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_TILE_K * rt.aicNum;
+    XTensor &kDense = rt.GetTensor({tileWsRows, topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+    XTensor &peDense = rt.GetTensor({tileWsRows, topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
+    XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
+    XliteOpGatherMLAV2(rt, qAbsorb, _qr, _kCache, _peCache, _topkIndices, _blockTables,
+                       _queryStartLoc, _lens, _cachedLens, kDense, peDense, qk, oAbsorb, batch,
+                       topK, blockSize, kvLoraRank, ropeHeadDim, nHeads, scale);
+    rt.PutTensor(qk);
+    rt.PutTensor(peDense);
+    rt.PutTensor(kDense);
 
     XliteOpEinsumMhtHtdMhd(rt, oAbsorb, _wuv, _output, _qWithQr.shape[0], nHeads, kvLoraRank,
                            vHeadDim);

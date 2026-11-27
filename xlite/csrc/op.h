@@ -146,11 +146,11 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
                            XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
                            uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t topK,
                            float scale);
-// Batch threshold the GatherMLAV2 binding (_C.cpp) uses to route between the
-// serial two-op path and the tile-level fused kernel: below it the per-row
-// gather ∥ softmax overlap cannot pay off at low row counts and the serial
-// path (standalone gather + dense MLA) runs instead; at or above it the
-// tile-level kernel's overlap wins. Tuned via profiling (see
+// Batch threshold the model call site (ForwardAttnMLAV2 in model.cpp) uses to
+// route between the serial two-op path and the tile-level fused kernel: below
+// it the per-row gather ∥ softmax overlap cannot pay off at low row counts
+// and the serial path (standalone gather + dense MLA) runs instead; at or
+// above it the tile-level kernel's overlap wins. Tuned via profiling (see
 // xlite_prof_results/).
 #define XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD 12
 
@@ -171,20 +171,19 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
 // tile-pipelined over query rows -- per-row gather DMA (MTE2/MTE3) overlaps with
 // per-row softmax V-compute on the AIV. The former chunk-level fused kernel only
 // saved the two-kernel launch gap (kernel-time parity with the serial path) and
-// was removed. Fused-only, no serial fallback: the model call site
-// (ForwardAttnMLAV2) routes batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD
-// (plus head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0 geometry check
-// below, plus violating widths -- see the next paragraph) to the serial two-op
-// path (XliteOpGatherSparseKVCache -> XliteOpMLAV2(dense)) before calling in;
-// the GatherMLAV2 binding (_C.cpp) routes by batch only, so its geometry and
-// width violations at batch >= the threshold throw inside the op instead.
-// Width preconditions (indexTopK <= MAX_TOPK_NUM, indexTopK % 16) throw inside
-// the op (op.cpp) as the fail-loud backstop for direct callers. The model call
-// site folds both into its routing predicate -- a violating width degrades to
-// the serial sequence at ANY batch (serial dense has neither ceiling; the
-// former "batch 11 runs, batch 12 throws" divergence is gone). The test
-// binding routes only by batch, so at batch >= the threshold a violating
-// width reaches the op throws.
+// was removed. This is the canonical statement of the fused-only contract;
+// the callers and guards below reference it rather than restate it.
+// Fused-only, no serial fallback. Width preconditions (indexTopK <= MAX_TOPK_NUM,
+// indexTopK % 16) throw inside the op (op.cpp) as the fail-loud backstop for
+// direct callers. Exactly one caller routes around all of this, the model call
+// site (ForwardAttnMLAV2): batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD,
+// head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0 geometry check, and
+// violating widths all take the serial two-op path
+// (XliteOpGatherSparseKVCache -> XliteOpMLAV2(dense)) before calling in (serial
+// dense has no width ceiling; folding the preconditions into its predicate
+// removed the former "batch 11 runs, batch 12 throws" divergence). The
+// GatherMLAV2 binding (_C.cpp) has no routing: every batch reaches this kernel,
+// so violating widths/geometry throw inside the op at any batch.
 // pagedKCache/pagedPeCache are the paged source caches gather reads from; the
 // fused kernel binds K/PE positionally and requires BOTH. The
 // dense workspace (kDense/peDense) is allocated by the caller as the tile-local
