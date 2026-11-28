@@ -1624,7 +1624,9 @@ def all_gather(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: 
     """
     ...
 
-def reduce_scatter(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: int = 0) -> None:
+def reduce_scatter(
+    rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: int = 0, copy_size: int = 32768
+) -> None:
     """Reduce then scatter tensors across ranks.
 
     Args:
@@ -1635,6 +1637,10 @@ def reduce_scatter(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_ty
             ``in_.numel == out.numel * world_size``.
         comm_type (int, default=0): Communication domain selector.
             ``0`` (TP), ``1`` (DP).
+        copy_size (int, default=32768): Per-copy UB chunk size in bytes for the XCCL
+            kernel (clamped by core count; host-side HCCL path ignores it). Small
+            values slow the kernel deterministically — used to emulate a contended
+            device in multi-rank race regression tests.
 
     Returns:
         None: `out` is written in place.
@@ -1644,7 +1650,9 @@ def reduce_scatter(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_ty
     """
     ...
 
-def all_reduce(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: int = 0) -> None:
+def all_reduce(
+    rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: int = 0, copy_size: int = 32768
+) -> None:
     """Collectively reduce tensors across all ranks.
 
     Args:
@@ -1654,6 +1662,10 @@ def all_reduce(rt: Runtime, out: torch.Tensor, in_: torch.Tensor, *, comm_type: 
         in_ (torch.Tensor): Input tensor to reduce, any shape (fp16/bf16/int8/int32/fp32/int64).
         comm_type (int, default=0): Communication domain selector.
             ``0`` (TP), ``1`` (DP).
+        copy_size (int, default=32768): Per-copy UB chunk size in bytes for the XCCL
+            kernel (clamped by core count; host-side HCCL path ignores it). Small
+            values slow the kernel deterministically — used to emulate a contended
+            device in multi-rank race regression tests.
 
     Returns:
         None: `out` is written in place.

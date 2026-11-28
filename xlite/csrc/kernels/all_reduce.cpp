@@ -335,6 +335,18 @@ public:
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + i);
         }
 
+        // trailing consumers-done barrier (mirrors all_gather's exit): no rank
+        // exits before every rank finished fetching this rank's input (their
+        // reduce-scatter) and output (their allgather), because the tensor
+        // pool recycles both addresses as soon as this kernel retires
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(1);
+        CrossCoreWaitFlag(1);
+        if (coreIdx == 0) {
+            SetIpcFlag(2, generation);
+        }
+        for (uint32_t workIdx = syncWorkStart; workIdx < syncWorkEnd; workIdx++) {
+            WaitIpcFlag(rankIdxMapping[workIdx], 2, generation);
+        }
         PipeBarrier<PIPE_ALL>();
     }
 

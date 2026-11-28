@@ -11,6 +11,15 @@
 #define MAX_TOTAL_COPY_SIZE 12800
 #define DOUBLE_AIVNUM_SIZE_BOUND 327680
 
+// per-rank IPC flag slots (ipcMems[r] + XLITE_IPC_MEM_FLAG_OFFSET, 4B each,
+// compared with >= against the per-call generation):
+//   flag 0: kernel started, offsets published (all kernels)
+//   flag 1: reduce-scatter section final (all_reduce); fetches done
+//           (all_gather, set at kernel exit)
+//   flag 2: all fetches done — the trailing consumers-done barrier that lets
+//           every rank exit only after all peers finished reading its
+//           pool-resident in/out (all_reduce, reduce_scatter)
+
 // ipc mem layout
 struct XcclIpcMemData {
     uint64_t inputOffset;
