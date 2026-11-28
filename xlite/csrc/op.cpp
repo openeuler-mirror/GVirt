@@ -17,6 +17,10 @@
 #include "trace/msprof_shape.h"
 
 #include <set>
+#include <fstream>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
 
 #define KERNEL_PTR_TYPE(name) decltype(aclrtlaunch_##name##_bfloat16_t)
 
@@ -1252,6 +1256,33 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // vllm's DP-idle keepalive pass (NPUWorker.execute_dummy_batch -> _dummy_run with
+    // uniform_decode=True, routed through xlite forward_v2 in real-forward mode, NOT
+    // XDummyRuntime, per xlite_model_runner.py:158-160) hands over a synthetic 1-token
+    // request whose block table is the null block (block_id == 0, see vllm
+    // block_pool.py:184 "placeholder block with block_id=0" + block_table.py:119
+    // `block_ids = [0]`). The kernel's paged walk (cxa_aic_helper.h:195/287) reads
+    // swaKCache/compressKCache at `block * stride` with no null-block skip, so it
+    // dereferences GM at offset 0 -> vector core OOB (507035). The dummy's output is
+    // discarded by the caller, so zero-fill it and return without launching the kernel.
+    //
+    // Discriminator: a DP dummy batch is the only forward that carries a single token
+    // with no cached KV (maxTotalLens == 1, cachedLensHost[0] == 0). Real forwards
+    // never match both: decode step k has cachedLens == k-1 >= 1 (mtl == k+1 >= 2),
+    // and prefill has maxTotalLens == prompt length (>= 2 for any real prompt). A
+    // hypothetical real 1-token prefill (mtl == 1, cl == 0) would carry an *allocated*
+    // block (>= 1), so the kernel would not fault on it anyway -- but V4.1 never
+    // produces one (prompts are multi-token), so this guard cannot drop a real forward.
+    // TODO(kernel): the production-correct fix is a null-block skip in cxa_aic_helper.h
+    // (mirror vllm indexer.py:782 `has_block = own_block != 0`); this host guard unblocks
+    // D1b/D2 verification first. Native V4.1 never hit this: it runs DP=1 (gate_run_v41
+    // native XLITE_DP default 1), and vllm only fires execute_dummy_batch when a DP
+    // group has idle ranks (core.py:2363).
+    if (rt._maxTotalLens == 1 && !rt._cachedLensHost.empty() && rt._batch > 0 &&
+        rt._cachedLensHost[0] == 0) {
+        output.Memset(0, rt.stream);
+        return;
+    }
     // See XliteOpMLAV2: cxa.h tiles the query dimension as mSize = queryTaskLen * nHeads
     // rows, so one query token's heads must fit a single XLITE_MAX_M0-row tile.
     if (nHeads > XLITE_MAX_M0) {
@@ -2095,8 +2126,12 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
         }
     };
     compCheck(kv.dtype == FP32, "kv must be fp32");
-    compCheck(score.dtype == FP32, "score must be fp32");
-    compCheck(kv.numel == score.numel && kv.shape == score.shape, "kv/score shape mismatch");
+    // score may be null on the V4.1 ratio==1 path (no wgate): the compressor
+    // kernel treats a nullptr score as an implicit weight of 1 (identity softmax
+    // over a single row). Only validate dtype/shape when a score is supplied.
+    compCheck(score.ptr == nullptr || score.dtype == FP32, "score must be fp32");
+    compCheck(score.ptr == nullptr || (kv.numel == score.numel && kv.shape == score.shape),
+              "kv/score shape mismatch");
     compCheck(ape.ptr == nullptr || ape.dtype == FP32, "ape must be fp32");
     compCheck(freqs.ptr == nullptr || freqs.dtype == CPLXF, "freqs must be complex64");
     compCheck((weightedSum.dtype == BF16 || weightedSum.dtype == FP16) &&
@@ -2130,7 +2165,12 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     compCheck(compressKv.ptr == nullptr ||
                   (compressKv.shape.size() == 4 && compressKv.shape[3] == headDim),
               "compressKv must be [blocks, compressBlockSize, 1, headDim]");
-    compCheck(ratio == 2 || ratio == 4 || ratio == 128, "ratio must be 2, 4 or 128");
+    // ratio==1 is V4.1's compressor-as-identity path (layers 20-39): softmax
+    // over one row is 1.0, so the weighted sum is the row itself — math is
+    // identity. state/ape/score are nullptr-gated in the kernel (§3.5-B). Never
+    // reached on V4 (ratios 0/4/128), so no V4 regression.
+    compCheck(ratio == 1 || ratio == 2 || ratio == 4 || ratio == 128,
+              "ratio must be 1, 2, 4 or 128");
 
     // C8 mode: compressKv is absent (a Python None leaves the default-constructed
     // XTensor with ptr == nullptr — the codebase-wide "no tensor" signal), so the

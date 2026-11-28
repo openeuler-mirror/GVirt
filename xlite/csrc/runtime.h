@@ -117,6 +117,10 @@ struct ForwardTask {
     XTensor indices;
     XTensor output;
     std::vector<XTensor> auxOutputs;
+    // V4.1 engram per-request inputs; legacy entry surface — the live path
+    // reads the runtime-side _engramRowsVec/_engramMask.
+    XTensor engramRows;
+    XTensor engramMask;
     uint64_t seq = 0;
 };
 
@@ -140,14 +144,14 @@ public:
     void InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uint64_t maxBatch,
                   uint64_t maxSeqLen, const std::vector<uint32_t> &blockSizes, uint32_t indexTopK,
                   const std::vector<uint32_t> &compressRatios = {}, uint32_t indexKpool = 1,
-                  bool indexKpoolCompress = false);
+                  bool indexKpoolCompress = false, uint32_t candidateTopkBlocks = 0);
     void PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uint64_t maxBatch,
                      uint64_t maxSeqLen, uint32_t nHeads, uint32_t nKVheads,
                      std::vector<uint32_t> blockSizes, uint32_t hiddenSize, uint32_t nRoutedExperts,
                      uint32_t defDpSize, int inputDtype, int weightsDtype, uint32_t indexTopK,
                      const std::vector<uint32_t> &layerTypes,
                      const std::vector<uint32_t> &compressRatios = {}, uint32_t indexKpool = 1,
-                     bool indexKpoolCompress = false);
+                     bool indexKpoolCompress = false, uint32_t candidateTopkBlocks = 0);
     void Synchronize(void);
     void EventWaitCurrStream(aclrtStream currStream);
     void EventRecordCurrStream(aclrtStream currStream);
@@ -291,6 +295,9 @@ public:
     uint32_t _dsaTopkStride = 0;         // physical row stride for topk buffer allocation
     XTensor *dsaPerLayerTopk = nullptr;  // ptr to the **current** layer's topk result, either a
                                          // nullptr (no topk needed) or a ptr to _dsaTopkBuffer
+    XTensor _cxaCandidateBuffer;  // int32 [maxBatchedTokens, candidateTopkBlocks] candidate block
+                                  // IDs (two-level top-k level 1): source layer writes, filter
+                                  // layers read. Empty = no candidate source.
     XTensor _attnZeroBuffer;
 
     XcclComm *_tpXcclComm = nullptr;
@@ -351,6 +358,12 @@ public:
     XTensor _queryStartLoc;  // [maxBatch] int32, internal buffer
     // Host copy of per-request query lengths from PrepareAttn (mixed-length linear attn).
     std::vector<uint32_t> _hostLens;
+
+    // V4.1 engram per-request inputs: per-engram-layer [T, ngram_cols] bf16
+    // lookup rows (indexed by engram slot) plus a shared [T] int32 token mask.
+    // Consumed by ForwardLayersMhcEngram; an empty vec disables the gate.
+    std::vector<XTensor> _engramRowsVec;
+    XTensor _engramMask;
 
     // for MoE
     XTensor _tokensPerEpGroupAllEpHost;

@@ -46,6 +46,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include "xlite.h"          // InitXTensor, XTensor
 #include "runtime.h"        // XRuntime (public; wrapped, not inherited)
 #include "model.h"          // XModel, XModelConfig, MatmulWeight, XModelAttnMeta
@@ -252,6 +253,12 @@ public:
     std::vector<at::Tensor> idxCompWKv;
     std::vector<at::Tensor> idxCompWGate;
     std::vector<at::Tensor> idxCompNorm;
+    std::vector<at::Tensor> idxWK;
+    std::vector<at::Tensor> idxKNorm;
+    std::vector<at::Tensor> engramWkv;
+    std::vector<at::Tensor> engramQWeight;
+    std::vector<at::Tensor> engramKWeight;
+    at::Tensor engramRotation;
     std::vector<at::Tensor> hcAttnFn;
     std::vector<at::Tensor> hcFfnFn;
     std::vector<at::Tensor> hcAttnBase;
@@ -581,6 +588,8 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
         {std::ref(idxCompWKv), "v4 idx compressor wkv", false, isAttnCxA},
         {std::ref(idxCompWGate), "v4 idx compressor wgate", false, isAttnCxA},
         {std::ref(idxCompNorm), "v4 idx compressor norm", false, isAttnCxA},
+        {std::ref(idxWK), "v4.1 indexer wk", true, isAttnCxA},
+        {std::ref(idxKNorm), "v4.1 indexer k_norm", true, isAttnCxA},
         {std::ref(hcAttnFn), "v4 hc attn fn", false, isAttnCxA},
         {std::ref(hcFfnFn), "v4 hc ffn fn", false, isAttnCxA},
         {std::ref(hcAttnBase), "v4 hc attn base", false, isAttnCxA},
@@ -790,16 +799,32 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                 InitOptionalXTensor(_model->compWGate[i], compWGate[i], DBG_LOC);
                 InitOptionalXTensor(_model->compApe[i], compApe[i], DBG_LOC);
                 InitOptionalXTensor(_model->compNorm[i], compNorm[i], DBG_LOC);
-                // Indexer's weights (only on compress_ratio==4 layers)
-                if (c.compressRatios[i] == 4) {
+                // Indexer weights: wq_b/weights_proj bind on the TopK-select
+                // layers (V4: ratio==4; V4.1: index-source). Index-K comes from
+                // a second compressor on V4 (idxComp*), from the shared
+                // compressor latent on V4.1 (wk/k_norm, kv-source layers only).
+                const bool v41 = !c.v41Roles.empty();
+                const bool bindIndexer =
+                    v41 ? (i < c.v41Roles.size() && c.v41Roles[i].isIndexSource)
+                        : (c.compressRatios[i] == 4);
+                if (bindIndexer) {
                     InitMatmulWeight("idxWqB", idxWqB, idxWqBInputScale, idxWqBInputOffset,
                                      idxWqBQuantBias, idxWqBDeqScale, _model->idxWqB, i, false,
                                      tpRank);
                     InitXTensor(_model->idxWeightsProj[i], idxWeightsProj[i], DBG_LOC);
-                    InitXTensor(_model->idxCompWKv[i], idxCompWKv[i], DBG_LOC);
-                    InitXTensor(_model->idxCompWGate[i], idxCompWGate[i], DBG_LOC);
-                    InitXTensor(_model->idxCompApe[i], idxCompApe[i], DBG_LOC);
-                    InitXTensor(_model->idxCompNorm[i], idxCompNorm[i], DBG_LOC);
+                    if (v41) {
+                        // index-K projection on the layer that owns K (is_kv_source).
+                        const bool ownsK = i < c.v41Roles.size() && c.v41Roles[i].isKvSource;
+                        if (ownsK) {
+                            InitOptionalXTensor(_model->idxWK[i], idxWK[i], DBG_LOC);
+                            InitOptionalXTensor(_model->idxKNorm[i], idxKNorm[i], DBG_LOC);
+                        }
+                    } else {
+                        InitXTensor(_model->idxCompWKv[i], idxCompWKv[i], DBG_LOC);
+                        InitXTensor(_model->idxCompWGate[i], idxCompWGate[i], DBG_LOC);
+                        InitXTensor(_model->idxCompApe[i], idxCompApe[i], DBG_LOC);
+                        InitXTensor(_model->idxCompNorm[i], idxCompNorm[i], DBG_LOC);
+                    }
                 }
                 // MHC (per-layer).
                 InitXTensor(_model->hcAttnFn[i], hcAttnFn[i], DBG_LOC);
@@ -886,6 +911,18 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
         }
     }
 
+    // V4.1 engram weights, one slot per entry in engramLayerIds: wkv is bf16
+    // [ngram_cols, (hcMult+1)*hidden], q/k_weight bf16 [hcMult, hidden], and
+    // engramRotation a [32,32] fp32 block (empty = unrotated checkpoint).
+    for (size_t e = 0; e < c.engramLayerIds.size(); ++e) {
+        InitOptionalXTensor(_model->engramWkv[e], engramWkv[e], DBG_LOC);
+        InitOptionalXTensor(_model->engramQWeight[e], engramQWeight[e], DBG_LOC);
+        InitOptionalXTensor(_model->engramKWeight[e], engramKWeight[e], DBG_LOC);
+    }
+    if (engramRotation.defined() && engramRotation.numel() > 0) {
+        InitOptionalXTensor(_model->engramRotation, engramRotation, DBG_LOC);
+    }
+
     for (uint32_t i = 0; i < c.nDenseLayers; i++) {
         InitMatmulWeight("mlpUpGate", mlpUpGate, mlpUpGateInputScale, mlpUpGateInputOffset,
                          mlpUpGateQuantBias, mlpUpGateDeqScale, _model->mlpUpGate, i, false,
@@ -955,7 +992,9 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
         }
     }
 
-    if (c.attnType == XMODEL_ATTN_CXA) {
+    // hc_head_* are V4-only model-level weights read by ForwardLayersMhc; V4.1
+    // ends with hc_collapse in ForwardLayersMhcEngram and never reads them.
+    if (c.attnType == XMODEL_ATTN_CXA && c.engramLayerIds.empty()) {
         InitXTensor(_model->hcHeadFn, hcHeadFn, DBG_LOC);
         InitXTensor(_model->hcHeadBase, hcHeadBase, DBG_LOC);
         InitXTensor(_model->hcHeadScale, hcHeadScale, DBG_LOC);
@@ -1010,7 +1049,6 @@ void _CModel::Forward(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
     XTensor _input, _output;
     std::vector<XTensor> _freqsCis;
     aclrtStream currAclStream = nullptr;
-
     InitXTensor(_input, input, DBG_LOC);
     InitXTensor(_output, output, DBG_LOC);
     _freqsCis.resize(freqsCis.size());
@@ -1110,6 +1148,50 @@ void _CModel::ForwardV1(XRuntime &rt, at::Tensor &input, CModelAttnMeta &attnMet
     Forward(rt, input, _attnMeta, kvCache, freqsCisVec, output, currStream);
 }
 
+// Fill per-layer (runtime-layer-major) XTensor rows from the Python-facing
+// at::Tensor rows, deduplicating views that share storage: layers of one ratio
+// share template rows, so each distinct tensor is initialized once and the
+// rest value-copy the cached XTensor.
+static void BuildPerLayerXTensorRows(std::vector<std::vector<XTensor>> &dstRows,
+                                     const std::vector<std::vector<at::Tensor>> &srcRows)
+{
+    // identity key for a torch::Tensor view: base storage pointer + offset.
+    struct TensorId {
+        const void *base;
+        ptrdiff_t offset;
+        bool operator==(const TensorId &o) const
+        {
+            return base == o.base && offset == o.offset;
+        }
+    };
+    struct TensorIdHash {
+        size_t operator()(const TensorId &k) const
+        {
+            return std::hash<const void *>{}(k.base) ^ (std::hash<ptrdiff_t>{}(k.offset) << 1);
+        }
+    };
+    dstRows.resize(srcRows.size());
+    std::unordered_map<TensorId, XTensor, TensorIdHash> cache;
+    // upper bound on distinct tensors: rows × planes (real distinct count is far
+    // smaller due to template sharing, but reserve avoids mid-loop rehashing).
+    cache.reserve(srcRows.size() * (srcRows.empty() ? 0 : srcRows[0].size()));
+    for (size_t l = 0; l < srcRows.size(); l++) {
+        dstRows[l].resize(srcRows[l].size());
+        for (size_t p = 0; p < srcRows[l].size(); p++) {
+            const at::Tensor &t = srcRows[l][p];
+            const TensorId id{t.storage().data_ptr().get(),
+                              static_cast<ptrdiff_t>(t.storage_offset())};
+            auto it = cache.find(id);
+            if (it == cache.end()) {
+                InitXTensor(dstRows[l][p], t);
+                cache.emplace(id, dstRows[l][p]);
+            } else {
+                dstRows[l][p] = it->second;  // value-copy the cached XTensor
+            }
+        }
+    }
+}
+
 // Copy the CXA per-layer (block_tables/slot_mapping) vectors from the
 // Python-facing view (at::Tensor) to the runtime view (XTensor). Shared by all
 // ForwardV2 variants. No-op when the host did not populate them (V1, non-CXA,
@@ -1117,20 +1199,8 @@ void _CModel::ForwardV1(XRuntime &rt, at::Tensor &input, CModelAttnMeta &attnMet
 // blockTables/slotMapping.
 static void InitAttnMetaV2PerLayer(XModelAttnMeta &dst, const CModelAttnMetaV2 &src)
 {
-    dst.blockTablesPerLayer.resize(src.blockTablesPerLayer.size());
-    for (size_t l = 0; l < src.blockTablesPerLayer.size(); l++) {
-        dst.blockTablesPerLayer[l].resize(src.blockTablesPerLayer[l].size());
-        for (size_t p = 0; p < src.blockTablesPerLayer[l].size(); p++) {
-            InitXTensor(dst.blockTablesPerLayer[l][p], src.blockTablesPerLayer[l][p]);
-        }
-    }
-    dst.slotMappingPerLayer.resize(src.slotMappingPerLayer.size());
-    for (size_t l = 0; l < src.slotMappingPerLayer.size(); l++) {
-        dst.slotMappingPerLayer[l].resize(src.slotMappingPerLayer[l].size());
-        for (size_t p = 0; p < src.slotMappingPerLayer[l].size(); p++) {
-            InitXTensor(dst.slotMappingPerLayer[l][p], src.slotMappingPerLayer[l][p]);
-        }
-    }
+    BuildPerLayerXTensorRows(dst.blockTablesPerLayer, src.blockTablesPerLayer);
+    BuildPerLayerXTensorRows(dst.slotMappingPerLayer, src.slotMappingPerLayer);
 }
 
 void CheckBlockTablesSeqMapping(const CModelAttnMetaV2 &attnMeta)
@@ -3631,6 +3701,48 @@ void HcPre(XRuntime &rt, at::Tensor &xResid, at::Tensor &pre, at::Tensor &output
     rt.Synchronize();
 }
 
+void EngramGate(XRuntime &rt, at::Tensor &hidden, at::Tensor &kv, at::Tensor &qWeight,
+                at::Tensor &kWeight, at::Tensor &mask, at::Tensor &out, uint32_t hcMult,
+                uint32_t dim, double eps, std::optional<at::Tensor> hiddenResidual)
+{
+    // xlite's XDtypeOf (xlite.h:21) does not map torch.bool/uint8; cast to int32
+    // (nonzero = active). The kernel reads it as __gm__ int32_t.
+    at::Tensor maskI32 = mask.to(at::kInt);
+    XTensor _hidden, _hiddenResid, _kv, _q, _k, _mask, _out;
+    InitXTensor(_hidden, hidden, DBG_LOC);
+    // hiddenResidual nullopt/undefined → aliases hidden (unrotated path).
+    if (hiddenResidual && hiddenResidual->defined() && hiddenResidual->numel() > 0) {
+        InitXTensor(_hiddenResid, *hiddenResidual, DBG_LOC);
+    }
+    InitXTensor(_kv, kv, DBG_LOC);
+    InitXTensor(_q, qWeight, DBG_LOC);
+    InitXTensor(_k, kWeight, DBG_LOC);
+    InitXTensor(_mask, maskI32, DBG_LOC);
+    InitXTensor(_out, out, DBG_LOC);
+    XliteOpEngramGate(rt, _hidden, _hiddenResid, _kv, _q, _k, _mask, _out, hcMult, dim,
+                      static_cast<float>(eps));
+    rt.Synchronize();
+}
+
+void SetEngramInputs(XRuntime &rt, const std::vector<at::Tensor> &rowsVec, const at::Tensor &mask)
+{
+    // Per-request state for the ForwardLayersMhcEngram gate: rowsVec carries one
+    // lookup-row set per engram layer (each layer owns its embedding table);
+    // empty ⇒ the gate is skipped. The mask is shared: a pure function of
+    // input_ids, not the tables.
+    rt._engramRowsVec.assign(rowsVec.size(), XTensor());
+    for (size_t e = 0; e < rowsVec.size(); ++e) {
+        if (rowsVec[e].defined() && rowsVec[e].numel() > 0) {
+            InitXTensor(rt._engramRowsVec[e], rowsVec[e], DBG_LOC);
+        }
+    }
+    if (mask.defined() && mask.numel() > 0) {
+        InitXTensor(rt._engramMask, mask, DBG_LOC);
+    } else {
+        rt._engramMask = XTensor();
+    }
+}
+
 void SiluGateMul(XRuntime &rt, at::Tensor &normed, at::Tensor &gate, at::Tensor &out)
 {
     XTensor n, g, o;
@@ -3909,6 +4021,13 @@ struct RuntimeHolder : torch::CustomClassHolder {
             rt->peerNotify = reinterpret_cast<aclrtNotify>(v);
         }
     }
+    // Dequantized engram embed rows + token mask; see SetEngramInputs for semantics.
+    void setEngramInputs(std::vector<at::Tensor> rowsVec, at::Tensor mask)
+    {
+        if (rt) {
+            SetEngramInputs(*rt, rowsVec, mask);
+        }
+    }
 };
 
 struct ConfigHolder : torch::CustomClassHolder {
@@ -3916,6 +4035,59 @@ struct ConfigHolder : torch::CustomClassHolder {
 
     ConfigHolder() = default;
 };
+
+// Python-side mirror of XV41LayerRole (model.h): IValue cannot hold
+// std::vector<plain-struct>, so the v41_roles property converts between the
+// two at the pybind boundary.
+struct V41LayerRoleHolder : torch::CustomClassHolder {
+    int32_t kvSourceLayer = -1;
+    int32_t indexSourceLayer = -1;
+    bool isKvSource = false;
+    bool isIndexSource = false;
+    bool isCandidateSource = false;
+    bool usesCandidateFilter = false;
+    int32_t engramSlot = -1;
+
+    static c10::intrusive_ptr<V41LayerRoleHolder> from(const XV41LayerRole &r)
+    {
+        auto h = c10::make_intrusive<V41LayerRoleHolder>();
+        h->kvSourceLayer = r.kvSourceLayer;
+        h->indexSourceLayer = r.indexSourceLayer;
+        h->isKvSource = r.isKvSource;
+        h->isIndexSource = r.isIndexSource;
+        h->isCandidateSource = r.isCandidateSource;
+        h->usesCandidateFilter = r.usesCandidateFilter;
+        h->engramSlot = r.engramSlot;
+        return h;
+    }
+    XV41LayerRole to() const
+    {
+        return XV41LayerRole{kvSourceLayer,     indexSourceLayer,    isKvSource, isIndexSource,
+                             isCandidateSource, usesCandidateFilter, engramSlot};
+    }
+};
+
+// Vector-level v41_roles boundary conversions (per-element: from/to above).
+static std::vector<c10::intrusive_ptr<V41LayerRoleHolder>> V41RolesToHolders(
+    const std::vector<XV41LayerRole> &roles)
+{
+    std::vector<c10::intrusive_ptr<V41LayerRoleHolder>> out;
+    out.reserve(roles.size());
+    for (auto &r : roles) {
+        out.push_back(V41LayerRoleHolder::from(r));
+    }
+    return out;
+}
+
+static void HoldersToV41Roles(std::vector<XV41LayerRole> &roles,
+                              const std::vector<c10::intrusive_ptr<V41LayerRoleHolder>> &v)
+{
+    roles.clear();
+    roles.reserve(v.size());
+    for (auto &e : v) {
+        roles.push_back(e ? e->to() : XV41LayerRole{});
+    }
+}
 
 struct CoreAssignerHolder : torch::CustomClassHolder {
     std::unique_ptr<XCoreAssigner> ca;
@@ -4489,6 +4661,33 @@ public:
         return *this;
     }
 
+    // def_rw for fields whose IValue representation differs from the C++ type
+    // (e.g. v41_roles: vector<XV41LayerRole> <-> list of V41LayerRoleHolder);
+    // cvtTo/cvtFrom convert between the field and the IValue-side type.
+    template <typename C, typename T, typename Iv>
+    Props &def_rw_conv(const char *name, T C::*field, Iv (*cvtTo)(const T &),
+                       void (*cvtFrom)(T &, const Iv &))
+    {
+        c_.def_property(
+            name,
+            [field, cvtTo](const c10::intrusive_ptr<Holder> &h) {
+                return cvtTo(fieldRef(h, field));
+            },
+            [field, cvtFrom](const c10::intrusive_ptr<Holder> &h, const Iv &v) {
+                cvtFrom(fieldRef(h, field), v);
+            });
+        return *this;
+    }
+
+    // Properties with hand-written getter/setter callables (def_rw covers
+    // member fields only); chains like def_rw.
+    template <typename Getter, typename Setter>
+    Props &def_property(const char *name, Getter getter, Setter setter)
+    {
+        c_.def_property(name, std::move(getter), std::move(setter));
+        return *this;
+    }
+
 private:
     // Single-use registration builder chained through *this; never copied or
     // assigned, so the reference member's disabled copy semantics are moot.
@@ -4496,29 +4695,6 @@ private:
 };
 
 }  // namespace opreg
-
-void EngramGate(XRuntime &rt, at::Tensor &hidden, at::Tensor &kv, at::Tensor &qWeight,
-                at::Tensor &kWeight, at::Tensor &mask, at::Tensor &out, uint32_t hcMult,
-                uint32_t dim, double eps, std::optional<at::Tensor> hiddenResidual)
-{
-    // xlite's XDtypeOf (xlite.h:21) does not map torch.bool/uint8; cast to int32
-    // (nonzero = active). The kernel reads it as __gm__ int32_t.
-    at::Tensor maskI32 = mask.to(at::kInt);
-    XTensor _hidden, _hiddenResid, _kv, _q, _k, _mask, _out;
-    InitXTensor(_hidden, hidden, DBG_LOC);
-    // hiddenResidual nullopt/undefined → aliases hidden (unrotated path).
-    if (hiddenResidual && hiddenResidual->defined() && hiddenResidual->numel() > 0) {
-        InitXTensor(_hiddenResid, *hiddenResidual, DBG_LOC);
-    }
-    InitXTensor(_kv, kv, DBG_LOC);
-    InitXTensor(_q, qWeight, DBG_LOC);
-    InitXTensor(_k, kWeight, DBG_LOC);
-    InitXTensor(_mask, maskI32, DBG_LOC);
-    InitXTensor(_out, out, DBG_LOC);
-    XliteOpEngramGate(rt, _hidden, _hiddenResid, _kv, _q, _k, _mask, _out, hcMult, dim,
-                      static_cast<float>(eps));
-    rt.Synchronize();
-}
 
 TORCH_LIBRARY(xlite_sabi, m)
 {
@@ -4533,11 +4709,24 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("set_current_context", &RuntimeHolder::setCurrentContext)
         .def("configure_swizzle", &RuntimeHolder::configureSwizzle, "",
              {torch::arg("swizzle"), torch::arg("use_swizzle_table")})
+        .def("set_engram_inputs", &RuntimeHolder::setEngramInputs, "",
+             {torch::arg("rows_vec"), torch::arg("mask")})
         .def_property("task_id", &RuntimeHolder::getTaskId, &RuntimeHolder::setTaskId)
         .def_property("multi_task_parallel", &RuntimeHolder::getMultiTaskParallel,
                       &RuntimeHolder::setMultiTaskParallel)
         .def_property("notify", &RuntimeHolder::getNotify, &RuntimeHolder::setNotify)
         .def_property("peer_notify", &RuntimeHolder::getPeerNotify, &RuntimeHolder::setPeerNotify);
+
+    // Registered before ModelConfig: its v41_roles property exposes a
+    // std::vector<V41LayerRoleHolder>, whose element schema must exist first.
+    opreg::Props(m.class_<V41LayerRoleHolder>("V41LayerRole").def(torch::init<>()))
+        .def_rw("kv_source_layer", &V41LayerRoleHolder::kvSourceLayer)
+        .def_rw("index_source_layer", &V41LayerRoleHolder::indexSourceLayer)
+        .def_rw("is_kv_source", &V41LayerRoleHolder::isKvSource)
+        .def_rw("is_index_source", &V41LayerRoleHolder::isIndexSource)
+        .def_rw("is_candidate_source", &V41LayerRoleHolder::isCandidateSource)
+        .def_rw("uses_candidate_filter", &V41LayerRoleHolder::usesCandidateFilter)
+        .def_rw("engram_slot", &V41LayerRoleHolder::engramSlot);
 
     // Fields live in ConfigHolder::cfg; def_rw resolves that from the member
     // pointer's class and converts non-IValue field types at the boundary.
@@ -4598,6 +4787,9 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_rw("index_head_dim", &XModelConfig::indexHeadDim)
         .def_rw("index_n_heads", &XModelConfig::indexNHeads)
         .def_rw("index_topk", &XModelConfig::indexTopK)
+        .def_rw("candidate_source_layer", &XModelConfig::candidateSourceLayer)
+        .def_rw("candidate_topk_blocks", &XModelConfig::candidateTopkBlocks)
+        .def_rw("candidate_block_size", &XModelConfig::candidateBlockSize)
         .def_rw("index_softmax_scale", &XModelConfig::indexSoftmaxScale)
         .def_rw("index_rope_interleaved", &XModelConfig::indexRopeInterleaved)
         .def_rw("index_full_mask", &XModelConfig::indexFullMask)
@@ -4629,7 +4821,9 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_rw("index_kpool_compress", &XModelConfig::indexKpoolCompress)
         .def_rw("index_kpool_always_select_tail", &XModelConfig::indexKpoolAlwaysSelectTail)
         .def_rw("kda_layers", &XModelConfig::kdaLayers)
-        .def_rw("full_attn_layers", &XModelConfig::fullAttnLayers);
+        .def_rw("full_attn_layers", &XModelConfig::fullAttnLayers)
+        .def_rw("engram_layer_ids", &XModelConfig::engramLayerIds)
+        .def_rw_conv("v41_roles", &XModelConfig::v41Roles, V41RolesToHolders, HoldersToV41Roles);
 
     opreg::Props(m.class_<CModelAttnMeta>("AttnMeta").def(torch::init<>()))
         .def_rw("lens", &CModelAttnMeta::lens)
@@ -4766,6 +4960,12 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_readwrite("idx_comp_w_kv", &_CModel::idxCompWKv)
         .def_readwrite("idx_comp_w_gate", &_CModel::idxCompWGate)
         .def_readwrite("idx_comp_norm", &_CModel::idxCompNorm)
+        .def_readwrite("idx_w_k", &_CModel::idxWK)
+        .def_readwrite("idx_k_norm", &_CModel::idxKNorm)
+        .def_readwrite("engram_wkv", &_CModel::engramWkv)
+        .def_readwrite("engram_q_weight", &_CModel::engramQWeight)
+        .def_readwrite("engram_k_weight", &_CModel::engramKWeight)
+        .def_readwrite("engram_rotation", &_CModel::engramRotation)
         .def_readwrite("hc_attn_fn", &_CModel::hcAttnFn)
         .def_readwrite("hc_ffn_fn", &_CModel::hcFfnFn)
         .def_readwrite("hc_attn_base", &_CModel::hcAttnBase)
