@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <exception>
 #include <iostream>
@@ -1302,13 +1303,13 @@ void XRuntime::ForwardThreadLoop()
             try {
                 std::rethrow_exception(_fwdEx);
             } catch (const std::exception &e) {
-                fprintf(stderr, "xlite forward thread (seq=%lu): %s\n", (unsigned long)task.seq,
-                        e.what());
+                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): %s\n", task.seq,
+                              e.what());
             } catch (...) {
-                fprintf(stderr, "xlite forward thread (seq=%lu): unknown exception\n",
-                        (unsigned long)task.seq);
+                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): unknown exception\n",
+                              task.seq);
             }
-            fflush(stderr);
+            (void)fflush(stderr);
         }
         {
             std::scoped_lock lk(_fwdMtx);

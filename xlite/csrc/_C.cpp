@@ -4022,7 +4022,7 @@ struct RuntimeHolder : torch::CustomClassHolder {
         }
     }
     // Dequantized engram embed rows + token mask; see SetEngramInputs for semantics.
-    void setEngramInputs(std::vector<at::Tensor> rowsVec, at::Tensor mask)
+    void setEngramInputs(const std::vector<at::Tensor> &rowsVec, const at::Tensor &mask)
     {
         if (rt) {
             SetEngramInputs(*rt, rowsVec, mask);

@@ -1970,7 +1970,8 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
     // XLITE_FLASH_THRESHOLD overrides it for bisection.
     static const uint32_t flashThreshold = [] {
         const char *e = std::getenv("XLITE_FLASH_THRESHOLD");
-        return e ? (uint32_t)std::strtoul(e, nullptr, 10) : (uint32_t)MAX_SOFTMAX_PINGPONG_LEN;
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
+                 : static_cast<uint32_t>(MAX_SOFTMAX_PINGPONG_LEN);
     }();
     const bool useFlash = (ratio != 0 && scoreRowWidth > flashThreshold);
     if (!useFlash) {
@@ -3932,9 +3933,8 @@ size_t XModel::DummyRun()
             if (engramWkv[e].ptr != nullptr && !engramWkv[e].shape.empty()) {
                 // Public Init(shape, dtype, ptr) leaves .type = XTENSOR_STATIC
                 // (external/non-pool), so TensorInPool reports false here.
-                rt._engramRowsVec[e].Init(
-                    {static_cast<uint64_t>(_c.maxBatchedTokens), engramWkv[e].shape[0]},
-                    engramWkv[e].dtype, reinterpret_cast<void *>(0x1));
+                rt._engramRowsVec[e].Init({_c.maxBatchedTokens, engramWkv[e].shape[0]},
+                                          engramWkv[e].dtype, reinterpret_cast<void *>(0x1));
             }
         }
     }
@@ -4038,6 +4038,14 @@ size_t XModel::DummyRun()
                 bool hasIndexer = LayerHasIndexer(i);
                 bool hasCompress = LayerHasCompress(i);
                 uint32_t coff = LayerCoff(i);
+                // The pools below size the compressed plane as maxSeqLen / ratio;
+                // indexer/compress layers always carry a non-zero ratio by model
+                // construction -- guard so a role/ratio config mismatch fails loudly.
+                if ((hasIndexer || hasCompress) && ratio == 0) {
+                    throw std::runtime_error(std::string(__func__) + ": layer " +
+                                             std::to_string(i) +
+                                             " owns an indexer/compress pool but ratio is 0");
+                }
                 uint32_t swaBlocks =
                     _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[CXA_SWA_KV]);
                 uint32_t compKvBlocks =
