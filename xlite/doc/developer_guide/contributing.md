@@ -161,9 +161,9 @@ PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu/ python setup.py bdist_
 代码检查基于 [pre-commit](https://pre-commit.com/)（配置见 `xlite/.pre-commit-config.yaml`，仓库根目录的 `.pre-commit-config.yaml` 为其符号链接），覆盖 Python、C/C++、Markdown 与拼写检查：
 
 ```bash
-pre-commit install --install-hooks                # 一次性安装并预构建全部 hook 环境，之后每次 commit 自动检查
-pre-commit run --all-files                        # 提交态全树快检（无需 CANN 构建树/mypy/clang-tidy；无 node 环境时前置 SKIP=markdownlint）
-python .gitcode/run_static_checks.py              # 提交 PR 前运行全部检查（与 CI 一致）
+pre-commit install                               # 一次性安装 git hooks；hook 环境按 stage 惰性构建，本地永不构建 CI-only 环境（无需 node）
+pre-commit run --all-files                       # 提交态全树快检并预构建本地环境（无需 CANN 构建树/mypy/clang-tidy/node）
+python .gitcode/run_static_checks.py              # 提交 PR 前运行全部检查（与 CI 一致，含 manual 态的 markdownlint/mypy/clang-tidy）
 ```
 
 详见 [静态检查说明](static_checker.md)。
