@@ -2470,6 +2470,12 @@ class Transformer(nn.Module):
         # requires ratio>0 non-kv-source readers to carry a non-empty compress_kv =
         # the source layer's long_kv_cache, mirroring native long_kv_source_prefix).
         comp_kv_by_source: dict[int, torch.Tensor] = {}
+        # Indexer-K is owned by kv-source ∧ index-source layers; consumer
+        # index-source layers alias the source's pool (mirrors native
+        # shared_attn.index_k and the adapter's index_k_source_prefix). The
+        # C++ write path skips consumers (latent == nullptr), so a fresh zero
+        # pool would feed TopK all-zero K — alias the source's written pool.
+        idx_kv_by_source: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for i in range(args.n_layers):
             ratio = ratios[i]
             role = roles[i]
@@ -2480,25 +2486,37 @@ class Transformer(nn.Module):
                 comp_kv_by_source[i] = torch.zeros(
                     comp_blocks, comp_storage_bs, head_num, args.head_dim, dtype=dtype, device=device
                 )
+                if role.is_index_source:
+                    idx_storage_bs = bs_idx_k // ratio
+                    idx_rows = args.max_seq_len // ratio
+                    idx_blocks = _blocks(idx_rows, idx_storage_bs)
+                    idx_k = torch.zeros(
+                        idx_blocks,
+                        idx_storage_bs,
+                        head_num,
+                        args.index_head_dim,
+                        dtype=torch.int8 if use_c8 else dtype,
+                        device=device,
+                    )
+                    idx_k_scale = (
+                        torch.zeros(idx_blocks, idx_storage_bs, 1, 1, dtype=torch.float16, device=device)
+                        if use_c8
+                        else None
+                    )
+                    idx_kv_by_source[i] = (idx_k, idx_k_scale)
         for i in range(args.n_layers):
             ratio = ratios[i]
             role = roles[i]
             indexer_state = _empty(torch.bfloat16)  # V4.1: always empty
             if role.is_index_source:
-                storage_bs = bs_idx_k // ratio
-                idx_rows = args.max_seq_len // ratio
-                idx_blocks = _blocks(idx_rows, storage_bs)
-                indexer_k = torch.zeros(
-                    idx_blocks,
-                    storage_bs,
-                    head_num,
-                    args.index_head_dim,
-                    dtype=torch.int8 if use_c8 else dtype,
-                    device=device,
-                )
-                indexer_k_scale = (
-                    torch.zeros(idx_blocks, storage_bs, 1, 1, dtype=torch.float16, device=device) if use_c8 else None
-                )
+                if role.is_kv_source:
+                    indexer_k, indexer_k_scale = idx_kv_by_source[i]
+                else:
+                    # Consumer index-source: alias the source's index-K pool.
+                    # The block table (idx_bt[src_ratio]) is identity and uses
+                    # the source's per-ratio storage page, so the alias reads
+                    # the source's written K — never a fresh zero pool.
+                    indexer_k, indexer_k_scale = idx_kv_by_source[role.kv_source_layer]
             else:
                 indexer_k = _empty()
                 indexer_k_scale = None
