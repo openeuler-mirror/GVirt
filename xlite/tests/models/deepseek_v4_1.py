@@ -1711,13 +1711,13 @@ class Transformer(nn.Module):
             torch.npu.synchronize()
             print("=== XLITE_SYNC_PROBE: sync after engram lookup OK ===", file=_sys.stderr, flush=True)
         _skip_engram = os.getenv("XLITE_SKIP_ENGRAM") == "1"
-        if _skip_engram:
-            # Clear DummyRun sentinels (model.cpp:5393 sets ptr=0x1 for pool measure;
-            # post-DummyRun those would be dereferenced by the gate kernel). An empty
-            # rows_vec resizes _engramRowsVec to 0 -> the engram gate's size check
-            # (engramIdx < size) fails and the whole engram block is skipped.
+        # An empty rows_vec resizes _engramRowsVec to 0, so the engram gate's
+        # size check (engramIdx < size) fails and the whole engram block is
+        # skipped. Covers both XLITE_SKIP_ENGRAM and the engram-tables-unloaded
+        # case (prepare_engram_inputs returns empty rows) uniformly.
+        if _skip_engram or not rows_vec:
             self.xlite_rt.set_engram_inputs([], torch.empty(0, dtype=torch.int32))
-        elif rows_vec:
+        else:
             self.xlite_rt.set_engram_inputs(rows_vec, mask)
         stream = torch.npu.current_stream().npu_stream
         h = torch.empty(tokens.numel(), args.dim, device=tokens.device)
@@ -2235,6 +2235,14 @@ class Transformer(nn.Module):
         # in roles]). Consumer layers keep 5-plane tuples; C++ never touches plane 5 for
         # them (write gated on latent, read gated on the mask).
         config.index_c8_mask = [r.is_index_source for r in self._v41_roles]
+        # Candidate pre-filter: candidateTopkBlocks > 0 arms the mode
+        # derivation (source layer emits relay block IDs, filter layers mask
+        # non-candidate scores). Numerically a no-op while compressed length
+        # <= topk*blockSize, so e2e equivalence is unaffected; this exercises
+        # the mode-1/2 dispatch and the candidateSourceLayer role cross-check.
+        config.candidate_source_layer = args.candidate_source_layer_id
+        config.candidate_topk_blocks = args.candidate_topk_blocks
+        config.candidate_block_size = args.candidate_block_size
 
         self.xlite_model = Model()
         roles = self._v41_roles

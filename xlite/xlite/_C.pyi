@@ -1198,8 +1198,8 @@ class Model:
     """Indexer compressor norm per layer (DeepSeek-V4), shape ``[index_head_dim]``, fp32.
     Ratio-4 layers only."""
     idx_w_k: List[torch.Tensor] = ...
-    """Indexer wk per layer (DeepSeek-V4.1), shape ``[index_head_dim, hidden_size]``,
-    model dtype / int8. Bound only on ``is_kv_source`` layers (the shared latent
+    """Indexer wk per layer (DeepSeek-V4.1), shape ``[index_head_dim, head_dim]``,
+    bf16. Bound only on ``is_kv_source`` layers (the shared latent
     -> index-K write path); empty list for V4 (allowEmpty)."""
     idx_k_norm: List[torch.Tensor] = ...
     """Indexer k_norm per layer (DeepSeek-V4.1), shape ``[index_head_dim]``, bf16.
@@ -1215,9 +1215,9 @@ class Model:
     """Engram key weight per engram-layer (DeepSeek-V4.1), shape
     ``[hc_mult, hidden_size]``, model dtype. One entry per engram layer."""
     engram_rotation: torch.Tensor = ...
-    """Engram rotation block (DeepSeek-V4.1), shape ``[engram_head_dim,
-    engram_head_dim]`` fp32. A single block applied block-diagonally across the
-    engram head dim; identity / empty when the checkpoint is unrotated."""
+    """Engram rotation block (DeepSeek-V4.1), shape ``[32, 32]`` fp32. A single
+    QuaRot block applied block-diagonally across the engram head dim; identity /
+    empty when the checkpoint is unrotated."""
     hc_attn_fn: List[torch.Tensor] = ...
     """MHC attn mix matrix per layer (DeepSeek-V4), shape
     ``[(2+hc_mult)*hc_mult, hc_mult*hidden_size]``, fp32."""

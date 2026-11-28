@@ -1280,6 +1280,15 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
     // group has idle ranks (core.py:2363).
     if (rt._maxTotalLens == 1 && !rt._cachedLensHost.empty() && rt._batch > 0 &&
         rt._cachedLensHost[0] == 0) {
+        // One-shot: the guard fires on every DP dummy batch; log once so a
+        // real 1-token prompt silently dropped here cannot go unnoticed.
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            (void)fprintf(stderr,
+                          "xlite CXA: dummy-batch guard hit (maxTotalLens==1, cachedLens==0); "
+                          "a real 1-token prompt would be zero-filled and dropped\n");
+        }
         output.Memset(0, rt.stream);
         return;
     }
@@ -2126,12 +2135,8 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
         }
     };
     compCheck(kv.dtype == FP32, "kv must be fp32");
-    // score may be null on the V4.1 ratio==1 path (no wgate): the compressor
-    // kernel treats a nullptr score as an implicit weight of 1 (identity softmax
-    // over a single row). Only validate dtype/shape when a score is supplied.
-    compCheck(score.ptr == nullptr || score.dtype == FP32, "score must be fp32");
-    compCheck(score.ptr == nullptr || (kv.numel == score.numel && kv.shape == score.shape),
-              "kv/score shape mismatch");
+    compCheck(score.dtype == FP32, "score must be fp32");
+    compCheck(kv.numel == score.numel && kv.shape == score.shape, "kv/score shape mismatch");
     compCheck(ape.ptr == nullptr || ape.dtype == FP32, "ape must be fp32");
     compCheck(freqs.ptr == nullptr || freqs.dtype == CPLXF, "freqs must be complex64");
     compCheck((weightedSum.dtype == BF16 || weightedSum.dtype == FP16) &&
@@ -2165,12 +2170,7 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     compCheck(compressKv.ptr == nullptr ||
                   (compressKv.shape.size() == 4 && compressKv.shape[3] == headDim),
               "compressKv must be [blocks, compressBlockSize, 1, headDim]");
-    // ratio==1 is V4.1's compressor-as-identity path (layers 20-39): softmax
-    // over one row is 1.0, so the weighted sum is the row itself — math is
-    // identity. state/ape/score are nullptr-gated in the kernel (§3.5-B). Never
-    // reached on V4 (ratios 0/4/128), so no V4 regression.
-    compCheck(ratio == 1 || ratio == 2 || ratio == 4 || ratio == 128,
-              "ratio must be 1, 2, 4 or 128");
+    compCheck(ratio == 2 || ratio == 4 || ratio == 128, "ratio must be 2, 4 or 128");
 
     // C8 mode: compressKv is absent (a Python None leaves the default-constructed
     // XTensor with ptr == nullptr — the codebase-wide "no tensor" signal), so the

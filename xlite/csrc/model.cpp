@@ -1901,15 +1901,19 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
     if (candidateMode == 1) {
         candidateRelay = &rt.GetTensor({batchedTokens, 2 * _c.candidateTopkBlocks}, INT32, DBG_LOC);
     }
+    // The kernel's paged walk addresses cache pages (blockTable[p/blockSize],
+    // kCacheStride clamp), so blockSize must equal the cache's storage page
+    // size — per-ratio in V4.1 (block_size // ratio), equal to config in V4.
     XliteOpIndexerTopK(
         rt, c8 ? *q8 : idxQ, kvCache[CXA_INDEXER_K], c8 ? *scaledWeights : idxWeight, scores,
         lastTopk, _dsaSeqPositions, topkIndices, rt._attnQueryStartLoc, rt._attnLens,
         rt._attnCachedLens,
         LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_INDEXER_K), _sync,
-        idxNHeads, indexerHeadDim, _c.blockSizes[CXA_INDEXER_K], batch, _c.indexTopK, 0,
-        c8 ? kvCache[CXA_INDEXER_K_SCALE] : XTensor(), ratio, rt._indexerKvSplit, rt._indexerQTile,
-        0, 1, 0, rt._cxaCandidateBuffer, *candidateRelay, candidateMode, _c.candidateTopkBlocks,
-        _c.candidateBlockSize);
+        idxNHeads, indexerHeadDim,
+        StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]), batch, _c.indexTopK,
+        0, c8 ? kvCache[CXA_INDEXER_K_SCALE] : XTensor(), ratio, rt._indexerKvSplit,
+        rt._indexerQTile, 0, 1, 0, rt._cxaCandidateBuffer, *candidateRelay, candidateMode,
+        _c.candidateTopkBlocks, _c.candidateBlockSize);
 
     rt.PutTensor(idxQ);
     rt.PutTensor(idxWeight);
@@ -3680,6 +3684,17 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
             // only on kv-source layers but READ by every ratio>0 layer (readers
             // carry the adapter-bound source plane). state is consumed only by
             // the compressor write path — non-empty on ratio-2 kv-source only.
+            // candidateSourceLayer is otherwise unread by the engine (the mode
+            // derivation consults the role flags); cross-check it here so the
+            // adapter-bound field carries real semantics.
+            if (_c.candidateSourceLayer >= 0) {
+                if (static_cast<uint32_t>(_c.candidateSourceLayer) >= _c.v41Roles.size() ||
+                    !_c.v41Roles[_c.candidateSourceLayer].isCandidateSource) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": candidate_source_layer must reference an is_candidate_source role");
+                }
+            }
             for (uint32_t i = 0; i < _c.nLayers; ++i) {
                 bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
                 bool isIndexSource = LayerHasIndexer(i);
@@ -3719,10 +3734,11 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                                 ": CXA LI-C8 requires an int8 indexer k cache and a paired fp16 "
                                 "scale cache [block_num, block_size, 1, 1]");
                         }
-                    } else if (indexerK.dtype != BF16) {
-                        throw std::runtime_error(std::string(__FILE__) + ":" +
-                                                 std::to_string(__LINE__) +
-                                                 ": CXA non-C8 indexer k cache must be bf16");
+                    } else {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 index-source layers must be C8 (index-K write path is "
+                            "unconditionally QuantCacheC8)");
                     }
                 } else if (!isEmpty(indexerK)) {
                     throw std::runtime_error(
