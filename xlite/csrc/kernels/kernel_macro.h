@@ -159,6 +159,21 @@ __aicore__ inline void CopyToL0ACol(const LocalTensor<Dtype> &dst, const LocalTe
                                     int mBlockNum, int kBlockStart, int kBlockNum,
                                     int srcNzC0Stride = 0)
 {
+#if __NPU_ARCH__ == 3510
+    // A5 (dav-c310): L0A holds Nz natively (the 2201 L1->L0A Zz conversion is
+    // gone), so one LoadData2DParamsV2 call moves the whole fractal rectangle.
+    int srcPitch = srcNzC0Stride == 0 ? mBlockNum : srcNzC0Stride / 16;
+    LoadData2DParamsV2 params;
+    params.mStartPosition = 0;
+    params.kStartPosition = static_cast<uint32_t>(kBlockStart);
+    params.mStep = static_cast<uint16_t>(mBlockNum);
+    params.kStep = static_cast<uint16_t>(kBlockNum);
+    params.srcStride = srcPitch;
+    params.dstStride = static_cast<uint16_t>(mBlockNum);
+    params.ifTranspose = false;
+    params.sid = 0;
+    LoadData(dst, src, params);
+#else
     int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
     int cubeSize = 512 * 8 / dtypeBits;
     int mSrcStride =
@@ -168,6 +183,7 @@ __aicore__ inline void CopyToL0ACol(const LocalTensor<Dtype> &dst, const LocalTe
     for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
         LoadData(dst[(k - kBlockStart) * cubeSize], src[k * mSrcStride], params);
     }
+#endif
 }
 
 template <typename Dtype>
