@@ -18,7 +18,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_t numTokens,
                                                 uint32_t nKHeads, uint32_t nVHeads,

@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
 __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output, GM_ADDR unp_idx,
                               GM_ADDR weights_map, uint32_t n_tokens, uint32_t dim,

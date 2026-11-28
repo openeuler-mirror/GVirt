@@ -25,7 +25,7 @@ inline __aicore__ GlobalTensor<T> NullGmTensor()
     return gm;
 }
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // UB budget for RunAivSoftmaxPingPong at the worst-case feature mix (all of
 // saveMaxSum / topK / attnSink on simultaneously). Each assert must mirror the
 // UB allocation sequence in RunAivSoftmaxPingPong exactly:

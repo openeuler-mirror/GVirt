@@ -122,7 +122,7 @@ public:
         svl0cBuf.address_.bufferAddr = reinterpret_cast<uint64_t>(off);
         off += svL0cSize;
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         constexpr int kBs = 32 / sizeof(Dtype);
         int kBlockPad = ROUND_UP(svwk0 > 2 * svck0 ? svwk0 : 2 * svck0, kBs);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {

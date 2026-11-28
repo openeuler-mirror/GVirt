@@ -4,7 +4,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 extern "C" __global__ __aicore__ void dsa_cp_write_kv_cache_by_slot(
     GM_ADDR input, GM_ADDR cache, GM_ADDR slotMapping, uint32_t numTokens, uint32_t tokenBytes,

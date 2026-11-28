@@ -5,7 +5,7 @@
 #include "kernel_macro.h"
 #include "kernel_operator.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // Per-group quantization: abs -> ReduceMax -> scale factor -> multiply. The
 // row-level BF16->FP32 and FP32->INT8 casts are hoisted to the caller so they
 // run once per row instead of per group.

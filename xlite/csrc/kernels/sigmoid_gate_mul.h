@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // out = attn * sigmoid(gate_raw) [+ add].
 // attn/out: [num_tokens, dim].
 // gate:     [num_tokens, dim] elementwise, or [num_tokens, 1] broadcast (gateDim == 1).
@@ -270,7 +270,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     }
 #endif
 
-#ifndef __DAV_C220_VEC__
+#if !defined(__DAV_C220_VEC__) && !defined(__DAV_C310_VEC__)
 #define SILU_GATE_MUL_FUNC_DEFINE(dtype)                                        \
     extern "C" __global__ __aicore__ void silu_gate_mul_##dtype(                \
         GM_ADDR attn, GM_ADDR gate, GM_ADDR out, uint32_t tokens, uint32_t dim) \

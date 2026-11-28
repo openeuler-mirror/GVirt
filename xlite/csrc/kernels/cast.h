@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename SrcType, typename TarType>
 __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
 {

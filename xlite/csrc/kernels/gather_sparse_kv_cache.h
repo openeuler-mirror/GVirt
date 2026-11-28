@@ -14,7 +14,7 @@
 // The runtime burstCopySize parameter can only lower this.
 #define GM_UB_BURST_SIZE_TILING 8192
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename OutDtype>
 __aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
                                        const LocalTensor<int8_t> &input,

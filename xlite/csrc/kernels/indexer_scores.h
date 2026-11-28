@@ -104,7 +104,7 @@ public:
     __aicore__ inline void Run()
     {
         constexpr int kBlockSize = 32 / sizeof(Dtype);
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         set_padding(0);
         SetAtomicNone();
         set_nd_para((uint64_t)1);

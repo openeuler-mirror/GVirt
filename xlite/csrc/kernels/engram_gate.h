@@ -46,7 +46,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
 __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, __gm__ Dtype *kv,
                             __gm__ Dtype *qw, __gm__ Dtype *kw, __gm__ int32_t *mask,

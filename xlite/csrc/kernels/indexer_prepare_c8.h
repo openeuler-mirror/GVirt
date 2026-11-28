@@ -7,7 +7,7 @@
 #include "matmul.h"
 #include "norm.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 class IndexerC8Buffers
 {
@@ -577,7 +577,7 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
         rotated[i] = (__gm__ bfloat16_t *)workspace +
                      ((i + PINGPONG_BUF_NUM) * block_num + block_idx) * tileElems;
     }
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     Matmul<bfloat16_t, float, bfloat16_t> mm;
     mm.Init(INDEXER_C8_TILE_ROWS, 128, 32, false, false, false, false, 0);
     mm.SetFlags();
@@ -595,7 +595,7 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
         CrossCoreSetFlag<2, PIPE_FIX>((uint16_t)curr);
     }
     mm.WaitFlags();
-#elif __DAV_C220_VEC__
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     SetAtomicNone();
     // The raw mask init stays: the retained CCE-surface consumers below
     // (ConvertInput/ConvertOutput, norm.h reduce_sum, kernel_macro.h SetMask) read the

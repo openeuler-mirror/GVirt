@@ -12,7 +12,7 @@
 // #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 static __aicore__ inline void DumpBufferIndex(__ubuf__ float *buf, const __gm__ char *name,
                                               int size, int step = 1)
@@ -333,7 +333,7 @@ private:
     }
 #endif
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 #define BETA_DECAY_NATIVE_BODY(dtype)                                                  \
     BetaDecay<dtype> op;                                                               \
     op.Init(b, a, A_log, dt_bias, beta, g, bsz, seqlen, heads, logFp32, biasFp32, 1u); \

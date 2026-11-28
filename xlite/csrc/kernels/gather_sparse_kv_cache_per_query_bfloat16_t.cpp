@@ -9,7 +9,7 @@ extern "C" __global__ __aicore__ void gather_sparse_kv_cache_per_query_bfloat16_
     uint32_t groupLen, uint32_t topK, uint32_t blockSize, uint32_t blockTableStride,
     uint32_t kvLoraRank, uint32_t ropeHeadDim, uint32_t kCacheStride, uint32_t peCacheStride)
 {
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     gather_sparse_kv_cache_per_query<bfloat16_t>(
         kCache, peCache, blockTables, topkIndices, groupCachedLens, groupRequestIds, kDenseCache,
         peDenseCache, groupLen, topK, blockSize, blockTableStride, kvLoraRank, ropeHeadDim,

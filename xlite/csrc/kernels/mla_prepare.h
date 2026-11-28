@@ -8,7 +8,7 @@
 #include "norm.h"
 #include "rope_complex_and_cache.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 template <typename Dtype>
 __aicore__ void mla_prepare(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias, GM_ADDR attnNormQc,

@@ -30,7 +30,7 @@ When **not** to apply: the fusion primarily pays off through cross-iteration ove
 
 ## MIX block / sub-block id mapping
 
-A MIX launch schedules one physical block per launched block; `KERNEL_TYPE_MIX_AIC_1_2` gives each block 1 AIC + 2 AIV, and the same kernel binary runs on every core, dispatched by `__DAV_C220_CUBE__` / `__DAV_C220_VEC__` (or `ASCEND_IS_AIC` / `ASCEND_IS_AIV` in other codebases):
+A MIX launch schedules one physical block per launched block; `KERNEL_TYPE_MIX_AIC_1_2` gives each block 1 AIC + 2 AIV, and the same kernel binary runs on every core, dispatched by the dual-arch channel macros `defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)` / `defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` (or `ASCEND_IS_AIC` / `ASCEND_IS_AIV` in other codebases):
 
 - AIC: `GetBlockIdx() ∈ [0, N)`, `GetBlockNum() == N`.
 - AIV: `GetBlockIdx() ∈ [0, 2N)` — it is `2 * block_idx + subblockid`; `GetBlockNum()` is still `N`; `GetTaskRatio()` returns `2`.
@@ -56,10 +56,10 @@ AIC block `b` therefore pairs with AIVs `2b` and `2b+1` (`b = t / 2`, `sub = t %
 
 ```cpp
 // kernel entry sets KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     // ... Matmul writes C to L0C, then Fixpipe moves L0C -> GM ...
     CrossCoreSetFlag<0x2, PIPE_FIX>(C2V_FLAG);   // report after PIPE_FIX completes
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     CrossCoreWaitFlag<0x2>(C2V_FLAG);            // blocks all pipes on 910B
     // now safe: DataCopy(C_gm -> UB), then vector compute
 #endif

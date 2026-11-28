@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // out = int8(in * scale_reciprocal + offset)
 // per-channel (static) quantization, scale_reciprocal/offset: [k]

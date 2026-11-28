@@ -31,7 +31,7 @@
 
 using namespace AscendC;
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #define SPILL_ROWS 4  // max rows per batched run
 // Spill prefill tokens into `state`: state[slot] = [kv | score+ape]. Per request

@@ -12,7 +12,7 @@
 // enough to interleave with the copy-outs in flight on the other chunk buffers.
 #define GM_UB_BURST_SIZE_TILING 8192
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // groupCachedLens gives the causal prefix length before each query; groupRequestIds maps
 // that query to a request-level blockTables row. Gather each query's Top-K KV
 // into a dense row, shared by all of its attention heads.

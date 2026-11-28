@@ -337,7 +337,7 @@ inline __aicore__ void DataCacheCleanAndInvalid(__gm__ void *__restrict__ gm)
     __asm__ __volatile__("");
 }
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // Bridge a raw __ubuf__ pointer (its uint64 cast is the UB byte offset) to a
 // same-address LocalTensor: the entry point for call sites that still hold raw
 // pointers. elemNum only feeds debug-side tensor checks on device release

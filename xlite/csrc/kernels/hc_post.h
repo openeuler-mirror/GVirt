@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // hc_post: post-attn/FFN merge (restores the H axis hc_pre collapsed).
 //   x [m, D] bf16, residual [m, H, D] bf16, y [m, H, D] bf16
 //   post [m, H] fp32, comb [m, H*H] fp32 (comb[h*H+k]: h=source, k=output)
