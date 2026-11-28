@@ -1252,6 +1252,13 @@ class Transformer(nn.Module):
         config.index_head_dim = args.index_head_dim
         config.index_n_heads = args.index_n_heads
         config.index_topk = args.index_topk
+        # LI-C8 A/B: XLITE_TEST_C8=1 mirrors the vllm adapter's index_c8_mask
+        # ([r == 4 for r in compress_ratios], vllm_ascend/xlite/xlite.py) so the
+        # raw harness can run the C8 int8 indexer (int8 k cache + fp16 scale +
+        # int8 quantized query/topk) against the float baseline. The kv pools
+        # switch accordingly in init_xlite_kvcache.
+        if os.getenv("XLITE_TEST_C8") == "1":
+            config.index_c8_mask = [r == 4 for r in args.compress_ratios][: args.n_layers]
 
         global xlite_model
         xlite_model = self.xlite_model = Model()
@@ -1441,11 +1448,16 @@ class Transformer(nn.Module):
         indexer_* only on compress_ratio==4 layers; compress_kv/state only on
         compress_ratio!=0 layers; swa_kv on every layer. Each cache uses its own
         block_size from ``cxa_block_sizes``.
+        With XLITE_TEST_C8=1, ratio==4 layers carry a 6th slot: the paired fp16
+        indexer-k scale pool, and indexer_k itself is int8 — matching the C++
+        LI-C8 cache contract ([block_num, block_size, 1, index_head_dim] int8 +
+        [block_num, block_size, 1, 1] fp16).
         """
         dtype = torch.get_default_dtype()
         device = "npu"
         head_num = 1
         ratios = args.compress_ratios
+        use_c8 = os.getenv("XLITE_TEST_C8") == "1"
         bs_indexer_state, bs_indexer_k, bs_compress_kv, bs_state, bs_swa = cxa_block_sizes
 
         def _empty():
@@ -1472,11 +1484,21 @@ class Transformer(nn.Module):
                     idx_state_blocks, bs_indexer_state, head_num, indexer_state_dim, dtype=torch.float32, device=device
                 )
                 indexer_k = torch.zeros(
-                    idx_kv_blocks, bs_indexer_k, head_num, args.index_head_dim, dtype=dtype, device=device
+                    idx_kv_blocks,
+                    bs_indexer_k,
+                    head_num,
+                    args.index_head_dim,
+                    dtype=torch.int8 if use_c8 else dtype,
+                    device=device,
                 )
+                if use_c8:
+                    indexer_k_scale = torch.zeros(idx_kv_blocks, bs_indexer_k, 1, 1, dtype=torch.float16, device=device)
+                else:
+                    indexer_k_scale = None
             else:
                 indexer_state = _empty()
                 indexer_k = _empty()
+                indexer_k_scale = None
 
             if has_compress:
                 # compress_kv pool is paged by a single block_tables[2] shared
@@ -1503,7 +1525,10 @@ class Transformer(nn.Module):
             swa_blocks = _blocks(args.max_seq_len, bs_swa)
             swa_kv = torch.zeros(swa_blocks, bs_swa, head_num, args.head_dim, dtype=dtype, device=device)
 
-            self.xlite_kv_cache.append((indexer_state, indexer_k, compress_kv, state, swa_kv))
+            if indexer_k_scale is not None:
+                self.xlite_kv_cache.append((indexer_state, indexer_k, compress_kv, state, swa_kv, indexer_k_scale))
+            else:
+                self.xlite_kv_cache.append((indexer_state, indexer_k, compress_kv, state, swa_kv))
 
         kv_size = sum(t.numel() * t.element_size() for layer_cache in self.xlite_kv_cache for t in layer_cache)
         return kv_size
