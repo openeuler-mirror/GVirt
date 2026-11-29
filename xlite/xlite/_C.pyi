@@ -123,6 +123,49 @@ class Runtime:
             None: The calling thread blocks until pending device work finishes.
         """
 
+    def set_engram_inputs(self, rows_vec: List[torch.Tensor], mask: torch.Tensor) -> None:
+        """Set DeepSeek-V4.1 per-request engram lookup rows and token mask.
+
+        ``rows_vec`` has one entry per engram layer (V4.1 layers 1 and 14 use distinct
+        embedding tables → distinct lookup rows), each ``[T, ngram_cols]`` bf16; an empty
+        list disables the engram gate. ``mask`` is ``[T]`` int32 token eligibility, shared
+        across engram layers. Consumed by :meth:`ForwardLayersMhcEngram` on engram layers.
+
+        Args:
+            rows_vec(List[torch.Tensor]): per-engram-layer ``[T, ngram_cols]`` bf16
+                hash-lookup result rows, or an empty list to disable the gate.
+            mask(torch.Tensor): ``[T]`` int32 token eligibility, or undefined.
+        """
+
+class V41LayerRole:
+    """Per-layer role descriptor for DeepSeek-V4.1 (mirrors vllm's
+    ``DeepseekV41LayerRole``). An empty ``v41_roles`` list on :class:`ModelConfig`
+    selects the V4 code path (byte-identical V4 regression); a non-empty list
+    drives the V4.1 role-gated attention/indexer/compressor write paths.
+
+    Attributes:
+        kv_source_layer (int): Absolute layer id of the KV source this layer
+            reads from (or its own id if it is the source). ``-1`` = none.
+        index_source_layer (int): Absolute layer id of the index source this
+            layer reads from (or its own id if it is the source). ``-1`` = none.
+        is_kv_source (bool): This layer owns the compressor write path
+            (wkv+gate+pool+rope -> long_kv+state).
+        is_index_source (bool): This layer owns the index-K write path
+            (wk(latent)->k_norm->rope->quant).
+        is_candidate_source (bool): This layer produces the candidate filter.
+        uses_candidate_filter (bool): This layer applies the candidate filter.
+        engram_slot (int): Index into the per-engram-layer weight slots
+            (``engram_wkv`` etc.) when this layer is an engram layer, else ``-1``.
+    """
+
+    kv_source_layer: int = ...
+    index_source_layer: int = ...
+    is_kv_source: bool = ...
+    is_index_source: bool = ...
+    is_candidate_source: bool = ...
+    uses_candidate_filter: bool = ...
+    engram_slot: int = ...
+
 class ModelConfig:
     """Model hyperparameters and layout used by :class:`Model`.
 
@@ -196,6 +239,15 @@ class ModelConfig:
         index_head_dim (int): Indexer head dimension.
         index_n_heads (int): Indexer head count.
         index_topk (int): Indexer top-k size.
+        candidate_source_layer (int): Layer id whose indexer top-k output forms the
+            candidate pool (DeepSeek-V4.1 two-level top-k). ``-1`` disables the
+            candidate filter.
+        candidate_topk_blocks (int): Candidate pool size in paged blocks per query;
+            ``0`` disables the candidate filter. In source mode (mode 1) this must
+            be a positive multiple of 8 (the VEC scratch bases it places must stay
+            32B-aligned) and ``<= index_topk``.
+        candidate_block_size (int): Candidate group size in tokens within one paged
+            block.
         index_softmax_scale (float): Indexer softmax scale.(deprecated)
         index_rope_interleaved (bool): Whether indexer RoPE is interleaved.
         index_full_mask (List[bool]): Per-layer indexer mask. ``True``: full indexer layer;
@@ -374,6 +426,15 @@ class ModelConfig:
     """Indexer head count."""
     index_topk: int = ...
     """Indexer top-k size."""
+    candidate_source_layer: int = ...
+    """Layer id whose indexer top-k output forms the candidate pool (DeepSeek-V4.1 two-level top-k). ``-1`` disables
+    the candidate filter."""
+    candidate_topk_blocks: int = ...
+    """Candidate pool size in paged blocks per query; ``0`` disables the candidate filter. In source mode
+    (mode 1) this must be a positive multiple of 8 (the VEC scratch bases it places must stay 32B-aligned)
+    and ``<= index_topk``."""
+    candidate_block_size: int = ...
+    """Candidate group size in tokens within one paged block."""
     index_softmax_scale: float = ...
     """Indexer softmax scale.(deprecated)"""
     index_rope_interleaved: bool = ...
@@ -413,6 +474,18 @@ class ModelConfig:
     """Number of hash-routed MoE layers (DeepSeek-V4)."""
     compress_ratios: List[int] = ...
     """Per-layer KV compression ratios (DeepSeek-V4)."""
+    v41_roles: List[V41LayerRole] = ...
+    """Per-layer DeepSeek-V4.1 role descriptors. Empty (default) selects the V4
+    code path (V4 byte-identical regression); a non-empty list drives the V4.1
+    role-gated attention/indexer/compressor write paths (is_kv_source,
+    is_index_source, candidate filter) and the per-engram-layer dispatch. The
+    list length must match :data:`n_layers` when non-empty."""
+    engram_layer_ids: List[int] = ...
+    """Absolute layer ids of DeepSeek-V4.1 engram layers. Empty (default)
+    disables the engram path and dispatches to :meth:`ForwardLayersMhc`; non-empty
+    dispatches to :meth:`ForwardLayersMhcEngram`, which threads the per-request
+    rows/mask (set via :meth:`Runtime.set_engram_inputs`) through the engram
+    gate on each listed layer."""
     aux_layer_ids: List[int] = ...
     """EAGLE3 aux capture layer ids (0-indexed global). Set before :meth:`Model.init`
     (the native model copies ``ModelConfig`` at init, so post-init updates don't propagate).
@@ -1143,6 +1216,27 @@ class Model:
     idx_comp_norm: List[torch.Tensor] = ...
     """Indexer compressor norm per layer (DeepSeek-V4), shape ``[index_head_dim]``, fp32.
     Ratio-4 layers only."""
+    idx_w_k: List[torch.Tensor] = ...
+    """Indexer wk per layer (DeepSeek-V4.1), shape ``[index_head_dim, head_dim]``,
+    bf16. Bound only on ``is_kv_source`` layers (the shared latent
+    -> index-K write path); empty list for V4 (allowEmpty)."""
+    idx_k_norm: List[torch.Tensor] = ...
+    """Indexer k_norm per layer (DeepSeek-V4.1), shape ``[index_head_dim]``, bf16.
+    Bound only on ``is_kv_source`` layers; empty list for V4 (allowEmpty)."""
+    engram_wkv: List[torch.Tensor] = ...
+    """Engram wkv per engram-layer (DeepSeek-V4.1), shape
+    ``[(hc_mult+1)*hidden_size, engram_n_heads*engram_head_dim]``, model dtype /
+    int8. One entry per engram layer (indexed by :attr:`V41LayerRole.engram_slot`)."""
+    engram_q_weight: List[torch.Tensor] = ...
+    """Engram query weight per engram-layer (DeepSeek-V4.1), shape
+    ``[hc_mult, hidden_size]``, model dtype. One entry per engram layer."""
+    engram_k_weight: List[torch.Tensor] = ...
+    """Engram key weight per engram-layer (DeepSeek-V4.1), shape
+    ``[hc_mult, hidden_size]``, model dtype. One entry per engram layer."""
+    engram_rotation: torch.Tensor = ...
+    """Engram rotation block (DeepSeek-V4.1), shape ``[32, 32]`` fp32. A single
+    QuaRot block applied block-diagonally across the engram head dim; identity /
+    empty when the checkpoint is unrotated."""
     hc_attn_fn: List[torch.Tensor] = ...
     """MHC attn mix matrix per layer (DeepSeek-V4), shape
     ``[(2+hc_mult)*hc_mult, hc_mult*hidden_size]``, fp32."""

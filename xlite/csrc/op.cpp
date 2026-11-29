@@ -17,6 +17,10 @@
 #include "trace/msprof_shape.h"
 
 #include <set>
+#include <fstream>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
 
 #define KERNEL_PTR_TYPE(name) decltype(aclrtlaunch_##name##_bfloat16_t)
 
@@ -1250,6 +1254,42 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
                 const XTensor &topkIndices, bool dense)
 {
     if (IsDummyRuntime(rt)) {
+        return;
+    }
+    // vllm's DP-idle keepalive pass (NPUWorker.execute_dummy_batch -> _dummy_run with
+    // uniform_decode=True, routed through xlite forward_v2 in real-forward mode, NOT
+    // XDummyRuntime, per xlite_model_runner.py:158-160) hands over a synthetic 1-token
+    // request whose block table is the null block (block_id == 0, see vllm
+    // block_pool.py:184 "placeholder block with block_id=0" + block_table.py:119
+    // `block_ids = [0]`). The kernel's paged walk (cxa_aic_helper.h:195/287) reads
+    // swaKCache/compressKCache at `block * stride` with no null-block skip, so it
+    // dereferences GM at offset 0 -> vector core OOB (507035). The dummy's output is
+    // discarded by the caller, so zero-fill it and return without launching the kernel.
+    //
+    // Discriminator: a DP dummy batch is the only forward that carries a single token
+    // with no cached KV (maxTotalLens == 1, cachedLensHost[0] == 0). Real forwards
+    // never match both: decode step k has cachedLens == k-1 >= 1 (mtl == k+1 >= 2),
+    // and prefill has maxTotalLens == prompt length (>= 2 for any real prompt). A
+    // hypothetical real 1-token prefill (mtl == 1, cl == 0) would carry an *allocated*
+    // block (>= 1), so the kernel would not fault on it anyway -- but V4.1 never
+    // produces one (prompts are multi-token), so this guard cannot drop a real forward.
+    // TODO(kernel): the production-correct fix is a null-block skip in cxa_aic_helper.h
+    // (mirror vllm indexer.py:782 `has_block = own_block != 0`); this host guard unblocks
+    // D1b/D2 verification first. Native V4.1 never hit this: it runs DP=1 (gate_run_v41
+    // native XLITE_DP default 1), and vllm only fires execute_dummy_batch when a DP
+    // group has idle ranks (core.py:2363).
+    if (rt._maxTotalLens == 1 && !rt._cachedLensHost.empty() && rt._batch > 0 &&
+        rt._cachedLensHost[0] == 0) {
+        // One-shot: the guard fires on every DP dummy batch; log once so a
+        // real 1-token prompt silently dropped here cannot go unnoticed.
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            (void)fprintf(stderr,
+                          "xlite CXA: dummy-batch guard hit (maxTotalLens==1, cachedLens==0); "
+                          "a real 1-token prompt would be zero-filled and dropped\n");
+        }
+        output.Memset(0, rt.stream);
         return;
     }
     // See XliteOpMLAV2: cxa.h tiles the query dimension as mSize = queryTaskLen * nHeads

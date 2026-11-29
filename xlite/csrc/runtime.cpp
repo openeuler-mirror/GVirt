@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <exception>
 #include <iostream>
@@ -334,6 +335,9 @@ XRuntime::~XRuntime(void)
     if (_dsaTopkBuffer.ptr) {
         (void)aclrtFree(_dsaTopkBuffer.ptr);
     }
+    if (_cxaCandidateBuffer.ptr) {
+        (void)aclrtFree(_cxaCandidateBuffer.ptr);
+    }
     if (_attnZeroBuffer.ptr) {
         (void)aclrtFree(_attnZeroBuffer.ptr);
     }
@@ -521,7 +525,7 @@ int XRuntime::InitHcclComm(void)
 void XRuntime::InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uint64_t maxBatch,
                         uint64_t maxSeqLen, const std::vector<uint32_t> &blockSizes,
                         uint32_t indexTopK, const std::vector<uint32_t> &compressRatios,
-                        uint32_t indexKpool, bool indexKpoolCompress)
+                        uint32_t indexKpool, bool indexKpoolCompress, uint32_t candidateTopkBlocks)
 {
     _indexKpool = indexKpool;
     _indexKpoolCompress = indexKpoolCompress;
@@ -611,6 +615,14 @@ void XRuntime::InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uin
     } else {
         _dsaTopkWidth = 0;
         _dsaTopkStride = 0;
+    }
+
+    // Candidate pre-filter block IDs (two-level top-k level 1), one row per
+    // token: source layer writes, filter layers read.
+    if (candidateTopkBlocks > 0) {
+        size = maxBatchedTokens * candidateTopkBlocks * XDtypeBit(INT32) / 8;
+        CHECK_ACL(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
+        _cxaCandidateBuffer.Init({maxBatchedTokens, candidateTopkBlocks}, INT32, ptr);
     }
 }
 
@@ -715,8 +727,10 @@ static void CheckAttnMetaV2(const XModelAttnMeta &attnMeta, uint32_t batch, uint
         // per-token slot_mapping check for them.
         bool isPerBlockCache =
             (attnMeta.attnType == XMODEL_ATTN_CXA && (i == CXA_INDEXER_K || i == CXA_COMPRESS_KV));
+        // An empty slot_mapping is a valid placeholder for an absent plane.
         if (attnMeta.slotMapping[i].shape.size() != 1 ||
-            (!isPerBlockCache && attnMeta.slotMapping[i].shape[0] < batchedTokens)) {
+            (attnMeta.slotMapping[i].shape[0] != 0 && !isPerBlockCache &&
+             attnMeta.slotMapping[i].shape[0] < batchedTokens)) {
             throw std::runtime_error(
                 std::string(__FILE__) + ":" + std::to_string(__LINE__) +
                 ": slotMapping shape mismatch, expect 1D len >= " + std::to_string(batchedTokens));
@@ -726,7 +740,12 @@ static void CheckAttnMetaV2(const XModelAttnMeta &attnMeta, uint32_t batch, uint
         const uint32_t minNumBlocks =
             (familySlots && i > 0) ? 1 : DIV_ROUND_UP(maxTotalLens, blockSizes[i]);
         const bool isPerBlockCache =
-            (attnMeta.attnType == XMODEL_ATTN_CXA && (i == CXA_INDEXER_K || i == CXA_COMPRESS_KV));
+            (attnMeta.attnType == XMODEL_ATTN_CXA &&
+             (i == CXA_INDEXER_K || i == CXA_COMPRESS_KV || i == CXA_STATE));
+        // An empty block_table is a valid placeholder for absent planes.
+        if (attnMeta.blockTables[i].shape.size() == 1 && attnMeta.blockTables[i].shape[0] == 0) {
+            continue;
+        }
         if (attnMeta.attnType == XMODEL_ATTN_CXA && i == CXA_COMPRESS_KV) {
             // block_tables[2] = compress_kv pool's paged table, sourced from the
             // ratio==4 layer (flat table here; the ratio==128 per-ratio table is
@@ -824,6 +843,11 @@ void XRuntime::VerifyAttnMetaV2(const XModelAttnMeta &attnMeta, std::vector<uint
     const bool familySlots = IsHybridAttn(attnMeta.attnType);
     const size_t nTableChecks = familySlots ? 1 : blockSizes.size();
     for (size_t t = 0; t < nTableChecks; ++t) {
+        // Skip empty placeholder planes like the forward path does; a null-ptr
+        // memcpy would throw.
+        if (attnMeta.blockTables[t].shape.size() < 2 || attnMeta.blockTables[t].numel == 0) {
+            continue;
+        }
         const uint32_t tableBlocks = attnMeta.blockTables[t].shape[1];
         std::vector<uint32_t> blockTablesHost(batch * tableBlocks);
         size_t btBytes = blockTablesHost.size() * XDtypeBit(INT32) / 8;
@@ -952,11 +976,11 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
                            int weightsDtype, uint32_t indexTopK,
                            const std::vector<uint32_t> &layerTypes,
                            const std::vector<uint32_t> &compressRatios, uint32_t indexKpool,
-                           bool indexKpoolCompress)
+                           bool indexKpoolCompress, uint32_t candidateTopkBlocks)
 {
     if (!_attnInitialized) {
         InitAttn(attnMeta, maxBatchedTokens, maxBatch, maxSeqLen, blockSizes, indexTopK,
-                 compressRatios, indexKpool, indexKpoolCompress);
+                 compressRatios, indexKpool, indexKpoolCompress, candidateTopkBlocks);
         bool agInGraph = defDpSize > 1 && AllGatherInGraphActive(DP);
         bool rsInGraph = defDpSize > 1 && ReduceScatterInGraphActive(DP);
         bool arInGraph = _tpSize > 1 && AllReduceSumInGraphActive(TP);
@@ -1155,6 +1179,11 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
             _attnBlockTables = attnMeta.blockTables;
             const size_t nKvTables = IsHybridAttn(attnMeta.attnType) ? 1 : _attnBlockTables.size();
             for (size_t i = 0; i < nKvTables; i++) {
+                // Empty placeholder = absent plane; skip the SliceView, which
+                // would throw on a rank-1 tensor.
+                if (_attnBlockTables[i].shape.size() < 2 || _attnBlockTables[i].numel == 0) {
+                    continue;
+                }
                 _attnBlockTables[i].SliceView(0, DIV_ROUND_UP(_maxTotalLens, blockSizes[i]), 1);
             }
             _attnPosition = attnMeta.position;
@@ -1334,8 +1363,18 @@ void XRuntime::ForwardThreadLoop()
                 // Keep the first failure: later tasks often fail for a derived reason.
                 _fwdEx = std::current_exception();
             }
-            std::cerr << "XRuntime: forward task " << task.seq
-                      << " failed: " << DescribeException(std::current_exception()) << std::endl;
+            // Surface the failure now; the host would otherwise deadlock on
+            // the post-forward Synchronize().
+            try {
+                std::rethrow_exception(_fwdEx);
+            } catch (const std::exception &e) {
+                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): %s\n", task.seq,
+                              e.what());
+            } catch (...) {
+                (void)fprintf(stderr, "xlite forward thread (seq=%" PRIu64 "): unknown exception\n",
+                              task.seq);
+            }
+            (void)fflush(stderr);
         }
         {
             std::scoped_lock lk(_fwdMtx);

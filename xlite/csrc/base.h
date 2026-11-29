@@ -24,7 +24,10 @@
 #define ROUND_DOWN(x, y) (((x) / (y)) * (y))
 
 #define MB_BIT 20
-#define XLITE_MAX_NUM_DYNAMIC_TENSOR 128
+// Dynamic-tensor slot cap; exhaustion throws "dynamic tensor too many". Keep
+// above DummyRun's peak: real serving interleave (mixed-lens prefill + MoE
+// dispatch is the known peak) holds more live tensors than probes measure.
+#define XLITE_MAX_NUM_DYNAMIC_TENSOR 256
 #define XLITE_TENSOR_ALIGN 1024
 #define XLITE_TENSOR_ALIGN_BIT 8192  // XLITE_TENSOR_ALIGN * 8
 
@@ -283,9 +286,9 @@ public:
     std::vector<size_t> shape;   // DO NOT MODIFY shape directly, use View() to change shape
     std::vector<size_t> stride;  // DO NOT MODIFY stride directly, in elements; matches the
                                  // contiguous layout unless IsContiguous() is false (dim-0 pitch)
-    size_t numel;                // DO NOT MODIFY numel directly, use View() to change shape
-    enum XDtype dtype;           // DO NOT MODIFY dtype directly, use View() to change dtype
-    size_t bytes;                // DO NOT MODIFY bytes directly, use View() to change shape/dtype
+    size_t numel = 0;            // DO NOT MODIFY numel directly, use View() to change shape
+    enum XDtype dtype = BIT1;    // DO NOT MODIFY dtype directly, use View() to change dtype
+    size_t bytes = 0;            // DO NOT MODIFY bytes directly, use View() to change shape/dtype
     void *ptr = nullptr;         // DO NOT MODIFY ptr directly unless you know what you are doing
     bool nz = false;  // FRACTAL_NZ storage layout, detected by InitXTensor, reset by Init()
 
@@ -319,8 +322,8 @@ private:
     std::vector<size_t> origShape;   // original shape, unaffected by view operation
     std::vector<size_t> origStride;  // original stride, unaffected by view operation
     size_t origNumel = 0;            // original numel, unaffected by view operation
-    enum XDtype origDtype;           // original dtype, unaffected by view operation
-    size_t origBytes;                // original bytes, unaffected by view operation
+    enum XDtype origDtype = BIT1;    // original dtype, unaffected by view operation
+    size_t origBytes = 0;            // original bytes, unaffected by view operation
     void *origPtr = nullptr;         // original base ptr, restored by ResetOriginal
 #ifdef XLITE_DEBUG_ON
     DebugSrcLoc allocLoc{UNKNOWN_DBG_LOC};  // alloc site loc, for dummy-pool used-list layout dump

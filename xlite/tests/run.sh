@@ -57,7 +57,11 @@ else
     # gets an empty-query sentinel whose MoE forward would corrupt the real
     # query via the DP AllGather. dp_size==1 keeps the original single query.
     _dp_n=${XLITE_DP_SIZE:-1}
-    if [ "$_dp_n" -gt 1 ]; then
+    if [ -n "${XLITE_INPUT_FILE:-}" ] && [ -f "${XLITE_INPUT_FILE}" ]; then
+        # External multi-query input file (correctness multi-batch). Copy into the
+        # default path so the trailing `rm $test_input_path` cleanup stays safe.
+        cp "$XLITE_INPUT_FILE" "$test_input_path"
+    elif [ "$_dp_n" -gt 1 ]; then
         _nrows=$(python -c "import sys; dp=int(sys.argv[1]); print(((dp+dp-1)//dp)*dp)" "$_dp_n")
         python - "$test_input_path" "$_nrows" <<'PY'
 import json, sys
@@ -263,6 +267,7 @@ function run_deepseek_v4_w8a8()
     local _n_layers=${XLITE_N_LAYERS:-43}
     # checkpoint 目录名 (不同环境挂载名可能不同); 默认 DeepSeek-V4-Flash-w8a8-mtp。
     local _ckpt_dir=${XLITE_DEEPSEEK_V4_W8A8_CKPT:-DeepSeek-V4-Flash-w8a8-mtp}
+    local _mb=${XLITE_MAX_BATCH_SIZE:-1}
     echo '{
         "vocab_size": 129280,
         "dim": 4096,
@@ -302,10 +307,45 @@ function run_deepseek_v4_w8a8()
         "quantization": "w8a8",
         "moe_ep_size": 8,
         "moe_tp_size": 1,
-        "max_batch_size": 1,
-        "max_seq_len": 1024
+        "max_batch_size": '"$_mb"',
+        "max_seq_len": 2048
     }' > $test_config_path
     torchrun --nproc_per_node=${XLITE_DEVS_PER_NODE:-8} --nnodes=1 --node_rank=0 --master_addr=127.0.0.1 tests/generate.py --model deepseek_v4 --ckpt-path $models_base_path/$_ckpt_dir/ ${RUN_ARGS[@]}
+    rm $test_config_path
+}
+
+function run_deepseek_v4_1_w8a8()
+{
+    # DeepSeek-V4.1-Flash (deepseek_v4_1): CxA attention + MoE + engram + MHC.
+    # 16 cards: TP8 + DP2 = EP16 (engram requires TP in {1,2,4,8}; 384 experts
+    # need EP16 to fit, 32.3 GiB/card). Both backends (FORWARD_BACKEND=torch_npu
+    # for native / =xlite for the xlite adapter) run TP8 DP2 EP16.
+    # ModelArgs defaults in deepseek_v4_1.py already match this checkpoint
+    # (hidden=5120, 384 experts, engram_layer_ids=(1,14), etc.); the JSON below
+    # only sets the fields run.sh needs (moe_ep/dp, quantization, seq/batch).
+    local _mb=${XLITE_MAX_BATCH_SIZE:-1}
+    # max_seq_len caps the C++ tensor pool (aclrtMalloc'd, sized to max_batch*
+    # max_seq_len) and the kvcache. The default 2048 is fine for gate_run's
+    # long-context loads, but the single-query correctness harness needs only
+    # prompt+max_new_tokens (~20) tokens; with TP8+DP2+EP16 the device is ~99%
+    # full (expandable_segments strands the freed expert-merge fragments), and
+    # the 2048-sized pool leaves <1 GiB free for HCCL's aclrtMalloc workspaces
+    # -> OOM (EL0019 / HcclResult:24) at the first collective. A smaller
+    # max_seq_len shrinks that pool, freeing device GM for HCCL. Default
+    # unchanged (2048) so gate_run / long-seq runs are unaffected.
+    local _msl=${XLITE_MAX_SEQ_LEN:-2048}
+    echo '{
+        "dtype": "bf16",
+        "quantization": "w8a8",
+        "moe_ep_size": 16,
+        "moe_tp_size": 1,
+        "max_batch_size": '"$_mb"',
+        "max_seq_len": '"$_msl"'
+    }' > $test_config_path
+    torchrun --nproc_per_node=${XLITE_DEVS_PER_NODE:-16} --nnodes=1 --node_rank=0 \
+        --master_addr=127.0.0.1 --master_port="$MASTER_PORT" \
+        tests/generate.py --model deepseek_v4_1 \
+        --ckpt-path $models_base_path/DeepSeek-V4.1-Flash-1017-w8a8 ${RUN_ARGS[@]}
     rm $test_config_path
 }
 

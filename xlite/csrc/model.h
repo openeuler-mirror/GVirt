@@ -20,6 +20,18 @@ enum XModelScoringFuncType {
     XMODEL_SCORING_FUNC_MAX_TYPE,
 };
 
+// DeepSeek-V4.1 per-layer role, mirroring vllm's DeepseekV41LayerRole;
+// populated by the Python adapter. Empty v41Roles ⇒ ratio-driven V4 path.
+struct XV41LayerRole {
+    int32_t kvSourceLayer = -1;        // -1 = none
+    int32_t indexSourceLayer = -1;     // -1 = none
+    bool isKvSource = false;           // writes the long-KV plane
+    bool isIndexSource = false;        // writes the index-K plane
+    bool isCandidateSource = false;    // candidate-prefilter publisher
+    bool usesCandidateFilter = false;  // restricts top-k to the candidate blocks
+    int32_t engramSlot = -1;           // -1 = not an engram layer
+};
+
 struct XModelConfig {
     // global config
     uint32_t vocabSize;
@@ -62,6 +74,12 @@ struct XModelConfig {
     uint32_t indexNHeads;
     uint32_t indexTopK;
     float indexSoftmaxScale;
+    // Candidate pre-filtering (two-level top-k, level 1): source layers emit
+    // candidate block IDs, filter layers restrict their top-k to those blocks.
+    // candidateSourceLayer < 0 disables it.
+    int32_t candidateSourceLayer = -1;  // -1 = none
+    uint32_t candidateTopkBlocks = 0;   // 0 = disabled
+    uint32_t candidateBlockSize = 0;    // block size for level-1 block-max pooling
     bool indexRopeInterleaved = false;
     std::vector<bool> indexFullMask;  // per-layer indexer mask - true: full indexer, false: shared
     std::vector<bool> indexC8Mask;    // per-runtime-layer C8 mask; empty disables C8
@@ -126,6 +144,13 @@ struct XModelConfig {
     float swigluLimit = 0.0f;
     uint32_t nHashLayers = 0;
     std::vector<uint32_t> compressRatios;
+
+    // DeepSeek-V4.1 per-layer roles; empty for V4 (ratio-driven path stays).
+    std::vector<XV41LayerRole> v41Roles;
+
+    // DeepSeek-V4.1 engram layer ids; empty ⇒ V4 path (ForwardLayersMhc).
+    // Sole dispatch predicate for the engram path, decoupled from v41Roles.
+    std::vector<uint32_t> engramLayerIds;
 
     std::vector<uint32_t> auxLayerIds;
 
@@ -350,6 +375,17 @@ public:
     std::vector<XTensor> idxCompWGate;
     std::vector<XTensor> idxCompNorm;
 
+    // V4.1 index-K projection on is_kv_source layers; replaces V4 idxComp.
+    std::vector<XTensor> idxWK;
+    std::vector<XTensor> idxKNorm;
+
+    // V4.1 engram weights, indexed by engramLayerIds position (not layer id).
+    // wkv projects lookup rows; q/k gate weights; rotation: empty = unrotated.
+    std::vector<XTensor> engramWkv;
+    std::vector<XTensor> engramQWeight;
+    std::vector<XTensor> engramKWeight;
+    XTensor engramRotation;
+
     // Multi-stage Hyper-Connections (per-layer)
     std::vector<XTensor> hcAttnFn;
     std::vector<XTensor> hcFfnFn;
@@ -421,11 +457,15 @@ private:
                         XTensor &freqsCis, XTensor &hiddenState);
     void ForwardAttnLinear(XRuntime &rt, uint32_t layer, std::vector<std::vector<XTensor>> &kvCache,
                            XTensor &freqsCis, XTensor &hiddenState);
-    std::tuple<XTensor &, XTensor &> ForwardAttnCXACommon(XRuntime &rt, uint32_t layer,
-                                                          std::vector<XTensor> &kvCache,
-                                                          XTensor &freqsCis, XTensor &hiddenState);
+    // Returns {qr, q, latent}: latent = pre-rope compressor output on V4.1
+    // kv-source layers, nullptr otherwise. When non-null the caller owns it.
+    std::tuple<XTensor &, XTensor &, XTensor *> ForwardAttnCXACommon(XRuntime &rt, uint32_t layer,
+                                                                     std::vector<XTensor> &kvCache,
+                                                                     XTensor &freqsCis,
+                                                                     XTensor &hiddenState);
     XTensor *ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hiddenState, XTensor &qr,
-                                   std::vector<XTensor> &kvCache, XTensor &freqsCis);
+                                   std::vector<XTensor> &kvCache, XTensor &freqsCis,
+                                   XTensor *latent = nullptr);
     void ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &kvCache,
                         XTensor &freqsCis, XTensor &hiddenState);
     void ForwardAttn(XRuntime &rt, uint32_t layer, std::vector<std::vector<XTensor>> &kvCache,
@@ -466,11 +506,17 @@ private:
                             std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
                             XTensor &output);
     void ForwardHcPre(XRuntime &rt, XTensor &input, XTensor &hcFn, XTensor &hcScale,
-                      XTensor &hcBase, XTensor &output, XTensor &post, XTensor &comb);
+                      XTensor &hcBase, XTensor &output, XTensor &post, XTensor &comb,
+                      const XTensor &preMix = XTensor(), XTensor *pre = nullptr);
     void ForwardHcPost(XRuntime &rt, XTensor &input, XTensor &post, XTensor &comb,
                        XTensor &residual, XTensor &output);
     void ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<XTensor>> &kvCache,
                           std::vector<XTensor> &freqsCis, XTensor &output);
+    // DeepSeek-V4.1 main block loop: pipelined mHC, engram gate+inject before
+    // attn, hc_collapse at the end (no hc_head). Dispatched by engramLayerIds.
+    void ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
+                                std::vector<std::vector<XTensor>> &kvCache,
+                                std::vector<XTensor> &freqsCis, XTensor &output);
     void ForwardLayersCommOptimize(XRuntime &rt, XTensor &x,
                                    std::vector<std::vector<XTensor>> &kvCache,
                                    std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
@@ -481,6 +527,16 @@ private:
     size_t DummyRun();
     void ForwardLinear(XRuntime &rt, uint32_t layer, XTensor &x, std::vector<MatmulWeight> &weights,
                        XTensor &out, const std::vector<XTensor> &weightBias = {});
+
+    // V4.1 per-layer role predicates: fall back to the V4 ratio-driven values
+    // when v41Roles is empty (V4 stays byte-identical); write-path ownership
+    // otherwise follows the role flags.
+    [[nodiscard]] bool IsV41() const;
+    [[nodiscard]] bool LayerHasIndexer(uint32_t layer) const;   // TopK-select dispatch
+    [[nodiscard]] bool LayerHasCompress(uint32_t layer) const;  // compressor write gate
+    [[nodiscard]] uint32_t LayerOverlap(
+        uint32_t layer) const;                               // 1 when 2nd (indexer) compressor runs
+    [[nodiscard]] uint32_t LayerCoff(uint32_t layer) const;  // 1 + overlap
 
     struct XModelConfig _c;
     uint32_t _rankId;

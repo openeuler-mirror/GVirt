@@ -74,6 +74,11 @@ Runtime = _classes_ns.xlite_sabi.Runtime
 AttnMeta = _classes_ns.xlite_sabi.AttnMeta
 AttnMetaV2 = _classes_ns.xlite_sabi.AttnMetaV2
 CoreAssigner = _classes_ns.xlite_sabi.CoreAssigner
+# DeepSeek-V4.1 per-layer role descriptor (torch::class_ value type). Bound raw
+# (like AttnMeta): instances carry def_rw fields (kv_source_layer, engram_slot,
+# ...) read/written directly on the ScriptObject; no subclassing downstream, so
+# no subclassable proxy is needed. Consumed via ModelConfig.v41_roles.
+V41LayerRole = _classes_ns.xlite_sabi.V41LayerRole
 # Model / ModelConfig wrap the raw torch.classes objects in a subclassable
 # proxy (defined below, after _parse_pyi supplies the field lists).
 
@@ -372,6 +377,7 @@ __all__ = [
     "AttnMetaV2",
     "Model",
     "CoreAssigner",
+    "V41LayerRole",
     "AttnType",
     "ScoringFuncType",
     "AttnMHA",

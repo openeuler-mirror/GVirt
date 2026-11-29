@@ -2,6 +2,8 @@
  * Copyright (C) 2025. Huawei Technologies Co., Ltd. All rights reserved.
  */
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -99,6 +101,11 @@ XModel::XModel(struct XModelConfig &c, uint32_t rankId) : _c(c), _rankId(rankId)
     idxCompWKv.resize(c.nLayers);
     idxCompWGate.resize(c.nLayers);
     idxCompNorm.resize(c.nLayers);
+    idxWK.resize(c.nLayers);
+    idxKNorm.resize(c.nLayers);
+    engramWkv.resize(c.engramLayerIds.size());
+    engramQWeight.resize(c.engramLayerIds.size());
+    engramKWeight.resize(c.engramLayerIds.size());
     hcAttnFn.resize(c.nLayers);
     hcFfnFn.resize(c.nLayers);
     hcAttnBase.resize(c.nLayers);
@@ -1298,9 +1305,31 @@ static inline XTensor &LayerPlane(std::vector<std::vector<XTensor>> &rows,
     return flat[plane];
 }
 
+// Paged cache planes carry a per-layer storage block size
+// (block_size // tokens_per_state). V4's storage equals _c.blockSizes[plane];
+// V4.1's is per-ratio (block_size // compress_ratio), so read the actual
+// value from the pool tensor's shape[1]; fall back to the config value when
+// the plane is empty (consumer-only / synthetic 1-D pools).
+static inline uint32_t StorageBlockSize(const XTensor &cache, uint32_t fallback)
+{
+    return (cache.ptr != nullptr && cache.shape.size() > 1) ? static_cast<uint32_t>(cache.shape[1])
+                                                            : fallback;
+}
+
 // Compressor positions for a ratio (layers of one ratio share one buffer).
 // Only called for ratio>0; throws if unregistered (V1 / non-CXA — CXA is V2-only).
 static inline const XTensor &CompressorPositions(XRuntime &rt, uint32_t ratio)
+{
+    auto it =
+        std::find(rt._distinctCompressRatios.begin(), rt._distinctCompressRatios.end(), ratio);
+    if (it == rt._distinctCompressRatios.end()) {
+        throw std::runtime_error(std::string(__func__) + ": no compressor positions for ratio " +
+                                 std::to_string(ratio));
+    }
+    return rt._compressorPosBufs[std::distance(rt._distinctCompressRatios.begin(), it)];
+}
+// Non-const overload for ops that take a mutable position reference.
+static inline XTensor &CompressorPositionsRef(XRuntime &rt, uint32_t ratio)
 {
     auto it =
         std::find(rt._distinctCompressRatios.begin(), rt._distinctCompressRatios.end(), ratio);
@@ -1555,16 +1584,59 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     rt.PutTensor(weights);
 }
 
-std::tuple<XTensor &, XTensor &> XModel::ForwardAttnCXACommon(XRuntime &rt, uint32_t layer,
-                                                              std::vector<XTensor> &kvCache,
-                                                              XTensor &freqsCis,
-                                                              XTensor &hiddenState)
+// V4.1 role predicates: empty v41Roles ⇒ V4 ratio-driven path (byte-identical).
+// When populated, LayerHasIndexer follows is_index_source, LayerHasCompress
+// follows is_kv_source; overlap is always 0 (V4.1 has no second compressor).
+// Read-path sites stay ratio-driven: every ratio>0 layer reads compress_kv.
+bool XModel::IsV41() const
+{
+    return !_c.v41Roles.empty();
+}
+
+bool XModel::LayerHasIndexer(uint32_t layer) const
+{
+    if (IsV41()) {
+        return layer < _c.v41Roles.size() && _c.v41Roles[layer].isIndexSource;
+    }
+    uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[layer];
+    return ratio == 4;
+}
+
+bool XModel::LayerHasCompress(uint32_t layer) const
+{
+    if (IsV41()) {
+        return layer < _c.v41Roles.size() && _c.v41Roles[layer].isKvSource;
+    }
+    uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[layer];
+    return ratio != 0;
+}
+
+uint32_t XModel::LayerOverlap(uint32_t layer) const
+{
+    if (IsV41()) {
+        return 0;  // V4.1 has no ratio==4 layers; index-K derives from latent.
+    }
+    uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[layer];
+    return ratio == 4 ? 1 : 0;
+}
+
+uint32_t XModel::LayerCoff(uint32_t layer) const
+{
+    return 1 + LayerOverlap(layer);
+}
+
+std::tuple<XTensor &, XTensor &, XTensor *> XModel::ForwardAttnCXACommon(
+    XRuntime &rt, uint32_t layer, std::vector<XTensor> &kvCache, XTensor &freqsCis,
+    XTensor &hiddenState)
 {
     uint32_t nLocalHeads = _c.nHeads / _c.defTpSize;
     XTensor &qr = rt.GetTensor({hiddenState.shape[0], _c.qLoraRank}, hiddenState.dtype, DBG_LOC);
     XTensor &q =
         rt.GetTensor({hiddenState.shape[0], nLocalHeads, _c.headDim}, hiddenState.dtype, DBG_LOC);
     XTensor &kv = rt.GetTensor({hiddenState.shape[0], _c.headDim}, hiddenState.dtype, DBG_LOC);
+    // V4.1 kv-source layers thread the pre-rope compressor latent out to the
+    // indexer (index-K derives from it). nullptr on V4 and non-kv-source layers.
+    XTensor *latent = nullptr;
 
     ForwardLinear(rt, layer, hiddenState, attnWqA, qr);
     ForwardLinear(rt, layer, hiddenState, attnWKv, kv);
@@ -1576,67 +1648,94 @@ std::tuple<XTensor &, XTensor &> XModel::ForwardAttnCXACommon(XRuntime &rt, uint
         rt, 1, _c.headDim, _c.ropeHeadDim, _c.headDim - _c.ropeHeadDim, _c.headDim, kv, freqsCis,
         rt._attnPosition, _c.blockSizes[CXA_SWA_KV], kvCache[CXA_SWA_KV],
         LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_SWA_KV), true);
-    if (_c.compressRatios[layer] > 0) {
+    // Compressor write gate: V4 writes on every ratio>0 layer; V4.1 only on
+    // is_kv_source layers (consumers alias the source plane and skip).
+    if (LayerHasCompress(layer)) {
         uint32_t ratio = _c.compressRatios[layer];
-        uint32_t overlap = (ratio == 4) ? 1 : 0;
-        uint32_t coff = 1 + overlap;
-        uint32_t fullDim = coff * _c.headDim;
-        uint32_t batch = rt._batch;
         uint32_t batchedTokens = hiddenState.shape[0];
-
-        XTensor &compKv = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
-        XTensor &compScore = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
-        XliteOpMatmul(rt, hiddenState, compWKv[layer], compKv);
-        XliteOpMatmul(rt, hiddenState, compWGate[layer], compScore);
-
-        const XTensor &compPosTensor = CompressorPositions(rt, ratio);
         XTensor &compSlotTensor =
             LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_COMPRESS_KV);
-        uint32_t nTotalBlocks = compPosTensor.shape[0];
 
-        XTensor &weightedSum = rt.GetTensor({nTotalBlocks, _c.headDim}, BF16, DBG_LOC);
-        // State pools are paged per-ratio by the host (block size differs per
-        // ratio); the single _c.blockSizes[CXA_STATE] can't represent both, so
-        // read the actual block size from the pool tensor (shape[1]).
-        const XTensor &stateCache = kvCache[CXA_STATE];
-        uint32_t stateBs = (stateCache.ptr != nullptr && stateCache.shape.size() > 1)
-                               ? static_cast<uint32_t>(stateCache.shape[1])
-                               : _c.blockSizes[CXA_STATE];
-        XliteOpCompressor(
-            rt, compKv, compScore, compApe[layer], compNorm[layer], freqsCis, weightedSum,
-            rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, batch, nTotalBlocks, ratio,
-            overlap, _c.headDim, _c.ropeHeadDim, _c.normEps, kvCache[CXA_COMPRESS_KV],
-            compPosTensor, compSlotTensor, _c.blockSizes[CXA_COMPRESS_KV], kvCache[CXA_STATE],
-            LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_STATE),
-            LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_STATE),
-            stateBs);
-        rt.PutTensor(weightedSum);
-        rt.PutTensor(compKv);
-        rt.PutTensor(compScore);
+        if (ratio == 1) {
+            // V4.1 ratio==1 bypass (compressor-as-identity): norm(wkv(x)) →
+            // rope → write cache, no wgate/state. Reuses Matmul + RmsNorm +
+            // RopeComplexAndCache (the same paged write as the SWA path above);
+            // doRotate=false (no QuaRot scaling). Thread the latent out before
+            // the in-place rope scatter (rope never writes back its input).
+            latent = &rt.GetTensor({batchedTokens, _c.headDim}, BF16, DBG_LOC);
+            XliteOpMatmul(rt, hiddenState, compWKv[layer], *latent);
+            XliteOpRmsNorm(rt, *latent, compNorm[layer], *latent, _c.normEps, _c.headDim);
+            XliteOpRopeComplexAndCache(
+                rt, 1, _c.headDim, _c.ropeHeadDim, _c.headDim - _c.ropeHeadDim, _c.headDim, *latent,
+                freqsCis, rt._attnPosition,
+                StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]),
+                kvCache[CXA_COMPRESS_KV], compSlotTensor, true, false);
+            // Indexer consumes latent after Common returns; put it then.
+        } else {
+            uint32_t overlap = LayerOverlap(layer);
+            uint32_t coff = 1 + overlap;
+            uint32_t fullDim = coff * _c.headDim;
+            uint32_t batch = rt._batch;
+
+            XTensor &compKv = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
+            XTensor &compScore = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
+            // compWKv/wGate are FP32 (never NZ-converted); matmul_float reads ND, so
+            // do NOT forward global weightNZ — it faults on ND fp32.
+            XliteOpMatmul(rt, hiddenState, compWKv[layer], compKv);
+            XliteOpMatmul(rt, hiddenState, compWGate[layer], compScore);
+
+            const XTensor &compPosTensor = CompressorPositions(rt, ratio);
+            uint32_t nTotalBlocks = compPosTensor.shape[0];
+
+            XTensor &weightedSum = rt.GetTensor({nTotalBlocks, _c.headDim}, BF16, DBG_LOC);
+            // Per-layer storage block size — see StorageBlockSize above.
+            const XTensor &stateCache = kvCache[CXA_STATE];
+            uint32_t stateBs = StorageBlockSize(stateCache, _c.blockSizes[CXA_STATE]);
+            XliteOpCompressor(
+                rt, compKv, compScore, compApe[layer], compNorm[layer], freqsCis, weightedSum,
+                rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, batch, nTotalBlocks, ratio,
+                overlap, _c.headDim, _c.ropeHeadDim, _c.normEps, kvCache[CXA_COMPRESS_KV],
+                compPosTensor, compSlotTensor,
+                StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]),
+                kvCache[CXA_STATE],
+                LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_STATE),
+                LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_STATE),
+                stateBs);
+            rt.PutTensor(compKv);
+            rt.PutTensor(compScore);
+            // V4.1 threads the pre-rope weightedSum to the indexer; V4 puts it
+            // (the V4 indexer recomputes K from a second idxComp compressor).
+            if (IsV41()) {
+                latent = &weightedSum;
+            } else {
+                rt.PutTensor(weightedSum);
+            }
+        }
     }
 
     ForwardLinear(rt, layer, qr, mlaQB, q);
 
     q.View({hiddenState.shape[0], nLocalHeads * _c.headDim});
-    XliteOpRmsNorm(rt, q, XTensor(), q, _c.normEps, _c.headDim, true, XTensor(), nLocalHeads);
+    // V4 applies a weightless per-head Q RMSNorm after wq_b; V4.1 has no
+    // post-wq_b norm — applying one erases q's per-head magnitude.
+    if (!IsV41()) {
+        XliteOpRmsNorm(rt, q, XTensor(), q, _c.normEps, _c.headDim, true, XTensor(), nLocalHeads);
+    }
     q.View({hiddenState.shape[0], nLocalHeads, _c.headDim});
 
     XliteOpRopeComplex(rt, nLocalHeads, _c.headDim, _c.headDim, _c.ropeHeadDim,
                        _c.headDim - _c.ropeHeadDim, _c.headDim - _c.ropeHeadDim, q, freqsCis,
                        rt._attnPosition, q, false, true);
     rt.PutTensor(kv);
-    return {qr, q};
+    return {qr, q, latent};
 }
 
 XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hiddenState,
                                        XTensor &qr, std::vector<XTensor> &kvCache,
-                                       XTensor &freqsCis)
+                                       XTensor &freqsCis, XTensor *latent)
 {
     uint32_t ratio = _c.compressRatios[layer];
     uint32_t indexerHeadDim = _c.indexHeadDim;
-    uint32_t overlap = (ratio == 4) ? 1 : 0;
-    uint32_t coff = 1 + overlap;
-    uint32_t fullDim = coff * indexerHeadDim;
     uint32_t batch = rt._batch;
     uint32_t batchedTokens = hiddenState.shape[0];
     // LI-C8 (Path B): compressor ropes weightedSum in place (uniform row scale
@@ -1644,49 +1743,94 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
     // into scaledWeights via quant_q_c8; topk runs its int8 branch.
     const bool c8 = !_c.indexC8Mask.empty() && _c.indexC8Mask[layer];
 
-    // wkv / wgate GEMMs
-    XTensor &idxCompKv = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
-    XTensor &idxCompScore = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
-    XliteOpMatmul(rt, hiddenState, idxCompWKv[layer], idxCompKv);
-    XliteOpMatmul(rt, hiddenState, idxCompWGate[layer], idxCompScore);
+    // ---- index-K write ----
+    // V4: K from a dedicated second idxComp compressor on the raw hiddenState.
+    // V4.1: k_norm(wk(latent)) → partial RoPE → int8+scale; a consumer
+    // index-source layer aliases the source's k_cache and skips the write.
+    const bool isV41 = IsV41();
+    if (isV41) {
+        if (latent != nullptr) {
+            // latent rows = nTotalBlocks (ratio-2 weightedSum) or batchedTokens
+            // (ratio-1 bypass, 1:1). wk: [headDim, indexHeadDim] bf16.
+            uint32_t nKRows = static_cast<uint32_t>(latent->shape[0]);
+            XTensor &k = rt.GetTensor({nKRows, indexerHeadDim}, BF16, DBG_LOC);
+            XliteOpMatmul(rt, *latent, idxWK[layer], k);
+            XliteOpRmsNorm(rt, k, idxKNorm[layer], k, _c.normEps, indexerHeadDim);
+            // Partial RoPE at the compressed source positions (token-pos /
+            // ratio); doRotate=false — no 1/sqrt scaling on the write path.
+            XTensor &compPos = CompressorPositionsRef(rt, ratio);
+            XliteOpRopeComplex(rt, 1, indexerHeadDim, indexerHeadDim, _c.ropeHeadDim,
+                               indexerHeadDim - _c.ropeHeadDim, indexerHeadDim - _c.ropeHeadDim, k,
+                               freqsCis, compPos, k, false, true, 0, false);
+            // Fused int8-K + fp16-scale write into the paged index-K cache;
+            // storage block size is per-ratio (see StorageBlockSize above).
+            XliteOpQuantCacheC8(
+                rt, k,
+                LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K),
+                kvCache[CXA_INDEXER_K], kvCache[CXA_INDEXER_K_SCALE],
+                StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]));
+            rt.PutTensor(k);
+        }
+        // else: consumer index-source layer — skip index-K write (aliased).
+    } else {
+        // V4: dedicated idxComp compressor (ratio==4 layers).
+        uint32_t overlap = LayerOverlap(layer);
+        uint32_t coff = 1 + overlap;
+        uint32_t fullDim = coff * indexerHeadDim;
 
-    // nTotalBlocks from the row's host-computed INDEXER_K slot_mapping length.
-    uint32_t nTotalBlocks =
-        LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K).shape[0];
+        // wkv / wgate GEMMs
+        XTensor &idxCompKv = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
+        XTensor &idxCompScore = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
+        // FP32 ND weights — weightNZ must be false (see ForwardAttnCXACommon).
+        XliteOpMatmul(rt, hiddenState, idxCompWKv[layer], idxCompKv);
+        XliteOpMatmul(rt, hiddenState, idxCompWGate[layer], idxCompScore);
 
-    XTensor &idxWeightedSum = rt.GetTensor({nTotalBlocks, indexerHeadDim}, BF16, DBG_LOC);
-    // C8 mode: absent compressKv (nullptr) — in-place rope leaves weightedSum
-    // un-rotated for quant_cache_c8.
-    XTensor emptyCompressKv;
-    XliteOpCompressor(
-        rt, idxCompKv, idxCompScore, idxCompApe[layer], idxCompNorm[layer], freqsCis,
-        idxWeightedSum, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, batch,
-        nTotalBlocks, ratio, overlap, indexerHeadDim, _c.ropeHeadDim, _c.normEps,
-        c8 ? emptyCompressKv : kvCache[CXA_INDEXER_K], CompressorPositions(rt, ratio),
-        LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K),
-        _c.blockSizes[CXA_INDEXER_K], kvCache[CXA_INDEXER_STATE],
-        LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_STATE),
-        LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_INDEXER_STATE),
-        _c.blockSizes[CXA_INDEXER_STATE], !c8);
-    if (c8) {
-        XliteOpQuantCacheC8(
-            rt, idxWeightedSum,
+        // nTotalBlocks from the row's host-computed INDEXER_K slot_mapping length.
+        uint32_t nTotalBlocks =
+            LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K)
+                .shape[0];
+
+        XTensor &idxWeightedSum = rt.GetTensor({nTotalBlocks, indexerHeadDim}, BF16, DBG_LOC);
+        // C8 mode: absent compressKv (nullptr) — in-place rope leaves weightedSum
+        // un-rotated for quant_cache_c8.
+        XTensor emptyCompressKv;
+        XliteOpCompressor(
+            rt, idxCompKv, idxCompScore, idxCompApe[layer], idxCompNorm[layer], freqsCis,
+            idxWeightedSum, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, batch,
+            nTotalBlocks, ratio, overlap, indexerHeadDim, _c.ropeHeadDim, _c.normEps,
+            c8 ? emptyCompressKv : kvCache[CXA_INDEXER_K], CompressorPositions(rt, ratio),
             LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K),
-            kvCache[CXA_INDEXER_K], kvCache[CXA_INDEXER_K_SCALE], _c.blockSizes[CXA_INDEXER_K]);
-    }
+            StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]),
+            kvCache[CXA_INDEXER_STATE],
+            LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_STATE),
+            LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_INDEXER_STATE),
+            _c.blockSizes[CXA_INDEXER_STATE], !c8);
+        if (c8) {
+            XliteOpQuantCacheC8(
+                rt, idxWeightedSum,
+                LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_INDEXER_K),
+                kvCache[CXA_INDEXER_K], kvCache[CXA_INDEXER_K_SCALE],
+                StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]));
+        }
 
-    rt.PutTensor(idxWeightedSum);
-    rt.PutTensor(idxCompKv);
-    rt.PutTensor(idxCompScore);
+        rt.PutTensor(idxWeightedSum);
+        rt.PutTensor(idxCompKv);
+        rt.PutTensor(idxCompScore);
+    }
 
     const uint32_t idxNHeads = _c.indexNHeads;
     const uint32_t maxNumBlocks =
         LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_INDEXER_K).shape[1];
-    const bool isLong =
-        static_cast<uint64_t>(maxNumBlocks) * _c.blockSizes[CXA_INDEXER_K] > _c.indexTopK;
+    // isLong counts compressed positions in the cache: maxNumBlocks * storage.
+    const uint32_t indexerBs =
+        StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]);
+    const bool isLong = static_cast<uint64_t>(maxNumBlocks) * indexerBs > _c.indexTopK;
     if (!isLong) {
         // Short seq: nullptr → XliteOpCXA dense branch. Indexer K was still
-        // written by the compressor above.
+        // written above (V4) / by the kv-source layer (V4.1).
+        // Reset the cross-layer topk carry so short-context consumers fall
+        // back to dense instead of reusing a stale carried topk.
+        rt.dsaPerLayerTopk = nullptr;
         return nullptr;
     }
 
@@ -1709,7 +1853,17 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
             {static_cast<size_t>(batchedTokens), static_cast<size_t>(idxNHeads) * indexerHeadDim});
     }
 
-    XTensor &topkIndices = rt.GetTensor({batchedTokens, _c.indexTopK}, INT32, DBG_LOC);
+    // topkIndices: V4.1 uses the persistent _dsaTopkBuffer carry (consumers
+    // reuse it via rt.dsaPerLayerTopk); V4 has no sparse consumers and keeps
+    // the pooled GetTensor path. View keeps the buffer 2D [bt, indexTopK].
+    XTensor &topkIndices = [&]() -> XTensor & {
+        if (IsV41()) {
+            rt._dsaTopkBuffer.View(static_cast<size_t>(batchedTokens));
+            rt.dsaPerLayerTopk = &rt._dsaTopkBuffer;
+            return rt._dsaTopkBuffer;
+        }
+        return rt.GetTensor({batchedTokens, _c.indexTopK}, INT32, DBG_LOC);
+    }();
     XTensor &lastTopk = rt.GetTensor({batchedTokens, 2 * _c.indexTopK}, INT32, DBG_LOC);
     XTensor &idxWeight = rt.GetTensor({batchedTokens, idxNHeads}, hiddenState.dtype, DBG_LOC);
     XliteOpMatmul(rt, hiddenState, idxWeightsProj[layer], idxWeight);
@@ -1729,13 +1883,38 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
     XTensor &scores =
         rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
                      c8 ? FP32 : hiddenState.dtype, DBG_LOC);
+    // Candidate pre-filter mode: 1 = source (emit candidate block IDs), 2 =
+    // filter (mask non-candidate scores to -inf before topk), 0 = off (V4,
+    // layers before the source, or feature disabled).
+    uint32_t candidateMode = 0;
+    if (_c.candidateTopkBlocks > 0 && layer < _c.v41Roles.size()) {
+        if (_c.v41Roles[layer].isCandidateSource) {
+            candidateMode = 1;
+        } else if (_c.v41Roles[layer].usesCandidateFilter) {
+            candidateMode = 2;
+        }
+    }
+    // Mode-1 relay workspace: block-level topk ping-pongs through GM across the
+    // tile's KV chunks. Only the source layer allocates it; others pass empty.
+    XTensor candidateRelayEmpty;
+    XTensor *candidateRelay = &candidateRelayEmpty;
+    if (candidateMode == 1) {
+        candidateRelay = &rt.GetTensor({batchedTokens, 2 * _c.candidateTopkBlocks}, INT32, DBG_LOC);
+    }
+    // The kernel's paged walk addresses cache pages (blockTable[p/blockSize],
+    // kCacheStride clamp), so blockSize must equal the cache's storage page
+    // size — per-ratio in V4.1 (block_size // ratio), equal to config in V4.
     XliteOpIndexerTopK(
         rt, c8 ? *q8 : idxQ, kvCache[CXA_INDEXER_K], c8 ? *scaledWeights : idxWeight, scores,
         lastTopk, _dsaSeqPositions, topkIndices, rt._attnQueryStartLoc, rt._attnLens,
         rt._attnCachedLens,
         LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_INDEXER_K), _sync,
-        idxNHeads, indexerHeadDim, _c.blockSizes[CXA_INDEXER_K], batch, _c.indexTopK, 0,
-        c8 ? kvCache[CXA_INDEXER_K_SCALE] : XTensor(), ratio, rt._indexerKvSplit, rt._indexerQTile);
+        idxNHeads, indexerHeadDim,
+        StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]), batch, _c.indexTopK,
+        0, c8 ? kvCache[CXA_INDEXER_K_SCALE] : XTensor(), ratio, rt._indexerKvSplit,
+        rt._indexerQTile, 0, 1, 0, rt._cxaCandidateBuffer, *candidateRelay, candidateMode,
+        _c.candidateTopkBlocks, _c.candidateBlockSize);
+
     rt.PutTensor(idxQ);
     rt.PutTensor(idxWeight);
     rt.PutTensor(scores);
@@ -1753,20 +1932,26 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
 {
     uint32_t nLocalHeads = _c.nHeads / _c.defTpSize;
     uint32_t nLocalGroups = _c.oGroups / _c.defTpSize;
-    auto [qr, q] = ForwardAttnCXACommon(rt, layer, kvCache, freqsCis, hiddenState);
+    auto [qr, q, latent] = ForwardAttnCXACommon(rt, layer, kvCache, freqsCis, hiddenState);
     XTensor *pTopkIndices = nullptr;
-    if (_c.compressRatios[layer] == 4) {
-        pTopkIndices = ForwardAttnCXAIndexer(rt, layer, hiddenState, qr, kvCache, freqsCis);
+    if (LayerHasIndexer(layer)) {
+        pTopkIndices = ForwardAttnCXAIndexer(rt, layer, hiddenState, qr, kvCache, freqsCis, latent);
+    } else if (IsV41() && rt.dsaPerLayerTopk != nullptr && _c.compressRatios[layer] > 0) {
+        // Consumer layer (ratio>0): reuse the source's carried topk from the
+        // persistent buffer; ratio==0 layers are full attention, never sparse.
+        pTopkIndices = rt.dsaPerLayerTopk;
     }
 
     XTensor &o =
         rt.GetTensor({hiddenState.shape[0], nLocalHeads, _c.headDim}, hiddenState.dtype, DBG_LOC);
     uint32_t swaSegWidth = _c.windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
-    uint32_t kvsize = _c.compressRatios[layer] == 0
-                          ? 0
-                          : ROUND_UP(rt._maxTotalLens / _c.compressRatios[layer], 4 * CXA_SVCK0);
-    XTensor &scores = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, swaSegWidth + kvsize},
-                                   hiddenState.dtype, DBG_LOC);
+    // Compressed-KV read width: the score workspace must hold ALL kvRaw
+    // compressed positions (topkIndices index into the full score row; the
+    // sparse QK/SV walk is never bounded by indexTopK), not just indexTopK.
+    uint32_t ratio = _c.compressRatios[layer];
+    uint32_t kvRaw = ratio == 0 ? 0 : rt._maxTotalLens / ratio;
+    uint32_t kvsize = kvRaw;
+    kvsize = ROUND_UP(kvsize, 4 * CXA_SVCK0);
     XTensor emptyBt;
     // Read path walks the idx2 paged block_table (host-carried, no per-ratio
     // lookup): the kernel bounds its walk by compressRatio, so one padded pool
@@ -1775,17 +1960,72 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
         (_c.compressRatios[layer] > 0)
             ? &LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_COMPRESS_KV)
             : nullptr;
-    XliteOpCXA(rt, q, kvCache[CXA_SWA_KV], kvCache[CXA_COMPRESS_KV],
-               LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_SWA_KV),
-               compressBt ? *compressBt : emptyBt, _c.blockSizes[CXA_SWA_KV],
-               _c.blockSizes[CXA_COMPRESS_KV], attnSink[layer], scores, o, rt._batch,
-               rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, nLocalHeads, _c.headDim,
-               _c.softmaxScale, _c.windowSize, kvsize, _c.compressRatios[layer], _c.indexTopK,
-               pTopkIndices == nullptr ? XTensor() : *pTopkIndices, false);
-    rt.PutTensor(scores);
+    XTensor &swaBt =
+        LayerPlane(rt._attnBlockTablesPerLayer, rt._attnBlockTables, layer, CXA_SWA_KV);
+    const uint32_t swaBs = _c.blockSizes[CXA_SWA_KV];
+    const uint32_t compBs =
+        StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]);
+    // The non-flash kernel lays out the full [SWA | compress] score row in one
+    // PingPong pass, so its UB budget caps scoreRowWidth; long rows route to
+    // FlashCXA, which tiles the compress dim into _tileSizeOfCachedKV chunks
+    // and merges them with online softmax. Short rows keep the non-flash path.
+    const uint32_t scoreRowWidth = swaSegWidth + kvsize;
+    // Flash dispatch threshold: the non-flash PingPong UB budget;
+    // XLITE_FLASH_THRESHOLD overrides it for bisection.
+    static const uint32_t flashThreshold = [] {
+        const char *e = std::getenv("XLITE_FLASH_THRESHOLD");
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
+                 : static_cast<uint32_t>(MAX_SOFTMAX_PINGPONG_LEN);
+    }();
+    const bool useFlash = (ratio != 0 && scoreRowWidth > flashThreshold);
+    if (!useFlash) {
+        XTensor &scores =
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, scoreRowWidth}, hiddenState.dtype, DBG_LOC);
+        XliteOpCXA(rt, q, kvCache[CXA_SWA_KV], kvCache[CXA_COMPRESS_KV], swaBt,
+                   compressBt ? *compressBt : emptyBt, swaBs, compBs, attnSink[layer], scores, o,
+                   rt._batch, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, nLocalHeads,
+                   _c.headDim, _c.softmaxScale, _c.windowSize, kvsize, ratio, _c.indexTopK,
+                   pTopkIndices == nullptr ? XTensor() : *pTopkIndices, false);
+        rt.PutTensor(scores);
+    } else {
+        // Flash (online-softmax) CXA, sparse (paged) only. Score row =
+        // [SWA | compress], swaSegWidth + tileSizeOfCachedKV wide; sv is
+        // headDim-wide; max/sum = per-tile stats, lastMax/lastSum the
+        // cross-tile merge. Carried + freshly-computed topk both pass through.
+        const uint32_t flashQkStride = swaSegWidth + rt._tileSizeOfCachedKV;
+        XTensor &qk =
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, flashQkStride}, hiddenState.dtype, DBG_LOC);
+        XTensor &sv =
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, _c.headDim}, hiddenState.dtype, DBG_LOC);
+        XTensor &max = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
+        XTensor &sum = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
+        XTensor &lastMax = rt.GetTensor({hiddenState.shape[0], nLocalHeads}, FP32, DBG_LOC);
+        XTensor &lastSum = rt.GetTensor({hiddenState.shape[0], nLocalHeads}, FP32, DBG_LOC);
+        XliteOpFlashCXA(rt, q, kvCache[CXA_SWA_KV], kvCache[CXA_COMPRESS_KV], swaBt,
+                        compressBt ? *compressBt : emptyBt, swaBs, compBs, attnSink[layer], qk, sv,
+                        max, sum, lastMax, lastSum, _sync, o, rt._batch, rt._attnQueryStartLoc,
+                        rt._attnLens, rt._attnCachedLens, nLocalHeads, _c.headDim, _c.softmaxScale,
+                        _c.windowSize, ratio, _c.indexTopK,
+                        pTopkIndices == nullptr ? XTensor() : *pTopkIndices,
+                        rt._tileSizeOfCachedKV);
+        rt.PutTensor(lastSum);
+        rt.PutTensor(lastMax);
+        rt.PutTensor(sum);
+        rt.PutTensor(max);
+        rt.PutTensor(sv);
+        rt.PutTensor(qk);
+    }
 
-    if (pTopkIndices) {
+    // Never PutTensor the persistent carry buffer (rt._dsaTopkBuffer is not
+    // pooled): the next forward's carry would read freed memory. Only recycle
+    // pooled locals.
+    if (pTopkIndices && pTopkIndices != &rt._dsaTopkBuffer) {
         rt.PutTensor(*pTopkIndices);
+    }
+    // Common threaded the V4.1 latent out for the indexer; release it now that
+    // the indexer (and the CXA read) are done. V4 never threads (nullptr).
+    if (latent != nullptr) {
+        rt.PutTensor(*latent);
     }
     rt.PutTensor(q);
     rt.PutTensor(qr);
@@ -2753,7 +2993,8 @@ void XModel::ForwardLayersNaive(XRuntime &rt, XTensor &x,
 }
 
 void XModel::ForwardHcPre(XRuntime &rt, XTensor &input, XTensor &hcFn, XTensor &hcScale,
-                          XTensor &hcBase, XTensor &output, XTensor &post, XTensor &comb)
+                          XTensor &hcBase, XTensor &output, XTensor &post, XTensor &comb,
+                          const XTensor &preMix, XTensor *pre)
 {
     const uint32_t hcMult = _c.hcMult;
     const uint32_t hiddenSize = _c.hiddenSize;
@@ -2768,8 +3009,25 @@ void XModel::ForwardHcPre(XRuntime &rt, XTensor &input, XTensor &hcFn, XTensor &
     XliteOpMatmul(rt, xNorm, hcFn, mixes);
     input.ResetView();
     rt.PutTensor(xNorm);
-    XliteOpHcAct(rt, mixes, hcScale, hcBase, post, comb, hcMult, _c.hcEps, _c.hcSinkhornIters,
-                 headOnly, input, output);
+    // preMix empty (V4): the fused hc_act computes pre internally and merges in
+    // the same kernel. preMix given (V4.1): the merge weight is external, so
+    // split sinkhorn (post/comb) + merge with the external preMix.
+    if (preMix.ptr == nullptr) {
+        XliteOpHcAct(rt, mixes, hcScale, hcBase, post, comb, hcMult, _c.hcEps, _c.hcSinkhornIters,
+                     headOnly, input, output);
+        // V4's fused hc_act never writes a separate pre; callers pass pre==nullptr.
+    } else {
+        // sinkhorn also writes the routing-weight `pre` (threads across layers);
+        // a throwaway scratch absorbs it when the caller doesn't need pre.
+        XTensor &preSink =
+            (pre != nullptr) ? *pre : rt.GetTensor({input.shape[0], hcMult}, FP32, DBG_LOC);
+        XliteOpHcSplitSinkhorn(rt, mixes, hcScale, hcBase, preSink, post, comb, hcMult, _c.hcEps,
+                               _c.hcSinkhornIters, headOnly);
+        XliteOpHcPre(rt, input, preMix, output, input.shape[0], hcMult, hiddenSize);
+        if (pre == nullptr) {
+            rt.PutTensor(preSink);
+        }
+    }
     rt.PutTensor(mixes);
 }
 
@@ -2830,6 +3088,151 @@ void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<
     rt.PutTensor(residual);
 }
 
+void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
+                                    std::vector<std::vector<XTensor>> &kvCache,
+                                    std::vector<XTensor> &freqsCis, XTensor &output)
+{
+    // V4.1 main block loop: per layer, optional engram gate+inject on the
+    // residual (before attn hc_pre), then pipelined mHC attn/ffn with preMix
+    // threading (this layer's ffn_pre = next layer's attn preMix; identity at
+    // layer 0). Output = hc_collapse(residual, preMix) — no hc_head. preMix is
+    // an in-function inter-layer state; engram lookups/mask come from the task.
+    const uint32_t hcMult = _c.hcMult;
+    const uint32_t hiddenSize = _c.hiddenSize;
+    const uint32_t hcDim = hcMult * hiddenSize;
+    const uint32_t nLayers = _c.nLayers;
+    const uint32_t tokens = static_cast<uint32_t>(x.shape[0]);
+
+    XTensor &residual = rt.GetTensor({tokens, hcDim}, embed.dtype, DBG_LOC);
+    XTensor &h =
+        rt.GetTensor({rt.maxTokensDp, hiddenSize}, embed.dtype, DBG_LOC).View(rt.currTokens);
+    XTensor &post = rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
+    XTensor &comb = rt.GetTensor({tokens, hcMult * hcMult}, FP32, DBG_LOC);
+    // preMix/attnPre/ffnPre are pool-backed buffers whose roles rotate each
+    // layer. Hold them as pointers and swap the pointers, never the pool
+    // objects: swapping XTensor fields desyncs the pool's ascending-address
+    // _used order, and a later GetTensor places a new tensor over a live one.
+    XTensor *preMix = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
+    XTensor *attnPre = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
+    XTensor *ffnPre = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
+    // hc_collapse = sum_h preMix[h]*residual[h,hidden] — identical math to XliteOpHcPre's merge
+    // (y[m,hidden]=Σ_h pre[h]·x[m,h,hidden]), so reuse it with output as the merge target.
+    XTensor &collapsed = rt.GetTensor({tokens, hiddenSize}, embed.dtype, DBG_LOC);
+
+    if (x.shape.size() == 2) {
+        XliteOpConcatCol(rt, std::vector<XTensor>(hcMult, x), residual);
+    }
+    // preMix starts as identity routing (slot 0 = 1.0, rest 0); stage the tiny
+    // [T, hcMult] fp32 identity on the host and copy, once per step.
+    // Skip the H2D copy in DummyRun: the dummy pool's device pointers are not
+    // real NPU memory — an unconditional memcpy segfaults.
+    if (!rt.IsDummyRuntime()) {
+        std::vector<float> hostPreMix(tokens * hcMult, 0.0f);
+        for (uint32_t t = 0; t < tokens; ++t) {
+            hostPreMix[t * hcMult] = 1.0f;
+        }
+        const size_t bytes = hostPreMix.size() * sizeof(float);
+        CHECK_ACL(aclrtMemcpyAsync(preMix->ptr, preMix->bytes, hostPreMix.data(), bytes,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, rt.stream));
+    }
+
+    // engram layer lookup: engramLayerIds is small (V4.1 = [1,14]); linear scan per layer.
+    auto engramIndex = [this](uint32_t layer) -> int {
+        for (size_t i = 0; i < _c.engramLayerIds.size(); ++i) {
+            if (_c.engramLayerIds[i] == layer) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    const bool rotated = engramRotation.ptr != nullptr;
+    // Un-rotate scratch (only allocated when the checkpoint is rotated); reused each engram
+    // layer. View residual as [T*hcMult*nblk, 32] for the block-diagonal matmul.
+    XTensor *unRotated = nullptr;
+    if (rotated) {
+        unRotated = &rt.GetTensor({static_cast<uint64_t>(tokens) * hcDim}, embed.dtype, DBG_LOC);
+    }
+    const uint32_t rotBlock = 32;
+    const uint32_t nblk = hiddenSize / rotBlock;
+
+    for (uint32_t i = 0; i < nLayers; ++i) {
+        XDEBUG_SET_STATE(_rankId == 0 && (i == 0 || i == _c.nDenseLayers));
+        XDEBUG_PRINT_X(rt, i == 0 ? x : residual, ("L" + std::to_string(i) + " in").c_str(), 1e6f);
+        // --- Engram gate+inject (engram layers only, before attn hc_pre). ---
+        // wkv(lookups) → [T,(hcMult+1)*hidden], gate+inject on the residual;
+        // empty runtime lookups ⇒ the gate is skipped.
+        const int engramIdx = engramIndex(i);
+        if (engramIdx >= 0 && engramIdx < static_cast<int>(rt._engramRowsVec.size()) &&
+            rt._engramRowsVec[engramIdx].ptr != nullptr) {
+            // kv = wkv(lookups) → [T, (hcMult+1)*hidden]; lookups are
+            // per-engram-layer, indexed by the engram slot.
+            XTensor &kv = rt.GetTensor({tokens, (hcMult + 1) * hiddenSize}, BF16, DBG_LOC);
+            XliteOpMatmul(rt, rt._engramRowsVec[engramIdx], engramWkv[engramIdx], kv);
+            // gate math runs on the un-rotated residual (rotated ckpt) or the residual itself.
+            // For the rotated path: hiddenMath = residual @ rotation (block-diagonal [32,32]).
+            XTensor *hiddenMath = &residual;
+            if (rotated) {
+                XTensor &resFlat =
+                    residual.View({static_cast<uint64_t>(tokens) * hcMult * nblk, rotBlock});
+                XTensor &unFlat =
+                    unRotated->View({static_cast<uint64_t>(tokens) * hcMult * nblk, rotBlock});
+                XliteOpMatmul(rt, resFlat, engramRotation, unFlat);
+                residual.ResetView();
+                unRotated->ResetView();
+                hiddenMath = unRotated;
+            }
+            // residual is [T, hcMult, hidden] (3D view for the gate); out written back to residual.
+            XTensor &resView = residual.View({tokens, hcMult, hiddenSize});
+            XTensor &mathView = hiddenMath->View({tokens, hcMult, hiddenSize});
+            XliteOpEngramGate(rt, mathView, resView, kv, engramQWeight[engramIdx],
+                              engramKWeight[engramIdx], rt._engramMask, resView, hcMult, hiddenSize,
+                              _c.normEps);
+            residual.ResetView();
+            if (hiddenMath != &residual) {
+                hiddenMath->ResetView();
+            }
+            rt.PutTensor(kv);
+        }
+
+        ForwardHcPre(rt, residual, hcAttnFn[i], hcAttnScale[i], hcAttnBase[i], h, post, comb,
+                     *preMix, attnPre);
+        XliteOpRmsNorm(rt, h, attnNorm[i], h, _c.normEps, _c.hiddenSize, true, attnNormBias[i]);
+        ForwardAttnCXA(rt, i, kvCache[i], freqsCis[i], h);
+        XDEBUG_PRINT_X(rt, h, ("L" + std::to_string(i) + " after attn").c_str(), 1e6f);
+        ForwardHcPost(rt, h, post, comb, residual, residual);
+
+        ForwardHcPre(rt, residual, hcFfnFn[i], hcFfnScale[i], hcFfnBase[i], h, post, comb, *attnPre,
+                     ffnPre);
+        XliteOpRmsNorm(rt, h, mlpNorm[i], h, _c.normEps, _c.hiddenSize, true, mlpNormBias[i]);
+        ForwardFFN(rt, i, h);
+        XDEBUG_PRINT_X(rt, h, ("L" + std::to_string(i) + " after ffn").c_str(), 1e6f);
+        ForwardHcPost(rt, h, post, comb, residual, residual);
+
+        // Role rotation by pointer swap (see the buffer comment above).
+        std::swap(preMix, ffnPre);
+        std::swap(attnPre, ffnPre);
+        // After both swaps: preMix = this layer's ffn_pre, attnPre and ffnPre
+        // point at the two stale slots (overwritten by the next iteration).
+    }
+
+    XTensor &resView = residual.View({tokens, hcMult, hiddenSize});
+    XliteOpHcPre(rt, resView, *preMix, collapsed, tokens, hcMult, hiddenSize);
+    residual.ResetView();
+    XliteOpRmsNorm(rt, collapsed, norm, output, _c.normEps, hiddenSize, true, normBias);
+
+    if (unRotated != nullptr) {
+        rt.PutTensor(*unRotated);
+    }
+    rt.PutTensor(collapsed);
+    rt.PutTensor(*ffnPre);
+    rt.PutTensor(*attnPre);
+    rt.PutTensor(*preMix);
+    rt.PutTensor(comb);
+    rt.PutTensor(post);
+    rt.PutTensor(h);
+    rt.PutTensor(residual);
+}
+
 void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
                                    std::vector<std::vector<XTensor>> &kvCache,
                                    std::vector<XTensor> &deepstackInputEmbeds,
@@ -2861,7 +3264,13 @@ void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
         rt.enableCommOptimize = false;
         XTensor &x = rt.GetTensor({rt.currTokens, _c.hiddenSize}, embed.dtype, DBG_LOC);
         ForwardParallelEmbed(rt, input, embed, x);
-        ForwardLayersMhc(rt, x, kvCache, freqsCis, h);
+        // V4.1 (engramLayerIds non-empty) dispatches the pipelined-mHC + engram orchestration;
+        // V4 (engramLayerIds empty) keeps the original ForwardLayersMhc path (byte-identical).
+        if (!_c.engramLayerIds.empty()) {
+            ForwardLayersMhcEngram(rt, x, kvCache, freqsCis, h);
+        } else {
+            ForwardLayersMhc(rt, x, kvCache, freqsCis, h);
+        }
         rt.PutTensor(x);
     }
 }
@@ -2930,7 +3339,7 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
         inputIds.View(rt.batchedTokens);
@@ -2983,7 +3392,7 @@ void XModel::Forward(XRuntime &rt, XTensor &input, XModelAttnMeta &attnMeta,
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
     }
@@ -3007,7 +3416,7 @@ void XModel::ForwardAndGetLogits(XRuntime &rt, XTensor &input, XModelAttnMeta &a
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
     }
@@ -3242,30 +3651,10 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
             }
         }
     } else if (_c.attnType == XMODEL_ATTN_CXA) {
-        // Per-layer tuple (see CxaCacheIndex): indexer_* on ratio==4 layers,
-        // compress_kv/state on ratio!=0 layers, swa_kv on every layer; the 6th
-        // scale slot is LI-C8 layers only.
-        bool hasC8 = false;
-        for (uint32_t i = 0; i < _c.nLayers; ++i) {
-            bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
-            if (kvCache[i].size() != (c8Layer ? 6 : 5)) {
-                throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                         ": CXA kv cache tuple size must match indexC8Mask");
-            }
-            hasC8 = hasC8 || c8Layer;
-        }
-        // check layer 2
-        uint32_t checkLayer = _c.nLayers <= 2 ? 0 : 2;
-        uint32_t ratio = _c.compressRatios[checkLayer];
-        bool hasIndexer = (ratio == 4);
-        bool hasCompress = (ratio != 0);
-        uint32_t coff = 1 + (hasIndexer ? 1 : 0);  // overlap == (ratio == 4)
-        bool c8CheckLayer = !_c.indexC8Mask.empty() && _c.indexC8Mask[checkLayer];
-        if (hasC8 && !hasIndexer) {
-            throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                     ": CXA LI-C8 requires a compress_ratio==4 check layer");
-        }
-
+        // Per-layer tuple (see CxaCacheIndex): indexer_*/compress_kv/state
+        // presence is role-driven (V4.1) or ratio-driven (V4); the 6th scale
+        // slot is LI-C8 layers only. V4 validates one representative layer;
+        // V4.1 validates every layer against its role.
         auto isEmpty = [](XTensor &t) { return t.numel == 0 || t.shape.empty(); };
         auto checkShape = [](XTensor &t, uint32_t blockSize, uint32_t headNum, size_t dim,
                              const char *what) {
@@ -3278,73 +3667,268 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
             }
         };
 
-        XTensor &indexerState = kvCache[checkLayer][0];
-        XTensor &indexerK = kvCache[checkLayer][1];
-        if (hasIndexer) {
-            if (isEmpty(indexerState) || isEmpty(indexerK)) {
+        bool hasC8 = false;
+        for (uint32_t i = 0; i < _c.nLayers; ++i) {
+            bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+            if (kvCache[i].size() != (c8Layer ? 6 : 5)) {
                 throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                         ": CXA indexer cache must be non-empty on ratio==4 layer");
+                                         ": CXA kv cache tuple size must match indexC8Mask");
             }
-            checkShape(indexerState, _c.blockSizes[CXA_INDEXER_STATE], 1,
-                       2 * coff * _c.indexHeadDim, "indexer state cache");
-            checkShape(indexerK, _c.blockSizes[CXA_INDEXER_K], 1, _c.indexHeadDim,
-                       "indexer k cache");
-            if (c8CheckLayer) {
-                // int8 k + fp16 scale packed into one page (block-strided,
-                // stride[0] >= blockSize*dim).
-                const XTensor &indexerKScale = kvCache[checkLayer][CXA_INDEXER_K_SCALE];
-                if (indexerK.dtype != INT8 || indexerKScale.dtype != FP16 ||
-                    indexerKScale.shape !=
-                        std::vector<size_t>{indexerK.shape[0], indexerK.shape[1], 1, 1}) {
+            hasC8 = hasC8 || c8Layer;
+        }
+
+        if (IsV41()) {
+            // V4.1 per-layer role validation: indexer_state always empty (no
+            // idxComp). indexer_k written on owns-k kv-source layers, aliased
+            // on index-source consumers, empty otherwise. compress_kv written
+            // only on kv-source layers but READ by every ratio>0 layer (readers
+            // carry the adapter-bound source plane). state is consumed only by
+            // the compressor write path — non-empty on ratio-2 kv-source only.
+            // candidateSourceLayer is otherwise unread by the engine (the mode
+            // derivation consults the role flags); cross-check it here so the
+            // adapter-bound field carries real semantics.
+            if (_c.candidateSourceLayer >= 0) {
+                if (static_cast<uint32_t>(_c.candidateSourceLayer) >= _c.v41Roles.size() ||
+                    !_c.v41Roles[_c.candidateSourceLayer].isCandidateSource) {
                     throw std::runtime_error(
                         std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                        ": CXA LI-C8 requires an int8 indexer k cache and a paired fp16 "
-                        "scale cache [block_num, block_size, 1, 1]");
+                        ": candidate_source_layer must reference an is_candidate_source role");
                 }
-            } else if (indexerK.dtype != BF16) {
-                throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                         ": CXA non-C8 indexer k cache must be bf16");
+            }
+            for (uint32_t i = 0; i < _c.nLayers; ++i) {
+                bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+                bool isIndexSource = LayerHasIndexer(i);
+                bool isKvSource = LayerHasCompress(i);
+                uint32_t coff = LayerCoff(i);  // 1 for V4.1 (no overlap)
+                uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[i];
+
+                XTensor &indexerState = kvCache[i][0];
+                if (!isEmpty(indexerState)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA V4.1 indexer_state must be empty (no idxComp compressor)");
+                }
+                XTensor &indexerK = kvCache[i][1];
+                if (isIndexSource) {
+                    if (isEmpty(indexerK)) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 index_k must be non-empty on is_index_source layer");
+                    }
+                    // Per-ratio storage block size: accept shape[1] (see
+                    // StorageBlockSize).
+                    if (indexerK.shape.size() != 4 || indexerK.shape[1] == 0 ||
+                        indexerK.shape[2] != 1 || indexerK.shape[3] != _c.indexHeadDim) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 indexer k cache shape not match [block_num, "
+                            "storage_block_size(per-ratio), 1, index_head_dim]");
+                    }
+                    if (c8Layer) {
+                        const XTensor &indexerKScale = kvCache[i][CXA_INDEXER_K_SCALE];
+                        if (indexerK.dtype != INT8 || indexerKScale.dtype != FP16 ||
+                            indexerKScale.shape !=
+                                std::vector<size_t>{indexerK.shape[0], indexerK.shape[1], 1, 1}) {
+                            throw std::runtime_error(
+                                std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                                ": CXA LI-C8 requires an int8 indexer k cache and a paired fp16 "
+                                "scale cache [block_num, block_size, 1, 1]");
+                        }
+                    } else {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 index-source layers must be C8 (index-K write path is "
+                            "unconditionally QuantCacheC8)");
+                    }
+                } else if (!isEmpty(indexerK)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA V4.1 index_k must be empty on non-index-source layer");
+                }
+
+                XTensor &compressKv = kvCache[i][2];
+                XTensor &state = kvCache[i][3];
+                if (isKvSource) {
+                    if (isEmpty(compressKv)) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 compress_kv must be non-empty on is_kv_source layer");
+                    }
+                    // Per-ratio storage block size: accept shape[1] (see
+                    // StorageBlockSize).
+                    if (compressKv.shape.size() != 4 || compressKv.shape[1] == 0 ||
+                        compressKv.shape[2] != 1 || compressKv.shape[3] != _c.headDim) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 compress kv cache shape not match [block_num, "
+                            "storage_block_size(per-ratio), 1, head_dim]");
+                    }
+                    // ratio-1 source has no state (bypass path writes no state);
+                    // ratio-2 source carries the 32-row ring state.
+                    if (ratio == 2) {
+                        if (isEmpty(state)) {
+                            throw std::runtime_error(
+                                std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                                ": CXA V4.1 state must be non-empty on ratio-2 kv source");
+                        }
+                        if (state.shape.size() != 4 || state.shape[1] == 0 || state.shape[2] != 1 ||
+                            state.shape[3] != 2 * coff * _c.headDim) {
+                            throw std::runtime_error(
+                                std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                                ": CXA V4.1 state cache shape not match [block_num, "
+                                "block_size(per-ratio), 1, 2*coff*head_dim]");
+                        }
+                    } else if (!isEmpty(state)) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 state must be empty on ratio-1 kv source");
+                    }
+                } else {
+                    // Reader layers carry the adapter-bound source
+                    // compress_kv; the bind (extract_kv_cache) has not run
+                    // during the DummyRun sizing pass, so gate the reader
+                    // compress presence check on !IsDummyRuntime. The
+                    // state-empty and ratio==0 checks are phase-invariant.
+                    if (!isEmpty(state)) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 state must be empty on non-kv-source layer "
+                            "(state is compressor-write-only)");
+                    }
+                    if (ratio > 0) {
+                        if (!rt.IsDummyRuntime()) {
+                            if (isEmpty(compressKv)) {
+                                throw std::runtime_error(
+                                    std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                                    ": CXA V4.1 compress_kv must be non-empty on ratio>0 "
+                                    "non-kv-source reader at forward (adapter must bind "
+                                    "source long_kv_cache)");
+                            }
+                            if (compressKv.shape.size() != 4 || compressKv.shape[1] == 0 ||
+                                compressKv.shape[2] != 1 || compressKv.shape[3] != _c.headDim) {
+                                throw std::runtime_error(
+                                    std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                                    ": CXA V4.1 reader compress kv shape not match [block_num, "
+                                    "storage_block_size(per-ratio), 1, head_dim]");
+                            }
+                        }
+                    } else if (!isEmpty(compressKv)) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA V4.1 compress_kv must be empty on ratio==0 layer");
+                    }
+                }
+
+                XTensor &swaKv = kvCache[i][4];
+                if (isEmpty(swaKv)) {
+                    throw std::runtime_error(std::string(__FILE__) + ":" +
+                                             std::to_string(__LINE__) +
+                                             ": CXA swa kv cache must be non-empty");
+                }
+                checkShape(swaKv, _c.blockSizes[CXA_SWA_KV], 1, _c.headDim, "swa kv cache");
+            }
+            if (hasC8) {
+                // LI-C8 still needs at least one index source layer to host the
+                // int8+scale plane; ratio==4 is no longer the trigger.
+                bool anyC8IndexSource = false;
+                for (uint32_t i = 0; i < _c.nLayers; ++i) {
+                    bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+                    if (c8Layer && LayerHasIndexer(i)) {
+                        anyC8IndexSource = true;
+                        break;
+                    }
+                }
+                if (!anyC8IndexSource) {
+                    throw std::runtime_error(std::string(__FILE__) + ":" +
+                                             std::to_string(__LINE__) +
+                                             ": CXA V4.1 LI-C8 requires an is_index_source layer");
+                }
             }
         } else {
-            if (!isEmpty(indexerState) || !isEmpty(indexerK)) {
+            // V4: validate one representative layer (ratio-driven, unchanged).
+            uint32_t checkLayer = _c.nLayers <= 2 ? 0 : 2;
+            uint32_t ratio = _c.compressRatios[checkLayer];
+            bool hasIndexer = (ratio == 4);
+            bool hasCompress = (ratio != 0);
+            uint32_t coff = 1 + (hasIndexer ? 1 : 0);  // overlap == (ratio == 4)
+            bool c8CheckLayer = !_c.indexC8Mask.empty() && _c.indexC8Mask[checkLayer];
+            if (hasC8 && !hasIndexer) {
                 throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                         ": CXA indexer cache must be empty on non-ratio==4 layer");
+                                         ": CXA LI-C8 requires a compress_ratio==4 check layer");
             }
-        }
 
-        XTensor &compressKv = kvCache[checkLayer][2];
-        XTensor &state = kvCache[checkLayer][3];
-        if (hasCompress) {
-            if (isEmpty(compressKv) || isEmpty(state)) {
-                throw std::runtime_error(
-                    std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                    ": CXA compress cache must be non-empty on ratio!=0 layer");
+            XTensor &indexerState = kvCache[checkLayer][0];
+            XTensor &indexerK = kvCache[checkLayer][1];
+            if (hasIndexer) {
+                if (isEmpty(indexerState) || isEmpty(indexerK)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA indexer cache must be non-empty on ratio==4 layer");
+                }
+                checkShape(indexerState, _c.blockSizes[CXA_INDEXER_STATE], 1,
+                           2 * coff * _c.indexHeadDim, "indexer state cache");
+                checkShape(indexerK, _c.blockSizes[CXA_INDEXER_K], 1, _c.indexHeadDim,
+                           "indexer k cache");
+                if (c8CheckLayer) {
+                    // int8 k + fp16 scale packed into one page (block-strided,
+                    // stride[0] >= blockSize*dim).
+                    const XTensor &indexerKScale = kvCache[checkLayer][CXA_INDEXER_K_SCALE];
+                    if (indexerK.dtype != INT8 || indexerKScale.dtype != FP16 ||
+                        indexerKScale.shape !=
+                            std::vector<size_t>{indexerK.shape[0], indexerK.shape[1], 1, 1}) {
+                        throw std::runtime_error(
+                            std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                            ": CXA LI-C8 requires an int8 indexer k cache and a paired fp16 "
+                            "scale cache [block_num, block_size, 1, 1]");
+                    }
+                } else if (indexerK.dtype != BF16) {
+                    throw std::runtime_error(std::string(__FILE__) + ":" +
+                                             std::to_string(__LINE__) +
+                                             ": CXA non-C8 indexer k cache must be bf16");
+                }
+            } else {
+                if (!isEmpty(indexerState) || !isEmpty(indexerK)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA indexer cache must be empty on non-ratio==4 layer");
+                }
             }
-            checkShape(compressKv, _c.blockSizes[CXA_COMPRESS_KV], 1, _c.headDim,
-                       "compress kv cache");
-            // State block_size is per-ratio (host-paged), not pinned to
-            // _c.blockSizes[CXA_STATE] — validate other dims + non-zero only;
-            // the forward reads the actual size from shape[1].
-            if (state.shape.size() != 4 || state.shape[1] == 0 || state.shape[2] != 1 ||
-                state.shape[3] != 2 * coff * _c.headDim) {
-                throw std::runtime_error(
-                    std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                    ": CXA state cache shape not match [block_num, block_size(per-ratio), 1, "
-                    "2*coff*head_dim]");
+
+            XTensor &compressKv = kvCache[checkLayer][2];
+            XTensor &state = kvCache[checkLayer][3];
+            if (hasCompress) {
+                if (isEmpty(compressKv) || isEmpty(state)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA compress cache must be non-empty on ratio!=0 layer");
+                }
+                checkShape(compressKv, _c.blockSizes[CXA_COMPRESS_KV], 1, _c.headDim,
+                           "compress kv cache");
+                // State block_size is per-ratio (host-paged), not pinned to
+                // _c.blockSizes[CXA_STATE] — validate other dims + non-zero only;
+                // the forward reads the actual size from shape[1].
+                if (state.shape.size() != 4 || state.shape[1] == 0 || state.shape[2] != 1 ||
+                    state.shape[3] != 2 * coff * _c.headDim) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA state cache shape not match [block_num, block_size(per-ratio), 1, "
+                        "2*coff*head_dim]");
+                }
+            } else {
+                if (!isEmpty(compressKv) || !isEmpty(state)) {
+                    throw std::runtime_error(
+                        std::string(__FILE__) + ":" + std::to_string(__LINE__) +
+                        ": CXA compress cache must be empty on ratio==0 layer");
+                }
             }
-        } else {
-            if (!isEmpty(compressKv) || !isEmpty(state)) {
+
+            XTensor &swaKv = kvCache[checkLayer][4];
+            if (isEmpty(swaKv)) {
                 throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                         ": CXA compress cache must be empty on ratio==0 layer");
+                                         ": CXA swa kv cache must be non-empty");
             }
+            checkShape(swaKv, _c.blockSizes[CXA_SWA_KV], 1, _c.headDim, "swa kv cache");
         }
-
-        XTensor &swaKv = kvCache[checkLayer][4];
-        if (isEmpty(swaKv)) {
-            throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                     ": CXA swa kv cache must be non-empty");
-        }
-        checkShape(swaKv, _c.blockSizes[CXA_SWA_KV], 1, _c.headDim, "swa kv cache");
     }
 }
 
@@ -3354,6 +3938,22 @@ size_t XModel::DummyRun()
     rt.InitDummyRuntime(1ull << 40);
 
     _c.maxBatchedTokens = ROUND_UP(_c.maxBatchedTokens, _c.defTpSize);
+
+    // Non-null sentinel rows so the engram block executes and its pool
+    // tensors get measured. External memory, never pool-allocated (would
+    // inflate maxUsedSize) and never dereferenced by dummy ops.
+    // Shape[0] = maxBatchedTokens (prefill ceiling); mask stays empty.
+    if (!_c.engramLayerIds.empty() && !engramWkv.empty()) {
+        rt._engramRowsVec.assign(_c.engramLayerIds.size(), XTensor());
+        for (size_t e = 0; e < _c.engramLayerIds.size() && e < engramWkv.size(); ++e) {
+            if (engramWkv[e].ptr != nullptr && !engramWkv[e].shape.empty()) {
+                // Public Init(shape, dtype, ptr) leaves .type = XTENSOR_STATIC
+                // (external/non-pool), so TensorInPool reports false here.
+                rt._engramRowsVec[e].Init({_c.maxBatchedTokens, engramWkv[e].shape[0]},
+                                          engramWkv[e].dtype, reinterpret_cast<void *>(0x1));
+            }
+        }
+    }
 
     auto buildKvCache = [&](uint32_t maxNumBlocks) {
         std::vector<std::vector<XTensor>> kvCache(_c.nLayers);
@@ -3451,9 +4051,17 @@ size_t XModel::DummyRun()
                 }
             } else if (_c.attnType == XMODEL_ATTN_CXA) {
                 uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[i];
-                bool hasIndexer = (ratio == 4);
-                bool hasCompress = (ratio != 0);
-                uint32_t coff = 1 + (hasIndexer ? 1 : 0);
+                bool hasIndexer = LayerHasIndexer(i);
+                bool hasCompress = LayerHasCompress(i);
+                uint32_t coff = LayerCoff(i);
+                // The pools below size the compressed plane as maxSeqLen / ratio;
+                // indexer/compress layers always carry a non-zero ratio by model
+                // construction -- guard so a role/ratio config mismatch fails loudly.
+                if ((hasIndexer || hasCompress) && ratio == 0) {
+                    throw std::runtime_error(std::string(__func__) + ": layer " +
+                                             std::to_string(i) +
+                                             " owns an indexer/compress pool but ratio is 0");
+                }
                 uint32_t swaBlocks =
                     _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[CXA_SWA_KV]);
                 uint32_t compKvBlocks =
@@ -3478,11 +4086,14 @@ size_t XModel::DummyRun()
                 // match registration (5 vs 6) or the pool-size walk below
                 // indexes a missing slot.
                 bool c8Layer = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+                // V4.1 has no dedicated idxComp compressor, so indexer_state is
+                // always an empty placeholder; V4 allocates it on ratio==4 layers.
+                bool hasIndexerState = hasIndexer && !IsV41();
                 XTensor indexerState =
-                    hasIndexer ? XTensor({idxStateBlocks, _c.blockSizes[CXA_INDEXER_STATE], 1,
-                                          2 * coff * _c.indexHeadDim},
-                                         embed.dtype, nullptr)
-                               : emptyTensor();
+                    hasIndexerState ? XTensor({idxStateBlocks, _c.blockSizes[CXA_INDEXER_STATE], 1,
+                                               2 * coff * _c.indexHeadDim},
+                                              embed.dtype, nullptr)
+                                    : emptyTensor();
                 XTensor indexerK =
                     hasIndexer
                         ? XTensor({idxKvBlocks, _c.blockSizes[CXA_INDEXER_K], 1, _c.indexHeadDim},
@@ -3493,10 +4104,13 @@ size_t XModel::DummyRun()
                         ? XTensor({compKvBlocks, _c.blockSizes[CXA_COMPRESS_KV], 1, _c.headDim},
                                   embed.dtype, nullptr)
                         : emptyTensor();
-                XTensor state = hasCompress ? XTensor({compStateBlocks, _c.blockSizes[CXA_STATE], 1,
-                                                       2 * coff * _c.headDim},
-                                                      embed.dtype, nullptr)
-                                            : emptyTensor();
+                // V4.1 ratio-1 kv source (bypass) writes no state; ratio-2 source
+                // carries the 32-row ring. V4 carries state on every ratio!=0 layer.
+                bool hasState = hasCompress && (!IsV41() || ratio == 2);
+                XTensor state = hasState ? XTensor({compStateBlocks, _c.blockSizes[CXA_STATE], 1,
+                                                    2 * coff * _c.headDim},
+                                                   embed.dtype, nullptr)
+                                         : emptyTensor();
                 XTensor swaKv({swaBlocks, _c.blockSizes[CXA_SWA_KV], 1, _c.headDim}, embed.dtype,
                               nullptr);
                 kvCache[i] = {indexerState, indexerK, compressKv, state, swaKv};
@@ -3556,56 +4170,93 @@ size_t XModel::DummyRun()
             attnMeta.slotMapping.emplace_back(std::vector<size_t>{batchedTokens}, INT32, nullptr);
         }
         // CXA DummyRun (shapes only): override Indexer-K — the generic loop
-        // sizes it as per-token, but it's a per-block cache; size it ratio==4
-        // per-block so pool sizing matches the real forward.
-        if (_c.attnType == XMODEL_ATTN_CXA &&
-            std::find(_c.compressRatios.begin(), _c.compressRatios.end(), 4u) !=
-                _c.compressRatios.end()) {
-            const uint32_t compBs = _c.blockSizes[CXA_COMPRESS_KV];
-            uint32_t rowsPerReq4 = _c.maxSeqLen / 4;
-            uint32_t compBlocksPerReq4 = DIV_ROUND_UP(rowsPerReq4, compBs);
-            uint32_t nBlocksPerReq4 = ((cachedLen + queryLen) / 4) - (cachedLen / 4);
-            size_t nBlocks4 = static_cast<size_t>(batchSize) * nBlocksPerReq4;
-            attnMeta.slotMapping[CXA_INDEXER_K].Init(std::vector<size_t>{nBlocks4}, INT32, nullptr);
-            attnMeta.blockTables[CXA_INDEXER_K].Init(
-                std::vector<size_t>{batchSize, compBlocksPerReq4}, INT32, nullptr);
+        // sizes it per-token, but it's a per-block cache. Size it at the
+        // first indexer layer's ratio so pool sizing matches real forward
+        // (V4: the ratio==4 layer; V4.1: the first is_index_source layer).
+        if (_c.attnType == XMODEL_ATTN_CXA) {
+            uint32_t indexerRatio = 0;
+            if (IsV41()) {
+                for (uint32_t i = 0; i < _c.nLayers; ++i) {
+                    if (LayerHasIndexer(i)) {
+                        indexerRatio = _c.compressRatios.empty() ? 0 : _c.compressRatios[i];
+                        break;
+                    }
+                }
+            } else {
+                auto it = std::find(_c.compressRatios.begin(), _c.compressRatios.end(), 4u);
+                if (it != _c.compressRatios.end()) {
+                    indexerRatio = 4;
+                }
+            }
+            if (indexerRatio > 0) {
+                const uint32_t compBs = _c.blockSizes[CXA_COMPRESS_KV];
+                uint32_t rowsPerReq = _c.maxSeqLen / indexerRatio;
+                uint32_t compBlocksPerReq = DIV_ROUND_UP(rowsPerReq, compBs);
+                uint32_t nBlocksPerReq =
+                    ((cachedLen + queryLen) / indexerRatio) - (cachedLen / indexerRatio);
+                size_t nBlocks = static_cast<size_t>(batchSize) * nBlocksPerReq;
+                attnMeta.slotMapping[CXA_INDEXER_K].Init(std::vector<size_t>{nBlocks}, INT32,
+                                                         nullptr);
+                attnMeta.blockTables[CXA_INDEXER_K].Init(
+                    std::vector<size_t>{batchSize, compBlocksPerReq}, INT32, nullptr);
+            }
         }
         return attnMeta;
     };
     uint32_t spanMax =
         static_cast<uint32_t>(DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[0]) * _c.blockSizes[0]);
 
-    auto runPrefill = [&]() -> size_t {
-        uint32_t batchSize = 1;
-        uint32_t queryLen = _c.maxBatchedTokens;
+    // Prefill pool sizing: the scheduler packs up to maxBatch concurrent
+    // requests into one forward until MNT is filled, so the pool peak
+    // depends on both patterns: (1) one MNT-sized single-seq prompt and
+    // (2) maxBatch concurrent short prompts (ceil(MNT/maxBatch) each,
+    // per-seq tensors coexisting). Measure both and take the max.
+    auto runPrefillAs = [&](uint32_t batchSize, uint32_t queryLen) -> size_t {
         uint32_t cachedLen = _c.maxSeqLen > queryLen ? _c.maxSeqLen - queryLen : 0;
         auto attnMeta = buildV2AttnMeta(batchSize, queryLen, cachedLen);
+        uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
         // kvCache is sized off blockSizes[0] (matches _attnBlockTables[0].shape[1]).
         uint32_t maxNumBlocks = DIV_ROUND_UP(queryLen + cachedLen, _c.blockSizes[0]);
         auto kvCache = buildKvCache(maxNumBlocks);
         std::vector<XTensor> deepstackInputEmbeds(_c.deepstackNumLevel);
         for (uint32_t i = 0; i < _c.deepstackNumLevel; i++) {
-            XTensor deepstackEmbed({_c.maxBatchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
+            XTensor deepstackEmbed({batchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
             deepstackInputEmbeds[i] = deepstackEmbed;
         }
-        XTensor freqsCis({_c.maxBatchedTokens, _c.ropeHeadDim}, embed.dtype, nullptr);
+        XTensor freqsCis({batchedTokens, _c.ropeHeadDim}, embed.dtype, nullptr);
         std::vector<XTensor> freqsCisVec = {freqsCis};
-        XTensor input({_c.maxBatchedTokens}, INT32, nullptr);
-        XTensor output({_c.maxBatchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
+        XTensor input({batchedTokens}, INT32, nullptr);
+        XTensor output({batchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
         XTensor logits({_c.defTpSize, _c.maxBatch, _c.vocabSize / _c.defTpSize}, embed.dtype,
                        nullptr);
-        rt.PrepareAttn(
-            attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads, _c.nKvHeads,
-            _c.blockSizes, _c.hiddenSize, _c.nRoutedExperts, _c.defDpSize,
-            static_cast<int>(embed.dtype),
-            (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
-                                           : static_cast<int>(embed.dtype),
-            _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool, _c.indexKpoolCompress);
+        rt.PrepareAttn(attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads,
+                       _c.nKvHeads, _c.blockSizes, _c.hiddenSize, _c.nRoutedExperts, _c.defDpSize,
+                       static_cast<int>(embed.dtype),
+                       (_c.nDenseLayers < _c.nLayers)
+                           ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
+                           : static_cast<int>(embed.dtype),
+                       _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
+                       _c.indexKpoolCompress, _c.candidateTopkBlocks);
         Forward(rt, input, attnMeta, kvCache, deepstackInputEmbeds, freqsCisVec, output);
         XTensor indices;
         indices.Init({batchSize}, INT32, nullptr);
         ForwardGetLogits(rt, output, indices, logits);
         return rt.maxUsedSize();
+    };
+
+    auto runPrefill = [&]() -> size_t {
+        size_t single = runPrefillAs(1u, _c.maxBatchedTokens);
+        // Multi-seq concurrent prefill: maxBatch seqs each sized to their equal
+        // share of MNT (buildV2AttnMeta clamps the tail so the total stays <= MNT).
+        // Guard maxBatch==0 (e.g. decode-only configs) and queryLen==0 (MNT<maxBatch).
+        if (_c.maxBatch > 0 && _c.maxBatchedTokens > 0) {
+            uint32_t qPerSeq = DIV_ROUND_UP(_c.maxBatchedTokens, _c.maxBatch);
+            if (qPerSeq > 0) {
+                size_t multi = runPrefillAs(static_cast<uint32_t>(_c.maxBatch), qPerSeq);
+                return std::max(single, multi);
+            }
+        }
+        return single;
     };
 
     auto runDecodeAs = [&](uint32_t batchSize, uint32_t queryLen,
@@ -3629,13 +4280,14 @@ size_t XModel::DummyRun()
         XTensor output({batchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
         XTensor logits({_c.defTpSize, _c.maxBatch, _c.vocabSize / _c.defTpSize}, embed.dtype,
                        nullptr);
-        rt.PrepareAttn(
-            attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads, _c.nKvHeads,
-            _c.blockSizes, _c.hiddenSize, _c.nRoutedExperts, _c.defDpSize,
-            static_cast<int>(embed.dtype),
-            (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
-                                           : static_cast<int>(embed.dtype),
-            _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool, _c.indexKpoolCompress);
+        rt.PrepareAttn(attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads,
+                       _c.nKvHeads, _c.blockSizes, _c.hiddenSize, _c.nRoutedExperts, _c.defDpSize,
+                       static_cast<int>(embed.dtype),
+                       (_c.nDenseLayers < _c.nLayers)
+                           ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
+                           : static_cast<int>(embed.dtype),
+                       _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
+                       _c.indexKpoolCompress, _c.candidateTopkBlocks);
         Forward(rt, input, attnMeta, kvCache, deepstackInputEmbeds, freqsCisVec, output);
         XTensor indices;
         indices.Init({batch}, INT32, nullptr);
