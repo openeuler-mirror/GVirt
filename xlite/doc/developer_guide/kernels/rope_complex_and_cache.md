@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-复数风格的旋转位置编码(complex RoPE,DeepSeek MLA 系约定):把每个 head 中长度为 `ropeDim` 的 rope 区视为 `ropeDim/2` 个复数,与 `e^{i·pos·θ_k}` 相乘完成旋转,并把整个 head(含 rope 区前的 remain 部分)按 `slot_mapping` 写入 vCache。支持正向/逆向(`inverse`,共轭旋转)与输出交错/半分两种布局(`outInterleaved`),兼容 rope 区位于 head 头部(MLA pe cache)或尾部(CXA swa kv `[remain \| rope]` 布局)两种排布。非 cache 的纯计算入口 `rope_complex` 复用同一 kernel(host 传 `output_ptr` 非 null、`vcache=nullptr`,见 [csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeComplex`)。另支持可选的整 head 缩放(`do_rotate` 开关):启用时按 host 推导的 `rotateScale`(cache 路径 `1/sqrt(vdim)`、非 cache 路径 `1/sqrt(stepDim)`)对 rope 区做 `vmuls`,用于 `rotate_activation` 类融合(详见参数表 `do_rotate`/`rotateScale`)。
+复数风格的旋转位置编码(complex RoPE,DeepSeek MLA 系约定):把每个 head 中长度为 `ropeDim` 的 rope 区视为 `ropeDim/2` 个复数,与 `e^{i·pos·θ_k}` 相乘完成旋转,并把整个 head(含 rope 区前的 remain 部分)按 `slot_mapping` 写入 vCache。支持正向/逆向(`inverse`,共轭旋转)与输出交错/半分两种布局(`outInterleaved`),兼容 rope 区位于 head 头部(MLA pe cache)或尾部(CXA swa kv `[remain \| rope]` 布局)两种排布。非 cache 的纯计算入口 `rope_complex` 复用同一 kernel(host 传 `output_ptr` 非 null、`vcache=nullptr`,见 [csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeComplex`)。另支持可选的整 head 缩放(`do_rotate` 开关):启用时按 host 推导的 `rotateScale`(cache 路径 `1/sqrt(vdim)`、非 cache 路径 `1/sqrt(stepDim)`)对 rope 区做 fp32 标量乘(`Muls`),用于 `rotate_activation` 类融合(详见参数表 `do_rotate`/`rotateScale`)。
 
 数学语义(输入按 `(r0, i0, r1, i1, ...)` 交错解释,`half = ropeDim/2`):
 
@@ -32,9 +32,9 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 | vdim | 标量 | - | uint32 | vCache 每 slot 的 head 宽度 |
 | block_size | 标量 | - | uint32 | cache 块大小,用于把平坦 slot 分解为块号与块内偏移;非 0 且 vcache/slot_mapping 非空时启用 cache 写入([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `need_v_cache` 判定段) |
 | vcacheStride | 标量(host 推导) | - | uint32 | vCache 的 dim-0 跨度(元素数),host 传 `vCache.stride[0]`;连续 cache 时等于 block_size × n_local_heads × vdim 的乘积,非连续时为宿主传入的真实跨距 |
-| inverse | 标量 | - | bool | 逆向旋转(共轭),kernel 内按 `±` 选择 vadd/vsub 方向 |
+| inverse | 标量 | - | bool | 逆向旋转(共轭),kernel 内按 `±` 选择 `Add`/`Sub` 方向 |
 | out_interleaved | 标量 | - | bool | 输出交错布局开关 |
-| do_rotate | 标量 | - | bool | 可选整 head 缩放开关(Python 末参 `do_rotate`,host 透传为内核 `doRotate`);启用时按 `rotateScale` 对 rope 区做 `vmuls` 缩放(cache 模式 `doRotate && fullHeadLoad` 缩放整 head 含 remain,非 cache 模式 `doRotate && !need_v_cache` 只缩 rope 区)。非 cache 入口 `rope_complex` 的 nope 区缩放由调用方另做 `muls` 补齐([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeComplex` 注释,关键字 `rotate_activation`) |
+| do_rotate | 标量 | - | bool | 可选整 head 缩放开关(Python 末参 `do_rotate`,host 透传为内核 `doRotate`);启用时按 `rotateScale` 对 rope 区做 `Muls` 缩放(cache 模式 `doRotate && fullHeadLoad` 缩放整 head 含 remain,非 cache 模式 `doRotate && !need_v_cache` 只缩 rope 区)。非 cache 入口 `rope_complex` 的 nope 区缩放由调用方另做 `muls` 补齐([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeComplex` 注释,关键字 `rotate_activation`) |
 | rotateScale | 标量(host 推导) | - | float | `doRotate` 缩放系数,host 内部推导(不从 Python 透传):cache 路径 `XliteOpRopeComplexAndCache` 取 `1/sqrt(vdim)`、非 cache 路径 `XliteOpRopeComplex` 取 `1/sqrt(stepDim)`([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeComplexAndCache`/`XliteOpRopeComplex`,关键字 `rotateScale = doRotate ? (1.0f / sqrtf(...))`) |
 | minPosition | 标量(内核参数,host 不透传) | - | uint64 | 非 cache 模式下跳过 `position < minPosition` 的行(不搬入、不旋转、不写回;[csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `minPosition` 跳过段,关键字 `pos_per_row < minPosition`)。cache 模式强制归零(写 cache 的行不可跳)。调用方 `indexer_prepare` 传 `top_k` 跳过稠密注意力 token 的 Q-RoPE |
 
@@ -47,7 +47,7 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 
 ## 实现原理
 
-实现位于 [csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h),C220 向量核,token 级多 Block 并行:每个 block 处理 `index = (block_idx + block_num - coreOffset) % block_num` 起、步长 `block_num` 的 token([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `first = (block_idx + block_num - coreOffset)` token 循环段)。
+实现位于 [csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h),C220 向量核,token 级多 Block 并行:每个 block 处理 `index = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum()` 起、步长 `GetBlockNum()` 的 token([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `first = (GetBlockIdx() + GetBlockNum() - coreOffset)` token 循环段)。
 
 ### UB 内存布局
 
@@ -58,39 +58,56 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 - `vRemain`:head 中 rope 区以外部分的暂存(cache 模式整 head 加载时用);
 - fp32 工作区:`inOutFP32`、`x_even`/`x_odd`、`cos`/`sin`、`x_even_cos`/`x_odd_sin`/`x_even_sin`/`x_odd_cos`(各 `ropeDim * nLocalHeads` 个 float);
 - `positionUB`(maxCnt=256 个 uint64)、`slotMappingUB`(cache 模式):索引批量预取区;
-- `rotateFP32`:`doRotate && fullHeadLoad` 条件分配(`ROUND_UP(totalHeadFPBytes, VECTOR_MAX_BYTESIZE)`,整 head 的 fp32 暂存),供 cache 路径 `vconv→vmuls(rotateScale)→vconv` 整 head 缩放使用;`doRotate` 关闭或 `!fullHeadLoad` 时分配 0 字节([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `rotateFP32` 条件分配段,关键字 `doRotate && fullHeadLoad`);
-- `vgatherIndicesUB` + `interleavedFP32`:仅 `outInterleaved` 路径的 vgather 索引表与交错暂存——`flatGather`(`ropeDim == 64` 且表装得进剩余 UB)时为扁平表(每个向量 repeat 一行 64 项、含各 head 绝对偏移),否则为单头相对偏移表(每头 vgather 基址复用);交错暂存 `interleavedFP32` 别名到 rope 数学死区 `x_odd_cos`(`ropeDim * nLocalHeads` 个 float),不额外占 UB。
+- `rotateFP32`:`doRotate && fullHeadLoad` 条件分配(`ROUND_UP(totalHeadFPBytes, VECTOR_MAX_BYTESIZE)`,整 head 的 fp32 暂存),供 cache 路径 `Cast→Muls(rotateScale)→Cast` 整 head 缩放使用;`doRotate` 关闭或 `!fullHeadLoad` 时分配 0 字节([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `rotateFP32` 条件分配段,关键字 `doRotate && fullHeadLoad`);
+- `vgatherIndicesUB` + `interleavedFP32`:仅 `outInterleaved` 路径的 Gather 索引表与交错暂存——`flatGather`(`ropeDim == 64` 且表装得进剩余 UB)时为扁平表(每个向量 repeat 一行 64 项、含各 head 绝对偏移),否则为单头相对偏移表(每头 Gather 基址复用);交错暂存 `interleavedFP32` 别名到 rope 数学死区 `x_odd_cos`(`ropeDim * nLocalHeads` 个 float,另绑 u32 视图作 Gather 目的),不额外占 UB。
 
 `assert(off <= UB_SIZE)` 保证布局可容纳。
 
 ### 数据流与流水线同步
 
-每 token 一次乒乓切换(`curr = 1 - curr`),用 4 组事件(`EVENT_ID0+curr` 数据链、`EVENT_ID2+curr` freqs 链)驱动 MTE2→V→MTE3 三级流水([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `set_flag(PIPE_V, PIPE_MTE2`/`PIPE_MTE3` 预置初始 flags 段):
+每 token 一次乒乓切换(`curr = 1 - curr`),用 4 组事件(`EVENT_ID0+curr` 数据链、`EVENT_ID2+curr` freqs 链)驱动 MTE2→V→MTE3 三级流水([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `SetFlag<HardEvent::V_MTE2`/`MTE3` 预置初始 flags 段):
 
-1. **索引批量预取**:每 256 个 token 从 GM 搬一批 `position`(及 cache 模式的 `slot_mapping`)到 UB,标量单元直接 `positionUB[idx]` 取用([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `positionUB`/`slotMappingUB` 批量预取段),用 `PIPE_S↔PIPE_MTE2` 事件同步;
-2. **输入搬入**:`copy_gm_to_ubuf` 按 `nLocalHeads` 个 head、块步长 `srcStride` 装载([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `copy_gm_to_ubuf(inputs[curr]` 搬入段);cache 模式且 remain>0 时整 head 装载(`fullHeadLoad`),否则只装 rope 区;
-3. **freqs 搬入**:`freqs_gm = freqs + pos * ropeDim`([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `freqs_gm` 搬入段);
-4. **升精度**:`vconv_f162f32` / `vconv_bf162f32` 把 rope 区升到 fp32([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vconv_f162f32`/`vconv_bf162f32` 升精度段);`fullHeadLoad` 时同时把 remain 区 `copy_ubuf_to_ubuf` 暂存到 `vRemain`([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `copy_ubuf_to_ubuf(vRemain` 暂存段);
+1. **索引批量预取**:每 256 个 token 从 GM 搬一批 `position`(及 cache 模式的 `slot_mapping`)到 UB,经共享 helper `CopyGmToUbufAligned`(32B 整倍走块计数 `DataCopy`,否则字节粒度 `DataCopyPad`),标量单元以 `LocalTensor::GetValue` 取用([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `positionUB`/`slotMappingUB` 批量预取段),用 `HardEvent::S_MTE2`/`MTE2_S` 事件同步;
+2. **输入搬入**:`DataCopy(Local, Global, DataCopyParams)` 按 `nLocalHeads` 个 burst、块步长 `srcStride` 装载([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `DataCopy(inputUb[curr]` 搬入段);cache 模式且 remain>0 时整 head 装载(`fullHeadLoad`),否则只装 rope 区;
+3. **freqs 搬入**:`freqs[pos * ropeDim]` 行视图([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `freqsView` 搬入段);
+4. **升精度**:单条 Level-0 `Cast`(两 dtype 均为无舍入 `CAST_NONE` 升精度)把 rope 区升到 fp32,行距/输入行距 repeat stride 逐参平移([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中升精度 `Cast` 段);`fullHeadLoad` 时同时把 remain 区 `DataCopy(Local, Local, DataCopyParams)` 暂存到 `vRemain`([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `DataCopy(vRemainUb` 暂存段);
 5. **计算**(纯向量指令,见下节);
-6. **降精度写回**:非交错路径一次 `vconv_f322f16`/`vconv_f322bf16r` 转换全部头;交错路径在 `ropeDim == 64`(行与 head 对齐)且扁平表装得进剩余 UB 时(`flatGather`),一次多 repeat `vgather` 把整 token 重排为 `[r0,i0,r1,i1,...]` 后再一次 `vconv` 整体转换(替代每头 `vgather`+`vconv`+双 `pipe_barrier` 串行链,该链是 prefill 交错路径的主导开销);其余形态(ropeDim 非 64、表超 UB)退回逐头循环([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vconv_f322f16`/`vgather` 降精度写回段);`fullHeadLoad` 时把 remain 区拷回输出缓冲;
-7. **(可选)doRotate 缩放 + 写出**:`doRotate` 启用时先对旋转结果做 `vmuls(rotateScale)` 缩放——非 cache 路径(`doRotate && !need_v_cache`)直接对 fp32 rope 区缩放,cache 路径(`doRotate && fullHeadLoad`)对整 head(含 remain)做 `vconv→vmuls(rotateScale)→vconv` 缩放回原 dtype([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `doRotate` 缩放两段);随后写出([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 cache/output 写出段):cache 模式把整 head 写到 `v_cache + (slot / block_size) * MAX(vcacheStride, block_size*nLocalHeads*vdim) + (slot % block_size) * nLocalHeads * vdim`,若 `output_ptr` 非空再把 rope 区写到 output;非 cache 模式直接写 output。
+6. **降精度写回**:非交错路径一次 Level-0 `Cast`(f16 `CAST_NONE`/bf16 `CAST_RINT`)转换全部头;交错路径在 `ropeDim == 64`(行与 head 对齐)且扁平表装得进剩余 UB 时(`flatGather`),一次多 repeat Level-0 `Gather`(全 1 位掩码、`dstRepStride=8`)把整 token 重排为 `[r0,i0,r1,i1,...]` 后再一次 `Cast` 整体转换(替代每头 `Gather`+`Cast`+双 `PipeBarrier` 串行链,该链是 prefill 交错路径的主导开销);其余形态(ropeDim 非 64、表超 UB)退回逐头循环(逐头 `Gather` 元素数掩码 + Level-2 `Cast(count=ropeDim)` 折叠原 count 掩码窗口,[csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `Gather`/`Cast` 降精度写回段);`fullHeadLoad` 时把 remain 区拷回输出缓冲;
+7. **(可选)doRotate 缩放 + 写出**:`doRotate` 启用时先对旋转结果做 `Muls(rotateScale)` 缩放——非 cache 路径(`doRotate && !need_v_cache`)直接对 fp32 rope 区缩放,cache 路径(`doRotate && fullHeadLoad`)对整 head(含 remain)做 `Cast→Muls(rotateScale)→Cast` 缩放回原 dtype([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `doRotate` 缩放两段);随后写出([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 cache/output 写出段):cache 模式把整 head 写到 `v_cache + (slot / block_size) * MAX(vcacheStride, block_size*nLocalHeads*vdim) + (slot % block_size) * nLocalHeads * vdim`(经共享 helper `CopyUbufToGmAligned`,32B 整倍走块计数 `DataCopy`,否则字节粒度 `DataCopyPad`),若 `output_ptr` 非空再把 rope 区写到 output;非 cache 模式直接写 output。
 
 ### 关键计算步骤
 
 全部在 fp32 域完成([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 fp32 计算段):
 
-1. **奇偶分离**:`vreducev2` 以 step=1/2 分别抽取偶数 lane(`x0,x2,...` → real)与奇数 lane(`x1,x3,...` → imag)——同时用于 freqs 表(得到交错的 cos/sin 序列)与输入([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vreducev2` 奇偶分离段);
-2. **四组乘积**:`vmul` 计算 `x_even*cos`、`x_odd*sin`、`x_even*sin`、`x_odd*cos`(head 间块步长 `half_rope_blocks`,[csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中四组 `vmul` 乘积段);
+1. **奇偶分离**:`vreducev2`(R16 起经 AscendC **GatherMask 非弃用立即数形态**发射——dav_c220 impl 先按 reduceMode 切计数掩码模式、`set_vector_mask(0, mask 实参)` 驱动后直发同一条指令,末尾 `SetMaskNorm` 仅切模式、不重置掩码值,寄存器残留 (0, mask),由调用点既有恢复行复位;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现,A5 编译不过,不用)以 step=1/2 分别抽取偶数 lane(`x0,x2,...` → real)与奇数 lane(`x1,x3,...` → imag)——同时用于 freqs 表(得到交错的 cos/sin 序列)与输入,掩码由 kernel_macro.h 的 `SetMask(ropeDim)` 供给([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vreducev2` 奇偶分离段);
+2. **四组乘积**:Level-0 `Mul` 计算 `x_even*cos`、`x_odd*sin`、`x_even*sin`、`x_odd*cos`(head 间块步长 `half_rope_blocks`,表侧 `src1RepStride=0` 按行广播,[csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中四组 `Mul` 乘积段);
 3. **复数乘法合成**(`inverse` 二选一,[csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `inverse` 复数乘法合成段):
-   - 正向:`real = x_even*cos - x_odd*sin`(`vsub`),`imag = x_even*sin + x_odd*cos`(`vadd`),其中 imag 写到 `inOutFP32 + ropeDim/2`;
+   - 正向:`real = x_even*cos - x_odd*sin`(`Sub`),`imag = x_even*sin + x_odd*cos`(`Add`),其中 imag 写到 `inOutFP32 + ropeDim/2`;
    - 逆向:符号取反,即旋转 `-θ`。
 
-交错输出路径在 kernel 启动时填一张 vgather 索引表,按 `flatGather` 是否成立分两种:`ropeDim == 64`(行与 head 对齐)且表装得进剩余 UB 时用扁平表——表项为每个输出槽位的绝对源字节偏移(含各 head 基址),标量单元只填第 0 行模板 `indices[2k] = k*4`(real[k])、`indices[2k+1] = (half+k)*4`(imag[k]),其余行各用一条 `vadds` 加上 head 基址(把每次 launch 的标量开销限制在 O(nLocalHeads),decode 不为填表买单),之后每 token 一次多 repeat `vgather` 把整 token 半分布局 `[r0..r31 | i0..i31]` 重排为 `[r0,i0,r1,i1,...]`;其余形态退回相对偏移表 + 每头一次 `vgather` 的逐头链([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vgatherIndicesUB` 索引表填写与 `vgather` 重排两段)。
+四组乘积与合成均以 Level-0 位掩码 `halfMask`(原 `SetMask(ropeDim/2)` 寄存器值的逐位复现,低 `ropeDim/2` 条 fp32 lane)限制写宽,掩码取值随调用自设、循环内原逐点掩码编排折叠进 mask 实参。
+
+交错输出路径在 kernel 启动时填一张 Gather 索引表,按 `flatGather` 是否成立分两种:`ropeDim == 64`(行与 head 对齐)且表装得进剩余 UB 时用扁平表——表项为每个输出槽位的绝对源字节偏移(含各 head 基址),标量单元只填第 0 行模板 `indices[2k] = k*4`(real[k])、`indices[2k+1] = (half+k)*4`(imag[k]),其余行各用一条 Level-2 `Adds`(`count=ropeDim`,即原 repeat-1 全掩码 `vadds`)加上 head 基址(把每次 launch 的标量开销限制在 O(nLocalHeads),decode 不为填表买单),之后每 token 一次多 repeat Level-0 `Gather` 把整 token 半分布局 `[r0..r31 | i0..i31]` 重排为 `[r0,i0,r1,i1,...]`;其余形态退回相对偏移表 + 每头一次 `Gather` 的逐头链([csrc/kernels/rope_complex_and_cache.h](../../../csrc/kernels/rope_complex_and_cache.h) 的 `rope_complex_and_cache` 中 `vgatherIndicesUB` 索引表填写与 `Gather` 重排两段)。
+
+### AscendC 迁移注记(路线 A)
+
+本算子已按路线 A 完成 CCE 内联 API → AscendC 迁移(函数骨架、UB 布局、逐行事件编排逐字节保持,仅替换调用表面):
+
+- 搬运:`copy_gm_to_ubuf`(带 `srcGap` 的 `nLocalHeads` 多 burst)→ `DataCopy(Local, Global, DataCopyParams)` 字段平移;`CopyGmToUbufAligned`(position/slot/freqs)与 `CopyUbufToGmAligned`(vcache)r11 起恢复直调共享 helper(张量签名),32B 整除性分派(`DataCopy` 块计数 / `DataCopyPad` 字节粒度)由 helper 内部处理;`copy_ubuf_to_ubuf`(remain 暂存/写回)→ `DataCopy(Local, Local, DataCopyParams)`;
+- 同步:`set_flag`/`wait_flag`/`pipe_barrier` → `SetFlag`/`WaitFlag<HardEvent::V_MTE2|MTE2_V|MTE3_V|V_MTE3|MTE3_MTE2|S_MTE2|MTE2_S|V_S|S_V>`/`PipeBarrier<PIPE_V|PIPE_ALL>`(事件 ID 含运行时 `EVENT_ID0+curr` 逐条平移);`set_atomic_none` → `SetAtomicNone`;`block_idx`/`block_num` → `GetBlockIdx()`/`GetBlockNum()`;
+- 寻址:UB 裸指针布局(`reinterpret_cast<__ubuf__ T*>(off)`) → 同偏移 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造(无 TPipe);UB 标量读/写 `p[i]` → `GetValue`/`SetValue`;GM 行偏移 `(__gm__ T*)p + off` → `GlobalTensor::operator[]` 视图;inOut/交错暂存另绑 u32 视图供 Gather(源/目的按位型收集);
+- 旋转核心走 **Level-0**:升精度/降精度 `vconv` 的行距 repeat stride(rope 区 pitch vs 输入行 pitch,cache 路径非规范)不可折叠 Level-2,`vconv_f162f32`/`vconv_f322f16`/`vconv_f322bf16r` → Level-0 `Cast(CAST_NONE/CAST_RINT)` + `UnaryRepeatParams` 逐参平移(升精度两 dtype 同为无舍入,收敛单条);四组乘积/合成的 `vmul`/`vsub`/`vadd` → Level-0 `Mul`/`Sub`/`Add`(表侧 `src1RepStride=0` 广播、半窗掩码均不可折叠 Level-2;原 `SetMask(ropeDim/2)` 折叠进 mask 实参,数组按 `{set_vector_mask 第 2 参, 第 1 参}` 排布,与 rope_and_cache 的 rotMask 同约定);
+- **Level-2 包络计数**:`vmuls`(doRotate 两路径)→ `Muls`,count = repeat × `VECTOR_MAX_NUM_OF_FP32`(块取整包络,尾 lane UB 残留与迁移前一致);rotate 整 head 往返的 `vconv_*` → Level-2 `Cast` 同包络(升精度两 dtype 收敛单条,降精度 f16 `CAST_NONE`/bf16 `CAST_RINT` 分支保留);
+- **Gather**:`vgather`(扁平多 repeat 全掩码)→ Level-0 `Gather(dst, src, srcOffset, srcBaseOffset=0, 全 1 位掩码, repeat, dstRepStride=8)`(原绝对基址由 inOutU32 张量承载);逐头 count 掩码窗口形态 → 单 mask 元素计数形(R10 indexer_prepare 先例);窗口内 `vconv` → Level-2 `Cast(count=ropeDim)`(count 掩码窗口折叠,mla_prepare_c8 先例),窗口外的 `set_mask_count`/`set_vector_mask`/`set_mask_norm` 编排随折叠删除;
+- **保留的 raw CCE 表面**:`vreducev2` × 4 已于 R16 换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`;impl 以 `set_vector_mask(0, mask 实参)` 驱动同一条 vreducev2、寄存器残留 (0, mask) 不自恢复;deprecated 1:1 形态 dav_3510 无 `GatherMaskImpl` 实现,A5 编译不过,不用),其消费的 `SetMask(ropeDim)` 亦保留)、入口/出口的 `set_mask_norm()` + `set_vector_mask(-1,-1)` 两对与循环中 `set_vector_mask(-1,-1)` 恢复行(复位 GatherMask 调用残留的 (0, mask) 并钉住 normal 模式与全掩码值,防同核前序内核残留 count 模式;其余向量调用均自设掩码,各路径出口掩码态与迁移前一致)、文件级 `#define UBA(T)`(indexer_prepare.h 经 include 本文件取用);
+- 本内核无 `vsin`/`vcos`/三角函数指令:RoPE 由 host 预计算 freqs 复数表驱动,内核只查表 + 乘加,故 AscendC 的 `Sin`/`Cos`(vec_unary) 无迁移触点;
+- `ROPE_COMPLEX_CACHE_FUNC_DEFINE` 入口宏、模板签名(含默认实参与 `nextCoreOffset` 出参,compressor/indexer_prepare/mla_prepare 直接调用)、`__DAV_C220_VEC__` 守卫与 `#else` 空桩保持原样。
 
 ### 测试参考
 
-- [tests/kernels/rope_complex.py](../../../tests/kernels/rope_complex.py):非 cache 路径(n_local_heads=64,inverse × interleaved × (rope_dim, q_dim) 组合),与 torch `view_as_complex` 复数乘对比;
-- [tests/kernels/rope_complex_and_cache.py](../../../tests/kernels/rope_complex_and_cache.py):cache 路径(CXA `[remain|rope]` head_dim 512/128 与 MLA rope-only 64,n_local_heads=1),校验 vCache 逐 slot 与参考一致。
+- [tests/kernels/rope_complex.py](../../../tests/kernels/rope_complex.py):非 cache 路径(n_local_heads=64,inverse × interleaved × (rope_dim, q_dim) 组合,含 doRotate+`muls` 组合的 rotate_activation 对拍),与 torch `view_as_complex` 复数乘对比;
+- [tests/kernels/rope_complex_and_cache.py](../../../tests/kernels/rope_complex_and_cache.py):cache 路径(CXA `[remain|rope]` head_dim 512/128 与 MLA rope-only 64,n_local_heads=1,交错/半分 × doRotate),校验 vCache 逐 slot 与参考一致;另含 slot=-1 哨兵(跳过 paged 写)回归;
+- 组合回归:[tests/kernels/mla_prepare.py](../../../tests/kernels/mla_prepare.py)(norm + 本内核 pe-cache 路径)、[tests/kernels/test_indexer_prepare.py](../../../tests/kernels/test_indexer_prepare.py)(长序列 `is_long` 走已迁 indexer_prepare + 本内核多头扁平 Gather 路径,含 `minPosition=top_k` 跳行)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
