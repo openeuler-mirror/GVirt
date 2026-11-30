@@ -3514,6 +3514,15 @@ void XliteOpHcAct(XRuntime &rt, XTensor &mixes, const XTensor &hcScale, const XT
                                  " (merge) must be BF16!");
     }
 
+    // Gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult); hcMult == 8
+    // hits the len == typeLen (32 / sizeof(float) == 8) special case and becomes a
+    // full mask, so the gathers would collect 64 lanes instead of 8. Routed configs
+    // use hcMult == 4; reject the special-case value rather than run it wrong.
+    if (hcMult == 8) {
+        throw std::runtime_error(DBG_PREFIX +
+                                 "hcMult == 8 hits the SetMask full-mask special case");
+    }
+
     uint32_t m = mixes.shape[0];
     uint32_t hidden = output.shape[1];
     aclrtlaunch_hc_act_float(PickMinBlockNum(rt.aivNum, m), rt.stream, mixes.ptr, hcBase.ptr,
