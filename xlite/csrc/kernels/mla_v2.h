@@ -62,12 +62,10 @@ public:
         this->blockTableStride = this->dense ? 0 : blockTableStride;
         this->topK = topkIndices != nullptr ? topK : 0;
 
-        // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins —
-        // AscendC GetBlockIdx() returns a
-        // subblock-flattened index on the AIV (get_block_idx() *
-        // get_subblockdim() + get_subblockid()) while the AIC sees the raw block
-        // id, so swapping here would desync the qk ping-pong workspace
-        // addressing between the AIC writer and the AIV reader.
+        // MIX_AIC_1_2 kernel: keep raw block_idx/block_num builtins here.
+        // AscendC GetBlockIdx() returns a subblock-flattened id on the AIV but
+        // the raw block id on the AIC, and the qk ping-pong workspace below
+        // must be addressed identically by the AIC writer and the AIV reader.
         this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
         this->qk[1].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
                                     block_num * XLITE_MAX_M0 * qkStride);
@@ -79,17 +77,14 @@ public:
     __aicore__ inline void RunAic()
     {
         // set_padding/set_nd_para are cube-side matmul config primitives with no
-        // AscendC counterpart in CANN 9.1.0 (same keep-face as attention/cxa and
-        // indexer_topk); set_atomic_none -> SetAtomicNone.
+        // AscendC counterpart in CANN 9.1.0.
         set_padding(0);
         SetAtomicNone();
         set_nd_para((uint64_t)1);
 
-        // Cross-core handshake (AIC side): CrossCoreSetFlag<2, PIPE_FIX> /
-        // CrossCoreWaitFlag replace ffts_cross_core_sync / wait_flag_dev (the dav_c220
-        // impl encodes the same config word 1 | mode<<4 | flag<<8 internally; mode 2 =
-        // inner-group aic/aiv sync). Flag 0 = QK scores done (AIC->AIV), flag 1 =
-        // softmax done (AIV->AIC, waited below).
+        // Cross-core handshake (AIC side), mode 2 = inner-group aic/aiv sync:
+        // flag 0 = QK scores done (AIC->AIV), flag 1 = softmax done (AIV->AIC,
+        // waited below).
 
         int lastBatchIdx, lastQueryTaskOffset, lastQueryTaskLen, last, lastAbsorbOffset,
             lastCalcLen;
@@ -153,7 +148,7 @@ public:
                 GlobalTensor<Dtype> batchPeCache =
                     dense ? peCache[(uint64_t)cacheRow * peCacheStride] : peCache;
 
-                // do queryIdx & (0，nHeads)'s QK
+                // QK for queryIdx across heads [0, nHeads).
                 uint32_t mhOffset = queryTaskOffset * nHeads;
                 uint32_t absorbOffset = mhOffset * kvLoraRank;
                 uint32_t qrOffset = mhOffset * ropeHeadDim;
@@ -210,15 +205,15 @@ public:
     __aicore__ inline void RunAiv()
     {
         SetAtomicNone();
-        // Conservative mask-mode init kept from the legacy entry:
-        // RunAivSoftmax/RunAivSoftmaxPingPong mix Level-0 masked calls with the
-        // retained raw-pointer ReduceMaxV2/ReduceSumV2 helpers, which read the
-        // mask register with the mode pinned at norm / full mask.
+        // Conservative mask-mode init: RunAivSoftmax/RunAivSoftmaxPingPong mix
+        // Level-0 masked calls with the retained raw-pointer ReduceMaxV2/ReduceSumV2
+        // helpers, which read the mask register with the mode pinned at norm /
+        // full mask.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        // Cross-core handshake (AIV side): flag 1 = softmax done (AIV->AIC), set
-        // below; flag 0 = QK done (AIC->AIV), waited below. Same CrossCore* encoding
-        // as RunAic (mode 2 = inner-group aic/aiv sync).
+        // Cross-core handshake (AIV side), mode 2 = inner-group aic/aiv sync:
+        // flag 1 = softmax done (AIV->AIC), set below; flag 0 = QK done
+        // (AIC->AIV), waited below.
 
         int curr = 0;
         int queryStart = -1;

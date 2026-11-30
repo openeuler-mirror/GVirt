@@ -18,7 +18,7 @@ oAbsorb = softmax_causal(QK) · kCache
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/mla.py` 的 `mla_v2(rt, qWithQr_xlite, ...)` 调用点,关键字 `mla_v2(rt, qWithQr_xlite`;dense 用例在同文件的 `mla_v2 dense` 分支):
+Python 侧调用(`tests/kernels/mla.py` 的 `mla_v2(rt, qWithQr_xlite, ...)` 调用点,关键字 `mla_v2(`;dense 用例在同文件的 `mla_v2 dense` 分支):
 
 ```python
 mla_v2(
@@ -107,7 +107,7 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 
 - `m0 = densePerQuery ? nHeads : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads)` 自适应(同 attention,`csrc/kernels/kernel_macro.h` 的 `GetOptimalM0` + `XliteFitM0ToHeads`;每 query 一行的 dense 模式直接取 nHeads,一个 tile 一 token),`queryTileSize = m0 / nHeads`——MLA 每 batch 一次算**全部 nHeads 个头**(无 KV 头分组),`mSize = queryTaskLen * nHeads` 行拼成 Cube 的 M 维。
 - 任务空间为 `queryNum`(每 batch),核间用 `firstCore = (GetBlockIdx()+GetBlockNum()-coreOffset) % GetBlockNum()` 的循环 stride 分配,`coreOffset` 跨 batch 累计保证相邻 batch 起始核轮转、负载均衡(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `firstCore`/`coreOffset`)。
-- dense 模式 `calcLen` clip 到 maxSeqLen(连续 cache 的每请求容量,见 `csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `dense && calcLen > maxSeqLen`);per-batch KV 视图 dense 时按 dim-0 跨度取 `kCache[batchIdx * kCacheStride]` 子视图,sparse 时走 blockTable(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `batchKCache = kCache[batchIdx * kCacheStride]`)。
+- dense 模式 `calcLen` clip 到 maxSeqLen(连续 cache 的每请求容量,见 `csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `dense && calcLen > maxSeqLen`);per-batch/per-query KV 视图 dense 时按 dim-0 跨度取 `kCache[cacheRow * kCacheStride]` 子视图(`cacheRow = densePerQuery ? queryTaskOffset : batchIdx`),sparse 时走 blockTable(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `batchKCache =`)。
 
 ### AIC 侧:MlaAicHelper 的吸收式双 GEMM
 
@@ -126,12 +126,30 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 ### AIV 侧:softmax 与 top-k 路径
 
 - **topK == 0**:`RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmax`,转发至 `RunAivSoftmaxLong`)(见 attention 文档),带 `hasScale=true, scale`(QK 乘 scale 在 softmax 内完成)、causal 由 `calcSoftmaxLen = cachedLen + queryTaskStart + 1` + maskOff/headStride=nHeads 实现(`csrc/kernels/mla_v2.h` 的 `RunAiv`,关键字 `calcSoftmaxLen`/`RunAivSoftmax`)。
-- **topK > 0**(DSA，与缓存布局无关):`RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`)。该路径先用 `vcmpvs_ge/vcmpvs_lt + vand` 生成命中位图,`vgather` 按 topkIndices 从 QK 行中收集 topK 个分数(未命中的槽位填 -3.4e38),对收集后的 topK 长度做 softmax,再用标量 scatter 按 64 槽粒度把概率散回原 token 位置、其余位置清零(均见 `RunAivSoftmaxPingPong`,关键字 `vcmpvs_ge`/`vgather` 与 scatter 段)。行有效长度 `calcLen > topK` 时才启用,否则退化为全量(`csrc/kernels/mla_v2.h` 的 `RunAiv`,关键字 `calcLen > topK`)。
+- **topK > 0**(DSA，与缓存布局无关):`RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`)。该路径先用 `CompareScalar`(原 `vcmpvs_ge`/`vcmpvs_lt`)+ `And`(原 `vand`)生成命中位图,`Gather`(原 `vgather`)按 topkIndices 从 QK 行中收集 topK 个分数(未命中的槽位填 -3.4e38),对收集后的 topK 长度做 softmax,再用标量 scatter 按 64 槽粒度把概率散回原 token 位置、其余位置清零(均见 `RunAivSoftmaxPingPong`,关键字 `CompareScalar`/`Gather(inTopKU16` 与 scatter 段)。行有效长度 `calcLen > topK` 时才启用,否则退化为全量(`csrc/kernels/mla_v2.h` 的 `RunAiv`,关键字 `calcLen > topK`)。
 - **outN 对齐**:softmax 输出行宽取 `ROUND_UP(calcLen, 4*svk0)`(clip 到 maxSeqLen),因为 RunAicSV 每次读 4*svk0=256 列 QK,残留脏数据会沿 KV 维混进 SV 累加(`csrc/kernels/mla_v2.h` 的 `RunAiv`,关键字 `4 * svk0`)。
 
 ### 跨核同步
 
-与 attention 相同:QK 完成 `ffts_cross_core_sync(PIPE_FIX, flag0)` → AIV softmax(flag1)→ AIC `wait_flag_dev(1)` 后 SV;相邻任务错峰,末尾补做(`csrc/kernels/mla_v2.h` 的 `RunAic`(关键字 `ffts_cross_core_sync`)与 `RunAiv`(关键字 `ffts_cross_core_sync`))。
+与 attention 相同:QK 完成 `CrossCoreSetFlag<2, PIPE_FIX>(0)` → AIV softmax → AIC `CrossCoreWaitFlag(1)` 后 SV,softmax 完成由 AIV `CrossCoreSetFlag<2, PIPE_MTE3>(1)` 回告(R15-2 换出,原 `ffts_cross_core_sync`/`wait_flag_dev`,flag 编排不变);相邻任务错峰,末尾补做(`csrc/kernels/mla_v2.h` 的 `RunAic`(关键字 `CrossCoreSetFlag`)与 `RunAiv`(关键字 `CrossCoreSetFlag`))。
+
+### AscendC 迁移说明（路线 A 收尾）
+
+本文件是 MIX 协同 wrapper：AIC 侧 GEMM 走 `MlaAicHelper`（`mla_aic_helper.h`，已 AscendC），AIV 侧 softmax 走 `softmax_attn_aiv.h`（R12 已迁）。第 13 轮收尾清理把 wrapper 自身残留的 CCE 内联迁到 AscendC，函数骨架、流水编排与入口签名不变：
+
+| 原 CCE 调用 | AscendC 替换 | 位置与依据 |
+|---|---|---|
+| `set_atomic_none()` | `SetAtomicNone()` | `RunAic`/`RunAiv` 入口（AIC 侧 CUBE 编译同样可用，indexer_topk 同款实证） |
+| `get_subblockid()` | `GetSubBlockIdx()` | `RunAiv` 工作切分（impl 直落同一 intrinsic，1:1） |
+
+有意保留的 CCE 表面（与 attention/cxa/indexer_topk 同款保留面）：
+
+- **`block_idx`/`block_num`**（`Init` 的 qk workspace 寻址与 `RunAiv` 的任务切分）：本算子为 `KERNEL_TYPE_MIX_AIC_1_2`，dav_c220 的 `GetBlockIdxImpl()` 在 AIV 返回 subblock 展平索引（`get_block_idx()*get_subblockdim()+get_subblockid()`）、AIC 返回裸 block id（indexer_prepare_c8 实证死锁）。qk ping-pong workspace 的地址必须 AIC 写者与 AIV 读者一致、任务切分公式两侧同值，故保留裸内建；`RunAic` 既有的 `GetBlockIdx()/GetBlockNum()` 在 AIC 上即返回裸值，与 AIV 裸 `block_idx` 同值（预存在状态，保持不动）。
+- **跨核阶段同步原语 `wait_flag_dev` / `ffts_cross_core_sync`**：R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正),AIC↔AIV 三级流水握手（QK→softmax→SV）的 flag 编排不变。
+- **`set_padding(0)` / `set_nd_para(1)`**：CUBE 侧 matmul 配置原语，CANN 9.1.0 无 AscendC 等价。
+- **`RunAiv` 入口 `set_mask_norm()+set_vector_mask(-1,-1)`**：保守保留（判据）——被调 softmax 函数混用 Level-0 掩码调用与保留的 CCE 签名树归约 helper（`ReduceMaxV2`/`ReduceSumV2`），后者按当前掩码寄存器值运行。
+
+验证（固定 seed）：`tests/kernels/mla.py` 全量 28 work × 4 models——主路径 112 场景与 sparse-topk 260 场景走 flash_mla_v2（不受本轮影响、作对照），dense 184 场景与 `--dsa-cp` 12 场景走本算子（`XliteOpMLAV2` dense 分支 / `XliteOpDsaCpGatherMLA`）。迁移前后执行/跳过场景集合逐行一致（556 executed / 76 skipped / 0 FAIL，日志仅时间戳不同），`--dsa-cp` 亦 12/12 PASS。该测试存在预存在的 bf16 近平局 flakiness（随 seed 漂移、非回归，前轮已备案）；本轮固定 seed 下迁移前后 flaky 集合均为空。日志 `agent_log_scripts/ascendc_migration/mla_v2/`。
 
 ### 关键代码位置
 
