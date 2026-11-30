@@ -22,7 +22,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                 1, totalDim, qLoraRank, 0, 0, true, nullptr, tpSize, nullptr, nullptr, 0, 0, 0,
                 &coreOffset);
 
-    uint32_t first = (block_idx + block_num - coreOffset) % block_num;
+    uint32_t first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
     if (first >= tokens) {
         return;
     }
@@ -33,193 +33,286 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     uint32_t repeat = latentDim / VECTOR_MAX_NUM_OF_FP32;
     uint32_t ropeRepeat = DIV_ROUND_UP(ropeDim, VECTOR_MAX_NUM_OF_FP32);
     float invDim = 1.0f / latentDim;
+    // One repeat covers VECTOR_MAX_NUM_OF_FP32 fp32 lanes, so the count APIs take
+    // repeat * lanes (== latentDim; the host enforces latentDim % 128 == 0).
+    int32_t calcCount = (int32_t)repeat * VECTOR_MAX_NUM_OF_FP32;
 
-    __ubuf__ Dtype *inputs[PINGPONG_BUF_NUM];
-    __ubuf__ Dtype *normalized[PINGPONG_BUF_NUM];
+    GlobalTensor<Dtype> attnQkvcGm;
+    GlobalTensor<Dtype> kvNormGm;
+    GlobalTensor<Dtype> kvNormBiasGm;
+    GlobalTensor<Dtype> attnNormKvcGm;
+    GlobalTensor<float> freqsGm;
+    GlobalTensor<int64_t> positionGm;
+    GlobalTensor<int32_t> slotsGm;
+    GlobalTensor<int8_t> cacheGm;
+    GlobalTensor<Dtype> peCacheGm;
+    GlobalTensor<float> scaleCacheGm;
+    attnQkvcGm.SetGlobalBuffer((__gm__ Dtype *)attnQkvc);
+    kvNormGm.SetGlobalBuffer((__gm__ Dtype *)kvNorm);
+    kvNormBiasGm.SetGlobalBuffer((__gm__ Dtype *)kvNormBias);
+    attnNormKvcGm.SetGlobalBuffer((__gm__ Dtype *)attnNormKvc);
+    freqsGm.SetGlobalBuffer((__gm__ float *)freqs);
+    positionGm.SetGlobalBuffer((__gm__ int64_t *)position);
+    slotsGm.SetGlobalBuffer((__gm__ int32_t *)slots);
+    cacheGm.SetGlobalBuffer((__gm__ int8_t *)cache);
+    peCacheGm.SetGlobalBuffer((__gm__ Dtype *)peCache);
+    scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
+
+    // Ping-pong UB windows (byte offsets from the window start). The raw __ubuf__
+    // pointers feed the retained raw-signature helpers (KmUbView for GatherMask,
+    // norm.h reduce_sum/duplicate_item, mla_cache_c8_quant); the LocalTensor views
+    // serve the count APIs. packed holds [latent int8 | pe Dtype | scale float];
+    // peUb/scaleUb bind its interior slots.
+    uint32_t inputBytes = ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
+    uint32_t normalizedBytes = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
+    uint32_t packedBytes = ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
+    uint32_t trigBytes = ROUND_UP(ropeDim * sizeof(float), VECTOR_REPEAT_BYTESIZE);
+    LocalTensor<Dtype> inputsUb[PINGPONG_BUF_NUM];
+    LocalTensor<Dtype> normalizedUb[PINGPONG_BUF_NUM];
+    LocalTensor<int8_t> packedUb[PINGPONG_BUF_NUM];
+    LocalTensor<Dtype> peUb[PINGPONG_BUF_NUM];
+    LocalTensor<float> scaleUb[PINGPONG_BUF_NUM];
+    LocalTensor<float> trigUb[PINGPONG_BUF_NUM];
     __ubuf__ int8_t *packed[PINGPONG_BUF_NUM];
     __ubuf__ float *trig[PINGPONG_BUF_NUM];
     uint64_t off = 0;
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        inputs[curr] = reinterpret_cast<__ubuf__ Dtype *>(off);
-        off += ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
-        normalized[curr] = reinterpret_cast<__ubuf__ Dtype *>(off);
-        off += ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
+        inputsUb[curr] =
+            LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, inputBytes / sizeof(Dtype));
+        off += inputBytes;
+        normalizedUb[curr] =
+            LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, normalizedBytes / sizeof(Dtype));
+        off += normalizedBytes;
         packed[curr] = reinterpret_cast<__ubuf__ int8_t *>(off);
-        off += ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
+        packedUb[curr] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, packedBytes);
+        peUb[curr] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off + latentDim, ropeDim);
+        scaleUb[curr] =
+            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off + scaleOffset, groupNum);
+        off += packedBytes;
         trig[curr] = reinterpret_cast<__ubuf__ float *>(off);
-        off += ROUND_UP(ropeDim * sizeof(float), VECTOR_REPEAT_BYTESIZE);
+        trigUb[curr] =
+            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, trigBytes / sizeof(float));
+        off += trigBytes;
     }
     uint32_t calcBytes = latentDim * sizeof(float);
+    // x doubles as the norm calc row (latentDim fp32) and the RoPE row (ropeRepeat *
+    // VECTOR_MAX_NUM_OF_FP32 fp32 == trigBytes); MAX picks the larger envelope.
+    uint32_t xBytes = MAX(calcBytes, trigBytes);
     auto x = reinterpret_cast<__ubuf__ float *>(off);
-    off += MAX(calcBytes, ROUND_UP(ropeDim * sizeof(float), VECTOR_REPEAT_BYTESIZE));
+    LocalTensor<float> xUb(TPosition::VECCALC, (uint32_t)off, xBytes / sizeof(float));
+    off += xBytes;
     auto tmp = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> tmpUb(TPosition::VECCALC, (uint32_t)off, latentDim);
     off += calcBytes;
-    auto weight = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> weightUb(TPosition::VECCALC, (uint32_t)off, latentDim);
     off += calcBytes;
-    auto bias = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> biasUb(TPosition::VECCALC, (uint32_t)off, latentDim);
     off += calcBytes;
-    __ubuf__ float *rope[8];
+    LocalTensor<float> ropeUb[8];
+    // ropeBase anchors the GatherMask destination views (even/odd/cos/sin
+    // windows at i * trigBytes).
+    auto ropeBase = reinterpret_cast<__ubuf__ float *>(off);
+    uint32_t ropeStep = trigBytes / sizeof(float);
     for (uint32_t i = 0; i < 8; ++i) {
-        rope[i] = reinterpret_cast<__ubuf__ float *>(off);
-        off += ROUND_UP(ropeDim * sizeof(float), VECTOR_REPEAT_BYTESIZE);
+        ropeUb[i] =
+            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, trigBytes / sizeof(float));
+        off += trigBytes;
     }
     auto amaxBuf = reinterpret_cast<__ubuf__ float *>(off);
     off += VECTOR_REPEAT_BYTESIZE;
     auto factorBuf = reinterpret_cast<__ubuf__ float *>(off);
     off += VECTOR_REPEAT_BYTESIZE;
-    auto halfValues = reinterpret_cast<__ubuf__ half *>(off);
+    LocalTensor<half> halfUb(TPosition::VECCALC, (uint32_t)off, groupSize);
     off += groupSize * sizeof(half);
-    assert(off <= UB_SIZE);
+    // GatherMask pattern-form src0 (x/trig) and the dummy src1 (src0 + 4096B)
+    // must stay inside UB: keep the whole layout below the guard line — see
+    // UB_GATHERMASK_GUARD in kernel_macro.h.
+    assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+
+    // Loop-invariant GatherMask operands, built once instead of per task
+    // (KmUbView stays out of the hot loop): even/odd de-interleave x, cos/sin
+    // de-interleave trig[curr].
+    LocalTensor<uint32_t> ropeEvenKm = KmUbView((__ubuf__ uint32_t *)ropeBase, ropeRepeat * 64);
+    LocalTensor<uint32_t> ropeOddKm =
+        KmUbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), ropeRepeat * 64);
+    LocalTensor<uint32_t> ropeCosKm =
+        KmUbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), ropeRepeat * 64);
+    LocalTensor<uint32_t> ropeSinKm =
+        KmUbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), ropeRepeat * 64);
+    LocalTensor<uint32_t> xKm = KmUbView((__ubuf__ uint32_t *)x, ropeRepeat * 64);
+    LocalTensor<uint32_t> trigKm[PINGPONG_BUF_NUM];
+    for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
+        trigKm[curr] = KmUbView((__ubuf__ uint32_t *)trig[curr], ropeRepeat * 64);
+    }
 
     if (kvNorm) {
-        CopyGmToUbufAligned(inputs[0], (__gm__ Dtype *)kvNorm, latentDim * sizeof(Dtype));
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        convert_input(weight, inputs[0], repeat);
+        DataCopy(inputsUb[0], kvNormGm, latentDim);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(weightUb, inputsUb[0], RoundMode::CAST_NONE, calcCount);
     }
     if (kvNormBias) {
-        CopyGmToUbufAligned(inputs[1], (__gm__ Dtype *)kvNormBias, latentDim * sizeof(Dtype));
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-        convert_input(bias, inputs[1], repeat);
+        DataCopy(inputsUb[1], kvNormBiasGm, latentDim);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        Cast(biasUb, inputsUb[1], RoundMode::CAST_NONE, calcCount);
     }
     // Reuse the weight-loading buffers for token inputs.
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + curr);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
     }
-    int32_t slot = ((__gm__ int32_t *)slots)[first];
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4);
+    int32_t slot = slotsGm.GetValue(first);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
     if (slot >= 0 || attnNormKvc) {
-        CopyGmToUbufAligned(inputs[0],
-                            (__gm__ Dtype *)attnQkvc + (uint64_t)first * totalDim + qLoraRank,
-                            (latentDim + ropeDim) * sizeof(Dtype));
+        DataCopy(inputsUb[0], attnQkvcGm[(uint64_t)first * totalDim + qLoraRank],
+                 latentDim + ropeDim);
     }
     if (slot >= 0) {
-        int64_t pos = ((__gm__ int64_t *)position)[first];
-        CopyGmToUbufAligned(trig[0], (__gm__ float *)freqs + pos * ropeDim,
-                            ropeDim * sizeof(float));
+        int64_t pos = positionGm.GetValue(first);
+        DataCopy(trigUb[0], freqsGm[(uint64_t)pos * ropeDim], ropeDim);
     }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
-    uint32_t taskNum = DIV_ROUND_UP(tokens - first, block_num);
+    uint32_t taskNum = DIV_ROUND_UP(tokens - first, GetBlockNum());
     for (uint32_t task = 0; task < taskNum; ++task) {
         uint32_t curr = task % PINGPONG_BUF_NUM;
-        uint32_t row = first + task * block_num;
+        uint32_t row = first + task * GetBlockNum();
         int32_t nextSlot = -1;
         if (task + 1 < taskNum) {
             uint32_t next = 1 - curr;
-            uint32_t nextRow = row + block_num;
-            nextSlot = ((__gm__ int32_t *)slots)[nextRow];
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + next);
+            uint32_t nextRow = row + GetBlockNum();
+            nextSlot = slotsGm.GetValue(nextRow);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + next);
             if (nextSlot >= 0 || attnNormKvc) {
-                CopyGmToUbufAligned(
-                    inputs[next],
-                    (__gm__ Dtype *)attnQkvc + (uint64_t)nextRow * totalDim + qLoraRank,
-                    (latentDim + ropeDim) * sizeof(Dtype));
+                DataCopy(inputsUb[next], attnQkvcGm[(uint64_t)nextRow * totalDim + qLoraRank],
+                         latentDim + ropeDim);
             }
             if (nextSlot >= 0) {
-                int64_t pos = ((__gm__ int64_t *)position)[nextRow];
-                CopyGmToUbufAligned(trig[next], (__gm__ float *)freqs + pos * ropeDim,
-                                    ropeDim * sizeof(float));
+                int64_t pos = positionGm.GetValue(nextRow);
+                DataCopy(trigUb[next], freqsGm[(uint64_t)pos * ropeDim], ropeDim);
             }
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2 + next);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + next);
         }
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2 + curr);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         if (slot >= 0 || attnNormKvc) {
             // Match norm.h, including the BF16 boundary before quantization.
-            convert_input(x, inputs[curr], repeat);
-            pipe_barrier(PIPE_V);
-            vmul(tmp, x, x, repeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            vmuls(tmp, tmp, invDim, repeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Cast(xUb, inputsUb[curr], RoundMode::CAST_NONE, calcCount);
+            PipeBarrier<PIPE_V>();
+            Mul(tmpUb, xUb, xUb, calcCount);
+            PipeBarrier<PIPE_V>();
+            Muls(tmpUb, tmpUb, invDim, calcCount);
+            PipeBarrier<PIPE_V>();
             reduce_sum(tmp, 1, latentDim);
-            pipe_barrier(PIPE_V);
-            SetMask(1);
-            vadds(tmp, tmp, normEps, 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            vsqrt(tmp, tmp, 1, 1, 1, 8, 8);
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
-            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            PipeBarrier<PIPE_V>();
+            // Scalar lane-0 chain: count=1 means only lane 0 participates, and each
+            // count API restores its own mask.
+            Adds(tmpUb, tmpUb, normEps, 1);
+            PipeBarrier<PIPE_V>();
+            Sqrt(tmpUb, tmpUb, 1);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
             duplicate_item(tmp, 1, repeat, latentDim);
-            pipe_barrier(PIPE_V);
-            vdiv(tmp, x, tmp, repeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            PipeBarrier<PIPE_V>();
+            Div(tmpUb, xUb, tmpUb, calcCount);
+            PipeBarrier<PIPE_V>();
             if (kvNorm) {
-                vmul(tmp, weight, tmp, repeat, 1, 1, 1, 8, 8, 8);
-                pipe_barrier(PIPE_V);
+                Mul(tmpUb, weightUb, tmpUb, calcCount);
+                PipeBarrier<PIPE_V>();
             }
             if (kvNormBias) {
-                vadd(tmp, bias, tmp, repeat, 1, 1, 1, 8, 8, 8);
-                pipe_barrier(PIPE_V);
+                Add(tmpUb, biasUb, tmpUb, calcCount);
+                PipeBarrier<PIPE_V>();
             }
-            convert_output(normalized[curr], tmp, repeat);
+            // Downcast round mode follows dtype: fp16 runs CAST_NONE, bf16 runs
+            // CAST_RINT. Not a numerical split (CAST_NONE == CAST_RINT semantics per
+            // the CANN RoundMode doc) but a dav_c220 implementation gap: f32->bf16
+            // has no CAST_NONE case. Count = repeat envelope.
+            if constexpr (std::is_same_v<Dtype, float16_t>) {
+                Cast(normalizedUb[curr], tmpUb, RoundMode::CAST_NONE, calcCount);
+            } else {
+                Cast(normalizedUb[curr], tmpUb, RoundMode::CAST_RINT, calcCount);
+            }
         }
         if (slot >= 0) {
             // RoPE: interleaved input to [real | imag], as in rope_complex_and_cache.
-            auto even = rope[0], odd = rope[1], cos = rope[2], sin = rope[3];
-            auto evenCos = rope[4], oddSin = rope[5], evenSin = rope[6], oddCos = rope[7];
-            convert_input(x, inputs[curr] + latentDim, ropeRepeat);
-            pipe_barrier(PIPE_V);
-            vreducev2((__ubuf__ uint32_t *)even, (__ubuf__ uint32_t *)x, (__ubuf__ uint32_t *)x,
-                      ropeRepeat, 1, 1, 8, 0);
-            vreducev2((__ubuf__ uint32_t *)odd, (__ubuf__ uint32_t *)x, (__ubuf__ uint32_t *)x,
-                      ropeRepeat, 1, 2, 8, 0);
-            vreducev2((__ubuf__ uint32_t *)cos, (__ubuf__ uint32_t *)trig[curr],
-                      (__ubuf__ uint32_t *)trig[curr], ropeRepeat, 1, 1, 8, 0);
-            vreducev2((__ubuf__ uint32_t *)sin, (__ubuf__ uint32_t *)trig[curr],
-                      (__ubuf__ uint32_t *)trig[curr], ropeRepeat, 1, 2, 8, 0);
-            pipe_barrier(PIPE_V);
-            set_mask_count();
-            set_vector_mask(0, ropeDim / 2);
-            vmul(evenCos, even, cos, 1, 1, 1, 1, 8, 8, 8);
-            vmul(oddSin, odd, sin, 1, 1, 1, 1, 8, 8, 8);
-            vmul(evenSin, even, sin, 1, 1, 1, 1, 8, 8, 8);
-            vmul(oddCos, odd, cos, 1, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            vsub(x, evenCos, oddSin, 1, 1, 1, 1, 8, 8, 8);
-            vadd(x + ropeDim / 2, evenSin, oddCos, 1, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            set_vector_mask(0, ropeDim);
-            convert_output((__ubuf__ Dtype *)(packed[curr] + latentDim), x, 1);
-            pipe_barrier(PIPE_V);
-            set_mask_norm();
+            // ropeRepeat * 64 == trigBytes elements cover the GatherMask write envelope.
+            auto &evenUb = ropeUb[0], &oddUb = ropeUb[1], &cosUb = ropeUb[2], &sinUb = ropeUb[3];
+            auto &evenCos = ropeUb[4], &oddSin = ropeUb[5], &evenSin = ropeUb[6],
+                 &oddCos = ropeUb[7];
+            Cast(xUb, inputsUb[curr][latentDim], RoundMode::CAST_NONE,
+                 ropeRepeat * VECTOR_MAX_NUM_OF_FP32);
+            PipeBarrier<PIPE_V>();
+            // GatherMask de-interleaves the RoPE lanes: pattern 1 (0x5555) selects
+            // even lanes, pattern 2 (0xaaaa) odd lanes; geometry is 32B blocks, 8
+            // blocks per repeat (256B window), full 64-lane input budget per repeat.
+            // Mask side effect: the dav_c220 impl drives vreducev2 through
+            // set_vector_mask(0, mask) in count-mask mode, and its trailing
+            // SetMaskNorm restores only the mode, not the mask value -- the (0, mask)
+            // residue does not self-recover, so the full mask is restored after this
+            // 4-call group.
+            uint64_t rsvdCnt = 0;
+            GatherMask(ropeEvenKm, xKm, (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
+                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
+            GatherMask(ropeOddKm, xKm, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
+                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
+            GatherMask(ropeCosKm, trigKm[curr], (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
+                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
+            GatherMask(ropeSinKm, trigKm[curr], (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
+                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            PipeBarrier<PIPE_V>();
+            // Only [0, ropeDim/2) lanes participate; the count APIs restore their
+            // own masks.
+            int32_t ropeCount = (int32_t)(ropeDim / 2);
+            Mul(evenCos, evenUb, cosUb, ropeCount);
+            Mul(oddSin, oddUb, sinUb, ropeCount);
+            Mul(evenSin, evenUb, sinUb, ropeCount);
+            Mul(oddCos, oddUb, cosUb, ropeCount);
+            PipeBarrier<PIPE_V>();
+            Sub(xUb, evenCos, oddSin, ropeCount);
+            Add(xUb[ropeDim / 2], evenSin, oddCos, ropeCount);
+            PipeBarrier<PIPE_V>();
+            // Same dtype round-mode split as the norm downcast above (dav_c220
+            // has no f32->bf16 CAST_NONE case); count = ropeDim exactly.
+            if constexpr (std::is_same_v<Dtype, float16_t>) {
+                Cast(peUb[curr], xUb, RoundMode::CAST_NONE, ropeDim);
+            } else {
+                Cast(peUb[curr], xUb, RoundMode::CAST_RINT, ropeDim);
+            }
+            PipeBarrier<PIPE_V>();
             for (uint32_t group = 0; group < groupNum; ++group) {
-                convert_input(x, normalized[curr] + group * groupSize,
-                              groupSize / VECTOR_MAX_NUM_OF_FP32);
-                pipe_barrier(PIPE_V);
+                Cast(xUb, normalizedUb[curr][group * groupSize], RoundMode::CAST_NONE, groupSize);
+                PipeBarrier<PIPE_V>();
                 mla_cache_c8_quant(x, tmp, amaxBuf, factorBuf,
                                    (__ubuf__ float *)(packed[curr] + scaleOffset) + group,
                                    groupSize);
-                vconv_f322f16o(halfValues, x, groupSize / VECTOR_MAX_NUM_OF_FP32, 1, 1, 4, 8);
-                pipe_barrier(PIPE_V);
-                vconv_f162s8r(packed[curr] + group * groupSize, halfValues,
-                              groupSize / VECTOR_MAX_NUM_OF_FP16, 1, 1, 4, 8);
+                Cast(halfUb, xUb, RoundMode::CAST_ODD, groupSize);
+                PipeBarrier<PIPE_V>();
+                Cast(packedUb[curr][group * groupSize], halfUb, RoundMode::CAST_RINT, groupSize);
             }
         }
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         if (attnNormKvc) {
-            CopyUbufToGmAligned((__gm__ Dtype *)attnNormKvc + (uint64_t)row * latentDim,
-                                normalized[curr], latentDim * sizeof(Dtype));
+            DataCopy(attnNormKvcGm[(uint64_t)row * latentDim], normalizedUb[curr], latentDim);
         }
         if (slot >= 0) {
-            CopyUbufToGmAligned((__gm__ int8_t *)cache + (uint64_t)slot * latentDim, packed[curr],
-                                latentDim);
-            CopyUbufToGmAligned((__gm__ Dtype *)peCache + (uint64_t)slot * ropeDim,
-                                packed[curr] + latentDim, ropeDim * sizeof(Dtype));
-            CopyUbufToGmAligned((__gm__ float *)scaleCache + (uint64_t)slot * groupNum,
-                                packed[curr] + scaleOffset, groupNum * sizeof(float));
+            // latentDim (int8) and ropeDim * sizeof(Dtype) are 32B multiples
+            // (host-checked latentDim % 128 == 0 and ropeDim * 2 % 32 == 0) -> plain
+            // DataCopy; groupNum * sizeof(float) is byte-granular -> DataCopyPad with
+            // blockLen in BYTES.
+            DataCopy(cacheGm[(uint64_t)slot * latentDim], packedUb[curr], latentDim);
+            DataCopy(peCacheGm[(uint64_t)slot * ropeDim], peUb[curr], ropeDim);
+            DataCopyPad(scaleCacheGm[(uint64_t)slot * groupNum], scaleUb[curr],
+                        DataCopyExtParams(1, groupNum * sizeof(float), 0, 0, 0));
         }
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + curr);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
         slot = nextSlot;
     }
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + curr);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
     }
 }
 

@@ -1,0 +1,111 @@
+# mla_prepare_c8
+
+## 功能概述
+
+SFA-C8 模式下 MLA 前置准备的融合算子（单 AIV kernel，`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 模板函数）。对 `attnQkvc = [q_lora | kv_lora | pe]` 逐 token 完成四件事：
+
+1. **q_lora 段 RMSNorm**：复用 `norm<Dtype>` 子函数（仍在 `csrc/kernels/norm.h`，输出 `attnNormQc`，并通过 `nextCoreOffset` 返回核偏移接力值）；
+2. **kv_lora 段 RMSNorm(+bias)**：在 kernel 主体内按 fp32 精度计算（`Mul` 平方 → `Muls` 缩放 → `reduce_sum` → `Adds`/`Sqrt` → `duplicate_item` → `Div`），可选乘加 `kvNorm`/`kvNormBias`，结果经 `Cast` 落回 BF16 存 `normalized` 缓冲；`attnNormKvc` 非空时按行写出；
+3. **pe 段 complex RoPE**：fp32 精度偶/奇分量分离（`vreducev2` 原语）、乘 `cos`/`sin` 重组，结果 `Cast` 成 BF16 存入打包行 pe 槽位；
+4. **kv_lora 段分组量化写缓存**：逐 128 维组调用共享 helper `mla_cache_c8_quant`（见 [mla_cache_c8](mla_cache_c8.md)），INT8 K、BF16 PE、FP32 scale 按 slot 一次性写出。
+
+`attnQkvc` 整体只读；`slot=-1` 的 token 跳过 cache 写入与 RoPE，但 `attnNormKvc` 非空时仍写出 norm 结果。浮点（非 C8）路径见 [mla_prepare](mla_prepare.md)。
+
+## 输入输出参数
+
+host 入口 `XliteOpMlaPrepare`（`csrc/op.cpp`）在 `kCache.dtype == INT8` 时启动 `aclrtlaunch_mla_prepare_c8_bfloat16_t`；Python 侧经 `MlaPrepare` 绑定（`csrc/_C.cpp`），可选末参 `k_scale_cache`。kernel 签名：
+
+```cpp
+mla_prepare_c8_bfloat16_t(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNormBias,
+                          attnNormKvc, freqs, position, cache, peCache, scaleCache, slots,
+                          tokens, qLoraRank, latentDim, ropeDim, normEps, tpSize)
+```
+
+记 `totalDim = qLoraRank + latentDim + ropeDim`，`groupNum = latentDim / 128`：
+
+| 参数 | 方向 | Shape | Dtype | 说明 |
+|---|---|---|---|---|
+| attnQkvc | 输入 | `[tokens, totalDim]` | BF16 | mlaQKVA 输出；只读不写回 |
+| qNorm / qNormBias | 输入 | `[qLoraRank]` | BF16 | q_lora 段 RMSNorm 权重/偏置（norm 子函数消费） |
+| attnNormQc | 输出 | `[tokens, qLoraRank]` | BF16 | q_lora 段 norm 结果（norm 子函数写出） |
+| kvNorm / kvNormBias | 输入 | `[latentDim]` | BF16 | kv_lora 段权重/偏置；空张量跳过对应乘加 |
+| attnNormKvc | 输出 | `[tokens, latentDim]` | BF16 | 可选（numel=0 时 host 传 nullptr，仅 UB 内量化不再写出） |
+| freqs | 输入 | `[maxSeqLen, ropeDim]`（interleaved cos/sin 视图） | FP32 | 预计算旋转相位，按 `position` 行取 |
+| position | 输入 | `[tokens]` | INT64 | 每 token 的旋转位置；二维(mrope)布局仅消费第一行（host 打印一次性警告） |
+| cache | 输出 | `[numBlocks, blockSize, 1, latentDim]` | INT8 | 分组量化后的 latent K |
+| peCache | 输出 | `[numBlocks, blockSize, 1, ropeDim]` | BF16 | RoPE 后的 PE |
+| scaleCache | 输出 | `[numBlocks, blockSize, 1, groupNum]` | FP32 | 分组量化 scale |
+| slots | 输入 | `[tokens]` | INT32 | 目标 cache slot（物理块×blockSize+块内偏移）；`-1` 跳过 |
+| tokens / qLoraRank / latentDim / ropeDim | 标量 | — | uint32 | token 数与三段宽度 |
+| normEps / tpSize | 标量 | — | float / uint32 | RMSNorm epsilon / 张量并行度（tpSize 透传给 norm 子函数） |
+
+host 侧 SFA-C8 校验（`csrc/op.cpp` 的 `XliteOpMlaPrepare`，关键字 `unsupported SFA-C8 configuration`）：`attnQkvc` 为 BF16、`kvLoraRank % 128 == 0`、`ropeHeadDim * 2` 按 32B 对齐（即 `ropeDim` 为正的 16 倍数）、`slots` INT32、三路缓存连续且容量匹配；`tokens == 0` 直接返回。
+
+## 支持的数据类型
+
+输入/norm/量化前结果 BF16，cache INT8，scale FP32。仅实例化 `csrc/kernels/mla_prepare_c8_bfloat16_t.cpp`（kernel 符号 `mla_prepare_c8_bfloat16_t`）。kernel 整体在 `#ifdef __DAV_C220_VEC__` 下，非向量核平台为空实现（`MLA_PREPARE_C8_FUNC_DEFINE` 宏 `#else` 分支）。
+
+## 实现原理
+
+Q 阶段直接调用 `norm<Dtype>`（与浮点路径共用，norm_dim=qLoraRank、inStep=totalDim）；其 `nextCoreOffset` 回填 `coreOffset`，后续任务分配自 `first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum()` 起按 grid-stride 错开（核偏移接力，见 [mla_prepare](mla_prepare.md)）。
+
+KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * GetBlockNum()`，计算当前 token 时预取下一 token 的输入行与 freqs 行（事件 `EVENT_ID2 + next`），MTE3 写回完成后才允许 MTE2 复用对应缓冲（事件 `EVENT_ID4 + curr`，入口先对各缓冲预置 MTE3 完成旗标）。单 token 计算流程：
+
+- **KV RMSNorm**（`slot >= 0 || attnNormKvc` 时）：行升 fp32（`Cast`，repeat 包络 = latentDim）→ 平方/均值/求和/加 eps/开方（`Mul`/`Muls` + norm.h 的 `reduce_sum` + `Adds`/`Sqrt` count=1 单 lane 链）→ `duplicate_item` 广播 → `Div` 除回 → 可选 `Mul`/`Add` 权重偏置 → `Cast` 落 BF16（bf16 用 `CAST_RINT`，与 norm.h 的 BF16 边界一致）。
+- **RoPE**（`slot >= 0` 时）：pe 段升 fp32（`Cast`，包络 = `ropeRepeat * 64`——`ropeDim` 可不为 64 的倍数，如 144/32，包络覆盖余数 lane）→ `vreducev2` 原语分离偶/奇分量与 cos/sin → count API 做 4 组乘法与减/加（count = `ropeDim/2`）→ `Cast` 落 BF16 写打包行 pe 槽（count = `ropeDim`，对应原 count 掩码写）。
+- **分组量化**：逐组升 fp32 → `mla_cache_c8_quant`（共享 helper，`__ubuf__` 裸指针签名）→ `vconv_f322f16o`/`vconv_f162s8r` 对应的 `Cast(ODD)`/`Cast(RINT)` 两段落量化，写入打包行 latent 槽。
+
+写回阶段：`attnNormKvc` 非空时 `DataCopy` 写 norm 行；`slot >= 0` 时 INT8 K（`DataCopy`，latentDim 恒 32B 整倍）、BF16 PE（`DataCopy`，host 保证 32B 整倍）、FP32 scale（`DataCopyPad` 字节粒度，`groupNum * 4` 可能不足 32B）按同一 slot 写出，随后置 MTE3→MTE2 旗标放行缓冲复用；循环尾部等待两套缓冲的写回旗标。
+
+UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE)` 收口。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
+
+### 片上缓冲分配与占用汇总(AIV UB)
+
+Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表，qLoraRank=2048 时 48 KiB 为峰值）；下表为 KV/RoPE/量化阶段布局（与 Q 阶段串行复用同一 UB）。dtype 记法：`Dtype=bfloat16_t`(2B)，典型配置 `latentDim=512、ropeDim=64`（`tests/kernels/mla_cache_c8.py` 的 `test_prepare` 默认），`groupSize=128、groupNum=4`，打包行 `cacheBytes = latentDim + 2*ropeDim + 4*groupNum = 656` B。所有段偏移均 ROUND_UP 到 256B，天然满足 bank group 行对齐。
+
+| 变量 | shape(每套) | dtype | 乒乓套数 | 单套大小 | 占用(B) |
+|---|---|---|---|---|---|
+| `inputs` | `(latentDim+ropeDim,)`=(576,) | Dtype | 2(事件2/3) | `ROUND_UP((latentDim+ropeDim)*2,256)` | 2560 |
+| `normalized` | `(latentDim,)`=(512,) | Dtype | 2 | `ROUND_UP(latentDim*2,256)` | 2048 |
+| `packed` | 656 B 混合行(INT8 latent\|BF16 PE\|FP32 scale) | int8 视图 | 2(事件4/5) | `ROUND_UP(cacheBytes,256)` | 1536 |
+| `trig` | `(ropeDim,)` | float | 2(事件2/3) | `ROUND_UP(ropeDim*4,256)` | 512 |
+| `x` | `(latentDim,)`(兼 RoPE fp32 行) | float | 1 | `MAX(latentDim*4, ROUND_UP(ropeDim*4,256))` | 2048 |
+| `tmp` / `weight` / `bias` | `(latentDim,)` | float | 各 1 | `latentDim*4` | 6144 |
+| `ropeUb[8]` | `(ropeDim,)` | float | 8 | `ROUND_UP(ropeDim*4,256)` | 2048 |
+| `amaxBuf` / `factorBuf` | 1 个 256B repeat | float | 各 1 | `VECTOR_REPEAT_BYTESIZE` | 512 |
+| `halfValues` | `(groupSize,)`=(128,) | half | 1 | `groupSize*2` | 256 |
+| **合计** | | | | | **17664** |
+
+要点：`tmp`/`weight`/`bias` 三条 fp32 行随 latentDim 线性（12 B/维），是 C8 Prepare「受 UB 容量限制」的主要来源；`weight`/`bias` 载入缓冲与 token 输入缓冲 `inputs[0]/[1]` 复用（KV 权重先搬入再升精度，V→MTE2 旗标放行后转作 token 行）。
+
+## AscendC 迁移说明（路线 A：保结构换 API）
+
+`csrc/kernels/mla_prepare_c8.h` 已由 CCE 内联 API 迁移到 AscendC 官方 API：保留原函数骨架、UB 字节偏移布局（占用表不变）、`SetFlag`/`WaitFlag` 手工流水编排、`__DAV_C220_VEC__` 守卫与 `MLA_PREPARE_C8_FUNC_DEFINE` 入口宏（`#else` 空桩不变，launch stub `aclrtlaunch_mla_prepare_c8_bfloat16_t` 签名不变），只逐条替换 CCE 调用。本算子特有的处理：
+
+| 迁移点 | AscendC 处理 |
+|---|---|
+| `norm<Dtype>` 子函数调用与 `coreOffset` 接力 | 原样保留（norm.h 归后续轮次；其入口/出口自管 mask 与 atomic 状态，kernel 主体不重复初始化） |
+| `vreducev2`（偶/奇分离原语） | R16 已换 AscendC **GatherMask 非弃用立即数形态**（`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`）——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2，末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值，寄存器残留 (0, mask)，本组 4 条调用后统一恢复全掩码；deprecated 1:1 形态虽零掩码副作用，但 dav_3510 无 `GatherMaskImpl` 实现（A5 编译不过），不用；其前后 mask 状态与迁移前一致（Level-2 调用后恒为全位掩码） |
+| norm.h 的 `reduce_sum` / `duplicate_item` | 原样保留裸指针调用（共享 helper 归 norm 轮次；两者在全位掩码下工作，`ReduceSum` 树归约自管掩码） |
+| 共享 helper `mla_cache_c8_quant` | 裸指针续用（R6 已 AscendC 化但保留 `__ubuf__` 签名，内部自管 mask） |
+| `ConvertInput`（升精度 vconv） | `Cast(..., RoundMode::CAST_NONE, 包络)`；KV 行与权重用 `repeat*64`（host 强制 `latentDim%128==0`，包络=精确），RoPE 行用 `ropeRepeat*64`（`ropeDim` 可非 64 倍数，如 144/32，包络覆盖余数 lane——块取整写回依赖包络刷新的原则） |
+| `ConvertOutput`（降精度 vconv） | `Cast` 保留 `if constexpr` 分派：f16 用 `CAST_NONE`（dav_c220 的 f32→fp16 即 `vconv_f322f16`，可用）、bf16 用 `CAST_RINT`（`vconv_f322bf16r`）；分派非数值差异——`CAST_NONE`≡`CAST_RINT` 语义（有精度损失按 RINT，见 CANN RoundMode 文档），而是 dav_c220 无 f32→bf16 `CAST_NONE` 实现的实现缺口（设备实测：统一 CAST_NONE 失败、恢复分派通过）；norm 输出用包络计数，PE 输出用 count=`ropeDim` |
+| `SetMask(1)` + repeat-1 `vadds`/`vsqrt` + 末尾掩码恢复 | `Adds`/`Sqrt` 各传 count=1（单 lane 标量链折叠），恢复行删除 |
+| `set_mask_count` + `set_vector_mask(0, ropeDim/2)` 包裹的 repeat-1 `vmul`/`vsub`/`vadd` | `Mul`/`Sub`/`Add` 传 count=`ropeDim/2`（Level-2 自设自恢复 count 掩码，仅 [0, ropeDim/2) lane 参与），掩码设置与恢复行删除 |
+| `vmul`/`vdiv`/`vadds`/`vsqrt`/`vconv_f322f16o`/`vconv_f162s8r` | `Mul`/`Div`/`Adds`/`Sqrt`/`Cast(ODD)`/`Cast(RINT)`，count 全部取原 repeat 包络（f162s8 用 `groupSize`，包络=精确） |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned` | count 形态 `DataCopy`（latentDim/ropeDim*2/trig 恒 32B 整倍，原分派恒走块计数路径）；scale 写回字节粒度 → `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`（blockLen 字节语义，同 mla_cache_c8） |
+| GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | `slotsGm.GetValue(i)` / `positionGm.GetValue(i)`（`GlobalTensor` 入口绑定一次；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
+| UB 裸指针与 AscendC 视图双绑定 | `packed`/`trig`/`x`/`tmp` 保留裸指针（供 GatherMask 的 KmUbView 同址绑定/共享 helper/打包行内部槽位寻址）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
+| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`（MTE2_V/V_MTE2/MTE3_MTE2/V_MTE3/V_S，设置侧-等待侧与 CCE 参数序一致）/ `PipeBarrier<PIPE_V>()`，编排逐条平移 |
+
+计数语义：全部 count 取原 repeat 包络（KV 侧包络=精确，RoPE 升精度侧包络可能大于 ropeDim——与迁移前的 repeat 取整行为一致，超出部分被后续 count 掩码截断，不产生可见差异）；写回路径恒为字节精确。迁移前后 GM 字节逐位一致。
+
+验证：`tests/kernels/mla_cache_c8.py` 的 `test_prepare` 9 个场景（tokens∈{1,17,129}×dims{512/64、128/32、256/64、384/64、512/128、128/144}、eps/bias 变体，每场景 2 次 C8 launch，且以非 C8 `mla_prepare` 的 q/k norm 输出作逐位对照）+ `tests/kernels/mla_prepare.py` 6 个场景（浮点路径回归，验证共享 norm 子函数无扰动）迁移前基线与迁移后均 PASS（NPU 实测；cache 断言 `rtol=0, atol=0` 逐位比对；日志 `agent_log_scripts/ascendc_migration/mla_prepare_c8/test_baseline_*.log` / `test_after_*.log`，测试结果行逐行一致）。
+
+### 预存在特性（迁移前后行为一致，未顺手修，备案）
+
+- `ropeDim` 非 64 倍数时（如 32/144），RoPE 升精度包络会转换 `[ropeDim, ropeRepeat*64)` 的输入余数 lane，`vreducev2` 也按包络读取；超出 `ropeDim` 的部分不进入输出（后续 count 掩码截断），UB 内残留包络垃圾与迁移前一致；
+- `assert(off <= UB_SIZE)` 在 release（NDEBUG）下为空操作，超大 `latentDim` 的 UB 溢出实际由硬件报错兜底；
+- `attnNormKvc` 为空且 `slot=-1` 的 token 既不计算也不写回（仅消耗一个任务槽），与迁移前一致；
+- `first` 任务分配依赖 `norm` 子函数回填的 `coreOffset`（token 数不足整轮时部分核空转 `first >= tokens` 提前返回），行为不变。
