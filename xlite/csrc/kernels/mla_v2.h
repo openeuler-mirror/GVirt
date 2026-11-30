@@ -62,6 +62,12 @@ public:
         this->blockTableStride = this->dense ? 0 : blockTableStride;
         this->topK = topkIndices != nullptr ? topK : 0;
 
+        // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins —
+        // AscendC GetBlockIdx() returns a
+        // subblock-flattened index on the AIV (get_block_idx() *
+        // get_subblockdim() + get_subblockid()) while the AIC sees the raw block
+        // id, so swapping here would desync the qk ping-pong workspace
+        // addressing between the AIC writer and the AIV reader.
         this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
         this->qk[1].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
                                     block_num * XLITE_MAX_M0 * qkStride);
@@ -72,13 +78,18 @@ public:
 
     __aicore__ inline void RunAic()
     {
+        // set_padding/set_nd_para are cube-side matmul config primitives with no
+        // AscendC counterpart in CANN 9.1.0 (same keep-face as attention/cxa and
+        // indexer_topk); set_atomic_none -> SetAtomicNone.
         set_padding(0);
-        set_atomic_none();
+        SetAtomicNone();
         set_nd_para((uint64_t)1);
 
-        uint64_t flagIdx = 0;
-        uint64_t mode = 2;  // inner-group aic/aiv sync
-        uint64_t config = 1 | (mode << 4) | (flagIdx << 8);
+        // Cross-core handshake (AIC side): CrossCoreSetFlag<2, PIPE_FIX> /
+        // CrossCoreWaitFlag replace ffts_cross_core_sync / wait_flag_dev (the dav_c220
+        // impl encodes the same config word 1 | mode<<4 | flag<<8 internally; mode 2 =
+        // inner-group aic/aiv sync). Flag 0 = QK scores done (AIC->AIV), flag 1 =
+        // softmax done (AIV->AIC, waited below).
 
         int lastBatchIdx, lastQueryTaskOffset, lastQueryTaskLen, last, lastAbsorbOffset,
             lastCalcLen;
@@ -153,11 +164,11 @@ public:
                            nHeads, calcLen, curr);
                 aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], batchKCache, batchPeCache,
                                    queryTaskLen, blockTable, 0, calcLen, qk[curr]);
-                ffts_cross_core_sync(PIPE_FIX, config);
+                CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
                     // wait vector softmax done
-                    wait_flag_dev(1);
+                    CrossCoreWaitFlag(1);
                     // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                                " use %d temp buf: SV\n",
@@ -186,7 +197,7 @@ public:
 
         // do last softmax * V
         if (needDoSV != 0) {
-            wait_flag_dev(1);
+            CrossCoreWaitFlag(1);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                        " use %d temp buf: SV\n",
                        GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
@@ -198,12 +209,16 @@ public:
 
     __aicore__ inline void RunAiv()
     {
-        set_atomic_none();
+        SetAtomicNone();
+        // Conservative mask-mode init kept from the legacy entry:
+        // RunAivSoftmax/RunAivSoftmaxPingPong mix Level-0 masked calls with the
+        // retained raw-pointer ReduceMaxV2/ReduceSumV2 helpers, which read the
+        // mask register with the mode pinned at norm / full mask.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        uint64_t flagIdx = 1;
-        uint64_t mode = 2;  // inner-group aic/aiv sync
-        uint64_t config = 1 | (mode << 4) | (flagIdx << 8);
+        // Cross-core handshake (AIV side): flag 1 = softmax done (AIV->AIC), set
+        // below; flag 0 = QK done (AIC->AIV), waited below. Same CrossCore* encoding
+        // as RunAic (mode 2 = inner-group aic/aiv sync).
 
         int curr = 0;
         int queryStart = -1;
@@ -232,6 +247,9 @@ public:
             }
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
             int taskNum = queryNum;
+            // Raw block_idx/block_num (MIX exception, see Init): the AIC side of
+            // this same partition uses GetBlockIdx(), which returns the raw
+            // block id on the AIC, so both sides agree on the task assignment.
             int firstCore = (block_idx + block_num - coreOffset) % block_num;
             for (int idx = firstCore; idx < taskNum; idx += block_num) {
                 int queryIdx = idx;
@@ -253,7 +271,7 @@ public:
                 int nWork = queryTaskLen * nHeads;
                 int nWorkPerCore = DIV_ROUND_UP(nWork, 2);
                 int nWorkCurCore = nWorkPerCore;
-                uint32_t subIdx = get_subblockid();
+                uint32_t subIdx = GetSubBlockIdx();
                 int nWorkStart = subIdx * nWorkPerCore;
                 if (nWorkStart + nWorkCurCore > nWork) {
                     nWorkCurCore = nWork - nWorkStart;
@@ -270,7 +288,7 @@ public:
                 }
 
                 // wait aic qk done
-                wait_flag_dev(0);
+                CrossCoreWaitFlag(0);
 
                 // do softmax
                 int dbgBlockIdx = block_idx;
@@ -282,23 +300,26 @@ public:
                            queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore,
                            calcSoftmaxLen, nWorkStart, nHeads, outN, curr);
                 if (topK == 0) {
-                    RunAivSoftmax(
-                        (__gm__ Dtype *)qk[curr][qkOffset].GetPhyAddr(),
-                        m0 > (XLITE_MAX_M0 - 4)
-                            ? 0
-                            : (__gm__ float *)qk[curr][(m0 + subIdx * 2) * qkStride].GetPhyAddr(),
-                        nWorkCurCore, qkStride, calcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                        true, scale);
+                    // expBuf aliases the Dtype qk buffer as fp32.
+                    GlobalTensor<float> expBufGm = NullGmTensor<float>();
+                    if (m0 <= (XLITE_MAX_M0 - 4)) {
+                        expBufGm.SetGlobalBuffer(
+                            (__gm__ float *)qk[curr][(m0 + subIdx * 2) * qkStride].GetPhyAddr());
+                    }
+                    RunAivSoftmax(qk[curr][qkOffset], expBufGm, nWorkCurCore, qkStride,
+                                  calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale);
                 } else {
-                    RunAivSoftmaxPingPong(
-                        (__gm__ Dtype *)qk[curr][qkOffset].GetPhyAddr(), nWorkCurCore, qkStride,
-                        calcSoftmaxLen, outN, true, nWorkStart, nHeads, nullptr, nullptr, true,
-                        scale, 0, calcLen > topK ? topkStride : 0,
-                        (calcLen > topK && topK > 0) ? topkIndices + topkStride * queryTaskOffset
-                                                     : nullptr);
+                    GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                    if (calcLen > topK && topK > 0) {
+                        topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
+                    }
+                    RunAivSoftmaxPingPong(qk[curr][qkOffset], nWorkCurCore, qkStride,
+                                          calcSoftmaxLen, outN, true, nWorkStart, nHeads,
+                                          NullGmTensor<float>(), NullGmTensor<float>(), true, scale,
+                                          0, calcLen > topK ? topkStride : 0, topkIndicesGm);
                 }
 
-                ffts_cross_core_sync(PIPE_MTE3, config);
+                CrossCoreSetFlag<2, PIPE_MTE3>(1);
                 curr = 1 - curr;
             }
             coreOffset = (coreOffset + taskNum) % block_num;

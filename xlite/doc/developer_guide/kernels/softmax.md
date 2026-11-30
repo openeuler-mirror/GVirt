@@ -33,14 +33,14 @@ Python 调用方式（`tests/kernels/softmax.py` 的 `softmax(rt, y, size, ...)`
 对每行 idx（0..m）：
 
 1. **有效长度**：`actualCalcLen = calcLen + seqIdx`（seqIdx 由 maskOff/maskStride/seqHead 推出，本入口均为默认值 0/1/true，故 = calcLen；master 上该函数另为 cxa 算子新增 winSize/winCalcLen/compressRatio/attnSink/swaSegWidth 等 SWA/compress/attn_sink 扩展参数，本入口取默认值时行为不变，仅当 swaSegWidth>0 时 actualCalcLen 改按 `swaSegWidth + (calcLen+seqIdx)/compressRatio` 计算），钳到 [0, outN]（outN=n）（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `actualCalcLen = calcLen + seqIdx`）；`actualCalcLen <= 0` 时整行写 0 直接返回；
-2. **MTE2**：搬入行前 actualCalcLen 个元素到 `in[curr]`（乒乓双缓冲，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `copy_gm_to_ubuf` 行搬入段）；
+2. **MTE2**：搬入行前 actualCalcLen 个元素到 `in[curr]`（乒乓双缓冲；直调共享 helper `CopyGmToUbufAligned`，其内 32B 整倍数走块计数 `DataCopy`、否则字节粒度 `DataCopyPad`，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `CopyGmToUbufAligned(inLt[curr]` 行搬入段）；
 3. **V 计算**（全部在 FP32 进行）：
-   - `vconv_f162f32`/`vconv_bf162f32`：升精度到 `cal`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `vconv_f162f32` 升精度段）；
-   - `ReduceMaxV2`：行最大值；`vbrcb` 把标量广播成一个 block 的向量避免标量运算（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `ReduceMaxV2` / `vbrcb`）；
-   - `vsub`（x−max）→ `vexp` → `ReduceSumV2`（和）→ `vbrcb` 广播 → `vdiv`（归一化）（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `vsub` / `vexp` / `ReduceSumV2` / `vdiv`）；
-   - `vconv_f322f16r`/`vconv_f322bf16r` 舍回原 dtype 存 `out[curr]`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `vconv_f322f16r` 舍回段）；
-4. **尾零**：outN > actualCalcLen 时用 `SetMaskFromHighBit` + `vector_dup` 把行尾补 0（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `SetMaskFromHighBit` / `vector_dup` 尾零段）；
-5. **MTE3**：整行 outN 个元素写回 `buf + idx*n`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `copy_ubuf_to_gm` 写回段）。
+   - `ConvertInput`：升精度到 `cal`（共享 helper，fp16/bf16 同为无舍入升转换 CAST_NONE，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `ConvertInput(calLt` 升精度段）；
+   - `ReduceMaxV2`：行最大值（保留的 kernel_macro.h 树归约 helper）；`Brcb` 把标量广播成一个 block 的向量避免标量运算（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `ReduceMaxV2` / `Brcb(tempU32`）；
+   - `Sub`（x−max，广播操作数 Level-0）→ `Exp` → `ReduceSumV2`（和，保留 helper）→ `Brcb` 广播 → `Div`（归一化）（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `Sub(calLt` / `Exp(calLt` / `ReduceSumV2` / `Div(calLt`）；
+   - `ConvertOutput` 舍回原 dtype 存 `out[curr]`（共享 helper：fp16 走 CAST_NONE、bf16 走 CAST_RINT，dav_c220 上同为 round-to-nearest-even，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `ConvertOutput(softmaxOutLt` 舍回段）；
+4. **尾零**：outN > actualCalcLen 时用 Level-0 位掩码 `Duplicate`（内联自原 `SetMaskFromHighBit`，dst 保持在 repeat 对齐基址、lane 由 `mask[2]` 选择）把行尾补 0（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `fillMaskArr` 尾零段）；
+5. **MTE3**：整行 outN 个元素写回 `buf + idx*n`（直调共享 helper `CopyUbufToGmAligned`，分派同步骤 2，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `CopyUbufToGmAligned(buf` 写回段）。
 
 UB 布局：`in[2]`/`out[2]`（乒乓）+ FP32 计算缓冲 `cal`/`temp` + 可选 max/sum/topk 缓冲（本入口 saveMaxSum=false、topK=0，均不分配），长度上界由 `MAX_SOFTMAX_PINGPONG_LEN = 10496`（`csrc/kernels/kernel_param.h` 的 `MAX_SOFTMAX_PINGPONG_LEN` 宏)约束。该值按最坏特性组合（saveMaxSum + topK + attnSink 同时启用）校准，且以 **SWA + topK 场景为绑定约束**（行宽缓冲之外再叠加 `topK + swaSegWidth` 宽的 `inTopK`）：`MAX_TOPK_NUM=2048`、`MAX_SWA_SEG_WIDTH=4096` 时 SWA 全开布局 195072B ≤ UB_SIZE(196608B)（无 SWA 全开 186880B），static_assert 见 `csrc/kernels/softmax_attn_aiv.h` 的 UB 预算注释块。SWA 场景的行宽 `outN = swaSegWidth + 压缩段宽` 由 host（flash_cxa：`swaSegWidth + tileSizeOfCachedKV`）或 Python 层（cxa：`tests/kernels/cxa.py` 的 max_row）保证 ≤ 10496，`swaSegWidth ≤ MAX_SWA_SEG_WIDTH` 由 `XliteOpCXA`/`XliteOpFlashCXA` 保证（此前断言以 topK+swaSegWidth=6144 为基准，未覆盖 outN 主导的常态，11776/11136 旧值在 SWA+topK 组合下越界）。
 
@@ -50,14 +50,14 @@ UB 布局：`in[2]`/`out[2]`（乒乓）+ FP32 计算缓冲 `cal`/`temp` + 可�
 
 当行长大到单次放不下 UB（单子块上限 `MAX_SUB_CONTEXT_SIZE = (VECTOR_MAX_REPEAT-1) * 64` 个 fp32，即 254×64=16256；子块数 `subBlockNum = DIV_ROUND_UP(outN, MAX_SUB_CONTEXT_SIZE)`）时启用，两趟处理：
 
-- **stage 1（max & 部分和）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `ReduceMaxV2` / `totalMax` / `totalSum` 的 stage1 段）：逐子块搬入→升精度→`ReduceMaxV2/ReduceMax` 求块内 max；多子块时维护 `max[]`/`sum[]` 数组与全局 `totalMax/totalSum`，新块 max 超过历史 max 时用 `exp(lastMax-totalMax)` 修正历史部分和（在线 softmax 合并），每块的 `exp(x-max)` 写入 GM `expBuf` 暂存（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `expBuf` 写入段）；
-- **stage 2（归一化）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `maxFlag` / `vdiv` 的 stage2 段）：逐子块从 expBuf 读回 fp32，`maxFlag[block]` 标记的块乘 `exp(curMax-totalMax)` 修正，`vdiv` 除以 totalSum，转回 dtype 写回原行；末尾子块的尾零与未覆盖子块的整块清零处理（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `vector_dup` 尾零/整块清零段）。
+- **stage 1（max & 部分和）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `ReduceMaxV2` / `totalMaxLt` / `totalSumLt` 的 stage1 段）：逐子块搬入→升精度→`ReduceMaxV2/ReduceMax` 求块内 max；多子块时维护 `maxLt[]`/`sumLt[]` 数组与全局 `totalMaxLt`/`totalSumLt`，新块 max 超过历史 max 时用 `exp(lastMax-totalMax)` 修正历史部分和（在线 softmax 合并），每块的 `exp(x-max)` 写入 GM `expBuf` 暂存（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `expBuf` 写入段）；
+- **stage 2（归一化）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `maxFlag` / `Div(calcLt` 的 stage2 段）：逐子块从 expBuf 读回 fp32，`maxFlag[block]` 标记的块乘 `exp(curMax-totalMax)` 修正，`Div` 除以 `totalSumLt`，转回 dtype 写回原行；末尾子块的尾零与未覆盖子块的整块清零处理（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `Duplicate(outLt` 尾零/整块清零段）。
 
 UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`calcDst` + 每子块 max/sum 槽 + 可选 sink 槽（attnSink 非空时才分配，见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `sink`）；stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `EVENT_ID0` / `EVENT_ID1` / `EVENT_ID3` / `EVENT_ID4` / `EVENT_ID5` 握手段）。测试覆盖至行长 2064512（`tests/kernels/softmax.py` 的 2064512 长行测试用例），与头文件注释的上限一致（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong` 上方注释，关键字 `subBlockNum <= 127` / `n <= 2064512`；启用 attnSink 的 cxa 路径少一个 sink 槽的余量，上界收紧为 126 / 2048256）。
 
 ### 复用扩展（本入口未启用）
 
-`RunAivSoftmaxPingPong` 的模板参数还支持 hasScale/scale（先乘缩放）、saveMaxSum/maxBuf/sumBuf（输出行 max/sum 供 online softmax 合并）、topK/topkIndices（稀疏 attention：按命中位图 `vgather` 收集分数、softmax 后标量 scatter 回原位置，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `vgather` / `topkIndices` 扩展段）；另为 cxa 算子新增 winSize/winCalcLen/compressRatio/attnSink/swaSegWidth 等 SWA/compress/attn_sink 扩展参数；同头文件的 `RunAivSoftmaxUpdate`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`）实现 flash attention 的跨 KV 块在线 softmax 合并。这些路径由 attention/mla 相关 kernel 使用。
+`RunAivSoftmaxPingPong` 的模板参数还支持 hasScale/scale（先乘缩放）、saveMaxSum/maxBuf/sumBuf（输出行 max/sum 供 online softmax 合并）、topK/topkIndices（稀疏 attention：按命中位图 `Compares` 生成 + `vand`→`And` 合并的 64 槽位图，用 AscendC `Gather` Level-0（mask[] 携带逐块命中位）收集分数、softmax 后标量 scatter 回原位置，`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`，关键字 `Gather(inTopKU16` / `topkIndices` 扩展段）；另为 cxa 算子新增 winSize/winCalcLen/compressRatio/attnSink/swaSegWidth 等 SWA/compress/attn_sink 扩展参数；同头文件的 `RunAivSoftmaxUpdate`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`）实现 flash attention 的跨 KV 块在线 softmax 合并。这些路径由 attention/mla 相关 kernel 使用。
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
@@ -99,3 +99,23 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 - **容量来源是头文件 `static_assert`**：`csrc/kernels/softmax_attn_aiv.h` 的 `static_assert` 块按 `MAX_SOFTMAX_PINGPONG_LEN=10496` 且计入全部 topK/saveMaxSum/sink 扩展槽验算（SWA+topK 绑定场景 195072 B、无 SWA 满配 186880 B，均 ≤ `UB_SIZE`，前者余 1536 B）作保；本入口扩展槽全空，故实际行长可放宽到 14016（恰占满 196608 B）；
 - **长行路径在 127 子块的行长上界处标称越界 256 B**：`RunAivSoftmaxLong` 上方头注释的容量公式未计入无条件预留的 `sink` 槽——按该公式 127 子块恰 196608 B 顶满，含 `sink` 后布局达 196864 B；本入口 `attnSink=null` 不写 `sink`，实际访问不越界，但启用 attnSink 的复用方在该极端行长下写 `sink` 会越过 UB 标称边界；
 - `temp`（常规）/`calcDst`（长行）是 `ReduceMaxV2`/`ReduceSumV2` 的部分和暂存，按 repeat 数约减半定宽。
+
+## AscendC 迁移说明（路线 A）
+
+`softmax_attn_aiv.h` 三个实现函数（`RunAivSoftmaxPingPong` / `RunAivSoftmaxUpdate` / `RunAivSoftmaxLong`）已从 CCE 内联 API 迁移到 AscendC 官方 API（**路线 A：保结构换 API**），与 add/hc_act/quant_cache_c8/compressor 等同族样板。函数骨架、UB 字节布局、ping-pong/事件编排、`__DAV_C220_VEC__` 守卫、`#else` 空桩与全部公开签名逐字节不动；本文件无 `KERNEL_TASK_TYPE_DEFAULT`/`block_idx` 使用，纯 AIV（被 flash_attention/cxa/mla_v2/flash_cxa/flash_mla_v2 五个 `MIX_AIC_1_2` TU 以 VEC 通道内联复用时无核索引语义差异）。
+
+### 迁移方式（`csrc/kernels/softmax_attn_aiv.h`）
+
+- **UB 绑定**：保留全部 `__ubuf__` 裸指针与指针算术，文件内新增 `UbView<T>(__ubuf__ T*, numel)`（`(TPosition::VECCALC, 地址, 段容量)` 三参构造）按需生成 LocalTensor 视图；ping-pong 对与多 dtype 同址视图（`temp` float/u32、`inTopK` Dtype/u16、`indices` int32/u32、`topkMask` u8/u16/u64）沿用 embed/quant_cache_c8 先例；
+- **保留面**：`ReduceMaxV2`/`ReduceSumV2`/`ReduceMax`/`ReduceSum`（kernel_macro.h 树归约，CCE 签名壳）按原样保留，喂裸指针；topK scatter 循环整体保留裸 `__ubuf__` 标量读写（其 16-bit 对读在奇 `swaSegWidth` 时位于 2 mod 4 字节偏移，无法表达为任何 dtype 的元素偏移视图；且整块为 S 管线标量代码非向量 API）；
+- **掩码处理**：三个 kernel 入口的 `set_mask_norm(); set_vector_mask(-1,-1);` 按判据保守保留（Level-0/Gather 只写掩码值不切模式，保留的 CEE 归约 helper 依赖全掩码态）；`SetMask`/`SetMaskFromHighBit`/`SetMaskRange` + `vector_dup` + 恢复行的 SWA 窗口掩码与尾零序列逐点内联为 Level-0 位掩码 `Duplicate`（dst 保持在 repeat 对齐基址、lane 由 `mask[2]` 位样选择——折叠成 count 形态会把 dst 移到非 32B 对齐地址，topk 实证会 507015），掩码后的 `set_vector_mask(-1,-1)` 恢复行全部保留；vgather 循环内 `set_vector_mask(mask1, mask0)` + `vgather` 整体替换为 `Gather` Level-0 `mask[]` 形态（元素序 `{lo, hi}` = `{mask0, mask1}`），循环后恢复行保留；
+- **count 包络**：全掩码 repeat 型指令（`vconv`/`vmuls`/`vexp`/`vadd`/`vector_dup` 等）换 Level-2 count 调用，count = repeat × 每 repeat 元素数（fp32/int32=64、fp16/bf16/int16=128），尾部 lane 的 UB 残留刷新行为与迁移前一致；
+- **广播操作数**：`src1BlkStride=0`/`src1RepStride=0` 的 `vsub`/`vadd`/`vmul`/`vdiv`（vbrcb 广播块做除数/被减数）逐参平移为 Level-0 `BinaryRepeatParams(1, 1, 0, 8, 8, 0)`，不可折叠 Level-2；
+- **搬运**：GM↔UB 搬运直调共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（r11 收口；helper 内 32B 整倍数走元素计数 `DataCopy`、否则字节粒度 `DataCopyPad(DataCopyExtParams(1, bytes, 0, 0, 0))`，GM→UB 方向显式传 `DataCopyPadExtParams<T>()`，默认全 0 等价原 align 原语的零填充实参）；4 字节 fp32 标量存取 float 绑定编译期落 b32 原语（原 helper 按 4B 偶数字节走 b16）——同字节不同原语，quant_cache_c8 备案先例；`copy_ubuf_to_ubuf` 多 burst 字段直接填 `DataCopyParams`；
+- **标量读写**：UB 标量读（minIdx/maxIdx/newSumScalar/curMaxVal/totalMaxVal/topkMask 位图字）换 `GetValue`，`*sink = attnSink[headIdx]` 换 `SetValue(0, gm.GetValue(headIdx))`；
+- **dtype 转换**：升/降精度直调共享 helper `ConvertInput`/`ConvertOutput`（r11 收口；升精度统一 CAST_NONE，降精度 helper 内按 dtype 分派 fp16:CAST_NONE / bf16:CAST_RINT，dav_c220 上同为 round-to-nearest-even）。
+
+### 验证（NPU 7，CANN 9.1.0）
+
+- `tests/kernels/softmax.py`（fp16/bf16 × pingpong 5 行长 + long 12 行长至 2064512，共 34 场景）：迁移前后逐行一致，全部通过（`agent_log_scripts/ascendc_migration/softmax_attn_aiv/` 的 `test_baseline.log` vs `test_after.log`）；
+- 组合冒烟（已迁 softmax_attn_aiv + CCE wrapper）：`tests/kernels/attention.py` 156 场景、`tests/kernels/cxa.py` 236 场景（覆盖 attnSink/SWA 掩码窗/topK gather-scatter/compressRatio 及 MIX_AIC_1_2 VEC 通道内联复用）迁移前后日志逐行一致，全部通过。
