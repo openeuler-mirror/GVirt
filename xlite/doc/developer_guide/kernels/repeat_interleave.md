@@ -13,9 +13,9 @@
 | numTokens | 标量 | - | uint32_t | token 数 T |
 | nKHeads | 标量 | - | uint32_t | 源头数 |
 | nVHeads | 标量 | - | uint32_t | 目标头数，须被 nKHeads 整除（host 侧强校验，`csrc/op.cpp` 的 `XliteOpRepeatInterleave`，关键字 `nVHeads % nKHeads != 0`） |
-| headBytes | 标量 | - | uint32_t | 每头字节数 = headDim * elemSize（`csrc/model.cpp` 的 `ExpandLinearHeads`，关键字 `headBytes = headDim * XDtypeBit(in.dtype) / 8`），上限 96KB（`csrc/op.cpp` 的 `XliteOpRepeatInterleave`，关键字 `kMaxHeadBytes`、`96 * 1024`） |
+| headBytes | 标量 | - | uint32_t | 每头字节数 = headDim * elemSize（原由 `csrc/model.cpp` 的 `ExpandLinearHeads` 以 `headBytes = headDim * XDtypeBit(in.dtype) / 8` 计算，该调用方已移除），上限 96KB（`csrc/op.cpp` 的 `XliteOpRepeatInterleave`，关键字 `kMaxHeadBytes`、`96 * 1024`） |
 
-Python 侧无独立测试脚本；由模型层 `ExpandLinearHeads` 调用（`csrc/model.cpp` 的 `ExpandLinearHeads`，关键字 `aclrtMemcpyAsync`、`num_v_heads must be divisible by num_k_heads`：`nKHeads == nVHeads` 时退化为单次 memcpy，`nVHeads % nKHeads != 0` 时报错）。`ExpandLinearHeads` 定义于 `csrc/model.cpp` 的 `ExpandLinearHeads`，由 `XModel::ForwardAttnLinear` 在调用 `ExpandLinearHeads` 处调用（`csrc/model.cpp` 的 `XModel::ForwardAttnLinear`，关键字 `ExpandLinearHeads(rt, query`）。
+Python 侧无独立测试脚本，C++ 侧亦无测试触达。host 入口 `XliteOpRepeatInterleave`（`csrc/op.cpp` 的 `XliteOpRepeatInterleave`）在当前代码树中**无任何调用方**：原调用方为模型层 `ExpandLinearHeads`（其 per-token `aclrtMemcpyAsync` 小拷贝循环已被 `ac48faed` 融合为本 kernel），后随 GDN 原生 paged 算子替换（`d5347ad5`）移除 `ExpandLinearHeads`，本 kernel 自此成为无调用方的死代码。host 侧对非法维度与 `headBytes > 96KB` 的校验仍在（关键字 `invalid dims`、`kMaxHeadBytes`），作为将来复用时的防御保留。
 
 ## 支持的数据类型
 
@@ -27,9 +27,9 @@ host 侧不做 dtype 分派，元素大小通过 headBytes（字节数）传入�
 
 ## 实现原理
 
-### 任务切分：按输出头段并行（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `totalSegs`、`for (uint64_t seg = block_idx`）
+### 任务切分：按输出头段并行（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `totalSegs`、`for (uint64_t seg = (uint64_t)GetBlockIdx()`）
 
-工作单元 = 一个输出头段 `(t, hv)`，共 `totalSegs = numTokens * nVHeads` 段。block 以步长 block_num 认领段：`for (seg = block_idx; seg < totalSegs; seg += block_num)`。每段：
+工作单元 = 一个输出头段 `(t, hv)`，共 `totalSegs = numTokens * nVHeads` 段。block 以步长 `GetBlockNum()` 认领段：`for (seg = (uint64_t)GetBlockIdx(); seg < totalSegs; seg += (uint64_t)GetBlockNum())`。每段：
 
 - `t = seg / nVHeads`，`hv = seg % nVHeads`，源头 `kh = hv / expand`；
 - 源地址 `src = t * (nKHeads*headBytes) + kh * headBytes`（同一 K 头被 expand 个输出段读取，`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `uint64_t src = t * nkRowBytes`）；
@@ -45,10 +45,10 @@ block 数由 host 侧按段数缩放：decode（约 48 段）只起几个 block�
 
 ### 流水线同步
 
-- 初始 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 各一次，预置两个半区可用（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0)`、`set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1)`）；
-- 每轮：先写上一段（`wait_flag(PIPE_MTE2, PIPE_MTE3, ID0+wbuf)` 确保 wbuf 已读完 → `CopyUbufToGmAligned` → `set_flag(PIPE_MTE3, PIPE_MTE2, ID0+wbuf)` 归还 wbuf），再读当前段（`wait_flag(PIPE_MTE3, PIPE_MTE2, ID0+curr)` 等 curr 空闲 → `CopyGmToUbufAligned` → `set_flag(PIPE_MTE2, PIPE_MTE3, ID0+curr)` 通知可写）（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf)`）；
-- 循环外 flush 最后一个 pending 段，末尾 `wait_flag(PIPE_MTE3, PIPE_MTE2, ID0/1)` + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `pipe_barrier(PIPE_ALL)`）。
-- 搬运原语 `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 按字节数 32B/2B/1B 对齐自适应选择 DMA 原语（`csrc/kernels/kernel_macro.h` 的 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`）。
+- 初始 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0/1)` 各一次，预置两个半区可用（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)`、`SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1)`）；
+- 每轮：先写上一段（`WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0+wbuf)` 确保 wbuf 已读完 → UB→GM 搬运 → `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0+wbuf)` 归还 wbuf），再读当前段（`WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0+curr)` 等 curr 空闲 → GM→UB 搬运 → `SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0+curr)` 通知可写）（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf)`）；
+- 循环外 flush 最后一个 pending 段，末尾 `WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0/1)` + `PipeBarrier<PIPE_ALL>()` 收尾（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`，关键字 `PipeBarrier<PIPE_ALL>`）。
+- 搬运原语：连续字节搬运直调共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned`——helper 内部按 32B 对齐自适应分派（32B 整倍数字节数走块计数 `DataCopy`，其余走字节粒度 `DataCopyPad`，GM→UB 方向补默认零填充实参），uint8 元素视图下元素数==字节数。
 
 ### 边界处理
 
@@ -56,7 +56,7 @@ block 数由 host 侧按段数缩放：decode（约 48 段）只起几个 block�
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`repeat_interleave_kernel`（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个输出头段固定从所在半区偏移 0 起排（MTE2 写 UB 目的、MTE3 读 UB 源均要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `__ubuf__ uint8_t` 字节搬运，headBytes 以字节数传入，dtype 不影响缓冲布局，占用单列。典型配置：GDN 头扩展 headDim=128、bf16（headBytes=256 B），decode 约 48 段/层、prefill 约 24576 段——单段数据远小于槽位，占用不随配置变化。
+`repeat_interleave_kernel`（`csrc/kernels/repeat_interleave.cpp` 的 `repeat_interleave_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个输出头段固定从所在半区偏移 0 起排（MTE2 写 UB 目的、MTE3 读 UB 源均要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `LocalTensor<uint8_t>`（迁移自 `__ubuf__ uint8_t` 裸指针，两个槽位以 `(TPosition, addr, size)` 三参构造绑定原偏移 0 / halfBuf）字节搬运，headBytes 以字节数传入，dtype 不影响缓冲布局，占用单列。典型配置：GDN 头扩展 headDim=128、bf16（headBytes=256 B），decode 约 48 段/层、prefill 约 24576 段——单段数据远小于槽位，占用不随配置变化。
 
 **AIV UB（预算 `UB_SIZE=192KB`）**
 

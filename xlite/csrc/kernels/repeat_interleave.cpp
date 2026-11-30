@@ -24,7 +24,7 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
                                                 uint32_t nKHeads, uint32_t nVHeads,
                                                 uint32_t headBytes)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -42,13 +42,19 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     uint64_t nvRowBytes = (uint64_t)nVHeads * headBytes;
     uint64_t totalSegs = (uint64_t)numTokens * nVHeads;  // one segment per output head
 
+    // GM byte addressing rides on uint8_t element views (element == byte).
+    GlobalTensor<uint8_t> inGm;
+    GlobalTensor<uint8_t> outGm;
+    inGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(in));
+    outGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(out));
+
     // UB ping-pong staging. headBytes is small (<=512B), so a single segment
     // always fits; we keep two halves for read/write overlap.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
-    __ubuf__ uint8_t *dataBuf[PINGPONG] = {
-        (__ubuf__ uint8_t *)((uintptr_t)0),
-        (__ubuf__ uint8_t *)((uintptr_t)halfBuf),
+    LocalTensor<uint8_t> dataBuf[PINGPONG] = {
+        LocalTensor<uint8_t>(TPosition::VECCALC, 0, halfBuf),
+        LocalTensor<uint8_t>(TPosition::VECCALC, halfBuf, halfBuf),
     };
     // Cap a segment copy at halfBuf (defensive; headBytes <= halfBuf normally).
     uint32_t segBytes = headBytes;
@@ -57,15 +63,15 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     }
 
     // Seed both MTE3->MTE2 flags so the first wait of each buffer can consume.
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     uint32_t curr = 0;
     bool hasPending = false;
     uint64_t pendDst = 0;
     uint32_t pendSize = 0;
 
-    for (uint64_t seg = (uint64_t)block_idx; seg < totalSegs; seg += (uint64_t)block_num) {
+    for (uint64_t seg = (uint64_t)GetBlockIdx(); seg < totalSegs; seg += (uint64_t)GetBlockNum()) {
         uint64_t t = seg / nVHeads;
         uint32_t hv = (uint32_t)(seg % nVHeads);
         uint32_t kh = hv / expand;
@@ -75,15 +81,15 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
         // Write out the previous buffered segment from dataBuf[1-curr].
         if (hasPending) {
             uint32_t wbuf = 1 - curr;
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-            CopyUbufToGmAligned((__gm__ uint8_t *)out + pendDst, dataBuf[wbuf], pendSize);
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+            CopyUbufToGmAligned(outGm[pendDst], dataBuf[wbuf], pendSize);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
         }
 
         // Read this segment into dataBuf[curr] at offset 0.
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
-        CopyGmToUbufAligned(dataBuf[curr], (__gm__ uint8_t *)in + src, segBytes);
-        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+        CopyGmToUbufAligned(dataBuf[curr], inGm[src], segBytes);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
         pendDst = dst;
         pendSize = segBytes;
@@ -94,14 +100,14 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     // Flush the last buffered segment.
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned((__gm__ uint8_t *)out + pendDst, dataBuf[wbuf], pendSize);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+        CopyUbufToGmAligned(outGm[pendDst], dataBuf[wbuf], pendSize);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void repeat_interleave(GM_ADDR in, GM_ADDR out, uint32_t numTokens,

@@ -2848,8 +2848,12 @@ void XliteOpRepeatInterleave(XRuntime &rt, XTensor &in, XTensor &out, uint32_t n
     if (nVHeads % nKHeads != 0) {
         throw std::runtime_error(std::string(__func__) + ": nVHeads must be divisible by nKHeads");
     }
-    // kernel stages one segment in half the UB; reject oversized heads here
-    constexpr uint64_t kMaxHeadBytes = 96 * 1024;
+    // kernel stages one segment in half the UB; reject oversized heads here.
+    // Also capped below 2^16: the segment copies lower to DataCopyParams whose
+    // blockLen is a uint16 (max 65535), so a headBytes in [65536, halfBuf] would
+    // silently truncate to headBytes - 65536 (review finding: uint16 window).
+    // 65472 = 0xFFC0 keeps every 32B-aligned headBytes inside the uint16 range.
+    constexpr uint64_t kMaxHeadBytes = 65472;
     if (headBytes > kMaxHeadBytes) {
         throw std::runtime_error(std::string(__func__) +
                                  ": headBytes exceeds kernel staging capacity");
