@@ -43,9 +43,8 @@
 //
 // Measurement-validity note: merging per-op bodies into one kernel changes each
 // body's codegen context (the switch and sibling bodies are visible to the
-// compiler), shifting per-op cycle counts by a small constant vs the
-// one-kernel-per-TU baseline. Re-baseline after this change; never compare
-// merged numbers with old per-TU numbers, and never compare timed with default.
+// compiler), shifting per-op cycle counts by a small constant; never compare
+// across kernel layouts, or timed numbers with default-build ones.
 
 // ==================== common: pasting + core-kind routing ====================
 // Concatenation helpers (expand arguments before pasting).
@@ -94,11 +93,10 @@
 //   measured per-iteration cost is op latency + loop control, not throughput.
 //   `iters` counts scalar ops for every variant (add_unroll4 divides by 4
 //   internally), keeping per-op costs comparable.
-// - result write-back is a direct scalar GM store: the raw
-//   copy_ubuf_to_gm_align_b16 intrinsic is rejected by the cube compile
-//   channel (each common kernel file is compiled into BOTH the aiv and aic
-//   channels), while the direct store plus a final pipe_barrier compiles on
-//   both and its once-per-launch cost only lands in the constant term.
+// - result write-back is a direct scalar GM store: MTE3 store intrinsics are
+//   rejected by the cube compile channel (each common kernel file is compiled
+//   into BOTH the aiv and aic channels), while the direct store plus a final
+//   pipe_barrier compiles on both and costs only a constant term per launch.
 // - no MIX variant: pure scalar work has no cube/vector component.
 // - variant system (per core type), solving three unknowns from three slopes
 //   (b = loop-control cost per trip, a = add, o = xor):
@@ -119,7 +117,7 @@
             acc = acc + (x ^ i);               \
         }                                      \
         *(__gm__ uint32_t *)p0 = acc;          \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
     } while (0)
 
 #define BENCH_SCALAR_XOR_BODY()                \
@@ -130,7 +128,7 @@
             acc = acc ^ (x ^ i);               \
         }                                      \
         *(__gm__ uint32_t *)p0 = acc;          \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
     } while (0)
 
 #define BENCH_SCALAR_MUL_BODY()                \
@@ -141,7 +139,7 @@
             acc = acc * x;                     \
         }                                      \
         *(__gm__ uint32_t *)p0 = acc;          \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
     } while (0)
 
 #define BENCH_SCALAR_DIV_BODY()                \
@@ -152,7 +150,7 @@
             acc = acc / x;                     \
         }                                      \
         *(__gm__ uint32_t *)p0 = acc;          \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
     } while (0)
 
 // fadd carries seed as a float bit pattern; reconstruct via a union.
@@ -169,7 +167,7 @@
             acc = acc + x;                     \
         }                                      \
         *(__gm__ float *)p0 = acc;             \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
     } while (0)
 
 // Unrolled-by-4: 4 dependent adds per loop trip, iters = total add count (host
@@ -186,7 +184,7 @@
             acc = acc + (x ^ (4 * t + 3));         \
         }                                          \
         *(__gm__ uint32_t *)p0 = acc;              \
-        pipe_barrier(PIPE_ALL);                    \
+        PipeBarrier<PIPE_ALL>();                   \
     } while (0)
 
 #if MICROBENCH_TIMED
@@ -208,7 +206,7 @@
             acc = acc + (x ^ i);               \
         }                                      \
         BENCH_TICK(1);                         \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
         BENCH_TICK(2);                         \
         *(__gm__ uint32_t *)p0 = acc;          \
         BENCH_TICKS_FLUSH(ticks, 3);           \
@@ -224,7 +222,7 @@
             acc = acc ^ (x ^ i);               \
         }                                      \
         BENCH_TICK(1);                         \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
         BENCH_TICK(2);                         \
         *(__gm__ uint32_t *)p0 = acc;          \
         BENCH_TICKS_FLUSH(ticks, 3);           \
@@ -240,7 +238,7 @@
             acc = acc * x;                     \
         }                                      \
         BENCH_TICK(1);                         \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
         BENCH_TICK(2);                         \
         *(__gm__ uint32_t *)p0 = acc;          \
         BENCH_TICKS_FLUSH(ticks, 3);           \
@@ -256,7 +254,7 @@
             acc = acc / x;                     \
         }                                      \
         BENCH_TICK(1);                         \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
         BENCH_TICK(2);                         \
         *(__gm__ uint32_t *)p0 = acc;          \
         BENCH_TICKS_FLUSH(ticks, 3);           \
@@ -277,7 +275,7 @@
             acc = acc + x;                     \
         }                                      \
         BENCH_TICK(1);                         \
-        pipe_barrier(PIPE_ALL);                \
+        PipeBarrier<PIPE_ALL>();               \
         BENCH_TICK(2);                         \
         *(__gm__ float *)p0 = acc;             \
         BENCH_TICKS_FLUSH(ticks, 3);           \
@@ -296,7 +294,7 @@
             acc = acc + (x ^ (4 * t + 3));         \
         }                                          \
         BENCH_TICK(1);                             \
-        pipe_barrier(PIPE_ALL);                    \
+        PipeBarrier<PIPE_ALL>();                   \
         BENCH_TICK(2);                             \
         *(__gm__ uint32_t *)p0 = acc;              \
         BENCH_TICKS_FLUSH(ticks, 3);               \
@@ -354,39 +352,42 @@
 // predictable for the Python check; the loads themselves cannot be elided -
 // MTE copies are opaque DMA intrinsics - and micro_bench.py guards this with
 // a time-vs-iters ratio.
-#define BENCH_MTE_READ_BODY()                                                    \
-    do {                                                                         \
-        set_atomic_none();                                                       \
-        set_mask_norm();                                                         \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                             \
-        BENCH_TICKS_DECL;                                                        \
-        __ubuf__ uint8_t *ring[2] = {                                            \
-            (__ubuf__ uint8_t *)((uintptr_t)0),                                  \
-            (__ubuf__ uint8_t *)((uintptr_t)BENCH_MTE_TILE),                     \
-        };                                                                       \
-        uint64_t half = BENCH_MTE_TILE;                                          \
-        uint32_t segCnt = 0;                                                     \
-        BENCH_TICK(0);                                                           \
-        for (uint32_t r = 0; r < iters; r++) {                                   \
-            for (uint64_t gbo = (uint64_t)block_idx * half; gbo < sz0;           \
-                 gbo += (uint64_t)block_num * half) {                            \
-                uint64_t remain = sz0 - gbo;                                     \
-                uint32_t len = (uint32_t)(remain < half ? remain : half);        \
-                CopyGmToUbufAligned(ring[segCnt & 1], p0 + gbo, len);            \
-                segCnt++;                                                        \
-            }                                                                    \
-        }                                                                        \
-        BENCH_TICK(1);                                                           \
-        pipe_barrier(PIPE_ALL);                                                  \
-        BENCH_TICK(2);                                                           \
-        uint32_t acc = 0;                                                        \
-        if (segCnt > 0) {                                                        \
-            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);                              \
-            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);                             \
-            acc = *(__ubuf__ uint32_t *)ring[(segCnt - 1) & 1];                  \
-        }                                                                        \
-        *(__gm__ uint32_t *)(p1 + (uint64_t)block_idx * BENCH_MTE_STRIDE) = acc; \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);    \
+#define BENCH_MTE_READ_BODY()                                                                \
+    do {                                                                                     \
+        SetAtomicNone();                                                                     \
+        set_mask_norm();                                                                     \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                         \
+        BENCH_TICKS_DECL;                                                                    \
+        __ubuf__ uint8_t *ring[2] = {                                                        \
+            (__ubuf__ uint8_t *)((uintptr_t)0),                                              \
+            (__ubuf__ uint8_t *)((uintptr_t)BENCH_MTE_TILE),                                 \
+        };                                                                                   \
+        uint64_t half = BENCH_MTE_TILE;                                                      \
+        uint32_t segCnt = 0;                                                                 \
+        LocalTensor<uint8_t> ringUb = KmUbView(ring[0], 2 * BENCH_MTE_TILE);                 \
+        GlobalTensor<uint8_t> srcGm;                                                         \
+        srcGm.SetGlobalBuffer(p0);                                                           \
+        BENCH_TICK(0);                                                                       \
+        for (uint32_t r = 0; r < iters; r++) {                                               \
+            for (uint64_t gbo = (uint64_t)block_idx * half; gbo < sz0;                       \
+                 gbo += (uint64_t)block_num * half) {                                        \
+                uint64_t remain = sz0 - gbo;                                                 \
+                uint32_t len = (uint32_t)(remain < half ? remain : half);                    \
+                CopyGmToUbufAligned(ringUb[BENCH_MTE_TILE * (segCnt & 1)], srcGm[gbo], len); \
+                segCnt++;                                                                    \
+            }                                                                                \
+        }                                                                                    \
+        BENCH_TICK(1);                                                                       \
+        PipeBarrier<PIPE_ALL>();                                                             \
+        BENCH_TICK(2);                                                                       \
+        uint32_t acc = 0;                                                                    \
+        if (segCnt > 0) {                                                                    \
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID2);                                           \
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID2);                                          \
+            acc = *(__ubuf__ uint32_t *)ring[(segCnt - 1) & 1];                              \
+        }                                                                                    \
+        *(__gm__ uint32_t *)(p1 + (uint64_t)block_idx * BENCH_MTE_STRIDE) = acc;             \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);                \
     } while (0)
 
 // Streaming write. The pattern tile is filled from src once and the MTE2->MTE3
@@ -395,27 +396,32 @@
 // dst ends up as the src prefix tiled along every block's segment walk.
 #define BENCH_MTE_WRITE_BODY()                                                \
     do {                                                                      \
-        set_atomic_none();                                                    \
+        SetAtomicNone();                                                      \
         set_mask_norm();                                                      \
         set_vector_mask((uint64_t)-1, (uint64_t)-1);                          \
         BENCH_TICKS_DECL;                                                     \
         __ubuf__ uint8_t *pat = (__ubuf__ uint8_t *)((uintptr_t)0);           \
         uint64_t half = BENCH_MTE_TILE;                                       \
         uint64_t fillLen = sz0 < half ? sz0 : half;                           \
-        CopyGmToUbufAligned(pat, p0, (uint32_t)fillLen);                      \
-        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);                            \
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);                           \
+        LocalTensor<uint8_t> patUb = KmUbView(pat, BENCH_MTE_TILE);           \
+        GlobalTensor<uint8_t> srcGm;                                          \
+        srcGm.SetGlobalBuffer(p0);                                            \
+        GlobalTensor<uint8_t> dstGm;                                          \
+        dstGm.SetGlobalBuffer(p1);                                            \
+        CopyGmToUbufAligned(patUb, srcGm, (uint32_t)fillLen);                 \
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);                             \
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);                            \
         BENCH_TICK(0);                                                        \
         for (uint32_t r = 0; r < iters; r++) {                                \
             for (uint64_t gbo = (uint64_t)block_idx * half; gbo < sz0;        \
                  gbo += (uint64_t)block_num * half) {                         \
                 uint64_t remain = sz0 - gbo;                                  \
                 uint32_t len = (uint32_t)(remain < half ? remain : half);     \
-                CopyUbufToGmAligned(p1 + gbo, pat, len);                      \
+                CopyUbufToGmAligned(dstGm[gbo], patUb, len);                  \
             }                                                                 \
         }                                                                     \
         BENCH_TICK(1);                                                        \
-        pipe_barrier(PIPE_ALL);                                               \
+        PipeBarrier<PIPE_ALL>();                                              \
         BENCH_TICK(2);                                                        \
         BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3); \
     } while (0)
@@ -426,56 +432,61 @@
 // flush the pending tail, then wait both flags dry - balanced even for an
 // idle block. The per-rep tail wait drains the last stores inside the
 // window, so t1 already ~ t2 for this variant.
-#define BENCH_MTE_COPY_BODY()                                                 \
-    do {                                                                      \
-        set_atomic_none();                                                    \
-        set_mask_norm();                                                      \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                          \
-        BENCH_TICKS_DECL;                                                     \
-        __ubuf__ uint8_t *buf[2] = {                                          \
-            (__ubuf__ uint8_t *)((uintptr_t)0),                               \
-            (__ubuf__ uint8_t *)((uintptr_t)BENCH_MTE_TILE),                  \
-        };                                                                    \
-        uint64_t half = BENCH_MTE_TILE;                                       \
-        BENCH_TICK(0);                                                        \
-        for (uint32_t r = 0; r < iters; r++) {                                \
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);                        \
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);                        \
-            uint32_t curr = 0;                                                \
-            bool hasPending = false;                                          \
-            uint64_t pendGbo = 0;                                             \
-            uint32_t pendLen = 0;                                             \
-            for (uint64_t gbo = (uint64_t)block_idx * half; gbo < sz0;        \
-                 gbo += (uint64_t)block_num * half) {                         \
-                uint64_t remain = sz0 - gbo;                                  \
-                uint32_t len = (uint32_t)(remain < half ? remain : half);     \
-                if (hasPending) {                                             \
-                    uint32_t wbuf = 1 - curr;                                 \
-                    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);        \
-                    CopyUbufToGmAligned(p1 + pendGbo, buf[wbuf], pendLen);    \
-                    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);         \
-                }                                                             \
-                wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);            \
-                CopyGmToUbufAligned(buf[curr], p0 + gbo, len);                \
-                set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);             \
-                pendGbo = gbo;                                                \
-                pendLen = len;                                                \
-                hasPending = true;                                            \
-                curr = 1 - curr;                                              \
-            }                                                                 \
-            if (hasPending) {                                                 \
-                uint32_t wbuf = 1 - curr;                                     \
-                wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);            \
-                CopyUbufToGmAligned(p1 + pendGbo, buf[wbuf], pendLen);        \
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);             \
-            }                                                                 \
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);                       \
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);                       \
-        }                                                                     \
-        BENCH_TICK(1);                                                        \
-        pipe_barrier(PIPE_ALL);                                               \
-        BENCH_TICK(2);                                                        \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3); \
+#define BENCH_MTE_COPY_BODY()                                                                   \
+    do {                                                                                        \
+        SetAtomicNone();                                                                        \
+        set_mask_norm();                                                                        \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                            \
+        BENCH_TICKS_DECL;                                                                       \
+        __ubuf__ uint8_t *buf[2] = {                                                            \
+            (__ubuf__ uint8_t *)((uintptr_t)0),                                                 \
+            (__ubuf__ uint8_t *)((uintptr_t)BENCH_MTE_TILE),                                    \
+        };                                                                                      \
+        uint64_t half = BENCH_MTE_TILE;                                                         \
+        LocalTensor<uint8_t> bufUb = KmUbView(buf[0], 2 * BENCH_MTE_TILE);                      \
+        GlobalTensor<uint8_t> srcGm;                                                            \
+        srcGm.SetGlobalBuffer(p0);                                                              \
+        GlobalTensor<uint8_t> dstGm;                                                            \
+        dstGm.SetGlobalBuffer(p1);                                                              \
+        BENCH_TICK(0);                                                                          \
+        for (uint32_t r = 0; r < iters; r++) {                                                  \
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);                                           \
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);                                           \
+            uint32_t curr = 0;                                                                  \
+            bool hasPending = false;                                                            \
+            uint64_t pendGbo = 0;                                                               \
+            uint32_t pendLen = 0;                                                               \
+            for (uint64_t gbo = (uint64_t)block_idx * half; gbo < sz0;                          \
+                 gbo += (uint64_t)block_num * half) {                                           \
+                uint64_t remain = sz0 - gbo;                                                    \
+                uint32_t len = (uint32_t)(remain < half ? remain : half);                       \
+                if (hasPending) {                                                               \
+                    uint32_t wbuf = 1 - curr;                                                   \
+                    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);                           \
+                    CopyUbufToGmAligned(dstGm[pendGbo], bufUb[BENCH_MTE_TILE * wbuf], pendLen); \
+                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);                            \
+                }                                                                               \
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);                               \
+                CopyGmToUbufAligned(bufUb[BENCH_MTE_TILE * curr], srcGm[gbo], len);             \
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);                                \
+                pendGbo = gbo;                                                                  \
+                pendLen = len;                                                                  \
+                hasPending = true;                                                              \
+                curr = 1 - curr;                                                                \
+            }                                                                                   \
+            if (hasPending) {                                                                   \
+                uint32_t wbuf = 1 - curr;                                                       \
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);                               \
+                CopyUbufToGmAligned(dstGm[pendGbo], bufUb[BENCH_MTE_TILE * wbuf], pendLen);     \
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);                                \
+            }                                                                                   \
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);                                          \
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);                                          \
+        }                                                                                       \
+        BENCH_TICK(1);                                                                          \
+        PipeBarrier<PIPE_ALL>();                                                                \
+        BENCH_TICK(2);                                                                          \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);                   \
     } while (0)
 
 // Dependent-chain latency (lat_mem_rd). One 64B block per step; the first u32
@@ -484,24 +495,27 @@
 // is serial, nothing is in flight when the loop ends.
 #define BENCH_MTE_CHASE_BODY()                                                   \
     do {                                                                         \
-        set_atomic_none();                                                       \
+        SetAtomicNone();                                                         \
         set_mask_norm();                                                         \
         set_vector_mask((uint64_t)-1, (uint64_t)-1);                             \
         BENCH_TICKS_DECL;                                                        \
         __ubuf__ uint32_t *ptr = (__ubuf__ uint32_t *)((uintptr_t)0);            \
         uint32_t acc = 0;                                                        \
         uint64_t cur = 0;                                                        \
+        LocalTensor<uint8_t> ptrUb = KmUbView((__ubuf__ uint8_t *)ptr, 64);      \
+        GlobalTensor<uint8_t> srcGm;                                             \
+        srcGm.SetGlobalBuffer(p0);                                               \
         BENCH_TICK(0);                                                           \
         for (uint32_t i = 0; i < iters; i++) {                                   \
-            CopyGmToUbufAligned((__ubuf__ uint8_t *)ptr, p0 + cur, 64);          \
-            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);                              \
-            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);                             \
+            CopyGmToUbufAligned(ptrUb, srcGm[cur], 64);                          \
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);                               \
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);                              \
             uint32_t next = ptr[0];                                              \
             acc ^= next;                                                         \
             cur = next;                                                          \
         }                                                                        \
         BENCH_TICK(1);                                                           \
-        pipe_barrier(PIPE_ALL);                                                  \
+        PipeBarrier<PIPE_ALL>();                                                 \
         BENCH_TICK(2);                                                           \
         *(__gm__ uint32_t *)(p1 + (uint64_t)block_idx * BENCH_MTE_STRIDE) = acc; \
         BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);    \
@@ -557,7 +571,7 @@
 // instruction's operand reads with the previous instruction's in-flight
 // writes - a barrier-free dst = dst + c chain of two iterations yields
 // exactly ONE effective application (the second vadd read the pre-write
-// dst). Every chunk is therefore closed with pipe_barrier(PIPE_V), the same
+// dst). Every chunk is therefore closed with PipeBarrier<PIPE_V>(), the same
 // load-bearing idiom as quant.h's vmul -> barrier -> vadd on the same row.
 // Binary chains: [op; barrier]; carriers: [op; barrier; mul] - exactly one
 // barrier per chunk in each, so the transcendental differential compares
@@ -583,77 +597,87 @@
 // Binary chain body: dst = dst op cst over all elems per iteration, chunked
 // into <= VECTOR_MAX_REPEAT-repeat intrinsic calls. T = float / int32_t / half,
 // OP = vadd / vmul. Used by add_f32 / mul_f32 / add_i32 / add_f16.
-#define BENCH_VEC_BIN_BODY(T, OP)                                                              \
-    do {                                                                                       \
-        set_atomic_none();                                                                     \
-        set_mask_norm();                                                                       \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                           \
-        BENCH_TICKS_DECL;                                                                      \
-        __ubuf__ T *dst = (__ubuf__ T *)((uintptr_t)0);                                        \
-        __ubuf__ T *cst = (__ubuf__ T *)((uintptr_t)(sz0 * sizeof(T)));                        \
-        uint32_t bytes = (uint32_t)(sz0 * sizeof(T));                                          \
-        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(T);                              \
-        uint32_t repTotal = (uint32_t)(sz0 / epr);                                             \
-        CopyGmToUbufAligned((__ubuf__ uint8_t *)dst, p0, bytes);                               \
-        CopyGmToUbufAligned((__ubuf__ uint8_t *)cst, p0 + bytes, bytes);                       \
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);                                                \
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);                                               \
-        BENCH_TICK(0);                                                                         \
-        for (uint32_t i = 0; i < iters; i++) {                                                 \
-            uint32_t off = 0;                                                                  \
-            uint32_t rem = repTotal;                                                           \
-            while (rem > 0) {                                                                  \
-                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;                \
-                OP(dst + off, dst + off, cst + off, r, 1, 1, 1, 8, 8, 8);                      \
-                pipe_barrier(PIPE_V);                                                          \
-                off += r * epr;                                                                \
-                rem -= r;                                                                      \
-            }                                                                                  \
-        }                                                                                      \
-        BENCH_TICK(1);                                                                         \
-        pipe_barrier(PIPE_ALL);                                                                \
-        BENCH_TICK(2);                                                                         \
-        CopyUbufToGmAligned(p1 + (uint64_t)block_idx * bytes, (__ubuf__ uint8_t *)dst, bytes); \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);                  \
+#define BENCH_VEC_BIN_BODY(T, OP)                                                           \
+    do {                                                                                    \
+        SetAtomicNone();                                                                    \
+        set_mask_norm();                                                                    \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                        \
+        BENCH_TICKS_DECL;                                                                   \
+        __ubuf__ T *dst = (__ubuf__ T *)((uintptr_t)0);                                     \
+        __ubuf__ T *cst = (__ubuf__ T *)((uintptr_t)(sz0 * sizeof(T)));                     \
+        uint32_t bytes = (uint32_t)(sz0 * sizeof(T));                                       \
+        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(T);                           \
+        uint32_t repTotal = (uint32_t)(sz0 / epr);                                          \
+        GlobalTensor<uint8_t> srcGm;                                                        \
+        srcGm.SetGlobalBuffer(p0);                                                          \
+        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
+        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                              \
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                             \
+        BENCH_TICK(0);                                                                      \
+        for (uint32_t i = 0; i < iters; i++) {                                              \
+            uint32_t off = 0;                                                               \
+            uint32_t rem = repTotal;                                                        \
+            while (rem > 0) {                                                               \
+                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;             \
+                OP(dst + off, dst + off, cst + off, r, 1, 1, 1, 8, 8, 8);                   \
+                PipeBarrier<PIPE_V>();                                                      \
+                off += r * epr;                                                             \
+                rem -= r;                                                                   \
+            }                                                                               \
+        }                                                                                   \
+        BENCH_TICK(1);                                                                      \
+        PipeBarrier<PIPE_ALL>();                                                            \
+        BENCH_TICK(2);                                                                      \
+        GlobalTensor<uint8_t> outGm;                                                        \
+        outGm.SetGlobalBuffer(p1);                                                          \
+        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                             \
+                            KmUbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);               \
     } while (0)
 
 // Transcendental carrier body: tmp = op(cst chunk); dst chunk = dst chunk *
 // tmp (UOP is vsqrt / vexp, fp32 only - see the section comment for why the
 // chain is carried by the mul and how cost(op) is recovered).
-#define BENCH_VEC_CARRIER_BODY(UOP)                                                            \
-    do {                                                                                       \
-        set_atomic_none();                                                                     \
-        set_mask_norm();                                                                       \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                           \
-        BENCH_TICKS_DECL;                                                                      \
-        __ubuf__ float *dst = (__ubuf__ float *)((uintptr_t)0);                                \
-        __ubuf__ float *cst = (__ubuf__ float *)((uintptr_t)(sz0 * sizeof(float)));            \
-        __ubuf__ float *tmp = (__ubuf__ float *)((uintptr_t)(2 * sz0 * sizeof(float)));        \
-        uint32_t bytes = (uint32_t)(sz0 * sizeof(float));                                      \
-        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);                          \
-        uint32_t repTotal = (uint32_t)(sz0 / epr);                                             \
-        CopyGmToUbufAligned((__ubuf__ uint8_t *)dst, p0, bytes);                               \
-        CopyGmToUbufAligned((__ubuf__ uint8_t *)cst, p0 + bytes, bytes);                       \
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);                                                \
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);                                               \
-        BENCH_TICK(0);                                                                         \
-        for (uint32_t i = 0; i < iters; i++) {                                                 \
-            uint32_t off = 0;                                                                  \
-            uint32_t rem = repTotal;                                                           \
-            while (rem > 0) {                                                                  \
-                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;                \
-                UOP(tmp, cst + off, r, 1, 1, 8, 8);                                            \
-                pipe_barrier(PIPE_V);                                                          \
-                vmul(dst + off, dst + off, tmp, r, 1, 1, 1, 8, 8, 8);                          \
-                off += r * epr;                                                                \
-                rem -= r;                                                                      \
-            }                                                                                  \
-        }                                                                                      \
-        BENCH_TICK(1);                                                                         \
-        pipe_barrier(PIPE_ALL);                                                                \
-        BENCH_TICK(2);                                                                         \
-        CopyUbufToGmAligned(p1 + (uint64_t)block_idx * bytes, (__ubuf__ uint8_t *)dst, bytes); \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);                  \
+#define BENCH_VEC_CARRIER_BODY(UOP)                                                         \
+    do {                                                                                    \
+        SetAtomicNone();                                                                    \
+        set_mask_norm();                                                                    \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                        \
+        BENCH_TICKS_DECL;                                                                   \
+        __ubuf__ float *dst = (__ubuf__ float *)((uintptr_t)0);                             \
+        __ubuf__ float *cst = (__ubuf__ float *)((uintptr_t)(sz0 * sizeof(float)));         \
+        __ubuf__ float *tmp = (__ubuf__ float *)((uintptr_t)(2 * sz0 * sizeof(float)));     \
+        uint32_t bytes = (uint32_t)(sz0 * sizeof(float));                                   \
+        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);                       \
+        uint32_t repTotal = (uint32_t)(sz0 / epr);                                          \
+        GlobalTensor<uint8_t> srcGm;                                                        \
+        srcGm.SetGlobalBuffer(p0);                                                          \
+        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
+        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                              \
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                             \
+        BENCH_TICK(0);                                                                      \
+        for (uint32_t i = 0; i < iters; i++) {                                              \
+            uint32_t off = 0;                                                               \
+            uint32_t rem = repTotal;                                                        \
+            while (rem > 0) {                                                               \
+                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;             \
+                UOP(tmp, cst + off, r, 1, 1, 8, 8);                                         \
+                PipeBarrier<PIPE_V>();                                                      \
+                vmul(dst + off, dst + off, tmp, r, 1, 1, 1, 8, 8, 8);                       \
+                off += r * epr;                                                             \
+                rem -= r;                                                                   \
+            }                                                                               \
+        }                                                                                   \
+        BENCH_TICK(1);                                                                      \
+        PipeBarrier<PIPE_ALL>();                                                            \
+        BENCH_TICK(2);                                                                      \
+        GlobalTensor<uint8_t> outGm;                                                        \
+        outGm.SetGlobalBuffer(p1);                                                          \
+        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                             \
+                            KmUbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);               \
     } while (0)
 
 #define BENCH_VEC_ADD_F32_BODY() BENCH_VEC_BIN_BODY(float, vadd)
@@ -724,7 +748,7 @@ __aicore__ inline void cube_mmad_body(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR t
     op.Init(m0, n0, k0, false, false, 0, 0, 0);
     op.Run(a, b, c, nullptr, nullptr, m0, n0, k0);
     BENCH_TICK_PTR(tk, 1);
-    pipe_barrier(PIPE_ALL);
+    PipeBarrier<PIPE_ALL>();
     BENCH_TICK_PTR(tk, 2);
     BENCH_TICKS_FLUSH_PTR(tk, ticks + (uint64_t)blkIdx * 8, 3);
 }
