@@ -5,8 +5,6 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 #include "group_tile_walker.h"
-#define UBA(T) __ubuf__ T *
-#define GMA(T) __gm__ T *
 #define PINGPONG 2
 #define AIC_AIV_RATIO 2
 // Elements per column tile: the PINGPONG buffer sets (in dtype + f32 tmp + bf16
@@ -25,7 +23,7 @@ public:
 
     __aicore__ inline void Init(uint64_t m0 = 1, uint64_t n0 = 0)
     {
-        set_atomic_none();
+        SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -34,39 +32,51 @@ public:
         this->m0 = m0;
         this->n0 = n0;
 
-        this->inUbBuf[0] = reinterpret_cast<UBA(dtype)>((uintptr_t)0);
-        this->inUbBuf[1] = reinterpret_cast<UBA(dtype)>((uintptr_t)(this->inUbBuf[0] + this->nPad));
+        // UB holds six ping-pong segments (in dtype + f32 tmp + bf16 out, two
+        // each) laid out from byte offset 0; every LocalTensor binds one
+        // nTile-element segment through the (TPosition, addr, size) ctor. No
+        // TPipe.
+        uint32_t inBytes = this->nPad * sizeof(dtype);
+        uint32_t tmpBytes = this->nPad * sizeof(float32_t);
+        uint32_t outBytes = this->nPad * sizeof(bfloat16_t);
+        this->inUbBuf[0] = LocalTensor<dtype>(TPosition::VECCALC, 0, this->nTile);
+        this->inUbBuf[1] = LocalTensor<dtype>(TPosition::VECCALC, inBytes, this->nTile);
         this->tmpUbBuf[0] =
-            reinterpret_cast<UBA(float32_t)>((uintptr_t)(this->inUbBuf[1] + this->nPad));
+            LocalTensor<float32_t>(TPosition::VECCALC, inBytes * PINGPONG, this->nTile);
         this->tmpUbBuf[1] =
-            reinterpret_cast<UBA(float32_t)>((uintptr_t)(this->tmpUbBuf[0] + this->nPad));
-        this->outUbBuf[0] =
-            reinterpret_cast<UBA(bfloat16_t)>((uintptr_t)(this->tmpUbBuf[1] + this->nPad));
-        this->outUbBuf[1] =
-            reinterpret_cast<UBA(bfloat16_t)>((uintptr_t)(this->outUbBuf[0] + this->nPad));
+            LocalTensor<float32_t>(TPosition::VECCALC, inBytes * PINGPONG + tmpBytes, this->nTile);
+        this->outUbBuf[0] = LocalTensor<bfloat16_t>(
+            TPosition::VECCALC, inBytes * PINGPONG + tmpBytes * PINGPONG, this->nTile);
+        this->outUbBuf[1] = LocalTensor<bfloat16_t>(
+            TPosition::VECCALC, inBytes * PINGPONG + tmpBytes * PINGPONG + outBytes, this->nTile);
     }
 
     __aicore__ inline void SetFlags()
     {
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     }
 
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR in, GM_ADDR scale, GM_ADDR out,
                                             GM_ADDR pnumTokens, uint64_t m, uint64_t n,
                                             bool isInFused)
     {
-        this->inGmBuf = reinterpret_cast<GMA(dtype)>(in);
-        this->scaleGmBuf = reinterpret_cast<GMA(float32_t)>(scale);
-        this->outGmBuf = reinterpret_cast<GMA(dtype)>(out);
+        // out is typed by what the kernel actually stores (bfloat16_t). An
+        // absent scale binds the null address and is only read through the
+        // view when hasScale is true.
+        this->inGmBuf.SetGlobalBuffer((__gm__ dtype *)in);
+        this->scaleGmBuf.SetGlobalBuffer((__gm__ float32_t *)scale);
+        this->outGmBuf.SetGlobalBuffer((__gm__ bfloat16_t *)out);
         this->m = m;
         this->n = n;
         this->eventId = 0;
         this->hasScale = (scale != nullptr);
         if (pnumTokens != nullptr) {
-            uint32_t pnumTokensValue = *((__gm__ uint32_t *)pnumTokens);
+            GlobalTensor<uint32_t> pnumTokensGm;
+            pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnumTokens);
+            uint32_t pnumTokensValue = pnumTokensGm.GetValue(0);
             this->m = pnumTokensValue < m ? pnumTokensValue : m;
         }
         // fusion operator need AIC_tilecount:AIV_tilecount=1:2
@@ -105,9 +115,10 @@ public:
         uint32_t localCols = this->n0 > 0 ? MIN((this->n - colOffset), this->n0) : this->n;
 
         // Row stride is always this->n (full matrix width in row-major GM layout)
-        RunTile(this->inGmBuf + rowOffset * this->n + colOffset,
-                this->scaleGmBuf == nullptr ? nullptr : this->scaleGmBuf + rowOffset,
-                this->outGmBuf + rowOffset * this->n + colOffset, actualRows, localCols);
+        RunTile(this->inGmBuf[static_cast<uint64_t>(rowOffset) * this->n + colOffset],
+                this->scaleGmBuf[rowOffset],
+                this->outGmBuf[static_cast<uint64_t>(rowOffset) * this->n + colOffset], actualRows,
+                localCols);
     }
 
     // Row-batched tile processing (any tile: strided or full-width). Column
@@ -120,8 +131,10 @@ public:
     // (pad garbage is converted and scaled but never stored: the store gap
     // skips it). Burst lengths and gaps are byte-granular, so colChunk and
     // (n - colChunk) must be 32B-aligned (all producer shapes are).
-    __aicore__ inline void RunTile(GMA(dtype) tileInGm, GMA(float32_t) tileScaleGm,
-                                   GMA(dtype) tileOutGm, uint32_t localRows, uint32_t localCols)
+    __aicore__ inline void RunTile(const GlobalTensor<dtype> &tileInGm,
+                                   const GlobalTensor<float32_t> &tileScaleGm,
+                                   const GlobalTensor<bfloat16_t> &tileOutGm, uint32_t localRows,
+                                   uint32_t localCols)
     {
         if (localRows == 0 || localCols == 0) {
             return;
@@ -140,11 +153,11 @@ public:
             uint32_t rows = MIN(localRows, this->nTile / colsPad);
             uint32_t kRepeats = colsPad / VECTOR_MAX_NUM_OF_FP32;
             uint32_t numGroups = DIV_ROUND_UP(localRows, rows);
-            // __set_dmi_config expresses lenBurst and both gaps in 32B units, so
-            // colChunk and (n - colChunk) must be 32B-expressible — the %16
-            // contract above (align_b16's expanded-arg form was tried and its
-            // gap units match neither bytes nor 16/32B; config form is the one
-            // quant.h/rope_and_cache.h rely on)
+            // The 2D bursts below stay inline on purpose: both gaps are only
+            // expressible through DataCopyParams fields (blockCount = r bursts,
+            // blockLen = row bytes, src/dst gap in 32B blocks), which the
+            // contiguous Copy* helpers cannot carry. colChunk and (n -
+            // colChunk) must stay 32B-expressible (the %16 contract above).
             uint32_t strideGap = (this->n - colChunk) * sizeof(dtype) / BLOCK_SIZE;  // GM row gap
             uint32_t padGap = (colsPad - colChunk) * sizeof(dtype) / BLOCK_SIZE;     // UB row pad
             for (uint32_t g = 0; g < numGroups; g++) {
@@ -152,45 +165,46 @@ public:
                 uint32_t r = MIN(rows, localRows - base);
                 uint32_t rRepeats = r * kRepeats;
                 int eventId = this->eventId;
-                GMA(dtype) chunkInGm = tileInGm + (uint64_t)base * this->n + colOff;
-                GMA(dtype) chunkOutGm = tileOutGm + (uint64_t)base * this->n + colOff;
+                GlobalTensor<dtype> chunkInGm = tileInGm[(uint64_t)base * this->n + colOff];
+                GlobalTensor<bfloat16_t> chunkOutGm = tileOutGm[(uint64_t)base * this->n + colOff];
 
                 // in: GM rows strided (srcGap) -> UB rows padded (dstGap);
                 // out: UB rows padded (srcGap) -> GM rows strided (dstGap)
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + eventId);
-                copy_gm_to_ubuf(this->inUbBuf[eventId], chunkInGm,
-                                __set_dmi_config(0, r, colChunk * sizeof(dtype) / BLOCK_SIZE,
-                                                 strideGap, padGap));
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + eventId);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + eventId);
+                DataCopy(
+                    this->inUbBuf[eventId], chunkInGm,
+                    DataCopyParams(r, colChunk * sizeof(dtype) / BLOCK_SIZE, strideGap, padGap));
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + eventId);
 
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + eventId);
-                vconv_f162f32(this->tmpUbBuf[eventId], this->inUbBuf[eventId], rRepeats, 1, 1, 8,
-                              4);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + eventId);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + eventId);
+                // rRepeats repeats cover exactly the r rows x colsPad batch,
+                // pad columns included: they are converted and scaled but
+                // never stored (the store gap skips them).
+                ConvertInput(this->tmpUbBuf[eventId], this->inUbBuf[eventId], rRepeats);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + eventId);
 
                 if (this->hasScale) {
                     for (uint32_t row = 0; row < r; row++) {
-                        scaleValue = *(tileScaleGm + base + row);
-                        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-                        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-                        vmuls(this->tmpUbBuf[eventId] + row * colsPad,
-                              this->tmpUbBuf[eventId] + row * colsPad, scaleValue, kRepeats, 1, 1,
-                              8, 8);
+                        scaleValue = tileScaleGm.GetValue(base + row);
+                        SetFlag<HardEvent::S_V>(EVENT_ID0);
+                        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+                        Muls(this->tmpUbBuf[eventId][row * colsPad],
+                             this->tmpUbBuf[eventId][row * colsPad], scaleValue,
+                             static_cast<int32_t>(kRepeats * VECTOR_MAX_NUM_OF_FP32));
                     }
-                    pipe_barrier(PIPE_V);
+                    PipeBarrier<PIPE_V>();
                 }
 
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + eventId);
-                vconv_f322bf16r(this->outUbBuf[eventId], this->tmpUbBuf[eventId], rRepeats, 1, 1, 4,
-                                8);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + eventId);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + eventId);
+                ConvertOutput(this->outUbBuf[eventId], this->tmpUbBuf[eventId], rRepeats);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eventId);
 
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + eventId);
-                copy_ubuf_to_gm(chunkOutGm, this->outUbBuf[eventId],
-                                __set_dmi_config(0, r, colChunk * sizeof(bfloat16_t) / BLOCK_SIZE,
-                                                 padGap, strideGap));
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + eventId);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + eventId);
+                DataCopy(chunkOutGm, this->outUbBuf[eventId],
+                         DataCopyParams(r, colChunk * sizeof(bfloat16_t) / BLOCK_SIZE, padGap,
+                                        strideGap));
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + eventId);
                 this->eventId = 1 - eventId;
             }
             colOff += colChunk;
@@ -199,10 +213,10 @@ public:
 
     __aicore__ inline void WaitFlags()
     {
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
     }
 
     __aicore__ inline void Run(GM_ADDR in, GM_ADDR scale, GM_ADDR out, GM_ADDR pnumTokens,
@@ -250,10 +264,10 @@ public:
         if (localRows <= 0 || localCols <= 0) {
             return;  // tail half-block fully past kM; the shell's wait consumed the flag
         }
-        RunTile(this->inGmBuf + rowOffset * kN + colOffset,
-                this->scaleGmBuf == nullptr ? nullptr : this->scaleGmBuf + rowOffset,
-                this->outGmBuf + rowOffset * kN + colOffset, static_cast<uint32_t>(localRows),
-                static_cast<uint32_t>(localCols));
+        RunTile(this->inGmBuf[static_cast<uint64_t>(rowOffset) * kN + colOffset],
+                this->scaleGmBuf[static_cast<uint64_t>(rowOffset)],
+                this->outGmBuf[static_cast<uint64_t>(rowOffset) * kN + colOffset],
+                static_cast<uint32_t>(localRows), static_cast<uint32_t>(localCols));
     }
 
     // Rows per tile. Aim for ~4 tiles per block (grid-stride balance), capped
@@ -281,12 +295,12 @@ private:
     bool hasScale = false;
     bool isInFused = false;
     int eventId = 0;
-    GMA(dtype) inGmBuf = nullptr;
-    GMA(float32_t) scaleGmBuf = nullptr;
-    GMA(dtype) outGmBuf = nullptr;
-    UBA(dtype) inUbBuf[PINGPONG] = { nullptr, nullptr };
-    UBA(float32_t) tmpUbBuf[PINGPONG] = { nullptr, nullptr };
-    UBA(bfloat16_t) outUbBuf[PINGPONG] = { nullptr, nullptr };
+    GlobalTensor<dtype> inGmBuf;
+    GlobalTensor<float32_t> scaleGmBuf;
+    GlobalTensor<bfloat16_t> outGmBuf;
+    LocalTensor<dtype> inUbBuf[PINGPONG];
+    LocalTensor<float32_t> tmpUbBuf[PINGPONG];
+    LocalTensor<bfloat16_t> outUbBuf[PINGPONG];
 };
 
 #define DEQUANT_FUNC_DEFINE(dtype)                                                           \

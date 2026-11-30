@@ -35,13 +35,13 @@ Python 调用方式（`tests/kernels/dequant.py` 测试主循环）：`dequant(r
 
 ### 任务切分与数据流
 
-- `TaskTilesInit`（`csrc/kernels/dequant.h` 的 `Dequant::TaskTilesInit`）：记录 in/scale/out 的 GM 指针；若有 pnum_tokens 用其修正实际行数 m；返回 `mTiles * nTiles` 作为 tile 总数（`mTiles = DIV_ROUND_UP(m, m0)`，`m0` 由 `Dequant::PickM0(m, n)` 选取；standalone 路径 `n0=0` 故 `nTiles=1`）；
+- `TaskTilesInit`（`csrc/kernels/dequant.h` 的 `Dequant::TaskTilesInit`）：以 `GlobalTensor` 绑定 in/scale/out 的 GM 基址（out 按实际写出的 `bfloat16_t` 绑定，见迁移说明）；若有 pnum_tokens 用其修正实际行数 m；返回 `mTiles * nTiles` 作为 tile 总数（`mTiles = DIV_ROUND_UP(m, m0)`，`m0` 由 `Dequant::PickM0(m, n)` 选取；standalone 路径 `n0=0` 故 `nTiles=1`）；
 - 主循环 `for (idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum())`：以 `m0` 行 × `n0` 列块为 tile（standalone 路径 `n0=0` 即整行宽），跨 block 并行（`csrc/kernels/dequant.h` 的 `Dequant::Run`，关键字 `GetBlockIdx()`）；
-- `RunTileByIdx` 把第 idx 个 `(mIdx, nIdx)` 块交给 `RunTile(in + rowOffset*n + colOffset, scale + rowOffset, out + rowOffset*n + colOffset, actualRows, localCols)`，其中 `actualRows = MIN(m-rowOffset, m0)`、`localCols = MIN(n-colOffset, n0)`（`csrc/kernels/dequant.h` 的 `Dequant::RunTileByIdx`）。
+- `RunTileByIdx` 把第 idx 个 `(mIdx, nIdx)` 块交给 `RunTile(inGmBuf[rowOffset*n + colOffset], scaleGmBuf[rowOffset], outGmBuf[rowOffset*n + colOffset], actualRows, localCols)`（`GlobalTensor::operator[]` 元素偏移视图），其中 `actualRows = MIN(m-rowOffset, m0)`、`localCols = MIN(n-colOffset, n0)`（`csrc/kernels/dequant.h` 的 `Dequant::RunTileByIdx`）。
 
 每个 tile 内部按列分块：`nTile = 12288`（`DEQUANT_N_TILE`），列块内做多行批量——一组行共享一次 2D DMA（`rows = MIN(localRows, nTile/colsPad)`、`numGroups = DIV_ROUND_UP(localRows, rows)`，`colsPad = ROUND_UP(colChunk, 256/sizeof(dtype))`；`csrc/kernels/dequant.h` 的 `Dequant::RunTile`，关键字 `Row-batched tile processing`）。单个列块的数据流：
 
-GM(fp16 行块) --MTE2--> UB(inUbBuf) --V: vconv--> UB(tmpUbBuf) --V: vmuls(scale, 原地)--> UB(tmpUbBuf) --V: vconv 舍入--> UB(outUbBuf, bf16) --MTE3--> GM(out 行块)
+GM(fp16 行块) --MTE2: DataCopy(2D burst)--> UB(inUbBuf) --V: Cast--> UB(tmpUbBuf) --V: Muls(scale, 原地)--> UB(tmpUbBuf) --V: Cast 舍入--> UB(outUbBuf, bf16) --MTE3: DataCopy(2D burst)--> GM(out 行块)
 
 ### UB 内存布局
 
@@ -50,37 +50,37 @@ GM(fp16 行块) --MTE2--> UB(inUbBuf) --V: vconv--> UB(tmpUbBuf) --V: vmuls(scal
 | 缓冲区 | dtype | 数量 | 用途 |
 |--------|-------|------|------|
 | inUbBuf[2] | fp16 | nPad×2 | 原始 fp16 输入（双缓冲） |
-| tmpUbBuf[2] | fp32 | nPad×2 | vconv 升精度结果，兼作 vmuls 原地乘 scale 的目标（双缓冲） |
+| tmpUbBuf[2] | fp32 | nPad×2 | Cast 升精度结果，兼作 Muls 原地乘 scale 的目标（双缓冲） |
 | outUbBuf[2] | bf16 | nPad×2 | 舍入后的 bf16 输出（双缓冲） |
 | scaleValue | fp32 | 1 标量 | 当前行的 scale 标量（Scalar 流水从 GM 直接读） |
 
-注意布局按各缓冲区自身 dtype 的元素计数排布（inUbBuf/outUbBuf 步进 nPad 个 2 字节元素，fp32 缓冲各占 nPad*4 字节），三对 nPad 缓冲总占用约 `16 * nPad + 4` 字节，需不超过 UB_SIZE（192KB）。
+注意布局按各缓冲区自身 dtype 的元素计数排布（inUbBuf/outUbBuf 步进 nPad 个 2 字节元素，fp32 缓冲各占 nPad*4 字节），三对 nPad 缓冲总占用约 `16 * nPad + 4` 字节，需不超过 UB_SIZE（192KB）。各段以 `LocalTensor(TPosition::VECCALC, 字节偏移, nTile)` 三参构造绑定（偏移即原 `__ubuf__` 裸指针算术的字节值：0 / inBytes / 2×inBytes / 2×inBytes+tmpBytes / 2×inBytes+2×tmpBytes / 再加 outBytes），UB 包络与迁移前逐字节一致。
 
 ### 计算步骤（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`）
 
-`nRepeats = DIV_ROUND_UP(nSizePad, VECTOR_MAX_NUM_OF_FP32)`（64 fp32/repeat）：
+`kRepeats = colsPad / VECTOR_MAX_NUM_OF_FP32`（64 fp32/repeat）、`rRepeats = r * kRepeats`（一组 r 行共用一次批量计算）：
 
-1. `vconv_f162f32(tmpUbBuf, inUbBuf, nRepeats, ...)`：fp16 → fp32；
-2. （有 scale 时）`vmuls(tmpUbBuf, tmpUbBuf, scaleValue, nRepeats, ...)`：整行块**原地**乘以该行的 fp32 scale 标量；scale 由 Scalar 流水直接从 GM 读 `*(tileScaleGm+row)`，经 `PIPE_S → PIPE_V` flag 同步后内联到 vmuls 立即数（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`，关键字 `set_flag(PIPE_S, PIPE_V`），无需 MTE2 搬入 UB；
-3. `vconv_f322bf16r(outUbBuf, tmpUbBuf, nRepeats, ...)`：fp32 舍入（round-to-nearest-even）转 bf16。无 scale 时直接从 tmpUbBuf 转换。
+1. `ConvertInput(tmpUbBuf, inUbBuf, rRepeats)`：fp16 → fp32，fullRepeat 取原 repeat 包络（`rRepeats × 64` 恰等于 r 行 × colsPad 的元素总数，含 pad 列，与原 `vconv_f162f32` 的 repeat 覆盖集完全一致，kernel_macro.h 共享 helper 直调）；
+2. （有 scale 时）`Muls(tmpUbBuf[row*colsPad] 视图, 同视图, scaleValue, kRepeats*64)`：整行块**原地**乘以该行的 fp32 scale 标量；scale 由 Scalar 流水直接从 GM 读 `tileScaleGm.GetValue(base+row)`，经 `SetFlag/WaitFlag<HardEvent::S_V>(EVENT_ID0)` 同步后内联到 Muls 立即数（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`，关键字 `HardEvent::S_V`），无需 MTE2 搬入 UB；
+3. `ConvertOutput(outUbBuf, tmpUbBuf, rRepeats)`：fp32 舍入（round-to-nearest-even；bf16 分支 CAST_RINT）转 bf16，共享 helper 直调。无 scale 时直接从 tmpUbBuf 转换。
 
 ### 流水线同步
 
-`SetFlags` 初始化 4 个 flag（V→MTE2 的 ID0/ID1、MTE3→V 的 ID0/ID1，`csrc/kernels/dequant.h` 的 `Dequant::SetFlags`）。每个行内块迭代（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`）：
+`SetFlags` 初始化 4 个 flag（V→MTE2 的 ID0/ID1、MTE3→V 的 ID0/ID1，`csrc/kernels/dequant.h` 的 `Dequant::SetFlags`）。每个行组迭代（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`）：
 
-- `wait_flag(PIPE_V, PIPE_MTE2, ID0+eventId)` 等输入缓冲空闲 → `copy_gm_to_ubuf_align_b16` 搬入 fp16 行块（按字节数，16B 对齐原语）→ `set_flag(PIPE_MTE2, PIPE_V, ID0+eventId)`；
-- 有 scale 时 Scalar 流水直接从 GM 读 `*(tileScaleGm+row)` 到 `scaleValue` 标量，经 `set_flag/wait_flag(PIPE_S, PIPE_V, EVENT_ID0)` 同步（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`，关键字 `set_flag(PIPE_S, PIPE_V`），每行读一次、行内所有 nTile 块复用，不经 MTE2/UB；
-- V 侧 `wait_flag(PIPE_MTE2, PIPE_V, ...)` 等数据、`wait_flag(PIPE_MTE3, PIPE_V, ...)` 等输出缓冲空闲 → vconv → `set_flag(PIPE_V, PIPE_MTE2, ...)` 归还输入缓冲；
-- vmuls（原地 `tmpUbBuf`，scale 已由 S→V 同步到位）→ vconv 转 bf16 → `set_flag(PIPE_V, PIPE_MTE3, ...)` 通知 MTE3；
-- MTE3 `wait_flag` 后 `copy_ubuf_to_gm_align_b16` 写回 bf16 行块 → `set_flag(PIPE_MTE3, PIPE_V, ...)` 归还输出缓冲；
+- `WaitFlag<HardEvent::V_MTE2>(ID0+eventId)` 等输入缓冲空闲 → `DataCopy(inUbBuf, chunkInGm, DataCopyParams(r, colChunk/16, strideGap, padGap))` 搬入 fp16 行块（r burst × colChunk 元素的 2D DMA，srcGap 跳过 GM 行距 n-colChunk、dstGap 跳过 UB 行 pad colsPad-colChunk）→ `SetFlag<HardEvent::MTE2_V>(ID0+eventId)`；
+- 有 scale 时 Scalar 流水直接从 GM 读 `tileScaleGm.GetValue(base+row)` 到 `scaleValue` 标量，经 `SetFlag/WaitFlag<HardEvent::S_V>(EVENT_ID0)` 同步（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`，关键字 `HardEvent::S_V`），每行读一次、行内所有 nTile 块复用，不经 MTE2/UB；
+- V 侧 `WaitFlag<HardEvent::MTE2_V>(...)` 等数据、`WaitFlag<HardEvent::MTE3_V>(...)` 等输出缓冲空闲 → `ConvertInput`（升精度）→ `PipeBarrier<PIPE_V>()` → `SetFlag<HardEvent::V_MTE2>(...)` 归还输入缓冲；
+- `Muls`（原地 `tmpUbBuf` 视图，scale 已由 S→V 同步到位）→ `PipeBarrier<PIPE_V>()` → `ConvertOutput` 转 bf16 → `SetFlag<HardEvent::V_MTE3>(...)` 通知 MTE3；
+- MTE3 `WaitFlag<HardEvent::V_MTE3>(...)` 后 `DataCopy(chunkOutGm, outUbBuf, DataCopyParams(r, colChunk/16, padGap, strideGap))` 写回 bf16 行块（gap 方向反转：srcGap 跳 UB 行 pad、dstGap 跳 GM 行距）→ `SetFlag<HardEvent::MTE3_V>(...)` 归还输出缓冲；
 - `eventId = 1 - eventId` 切换 ping-pong，当前块的写回与下一块的搬入重叠。
 
-`WaitFlags` 收尾 4 个 wait_flag + `pipe_barrier(PIPE_ALL)`（`csrc/kernels/dequant.h` 的 `Dequant::WaitFlags`）。
+`WaitFlags` 收尾 4 个 `WaitFlag`（与原实现一致，无 `pipe_barrier(PIPE_ALL)`）。
 
 ### 边界处理
 
-- 列尾块：`nSize = nActual - nOffset`（最后一块可能小于 nTile），`nSizePad = ROUND_UP(nSize, 128)` 用于 repeat 计算，搬运与写回均按精确字节数 `nSize * sizeof(dtype)` 走 `*_align_b16` 原语，支持非 32B 对齐的 n；
-- UB 内 padding 部分为无效数据，不会被写出；
+- 列尾块：`colChunk = colRemain < colAlign ? colRemain : MIN(colRemain, nTile)/colAlign*colAlign`（最后一块可能小于 nTile），`colsPad = ROUND_UP(colChunk, colAlign)` 用于 repeat 计算；2D DMA 的 lenBurst 与两个 gap 均以 32B 块表达，故 **colChunk 与 (n - colChunk) 必须 32B 可整除**（fp16 即 n%16==0，kernel 内有 `assert` 契约，见 `Dequant::RunTile` 入口）；
+- UB 内 padding 部分为无效数据，会被 ConvertInput/Muls/ConvertOutput 照常计算但从不写出（写回 gap 跳过 pad 段）；
 - pnum_tokens 动态 token 数：只处理前 min(*pnum_tokens, m) 行。
 
 ### 片上缓冲分配与占用汇总（AIV UB）
@@ -106,5 +106,34 @@ GM(fp16 行块) --MTE2--> UB(inUbBuf) --V: vconv--> UB(tmpUbBuf) --V: vmuls(scal
 
 - **UB 是唯一也是恰好顶满的一级**：每套乒乓 in（fp16，2B）+ tmp（fp32，4B）+ out（bf16，2B）= 8B/元素，两套共 16B/元素 × `nPad=12288` = 196608 B，恰等于 `UB_SIZE`——这正是 `csrc/kernels/dequant.h` 的 `DEQUANT_N_TILE=12288` 的取值来源（其注释「exactly fill the 192KB UB」），也是该常量的硬上限约束：调大即溢出，且无运行期 `assert` 与 host 容量校验兜底；
 - `tmpUbBuf`（fp32 中转双缓冲，98304 B）独占 50%，是绝对大头；两份 2B 缓冲（inUbBuf/outUbBuf）各占 25%；
-- 行 scale 由 Scalar 流水直接从 GM 读入 `vmuls` 立即数（`scaleValue` 标量），不占 UB 槽位——上文「+4 字节」为近似口径，精确合计即 `16*nPad` = 196608 B；
+- 行 scale 由 Scalar 流水直接从 GM 读入 `Muls` 立即数（`scaleValue` 标量），不占 UB 槽位——上文「+4 字节」为近似口径，精确合计即 `16*nPad` = 196608 B；
 - 占用与 m/n 无关，n 的实际约束只有 `RunTile` 的 2D DMA 契约（列宽与行间 gap 须 32B 可表达），与 UB 容量无关。
+
+## AscendC 迁移说明（路线 A，保结构换 API）
+
+`Dequant<dtype>` 类已从 CCE 内联接口迁移到 AscendC 官方 API：保留原类结构、UB 字节偏移布局、`set_flag`/`wait_flag` 手工流水编排与 `DEQUANT_FUNC_DEFINE` 入口宏（`__DAV_C220_VEC__` 守卫与 `#else` 空桩不变，下游 `fused_quant_matmul_dequant.h` / `fused_group_matmul_dequant.h` / `fusion_operator_matmul_dequant_pipeline.h` 通过 `Init/TaskTilesInit/SetFlags/WaitFlags/RunTileByIdx/RunGroupExpertTile` 公开方法消费，签名均未动），只逐条替换 CCE 调用。本算子特有的处理：
+
+| 迁移点 | AscendC 处理 |
+|---|---|
+| 裸 `__ubuf__` 指针（六段乒乓，原指针算术定址） | `LocalTensor(TPosition::VECCALC, 字节偏移, nTile)` 三参构造，addr 即原裸指针算术的字节值（0 起点 UB 窗口）；成员数组以三参构造临时对象拷贝赋值，三字段整体覆盖 |
+| 裸 `__gm__` 指针 + 指针算术 | `GlobalTensor` 入口 `SetGlobalBuffer` 一次，行/块寻址改 `gm[elemOffset]` 视图；`RunTile` 形参由裸指针改为 `GlobalTensor` 视图（仅类内部调用方 `RunTileByIdx`/`RunGroupExpertTile` 适配） |
+| out 侧 GM 类型 | 原 `GMA(dtype)` 裸指针实际接收 `vconv_f322bf16r` 产出的 bf16 位流（CCE 搬运无类型检查）；AscendC `DataCopy` 要求 dst/src dtype 一致，故 `outGmBuf` 按实际写出的 `bfloat16_t` 绑定——字节地址与长度不变，仅类型标注对齐真实语义 |
+| `copy_gm_to_ubuf`/`copy_ubuf_to_gm` 的 `__set_dmi_config` config 形态 | `DataCopy(..., DataCopyParams)`，字段一一对应（blockCount=nBurst、blockLen=lenBurst[32B 块]、srcGap/dstGap 同为 32B 块、sid 固化 0）。带 gap 的 2D 多 burst（r burst × colChunk 元素、gap 跳行距/pad）Level-2 count 形态表达不了，必用本形态 |
+| GM 标量读 `*(tileScaleGm + base + row)` / `*((__gm__ uint32_t *)pnumTokens)` | `tileScaleGm.GetValue(base+row)` / `pnumTokensGm.GetValue(0)`（同一 S 管道解引用） |
+| `vconv_f162f32` / `vconv_f322bf16r` | `ConvertInput(..., rRepeats)` / `ConvertOutput(..., rRepeats)`（kernel_macro.h 共享 helper 直调）；fullRepeat 取原 repeat 包络，`rRepeats × 64` 恰等于 r 行 × colsPad（含 pad 列）的元素总数，与原 repeat 覆盖集逐元素一致（fp16 升精度 CAST_NONE、bf16 由 helper 按 dtype 选 CAST_RINT） |
+| `vmuls`（按行原地，kRepeats 个 repeat） | `Muls(tmpUbBuf[eventId][row*colsPad] 视图, 同视图, scaleValue, kRepeats*64)`（= colsPad，包络计数；dst==src 原地合法） |
+| `set_flag/wait_flag(PIPE_A, PIPE_B, EVENT_ID0+eventId)` | `SetFlag/WaitFlag<HardEvent::A_B>(EVENT_ID0+eventId)`（V_MTE2/MTE2_V/V_MTE3/MTE3_V 全部逐条平移；scale 标量的 `PIPE_S→PIPE_V` 同步换 `HardEvent::S_V`，每行 set/wait 一次的编排不变） |
+| `pipe_barrier(PIPE_V)`（两处：升精度 Cast 后、scale 行循环后） | `PipeBarrier<PIPE_V>()`，位置不变；`WaitFlags` 收尾无 barrier（原样保留） |
+| `set_mask_norm` + `set_vector_mask(-1,-1)` 初始化 | 恢复（legacy 内建形式，紧跟 `SetAtomicNone()`）：ConvertInput/ConvertOutput 为 isSetMask=false 的裸 vconv，依赖调用方入口的全 1 mask；Level-2 count API 逐调用自设自恢复 |
+| `UBA/GMA` 文件局部宏 | 删除（迁移后无使用方，下游三个 include 方均不使用） |
+
+**包络计数**：原实现的 `vconv/vmuls` 以 rRepeats（或每行 kRepeats）个 repeat、全掩码、连续 stride 处理，覆盖元素数 = repeat 数 × 64；因 `colsPad` 恒为 128（fp16 colAlign）的倍数，该覆盖集恰为 r 行 × colsPad（含 pad 列），无 repeat 向上取整产生的垃圾尾 lane。`ConvertInput/ConvertOutput` 以同一 repeat 包络直调（fullRepeat = `rRepeats`，`Muls` 仍为 Level-2 count `kRepeats*64` = colsPad），元素覆盖集与迁移前逐位一致；pad 段照旧参与计算但从不写出（写回 gap 跳过），写回 GM 的字节与迁移前完全相同。
+
+**预存在特性（迁移保持原行为，未顺手修）**：
+
+- 输出 dtype 与模板参数不对称：`vconv_f322bf16r` 固定产 bf16 位流写回，而模板形参 `dtype`（唯一实例化 `float16_t`）只约束输入侧；若换 2 字节以外的 dtype 实例化，in 侧搬运长度（`sizeof(dtype)`）与 out 侧（`sizeof(bfloat16_t)`）将失配——迁移前如此，迁移后以 `GlobalTensor<bfloat16_t>` 显式表达 out 侧真实类型，行为不变；
+- 2D DMA 的 32B 可表达契约（colChunk 与 n-colChunk 须 32B 块整数，即 fp16 n%16==0）与 kernel `assert` 原样保留；文档早前「`*_align_b16` 按字节搬运、支持非 32B 对齐 n」的描述与迁移前实际代码不符（陈旧文档），已在本版修正为真实契约；
+- UB 顶满 100%（196608/196608）原样保留；
+- `scaleGmBuf` 为空时原以三目传 `nullptr` 进 `RunTile`；迁移后统一传 `gm[rowOffset]` 视图（空基址 + 偏移，从不解引用），安全性等价（读取仅发生在 `hasScale` 为真时）。
+
+**验证**：`tests/kernels/dequant.py` 13 个 shape × {无 scale, 有 scale} = 24 场景（含 2D 行批路径 n%16==0 但 n%64!=0 的 5 个 shape），迁移前后均 PASS（0 AssertionError）；下游组合回归 `tests/kernels/fused_quant_matmul_dequant.py` 32/32、`tests/kernels/fused_group_matmul_dequant.py` 36/36 迁移前后均 PASS，`tests/kernels/fusion_operator_matmul_dequant_pipeline.py` 42/42 迁移后 PASS（该测试为加分项，未采集迁移前基线）。
