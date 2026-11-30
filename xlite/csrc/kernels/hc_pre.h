@@ -7,14 +7,15 @@
 
 // hc_pre: y[m,hidden] = Σ_h pre[h] * x[m,h,hidden]  (non-fused counterpart of hc_act's
 // merge).  x bf16, pre fp32 (from GM, the hc_split_sinkhorn output), y bf16 out.
-// pre is MTE2-loaded into preStage (ping-pong), ub2ub-relayed into preCalc, scalar-read by vaxpy.
+// pre is MTE2-loaded into preStage (ping-pong), ub2ub-relayed into preCalc, scalar-read
+// as the Axpy coefficient.
 
 #ifdef __DAV_C220_VEC__
 template <typename Dtype>
 __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dtype *yOut,
                               uint32_t m, uint32_t hcMult, uint32_t hidden)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -29,91 +30,117 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);  // one hc row of fp32
     const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
 
+    // UB layout keeps the legacy 0-based byte-offset plan (segments are 32B-aligned after
+    // ROUND_UP); one LocalTensor per segment via the (TPosition, addr, size) ctor, no TPipe.
+    // Ping-pong pairs (in/out, preStage, xFp32) aggregate into two-element arrays.
     uint64_t off = 0;
-    __ubuf__ Dtype *inDtype0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> inDtype0(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)(residDtypeLen / sizeof(Dtype)));
     off += residDtypeLen;
-    __ubuf__ Dtype *outDtype0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> outDtype0(TPosition::VECCALC, (uint32_t)off,
+                                 (uint32_t)(yDtypeLen / sizeof(Dtype)));
     off += yDtypeLen;
-    __ubuf__ Dtype *inDtype1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> inDtype1(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)(residDtypeLen / sizeof(Dtype)));
     off += residDtypeLen;
-    __ubuf__ Dtype *outDtype1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> outDtype1(TPosition::VECCALC, (uint32_t)off,
+                                 (uint32_t)(yDtypeLen / sizeof(Dtype)));
     off += yDtypeLen;
-    __ubuf__ float *preStage0 = (__ubuf__ float *)off;
+    LocalTensor<float> preStage0(TPosition::VECCALC, (uint32_t)off,
+                                 (uint32_t)(lenPre / sizeof(float)));
     off += lenPre;
-    __ubuf__ float *preStage1 = (__ubuf__ float *)off;
+    LocalTensor<float> preStage1(TPosition::VECCALC, (uint32_t)off,
+                                 (uint32_t)(lenPre / sizeof(float)));
     off += lenPre;
-    __ubuf__ float *preStage[2] = {preStage0, preStage1};
-    __ubuf__ float *preCalc = (__ubuf__ float *)off;  // ub2ub target; scalar-read by vaxpy
+    LocalTensor<float> preStage[2] = {preStage0, preStage1};
+    LocalTensor<float> preCalc(
+        TPosition::VECCALC, (uint32_t)off,
+        (uint32_t)(lenPre / sizeof(float)));  // ub2ub target; scalar-read by Axpy
     off += lenPre;
     // xFp32 ping-pong: two single-row [hidden] fp32 slots.
-    __ubuf__ float *xFp32_0 = (__ubuf__ float *)off;
+    LocalTensor<float> xFp32_0(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(rowFp32Len / sizeof(float)));
     off += rowFp32Len;
-    __ubuf__ float *xFp32_1 = (__ubuf__ float *)off;
+    LocalTensor<float> xFp32_1(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(rowFp32Len / sizeof(float)));
     off += rowFp32Len;
-    __ubuf__ float *xFp32[2] = {xFp32_0, xFp32_1};
-    __ubuf__ float *yCalc = (__ubuf__ float *)off;  // accumulator: Σ_h pre[h]*x
+    LocalTensor<float> xFp32[2] = {xFp32_0, xFp32_1};
+    LocalTensor<float> yCalc(
+        TPosition::VECCALC, (uint32_t)off,
+        (uint32_t)(mergeFp32Len / sizeof(float)));  // accumulator: Σ_h pre[h]*x
     off += mergeFp32Len;
-    __ubuf__ Dtype *inDtypeArr[2] = {inDtype0, inDtype1};
-    __ubuf__ Dtype *outDtypeArr[2] = {outDtype0, outDtype1};
+    LocalTensor<Dtype> inDtypeArr[2] = {inDtype0, inDtype1};
+    LocalTensor<Dtype> outDtypeArr[2] = {outDtype0, outDtype1};
     assert(off <= UB_SIZE);
 
     const int vecRep = DIV_ROUND_UP(hidden, calcPad);  // vector repeats over one hidden row
+    // vecCount is the repeat envelope (vecRep full-mask repeats of 64 fp32 lanes): tail
+    // lanes keep the legacy stale-UB bytes and never reach GM (stores are byte-exact).
+    const uint32_t vecCount = (uint32_t)(vecRep * calcPad);
     const uint32_t dBytes = hidden * sizeof(Dtype);
     const uint32_t preBlocks = lenPre / BLOCK_SIZE;  // ub2ub burst count (b32)
 
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+    GlobalTensor<float> preGm;
+    GlobalTensor<Dtype> xGm;
+    GlobalTensor<Dtype> yGm;
+    preGm.SetGlobalBuffer(pre);
+    xGm.SetGlobalBuffer(xResid);
+    yGm.SetGlobalBuffer(yOut);
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
 
     int curr = 0;
-    for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
-        __gm__ Dtype *xBase = xResid + (uint64_t)process * hcMult * hidden;
-        __gm__ Dtype *yRow = yOut + (uint64_t)process * hidden;
+    for (uint32_t process = GetBlockIdx(); process < m; process += uint32_t(GetBlockNum())) {
+        GlobalTensor<Dtype> xBase = xGm[(uint64_t)process * hcMult * hidden];
+        GlobalTensor<Dtype> yRow = yGm[(uint64_t)process * hidden];
 
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-        CopyGmToUbufAligned(preStage[curr], pre + process * hcMult, preBytes);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+        CopyGmToUbufAligned(preStage[curr], preGm[process * hcMult], preBytes);
         for (uint32_t h = 0; h < hcMult; h++) {
-            CopyGmToUbufAligned(inDtypeArr[curr] + h * hidden, xBase + h * hidden, dBytes);
+            CopyGmToUbufAligned(inDtypeArr[curr][h * hidden], xBase[h * hidden], dBytes);
         }
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
-        copy_ubuf_to_ubuf(preCalc, preStage[curr], 0, 1, preBlocks, 0, 0);
-        vector_dup(yCalc, 0.0f, vecRep, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
+        DataCopy(preCalc, preStage[curr], DataCopyParams(1, (uint16_t)preBlocks, 0, 0));
+        Duplicate(yCalc, 0.0f, (int32_t)vecCount);
+        PipeBarrier<PIPE_V>();
 
-        // Ping-pong xFp32 so convert of row h+1 overlaps vaxpy of row h within V.
+        // Ping-pong xFp32 so convert of row h+1 overlaps Axpy of row h within V.
         // inDtype[curr] is read every row, so it is released only after the loop.
-        set_flag(PIPE_V, PIPE_S, EVENT_ID4);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID4);
+        SetFlag<HardEvent::V_S>(EVENT_ID4);
+        WaitFlag<HardEvent::V_S>(EVENT_ID4);
         int xfp = 0;
         for (uint32_t h = 0; h < hcMult; h++) {
-            convert_input(xFp32[xfp], inDtypeArr[curr] + h * hidden, vecRep);
-            pipe_barrier(PIPE_V);
-            float preH = preCalc[h];
-            vaxpy(yCalc, xFp32[xfp], preH, vecRep, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            ConvertInput(xFp32[xfp], inDtypeArr[curr][h * hidden], (uint16_t)vecRep);
+            PipeBarrier<PIPE_V>();
+            float preH = preCalc.GetValue(h);
+            Axpy(yCalc, xFp32[xfp], preH, (int32_t)vecCount);
+            PipeBarrier<PIPE_V>();
             xfp = 1 - xfp;
         }
         // release inDtype[curr] for next work's prefetch.
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
         // y fp32 -> bf16 -> GM.
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-        convert_output(outDtypeArr[curr], yCalc, vecRep);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+        // Down-cast rounds to nearest even for bf16 (ConvertOutput picks CAST_RINT).
+        ConvertOutput(outDtypeArr[curr], yCalc, (uint16_t)vecRep);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         CopyUbufToGmAligned(yRow, outDtypeArr[curr], dBytes);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
 
         curr = 1 - curr;
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
 }
 
 #define HC_PRE_FUNC_DEFINE(dtype)                                                                \
