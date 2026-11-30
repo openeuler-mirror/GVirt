@@ -6,7 +6,15 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-"""Unit test for ``csrc/kernels/indexer_prepare.h``.
+"""Pytest suite for ``csrc/kernels/indexer_prepare.h``.
+
+Collected by the default pytest run (the stable gate); also directly
+executable: ``python tests/kernels/test_indexer_prepare.py``.
+
+Migrated from the legacy loop script ``indexer_prepare.py`` after the
+round-2 review of PR #736: the deterministic 507035 regression was exposed
+by this coverage but stayed out of the pytest gate (the CI ran green while
+the device crashed), so the 104 scenarios now run as first-class cases.
 
 Fused DSA indexer prepare kernel (``norm_ropex_cache_muls``):
   * LayerNorm over ``kw[:, :index_head_dim]`` (in place).
@@ -23,19 +31,15 @@ Fused DSA indexer prepare kernel (``norm_ropex_cache_muls``):
 The reference is computed with plain torch (LayerNorm + complex-pair RoPE).
 """
 
-import logging
 import math
+import sys
 
+import pytest
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, indexer_prepare
-
-logging.getLogger().setLevel(logging.INFO)
-
-rt = Runtime(0, size=500)
-torch.npu.set_device(0)
+from xlite._C import indexer_prepare
 
 BLOCK_SIZE = 128
 NORM_EPS = 1e-6
@@ -118,8 +122,16 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     return y.to(dtype)
 
 
-def run_test(
-    name, index_head_dim, index_n_heads, rope_head_dim, test_dtype, batch, cached_lens_list, query_len_list, topK
+def run_case(
+    runtime,
+    index_head_dim,
+    index_n_heads,
+    rope_head_dim,
+    test_dtype,
+    batch,
+    cached_lens_list,
+    query_len_list,
+    topK,
 ):
     num_tokens = sum(query_len_list)
     total_dim = index_head_dim + index_n_heads
@@ -206,7 +218,7 @@ def run_test(
     # ---------------- xlite ----------------
     torch.npu.synchronize()
     indexer_prepare(
-        rt,
+        runtime,
         kw,
         k_norm,
         k_norm_bias,
@@ -226,11 +238,33 @@ def run_test(
     )
     torch.npu.synchronize()
 
-    logging.info("=" * 80)
-    logging.info(
-        "indexer_prepare %s (hd=%d, nh=%d, rope=%d, %s) work "
-        "(batch=%d, cached=%s, query=%s, topK=%d, is_long=%s) executed!",
-        name,
+    # kw is read-only input when caching is on; it must be unchanged.
+    torch.testing.assert_close(kw, kw_ref, atol=ATOL, rtol=RTOL)
+    # index_k_cache: the rows we actually wrote must match the reference.
+    torch.testing.assert_close(index_k_cache, index_k_cache_ref, atol=ATOL, rtol=RTOL)
+    if is_long:
+        torch.testing.assert_close(q, q_ref, atol=ATOL, rtol=RTOL)
+
+
+def _model_id(model):
+    return model[0]
+
+
+def _work_id(work_cfg):
+    batch, cached, query = work_cfg
+    return f"b{batch}c{max(cached)}q{max(query)}"
+
+
+@pytest.mark.parametrize("topK", topk_values, ids=lambda x: f"tp{x}")
+@pytest.mark.parametrize("work_cfg", work, ids=_work_id)
+@pytest.mark.parametrize("model", models, ids=_model_id)
+def test_indexer_prepare(runtime, model, work_cfg, topK):
+    name, index_head_dim, index_n_heads, rope_head_dim, test_dtype = model
+    batch, cached_lens_list, query_len_list = work_cfg
+    assert len(cached_lens_list) == batch
+    assert len(query_len_list) == batch
+    run_case(
+        runtime,
         index_head_dim,
         index_n_heads,
         rope_head_dim,
@@ -239,56 +273,8 @@ def run_test(
         cached_lens_list,
         query_len_list,
         topK,
-        is_long,
     )
-
-    ok = True
-    # kw is read-only input when caching is on; it must be unchanged.
-    try:
-        torch.testing.assert_close(kw, kw_ref, atol=ATOL, rtol=RTOL)
-    except AssertionError as e:
-        ok = False
-        logging.info("-" * 80)
-        logging.error(f"kw modified ({name}, long={is_long}): {e}")
-
-    # index_k_cache: compare the rows we actually wrote.
-    try:
-        torch.testing.assert_close(index_k_cache, index_k_cache_ref, atol=ATOL, rtol=RTOL)
-    except AssertionError as e:
-        ok = False
-        logging.info("-" * 80)
-        logging.error(f"index_k_cache mismatch ({name}, long={is_long}): {e}")
-
-    if is_long:
-        try:
-            torch.testing.assert_close(q, q_ref, atol=ATOL, rtol=RTOL)
-        except AssertionError as e:
-            ok = False
-            logging.info("-" * 80)
-            logging.error(f"q mismatch ({name}, long={is_long}): {e}")
-
-    if ok:
-        logging.info(f"All tensors match for {name} (topK={topK}, is_long={is_long})!")
-
-
-def main():
-    for name, index_head_dim, index_n_heads, rope_head_dim, test_dtype in models:
-        for batch, cached_lens_list, query_len_list in work:
-            assert len(cached_lens_list) == batch
-            assert len(query_len_list) == batch
-            for topK in topk_values:
-                run_test(
-                    name,
-                    index_head_dim,
-                    index_n_heads,
-                    rope_head_dim,
-                    test_dtype,
-                    batch,
-                    cached_lens_list,
-                    query_len_list,
-                    topK,
-                )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

@@ -4,7 +4,7 @@
 
 DSA(DeepSeek Sparse Attention)indexer 的 K/Q 预处理融合算子(核内函数 `norm_ropex_cache_muls`,见 `csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`)。对 indexer 的 K 投影 `kw` 执行:LayerNorm → 前缀 GPT-J 交错式 RoPE → 写入 paged `index_k_cache`;当 `is_long` 为真(序列长度超过 topK 走长序列路径)时,额外对 Q 做 per-head RoPE(原地,仅稀疏注意力 token),并对 `kw` 尾部的 `index_n_heads` 个头权重列按 `scale` 缩放(仅对 position ≥ top_k 的 token)。该算子是 `indexer_scores`/`indexer_topk` 的前置步骤,为其准备好归一化、加旋转位置编码后的 K cache 与 Q。
 
-数学语义(见测试 `tests/kernels/indexer_prepare.py` 的 `run_test` 参考实现,关键字 `F.layer_norm(kw_ref[:, :index_head_dim]` / `apply_rotary_emb`):
+数学语义(见测试 `tests/kernels/test_indexer_prepare.py` 的 `run_case` 参考实现,关键字 `F.layer_norm(kw_ref[:, :index_head_dim]` / `apply_rotary_emb`):
 
 1. `ln = LayerNorm(kw[:, :index_head_dim], kNorm, kNormBias, eps)`;
 2. `ln[:, :rope_head_dim] = InterleavedRoPE(ln[:, :rope_head_dim], freqs_cis[position])`,并把结果按 `slot_mapping` scatter 到 `index_k_cache`;
@@ -16,7 +16,7 @@ DSA(DeepSeek Sparse Attention)indexer 的 K/Q 预处理融合算子(核内函数
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/indexer_prepare.py` 的 `run_test`,关键字 `indexer_prepare(` 调用段):
+Python 侧调用(`tests/kernels/test_indexer_prepare.py` 的 `run_case`,关键字 `indexer_prepare(` 调用段):
 
 ```python
 indexer_prepare(
@@ -84,33 +84,33 @@ dtype 分派逻辑见 `csrc/op.cpp` 的 `XliteOpIndexerPrepare`(关键字 `EachX
 核心实现是模板函数 `norm_ropex_cache_muls`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`)。token 行按块间切分:每行独立处理(LayerNorm 是行内归约),无块间依赖:
 
 ```cpp
-uint32_t n_rows_per_core = DIV_ROUND_UP(n_rows, block_num);
-uint32_t rel_block_idx = (block_idx + block_num - core_offset) % block_num;
+uint32_t n_rows_per_core = DIV_ROUND_UP(n_rows, GetBlockNum());
+uint32_t rel_block_idx = (GetBlockIdx() + GetBlockNum() - core_offset) % GetBlockNum();
 ```
 
-`core_offset` 机制(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `rel_block_idx = (block_idx + block_num - core_offset) % block_num` / `*next_core_offset = (core_offset + n_rows) % block_num`)允许同一 launch 中多个阶段串联:当前阶段的行分布相对上一个阶段的结束位置旋转,避免所有行恰好落在同一批 core 上(下游 `rope_complex_and_cache` 复用该偏移,见 `csrc/kernels/indexer_prepare.h` 的 `indexer_prepare`,关键字 `rope_complex_and_cache<Dtype>(token_num, index_n_heads` 长序列调用复用 `core_offset`)。
+`core_offset` 机制(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `rel_block_idx = (GetBlockIdx() + GetBlockNum() - core_offset) % GetBlockNum` / `*next_core_offset = (core_offset + n_rows) % GetBlockNum`)允许同一 launch 中多个阶段串联:当前阶段的行分布相对上一个阶段的结束位置旋转,避免所有行恰好落在同一批 core 上(下游 `rope_complex_and_cache` 复用该偏移,见 `csrc/kernels/indexer_prepare.h` 的 `indexer_prepare`,关键字 `rope_complex_and_cache<Dtype>(token_num, index_n_heads` 长序列调用复用 `core_offset`)。
 
 每行的处理流水(单行内的指令序列,双缓冲乒乓):
 
-1. **搬入**:`kw[irow]` 的前 `calc_dim = norm_dim + scale_dim` 列 GM→UB,`convert_input` 转 fp32(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `copy_gm_to_ubuf(in[curr], input_gm` / `convert_input(in_float, in[curr], calc_repeat)` 行加载段);
-2. **位置/槽位预取**:`position`、`slot_mapping` 分批(每批 `ub_pos_num` 个,S 管线标量读取)搬入 UB(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `ub_pos_start` / `CopyGmToUbufAligned(ub_pos` 位置/槽位预取段);
-3. **freqs 拆分**:`vreducev2` 从交错表中抽偶数位(cos)与奇数位(sin)(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `vreducev2((UBA(uint32_t))cos_float` / `vreducev2((UBA(uint32_t))sin_float` freqs 拆分段);
-4. **muls**(长序列):`position ≥ top_k` 时对尾列 `vmuls` 缩放(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `bool need_muls = scale_repeat > 0 && ipos >= top_k` / `vmuls(out_float + norm_dim, in_float + norm_dim, scale`);
-5. **LayerNorm**(fp32 计算):`vmuls`(x/n)→ `reduce_sum`(均值)→ `duplicate_item` → `vsub` → `vmul` → `reduce_sum`(方差)→ `vadds`(eps)→ `vsqrt` → `vdiv` → weight/bias 仿射(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `// BEGIN: norm` ... `// END: norm` LayerNorm 段);
-6. **RoPE**(GPT-J 交错):`vreducev2` 按步长抽偶/奇元素为 `in_even`/`in_odd`,`vmul`×4 + `vsub`/`vadd` 得到 `out[0::2] = x_even*cos - x_odd*sin`、`out[1::2] = x_even*sin + x_odd*cos`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `// BEGIN: rope` / `vreducev2((UBA(uint32_t))in_even` / `vgather((UBA(uint32_t))out_float, vgather_indices` RoPE 段);
-7. **搬出**:`convert_output` 转回 Dtype;启用 cache 时写 `index_k_cache + (slot/block_size)*index_k_cache_stride + (slot%block_size)*norm_dim`(平坦槽位按 block_size 分解:块间以 dim-0 跨度寻址,块内连续;LN+RoPE 后的 `index_head_dim` 列)+ 长序列时尾列写回 `kw` 原地(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `convert_output(out[curr], out_float` / `CopyUbufToGmAligned(output_norm_gm` 搬出段)。
+1. **搬入**:`kw[irow]` 的前 `calc_dim = norm_dim + scale_dim` 列 GM→UB,`ConvertInput` 转 fp32(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `DataCopy(inUb[curr], inputGm` / `ConvertInput(inFloatUb, inUb[curr], calc_repeat)` 行加载段);
+2. **位置/槽位预取**:`position`、`slot_mapping` 分批(每批 `ub_pos_num` 个,S 管线标量读取)搬入 UB(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `ub_pos_start` / `CopyGmToUbufAligned(ubPosUb` 位置/槽位预取段);
+3. **freqs 拆分**:`GatherMask` pattern 形式从交错表中抽偶数位(cos)与奇数位(sin)(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `GatherMask(cosFloatU32` / `GatherMask(sinFloatU32` freqs 拆分段);
+4. **muls**(长序列):`position ≥ top_k` 时对尾列 `Muls` 缩放(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `bool need_muls = scale_repeat > 0 && ipos >= top_k` / `Muls(outFloatUb[norm_dim], inFloatUb[norm_dim], scale`);
+5. **LayerNorm**(fp32 计算):`Muls`(x/n)→ `reduce_sum`(均值)→ `duplicate_item` → `Sub` → `Mul` → `reduce_sum`(方差)→ `Adds`(eps)→ `Sqrt` → `Div` → weight/bias 仿射(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `// BEGIN: norm` ... `// END: norm` LayerNorm 段);
+6. **RoPE**(GPT-J 交错):`GatherMask` pattern 形式按步长抽偶/奇元素为 `inEvenUb`/`inOddUb`,`Mul`×4 + `Sub`/`Add` 得到 `out[0::2] = x_even*cos - x_odd*sin`、`out[1::2] = x_even*sin + x_odd*cos`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `// BEGIN: rope` / `GatherMask(inEvenU32` / `Gather(outFloatU32, ropeScratchU32, vgatherIndicesUb` RoPE 段);
+7. **搬出**:`ConvertOutput` 转回 Dtype;启用 cache 时写 `index_k_cache + (slot/block_size)*index_k_cache_stride + (slot%block_size)*norm_dim`(平坦槽位按 block_size 分解:块间以 dim-0 跨度寻址,块内连续;LN+RoPE 后的 `index_head_dim` 列)+ 长序列时尾列写回 `kw` 原地(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `ConvertOutput(outUb[curr], outFloatUb` / `CopyUbufToGmAligned(outputNormGm, outUb[curr]` 搬出段)。
 
 ### UB 内存布局
 
-UB 布局针对 220 架构 bank group 手工排布(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 UB 布局段 `ub_weight`/`ub_bias`/`invoff`):常驻区(低地址)依次为 `ub_weight`/`ub_bias`(带 `UB_BANK_CONFLICT_OFFSET` 错位)、`ub_pos`、`ub_slot_mapping`、乒乓 `in0/in1`、`out0/out1`、`ub_freqs0/1` 与 RoPE 的 cos/sin 中间缓冲;计算区(高地址,从 `UB_SIZE` 向下)依次为 `in_float`/`out_float`/`calc_float`(fp32 计算)与 RoPE 的 even/odd/cos/sin。行大小按 `UB_BANKGROUP_ROW_SIZE` 对齐并交错 bank 起点以缓解 bank conflict(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `UB_BANKGROUP_ROW_SIZE` / `UB_BANK_CONFLICT_OFFSET` 对齐段),最后 `assert(off <= invoff)` 保证两区不重叠。
+UB 布局针对 220 架构 bank group 手工排布(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 UB 布局段 `weightUb`/`biasUb`/`invoff`):常驻区(低地址)依次为 weight/bias 行(`weightUb`/`biasUb`,带 `UB_BANK_CONFLICT_OFFSET` 错位)、`ub_pos`、`ub_slot_mapping`、乒乓 `inUb0/1`、`outUb0/1`、`freqsUb0/1`(另带 u32 视图)与 RoPE 的 cos/sin 中间缓冲;计算区(高地址,自 `UB_SIZE - UB_GATHERMASK_GUARD` 向下——`outFloatUb` 窗口是 GatherMask pattern 形式的 src0,顶部守卫带保证 dummy src1(src0+4096B)留在 UB 窗内,见 kernel_macro.h 的 `UB_GATHERMASK_GUARD`)依次为 `inFloatUb`/`outFloatUb`/`calcFloatUb`(fp32 计算;`in_float`/`calc_float` 保留裸指针供 norm.h 保留面)与 RoPE 的 even/odd/cos/sin(各带 u32 视图)。行大小按 `UB_BANKGROUP_ROW_SIZE` 对齐并交错 bank 起点以缓解 bank conflict(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `UB_BANKGROUP_ROW_SIZE` / `UB_BANK_CONFLICT_OFFSET` 对齐段),最后 `assert(off <= invoff)` 保证两区不重叠。
 
 ### 流水线同步
 
-搬运(MTE2/MTE3)与计算(V/S)通过计数事件 ID 交叉同步:`in` 缓冲用 `EVENT_ID0/1` 乒乓,`ub_freqs` 用 `EVENT_ID2/3`,`out` 缓冲用 MTE3 的 `EVENT_ID0/1`。归约结果被 S 管线标量消费前有 `set_flag(PIPE_V, PIPE_S)`/`wait_flag` 配对(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `set_flag(PIPE_V, PIPE_S, EVENT_ID0)` / `wait_flag(PIPE_V, PIPE_S, EVENT_ID0)` 归约后 V→S 配对)。循环结束后清空所有挂起 flag 并 `pipe_barrier(PIPE_ALL)`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `Run` 末尾 `wait_flag(PIPE_V, PIPE_MTE2` 清算 + `pipe_barrier(PIPE_ALL)`)。
+搬运(MTE2/MTE3)与计算(V/S)通过计数事件 ID 交叉同步:`in` 缓冲用 `EVENT_ID0/1` 乒乓,`ub_freqs` 用 `EVENT_ID2/3`,`out` 缓冲用 MTE3 的 `EVENT_ID0/1`。归约结果被 S 管线标量消费前有 `SetFlag<HardEvent::V_S>`/`WaitFlag` 配对(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID0)` / `WaitFlag<HardEvent::V_S>(EVENT_ID0)` 归约后 V→S 配对)。循环结束后清空所有挂起 flag 并 `PipeBarrier<PIPE_ALL>`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`,关键字 `Run` 末尾 `WaitFlag<HardEvent::V_MTE2>` 清算 + `PipeBarrier<PIPE_ALL>`)。
 
 ### 长序列路径(is_long)
 
-`indexer_prepare`(`csrc/kernels/indexer_prepare.h` 的 `indexer_prepare` 模板函数,关键字 `if (is_long) { rope_complex_and_cache<Dtype>(` 长序列段)先调 `norm_ropex_cache_muls` 处理 K(此时 `scale_dim = is_long ? index_n_heads : 0`),再调 `rope_complex_and_cache`(复用 `csrc/kernels/rope_complex_and_cache.h`,传入更新后的 `core_offset` 与 `minPosition = top_k`)对 Q 的 `index_n_heads` 个 head 各自做 RoPE——`minPosition` 门控使 position < top_k 的稠密 token 整行跳过(见上文"稠密注意力 token 的跳过")。`is_long` 的判定在模型层:当 paged 序列长度(`max_num_blocks * block_size`)超过 topK 时为真(测试 `tests/kernels/indexer_prepare.py` 的 `run_test`,关键字 `is_long = (max_num_blocks * BLOCK_SIZE) > topK`)。
+`indexer_prepare`(`csrc/kernels/indexer_prepare.h` 的 `indexer_prepare` 模板函数,关键字 `if (is_long) { rope_complex_and_cache<Dtype>(` 长序列段)先调 `norm_ropex_cache_muls` 处理 K(此时 `scale_dim = is_long ? index_n_heads : 0`),再调 `rope_complex_and_cache`(复用 `csrc/kernels/rope_complex_and_cache.h`,传入更新后的 `core_offset` 与 `minPosition = top_k`)对 Q 的 `index_n_heads` 个 head 各自做 RoPE——`minPosition` 门控使 position < top_k 的稠密 token 整行跳过(见上文"稠密注意力 token 的跳过")。`is_long` 的判定在模型层:当 paged 序列长度(`max_num_blocks * block_size`)超过 topK 时为真(测试 `tests/kernels/test_indexer_prepare.py` 的 `run_case`,关键字 `is_long = (max_num_blocks * BLOCK_SIZE) > topK`)。
 
 ### C8 分支
 
@@ -136,32 +136,32 @@ Python 接口见 `xlite/_C.pyi`；测试见 `tests/kernels/indexer_k_cache_c8.py
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-本算子为纯向量核(`__DAV_C220_VEC__`,host 以 `rt.aivNum` 个 block launch,见 `csrc/op.cpp` 的 `XliteOpIndexerPrepare`),无 L1/L0 分配,片上缓冲全部位于 UB,每 AIV block 一份。两个核内函数在各自入口手工排布 UB 局部布局、顺序执行、互不重叠,峰值取两者较大:K 阶段 `norm_ropex_cache_muls`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`)低地址区自 0 顺序累进、fp32 计算区自 `UB_SIZE - UB_BANKGROUP_ROW_SIZE = 196096` 向下排布,`assert(off <= invoff)` 保证两区不重叠;Q 阶段 `rope_complex_and_cache`(`csrc/kernels/rope_complex_and_cache.h` 的 `rope_complex_and_cache`,is_long 时执行)单区自 0 排布,`assert(off <= UB_SIZE)` 收尾。K 阶段槽位按 `UB_BANKGROUP_ROW_SIZE=512` 对齐并带 `UB_BANK_CONFLICT_OFFSET=256` 错位垫片(垫片计入槽位字节数),Q 阶段槽位按 `VECTOR_MAX_BYTESIZE=256` 对齐。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank)。dtype 记法:`Dtype` 为 kw/q 元素类型(bf16/fp16 实例化,同为 2B,占用一致,下表单占用列),weight/bias/中间计算恒为 fp32。典型配置取测试模型 `indexer_128_64`(`tests/kernels/indexer_prepare.py`):index_head_dim(norm_dim)=128、index_n_heads=64、rope_head_dim(rope_dim)=64、block_size=128、topK=2048、is_long=1(scale_dim=index_n_heads=64,n_cols=calc_dim=192)、norm_in_fp32=1(kNorm/kNormBias 为 fp32)、启用 cache(needs_cache=1);运行期槽位按 n_rows=8192、48 个 AIV(n_rows_per_core=171、ub_pos_num=171)代入。C8 分支走独立融合核,其缓冲布局见 [indexer_prepare_c8.md](indexer_prepare_c8.md)。
+本算子为纯向量核(`__DAV_C220_VEC__`,host 以 `rt.aivNum` 个 block launch,见 `csrc/op.cpp` 的 `XliteOpIndexerPrepare`),无 L1/L0 分配,片上缓冲全部位于 UB,每 AIV block 一份。两个核内函数在各自入口手工排布 UB 局部布局、顺序执行、互不重叠,峰值取两者较大:K 阶段 `norm_ropex_cache_muls`(`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls`)低地址区自 0 顺序累进、fp32 计算区自 `UB_SIZE - UB_GATHERMASK_GUARD = 192512` 向下排布(守卫带替代原 512B bank-group 顶部保留:`out_float` 是 GatherMask pattern 形式的 src0,dummy src1(src0+4096B)须留在 UB 窗内,见 kernel_macro.h),`assert(off <= invoff)` 保证两区不重叠;Q 阶段 `rope_complex_and_cache`(`csrc/kernels/rope_complex_and_cache.h` 的 `rope_complex_and_cache`,is_long 时执行)单区自 0 排布,`assert(off <= UB_SIZE)` 收尾。K 阶段槽位按 `UB_BANKGROUP_ROW_SIZE=512` 对齐并带 `UB_BANK_CONFLICT_OFFSET=256` 错位垫片(垫片计入槽位字节数),Q 阶段槽位按 `VECTOR_MAX_BYTESIZE=256` 对齐。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank)。dtype 记法:`Dtype` 为 kw/q 元素类型(bf16/fp16 实例化,同为 2B,占用一致,下表单占用列),weight/bias/中间计算恒为 fp32。典型配置取测试模型 `indexer_128_64`(`tests/kernels/test_indexer_prepare.py`):index_head_dim(norm_dim)=128、index_n_heads=64、rope_head_dim(rope_dim)=64、block_size=128、topK=2048、is_long=1(scale_dim=index_n_heads=64,n_cols=calc_dim=192)、norm_in_fp32=1(kNorm/kNormBias 为 fp32)、启用 cache(needs_cache=1);运行期槽位按 n_rows=8192、48 个 AIV(n_rows_per_core=171、ub_pos_num=171)代入。C8 分支走独立融合核,其缓冲布局见 [indexer_prepare_c8.md](indexer_prepare_c8.md)。
 
 **K 阶段(norm_ropex_cache_muls)UB**
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小(槽位) | 占用(B) |
 |---|---|---|---|---|---|
-| `ub_weight` | 128 float(norm_dim) | float | 1(常驻,LN 仿射) | `ROUND_UP(norm_dim*4+256, 512)` | 1024 |
-| `ub_bias` | 128 float(norm_dim) | float | 1(常驻,LN 仿射) | 同上 | 1024 |
+| `weightUb` | 128 float(norm_dim) | float | 1(常驻,LN 仿射) | `ROUND_UP(norm_dim*4+256, 512)` | 1024 |
+| `biasUb` | 128 float(norm_dim) | float | 1(常驻,LN 仿射) | 同上 | 1024 |
 | `ub_pos` | ub_pos_num 个 uint64 | uint64 | 1(分批预取,S↔MTE2 事件0) | `ROUND_UP(ub_pos_num*8, 512)` | 1536 |
 | `ub_slot_mapping` | ub_pos_num 个 uint32 | uint32 | 1(分批预取) | `ROUND_UP(ub_pos_num*4, 512)` | 1024 |
-| `in`(in0/in1) | 192 个 Dtype(n_cols=calc_dim) | Dtype | 2(事件0/1) | `ROUND_UP(n_cols*sizeof(Dtype)+256, 512)` | 2048 |
-| `out`(out0/out1) | 192 个 Dtype(n_cols=calc_dim) | Dtype | 2(事件0/1,MTE3) | 同上 | 2048 |
-| `ub_freqs`(ub_freqs0/1) | 64 float(rope_dim) | float | 2(事件2/3) | `ROUND_UP(rope_dim*4+256, 512)` | 1024 |
+| `inUb`(inUb0/1) | 192 个 Dtype(n_cols=calc_dim) | Dtype | 2(事件0/1) | `ROUND_UP(n_cols*sizeof(Dtype)+256, 512)` | 2048 |
+| `outUb`(outUb0/1) | 192 个 Dtype(n_cols=calc_dim) | Dtype | 2(事件0/1,MTE3) | 同上 | 2048 |
+| `freqsUb`(freqsUb0/1) | 64 float(rope_dim) | float | 2(事件2/3) | `ROUND_UP(rope_dim*4+256, 512)` | 1024 |
 | `calc_even_cos` | 64 float(rope_dim) | float | 1(RoPE 中间) | 同上 | 512 |
 | `calc_even_sin` | 64 float(rope_dim) | float | 1(RoPE 中间) | 同上 | 512 |
 | `calc_odd_cos` | 64 float(rope_dim) | float | 1(RoPE 中间) | 同上 | 512 |
 | `calc_odd_sin` | 64 float(rope_dim) | float | 1(RoPE 中间) | 同上 | 512 |
 | `rope_scratch` | 64 float(rope_dim) | float | 1(RoPE 交错中转) | 同上 | 512 |
 | `vgather_indices` | 64 uint32(rope_dim) | uint32 | 1(常驻,Init 期填充) | 同上 | 512 |
-| `in_float` | 192 float(calc_dim) | float | 1 | `ROUND_UP(calc_dim*4+256, 512)` | 1024 |
-| `out_float` | 192 float(calc_dim) | float | 1 | 同上 | 1024 |
-| `calc_float` | 128 float(norm_dim) | float | 1 | `ROUND_UP(norm_dim*4+256, 512)` | 1024 |
-| `in_even` | 64 float(rope_dim) | float | 1 | `ROUND_UP(rope_dim*4+256, 512)` | 512 |
-| `in_odd` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
-| `cos_float` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
-| `sin_float` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
+| `inFloatUb`(in_float 裸指针保留) | 192 float(calc_dim) | float | 1 | `ROUND_UP(calc_dim*4+256, 512)` | 1024 |
+| `outFloatUb` | 192 float(calc_dim) | float | 1 | 同上 | 1024 |
+| `calcFloatUb`(calc_float 裸指针保留) | 128 float(norm_dim) | float | 1 | `ROUND_UP(norm_dim*4+256, 512)` | 1024 |
+| `inEvenUb` | 64 float(rope_dim) | float | 1 | `ROUND_UP(rope_dim*4+256, 512)` | 512 |
+| `inOddUb` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
+| `cosFloatUb` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
+| `sinFloatUb` | 64 float(rope_dim) | float | 1 | 同上 | 512 |
 | **合计** | | | | | **17920** |
 
 **Q 阶段(is_long,rope_complex_and_cache)UB**(nLocalHeads=index_n_heads=64,ropeDim=rope_head_dim=64;cache/rotate 相关槽位 `vRemain`/`slotMappingUB`/`rotateFP32` 在本调用形态下 need_v_cache=false、doRotate=false,不分配)
@@ -197,3 +197,35 @@ Python 接口见 `xlite/_C.pyi`；测试见 `tests/kernels/indexer_k_cache_c8.py
 - K 阶段仅 17920 B(9.1%):单行 192 列 Dtype 的行级流水,大头是 4 个 1024B 的 `in`/`out` 乒乓槽位与 3 个 1024B 的 fp32 行缓冲;短序列(is_long=0,scale_dim=0、calc_dim=128)时 `in`/`out` 槽收窄到 512B,K 阶段合计 15872 B,且无 Q 阶段,峰值即 K 阶段;
 - `ub_pos`/`ub_slot_mapping` 是 K 阶段仅有的随运行期变化的槽位:`ub_pos_num = MIN(n_rows_per_core, GM_UB_BURST_SIZE/8 = 2048)`,两槽上界 16384B/8192B;典型 8192 token、48 AIV 下仅 1536B/1024B;
 - 两阶段均为函数入口局部布局、函数返回即释放;`UB_BANK_CONFLICT_OFFSET=256` 垫片把 norm/calc 行槽顶到 1024B 槽位(bank group 错半行缓解 bank conflict),RoPE 中间槽按 512B 排布。
+
+## AscendC 迁移说明(路线 A:保结构换 API)
+
+`csrc/kernels/indexer_prepare.h` 的 `norm_ropex_cache_muls` 已由 CCE 内联 API 迁移到 AscendC 官方 API:保留原函数骨架、UB 字节偏移布局(占用表不变)、`SetFlag`/`WaitFlag` 手工流水编排、`__DAV_C220_VEC__` 守卫与 `INDEXER_PREPARE_FUNC_DEFINE` 入口宏(`#else` 空桩与 launch stub `aclrtlaunch_indexer_prepare_<dtype>` 签名不变),只逐条替换 CCE 调用。本算子特有的处理:
+
+| 迁移点 | AscendC 处理 |
+|---|---|
+| `vreducev2`(freqs cos/sin 拆分与 RoPE even/odd 拆分,共 4 处) | R16 已换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),各调用点以既有恢复行复位原窗口;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;其前导 `SetMask(rope_dim)` 一并保留——恢复行由此回到原窗口状态 |
+| `set_mask_count` + `set_vector_mask(0x0, rope_dim)` + `vgather(dst, idx, base, 0, 1)` | `Gather(outFloatU32, ropeScratchU32, vgatherIndicesUb, 0, rope_dim, 1, 0)`(Level-0 元素计数 mask 形态):count 掩码窗口折叠进 mask 形参;src 绑 rope_scratch 原址的 u32 视图、`srcBaseOffset=0` 等价原裸地址实参,`dstRepStride=0`/`repeat=1` 原值保留 |
+| `SetMask(rope_dim / 2)` 包裹的 repeat-1 `vmul`×4 + `vsub`/`vadd` | Level-2 `Mul`/`Sub`/`Add` 各传 count=`rope_dim/2`(位掩码窗口折叠,mla_prepare_c8 同款);`half_rope_blocks`/`rope_blocks` 等 repeat 步长实参在 repeat=1 下不生效,随迁移删除 |
+| `SetMask(1)` + repeat-1 `vadds`/`vsqrt` + 末尾掩码恢复 | `Adds`/`Sqrt` 各传 count=1,恢复行删除(单 lane 标量链折叠) |
+| norm/muls 段全掩码 repeat 型 `vmuls`/`vsub`/`vmul`/`vdiv`/`vadd` | Level-2 `Muls`/`Sub`/`Mul`/`Div`/`Add`,count 取原 repeat 包络(`calc_count`/`norm_count`/`scale_count` = repeat×64,包络原则——块取整写回与后续读取依赖尾部 lane 刷新) |
+| `copy_gm_to_ubuf`/`copy_ubuf_to_gm`(kw 行/权重/freqs/无 cache 写回,单 burst 无 gap) | 元素计数 `DataCopy`(count = lenBurst×32B/sizeof,字节等价) |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(position/slot_mapping 预取、cache 写回) | 张量签名直调(C0 后入参为 `LocalTensor`/`GlobalTensor` + 字节大小),内部分派不变:字节串 32B 整倍数走块计数 `DataCopy`,否则 `DataCopyPad` |
+| UB/GM 标量读写(`ub_pos[i]`/`ub_slot_mapping[i]`/`vgather_indices[i]=v`) | `LocalTensor::GetValue`/`SetValue`,S 管线同一解引用 |
+| `block_idx`/`block_num` | `GetBlockIdx()`/`GetBlockNum()` |
+| `set_flag`/`wait_flag`/`pipe_barrier`/`set_atomic_none` | `SetFlag`/`WaitFlag<HardEvent::…>`(含 S↔MTE2、V↔S 全部 6 个方向)/`PipeBarrier`/`SetAtomicNone` |
+| 掩码寄存器状态管理 | 入口/出口/两处循环内的 `set_mask_norm`+`set_vector_mask(-1,-1)` **保守保留为裸调用**:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)、`SetMask`、共享 helper `ConvertInput`/`ConvertOutput`/norm.h 的 `reduce_sum`/`duplicate_item` 按当前 mask 状态取掩码,Level-2 调用后恒为全位掩码,恢复行保证保留面看到与迁移前相同的状态 |
+| 共享 helper `ConvertInput`/`ConvertOutput`/`reduce_sum`/`duplicate_item` | `ConvertInput`/`ConvertOutput` 走 kernel_macro.h 张量签名(Level-0 Cast,不自管掩码,由上文保留的恢复行供给全掩码);norm.h `reduce_sum`/`duplicate_item` 裸指针续用(共享 raw 签名,`in_float`/`calc_float` 因此保留裸指针) |
+| UB 窗口与 AscendC 视图 | 仅 `in_float`/`calc_float` 保留裸指针(norm.h `reduce_sum`/`duplicate_item` 保留面),其余窗口只保留 `LocalTensor` 视图;`outFloatUb`/`rope_scratch` 另绑 u32 视图(`outFloatU32` 兼作 `Gather` 目的与 GatherMask pattern 形式的 src0),freqs/even/odd/cos/sin 的 u32 视图(`freqsU32Ub`/`inEvenU32`/`inOddU32`/`cosFloatU32`/`sinFloatU32`)在布局期一次构造、供 `GatherMask` 循环外引用 |
+| 长序列分支 `rope_complex_and_cache` 调用 | 原样保留(callee 已迁移,GM_ADDR 实参与 core_offset 传递不变) |
+
+计数语义:向量化 count 全部取原 repeat 包络(包络≥精确 dim,尾部 lane 的 UB 残留行为与迁移前一致,GM 写回恒为字节精确);RoPE 乘加段与 `Gather` 取精确 count(`rope_dim/2`/`rope_dim`,对应原掩码窗口)。迁移前后 GM 字节逐位一致。
+
+验证:`tests/kernels/test_indexer_prepare.py` 全量 104 场景(4 模型 × 13 work × 2 topK,bf16/fp16 × 32/64 头 × 短/长序列 × topK 门控)迁移前基线与迁移后均 PASS(NPU 实测;日志 `agent_log_scripts/ascendc_migration/indexer_prepare/test_baseline.log` / `test_after.log`,场景行与判定逐行一致,另有一次复跑防 flakiness)。
+
+### 预存在特性(迁移前后行为一致,未顺手修,备案)
+
+- `needs_position` 变量声明后未使用(原代码即如此),随骨架保留;
+- `rope_dim > 64` 时原 `vgather` 的 count 掩码会跨 repeat 迭代且 `dstRepStride=0`(两 repeat 写同一目的窗),`Gather` Level-0 在 `mask≥128` 时取全位掩码、`repeat=1` 只处理 64 个元素——两种形态在 rope_dim>64 下语义都不完整(实际配置 rope_dim=64,注释要求维度为 64 倍数,测试仅覆盖 64),差异仅存在于不可达配置;
+- norm_in_fp32 分支在 weight/bias 为空时仍 `WaitFlag` 未置位的 EVENT_ID0/1(原 `wait_flag` 行为一致,事件状态跨核残留语义未变);
+- 非对齐 `n_cols`(非 16 元素倍数)时 kw 行 GM 地址非 32B 对齐,`DataCopy` 与原 `copy_gm_to_ubuf` 同样依赖硬件容错(507035 预存在缺陷面,行为一致)。
