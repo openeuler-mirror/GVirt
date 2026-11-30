@@ -34,7 +34,7 @@ fp16 变体的 CalType 也是 fp16，即 silu 的中间计算（exp、div 等）
 ### 并行切分
 
 - 先用 pnum_tokens 修正实际 token 数（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (pnum_tokens)`）；
-- 按行（token）静态均分给各 block：`tokens_per_block = DIV_ROUND_UP(num_tokens, block_dims)`，当前 block 处理 `[tokens_per_block * block_idx, ...)` 范围内的行，行数不足时截断（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `tokens_per_block`）——注意这里不是跨 block 的 stride 循环，而是连续分段。
+- 按行（token）静态均分给各 block：`tokens_per_block = DIV_ROUND_UP(num_tokens, block_dims)`，当前 block 处理 `[tokens_per_block * GetBlockIdx(), ...)` 范围内的行，行数不足时截断（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `tokens_per_block`）——注意这里不是跨 block 的 stride 循环，而是连续分段。
 
 ### 数据流与 UB 布局
 
@@ -46,47 +46,47 @@ UB 分成 5 等份，每份 `MAX_HIDDENSIZE_PER_PIECE = 38912` 字节（≈ UB_S
 | ubuf1 / ubuf3 | up 半区（x 后 dim 列），ping-pong 双缓冲 |
 | cal_ubuf | 中间计算缓冲（e^-x、1+e^-x、silu 结果） |
 
-每个 tile 一次搬运 `tokens_per_tile = 38912 / (dim * sizeof(CalType))` 个 token（行内 dim 列不再分块，要求整行放入一个子缓冲）。用 `__set_dmi_config` 构造 DMI 配置：`token_copy_config` 以 token 为 burst 间隔（nBurst=tokens_per_tile，lenBurst=token_len 字节数）按行搬运，`out_copy_config` 整块连续搬出（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `token_copy_config`/`out_copy_config`）。
+每个 tile 一次搬运 `tokens_per_tile = 38912 / (dim * sizeof(CalType))` 个 token（行内 dim 列不再分块，要求整行放入一个子缓冲）。搬运用 `DataCopy` 携带 `DataCopyParams`：`token_copy_config(tokens_per_tile, token_len_burst, token_len_burst, 0)` 以 token 为 block 按行搬运（blockCount=tokens_per_tile、blockLen=token_len_burst 个 32B 块、srcStride=token_len_burst / dstStride=0，其中 `token_len_burst = DIV_ROUND_UP(token_len, BLOCK_SIZE)`），`out_copy_config(1, DIV_ROUND_UP(tokens_per_tile * token_len, BLOCK_SIZE), 0, 0)` 整块连续搬出（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `token_copy_config`/`out_copy_config`）。
 
 ### 计算步骤（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体计算段，关键字 `SwiGLU clamp`）
 
-按 silu(x) = x / (1 + e^-x) 分解为向量指令序列（x_ubuf=gate，y_ubuf=up，全部在 CalType 上运算）：
+按 silu(x) = x / (1 + e^-x) 分解为向量指令序列（x_ubuf=gate，y_ubuf=up，全部在 CalType 上运算，相邻指令间插 `PipeBarrier<PIPE_V>()` 保序）：
 
-1. （可选 clamp）`vmins(x_ubuf, x_ubuf, L)`、`vmins(y_ubuf, y_ubuf, L)` + `vmaxs(y_ubuf, y_ubuf, -L)`：gate 只截上界，up 截上下界；
-2. `vmuls(cal_ubuf, x_ubuf, -1)`：求 -x；
-3. `vexp(cal_ubuf, cal_ubuf)`：求 e^-x；
-4. `vadds(cal_ubuf, cal_ubuf, 1.0)`：求 1 + e^-x；
-5. `vdiv(cal_ubuf, x_ubuf, cal_ubuf)`：silu = x / (1 + e^-x)；
-6. `vmul(x_ubuf, y_ubuf, cal_ubuf)`：up * silu(gate)，结果写回 gate 缓冲后直接搬出到 GM。
+1. （可选 clamp）`Mins(x_ubuf, x_ubuf, L, vec_count)`、`Mins(y_ubuf, y_ubuf, L, vec_count)` + `Maxs(y_ubuf, y_ubuf, -L, vec_count)`：gate 只截上界，up 截上下界；
+2. `Muls(cal_ubuf, x_ubuf, -1, vec_count)`：求 -x；
+3. `Exp(cal_ubuf, cal_ubuf, vec_count)`：求 e^-x；
+4. `Adds(cal_ubuf, cal_ubuf, 1.0, vec_count)`：求 1 + e^-x；
+5. `Div(cal_ubuf, x_ubuf, cal_ubuf, vec_count)`：silu = x / (1 + e^-x)；
+6. `Mul(x_ubuf, y_ubuf, cal_ubuf, vec_count)`：up * silu(gate)，结果写回 gate 缓冲后直接搬出到 GM。
 
-向量指令的 repeat/stride 通过 `set_vector_xt` / `set_vector_1src_xt` 打包成 config（repeat 为 tile 总元素数按 256B repeat 折算，`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `set_vector_xt`/`set_vector_1src_xt`）。
+向量指令均为 Level-2 count 形态（末位参数为 count），count 取 repeat 包络而非 tile 精确元素数：`lanes_per_repeat = VECTOR_MAX_BYTESIZE / sizeof(CalType)`、`repeat_dtype = DIV_ROUND_UP(tokens_per_tile * dim, lanes_per_repeat)`、`vec_count = repeat_dtype * lanes_per_repeat`，循环内恒定（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `vec_count`/`lanes_per_repeat`）。
 
 ### 流水线同步
 
-ping-pong 双缓冲 + 2 个 event id（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体流水段，关键字 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0)`）：
+ping-pong 双缓冲 + 2 个 event id（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体流水段，关键字 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)`）：
 
-- 初始 `set_flag(PIPE_MTE3, PIPE_MTE2, ID0/ID1)` 使两个缓冲初始可用；
-- `wait_flag(PIPE_MTE3, PIPE_MTE2, event_id)` 等该缓冲上一轮写回完成 → 两路 `copy_gm_to_ubuf` 分别搬 gate 半区和 up 半区 → `set_flag(PIPE_MTE2, PIPE_V, event_id)`；`wait_flag(PIPE_MTE2, PIPE_V, event_id)` 后进入计算；
-- 计算完成 `set_flag(PIPE_V, PIPE_MTE3, event_id)` → MTE3 `wait_flag` 后 `copy_ubuf_to_gm` 搬出 → `set_flag(PIPE_MTE3, PIPE_MTE2, event_id)` 归还缓冲；
+- 初始对 ID0/ID1 各发一条 `SetFlag<HardEvent::MTE3_MTE2>` 使两个缓冲初始可用；
+- `WaitFlag<HardEvent::MTE3_MTE2>(event_id)` 等该缓冲上一轮写回完成 → 两路 `DataCopy` 分别搬 gate 半区和 up 半区 → `SetFlag<HardEvent::MTE2_V>(event_id)`；`WaitFlag<HardEvent::MTE2_V>(event_id)` 后进入计算；
+- 计算完成 `SetFlag<HardEvent::V_MTE3>(event_id)` → `WaitFlag<HardEvent::V_MTE3>(event_id)` 后 `DataCopy` 搬出 → `SetFlag<HardEvent::MTE3_MTE2>(event_id)` 归还缓冲；
 - `ping = 1 - ping` 切换缓冲，下一 tile 的 MTE2 搬入与当前 tile 的 V 计算/MTE3 搬出重叠。
 
-退出前 `wait_flag` 收尾 + `pipe_barrier(PIPE_ALL)`（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体末尾，关键字 `pipe_barrier(PIPE_ALL)`）。
+退出前对 ID0/ID1 各做一次 `WaitFlag<HardEvent::MTE3_MTE2>` 收尾 + `PipeBarrier<PIPE_ALL>()`（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体末尾，关键字 `PipeBarrier<PIPE_ALL>`）。
 
 ### 边界处理
 
-- 最后一个 tile 的 token 数不足 tokens_per_tile 时，重新按实际 token 数计算 lenBurst / nBurst 再构造 DMI config（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (copied + to_copy > tokens_to_copy)`），避免多搬多写；
-- token 数小于 block_idx 分段起点时直接 return；
+- 最后一个 tile 的 token 数不足 tokens_per_tile 时，就地缩小两份拷贝参数的对应字段：`token_copy_config.blockCount = to_copy`、`out_copy_config.blockLen = DIV_ROUND_UP(to_copy * token_len, BLOCK_SIZE)`（32B 块向上取整）（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (copied + to_copy > tokens_to_copy)`），避免多搬多写；
+- token 数小于本 block 分段起点时直接 return；
 - dim 上限：单行（2*dim 个 CalType）需放入 2 个子缓冲，即 `dim * sizeof(CalType) <= 38912` 字节量级。
 
 ## 实现原理（bf16 变体，`csrc/kernels/silu_and_mul_bfloat16_t.cpp`）
 
 bf16 采用不同的切分与布局：
 
-- 任务切分：`index = block_idx; index < n_tokens * split; index += block_num` 跨 block stride 循环；若 dim 过大（`dim > UB_SIZE / (5*4 + 5*2)` 折算），将 dim 对半拆分成 `split` 段，行 × 段作为并行任务（`row = index / split, line = index % split`）；
+- 任务切分：`index = GetBlockIdx(); index < n_tokens * split; index += GetBlockNum()` 跨 block stride 循环；若 dim 过大（`dim > UB_SIZE / (5*4 + 5*2)` 折算），将 dim 对半拆分成 `split` 段，行 × 段作为并行任务（`row = index / split, line = index % split`）；
 - UB 布局：`x32_ub0/x32_ub1`（fp32 gate+up，双缓冲，每块 2*padded_dim 个 fp32）、`tmp`（fp32 中间量）、`output_ub`（bf16 输出）、`x32_ub0_bf16/x32_ub1_bf16`（bf16 原始输入，双缓冲）；
-- 计算流程与 fp16 模板相同（clamp → vmuls(-1) → vexp → vadds(1) → vdiv → vmul），但显式插入 `vconv_bf162f32` 升精度、`vconv_f322bf16r` 降精度（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `vconv_bf162f32` 与 `vconv_f322bf16r`）；
-- 尾部处理：`dim_split % 64 != 0` 时用 `SetMaskFromHighBit` + `vector_dup(0)` 把 fp32 缓冲尾部 padding 置零（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `SetMaskFromHighBit`），随后恢复全 1 mask；搬运用 32B 取整的 burst_copy，最后一个 split 段按实际长度写回；
-- 同步：与 fp16 模板同构的 set_flag/wait_flag 双缓冲流水（EVENT_ID0/ID1）。
+- 计算流程与 fp16 模板相同（clamp → Muls(-1) → Exp → Adds(1) → Div → Mul，Level-2 count 形态、count 恒为 `vec_count = padded_dim`），但显式插入升/降精度转换：升精度 `Cast(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, 2 * padded_dim)`、降精度 `Cast(output_ub, tmp, RoundMode::CAST_RINT, padded_dim)`（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `RoundMode::CAST_NONE` 与 `RoundMode::CAST_RINT`）；
+- 尾部处理：`dim_split % 64 != 0` 时用 `Duplicate`（count 形态）把 fp32 缓冲尾部 padding 置零（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `Duplicate(x32_ub[dim_split]`），count 形态自管 mask、无需恢复；搬运用 32B 块取整的 `burst_copy`（`DataCopyParams burst_copy_config(1, burst_copy, 0, 0)`，按 dim_split 算固定长度，搬入/搬出共用）；
+- 同步：与 fp16 模板同构的 `SetFlag`/`WaitFlag` 双缓冲流水：输入缓冲的占用/归还走 `WaitFlag<HardEvent::V_MTE2>(event_id)` / `SetFlag<HardEvent::V_MTE2>(event_id)`（EVENT_ID0/ID1 随 event_id 切换），`MTE2_V`/`V_MTE3`/`MTE3_V` 三个同步段固定用 EVENT_ID0。
 
 ### 片上缓冲分配与占用汇总
 
@@ -122,3 +122,32 @@ bf16 采用不同的切分与布局：
 - **两套实现同时逼近 UB 顶格**(99.0% 与 97.7%):模板五等分后仅余 2048 B,bf16 变体在 dim=6400 时距上限余 4608 B;两套实现均无 host 侧 dim 校验、亦无 kernel 断言,容量约束完全隐含在划分常数中。
 - **模板的单行硬上限是 `dim*sizeof(CalType) ≤ 38912` B**(fp16 dim ≤ 19456、float dim ≤ 9728),否则 tokens_per_tile 归零;bf16 变体按每元素 30B(`5*sizeof(float)+5*sizeof(bfloat16_t)`)预算推导 max_dim=`DIV_ROUND_UP(UB_SIZE,30)`=6554,dim 超限时对半 split 自动兜底,dim_split 减半后布局线性缩小。
 - **bf16 路径的大头是 `x32` 双缓冲**(102400 B,53%):升精度到 fp32 计算是 bf16 的数值要求,占走近半 UB;fp16 模板则把预算均匀摊给 IO 双缓冲与中间量。
+
+## AscendC 迁移说明(路线 A,保结构换 API)
+
+两个 kernel 主体(通用模板 `silu_and_mul.h` 与 bf16 专版 `silu_and_mul_bfloat16_t.cpp`)已从 CCE 内联接口迁移到 AscendC 官方 API:保留原函数骨架、UB 字节偏移布局、`set_flag`/`wait_flag` 手工流水编排与 `SILU_AND_MUL_FUNC_DEFINE` 入口宏(`__DAV_C220_VEC__` 守卫与 `#else` 空桩不变),只逐条替换 CCE 调用。本算子特有的处理:
+
+| 迁移点 | AscendC 处理 |
+|---|---|
+| 裸 `__ubuf__` 指针(模板五等分槽位 / bf16 按 padded_dim 排布) | `LocalTensor(TPosition::VECCALC, 字节偏移, 元素容量)` 三参构造,addr 即原裸指针的字节值:模板 0/38912/77824/116736/155648,bf16 0/8p/16p/20p/22p/26p(p=padded_dim 字节偏移系数) |
+| `__gm__` 裸指针算术 | `GlobalTensor<SrcType>` 一次 `SetGlobalBuffer`,行进改用元素偏移变量累加,寻址用 `gm[elemOffset]` 视图 |
+| GM 标量读 `*((__gm__ uint32_t *)pm)` | `GlobalTensor<uint32_t>` + `GetValue(0)`,`if (pm)` 判空保留 |
+| `copy_gm_to_ubuf`/`copy_ubuf_to_gm` 的 `__set_dmi_config` config 形态 | `DataCopy(..., DataCopyParams)`,字段一一对应(blockCount=nBurst、blockLen=lenBurst[32B 块]、srcStride=srcGap、dstStride=dstGap,sid 固化 0)。模板的按 token 多 burst 搬运(相邻 burst 间隔 token_len_burst)直接平移;尾 tile 只改 blockCount/blockLen 两个字段,与原重建 config 等价 |
+| `set_vector_xt`/`set_vector_1src_xt` 打包 config | 删除,向量算子换 Level-2 count 形态 |
+| `vmins/vmaxs/vmuls/vadds/vexp/vdiv/vmul` | `Mins/Maxs/Muls/Adds/Exp/Div/Mul(dst, src[, scalar], (int32_t)count)`,底层为同一裸指令+count mask。count 取原 repeat **处理包络**而非精确元素数(见下),模板 `vec_count = repeat_dtype × 每 repeat lane 数`且循环内恒定,bf16 `vec_count = padded_dim`(= repeat_cal × 64) |
+| `vconv_bf162f32`/`vconv_f322bf16r` | `Cast(..., RoundMode::CAST_NONE, 2*padded_dim)` / `Cast(..., RoundMode::CAST_RINT, padded_dim)`,包络计数与原 repeat 数 × lane 数一致 |
+| bf16 尾部清零 `SetMaskFromHighBit`+`vector_dup` | `Duplicate(视图[dim_split], 0.0f, padded_dim-dim_split)`:清零同一 lane 区间 [dim_split, padded_dim),count 形态自管 mask,无需手工恢复 |
+| `set_flag/wait_flag(PIPE_A, PIPE_B, id)` | `SetFlag/WaitFlag<HardEvent::A_B>(id)`,事件方向与 ID 编排逐条平移(模板 MTE3_MTE2/MTE2_V/V_MTE3 双 ID ping-pong;bf16 保留其 EVENT_ID0 固定 MTE2_V/V_MTE3 段 + event_id 切换缓冲的原编排) |
+| `pipe_barrier`/`set_atomic_none` | `PipeBarrier<PIPE_V/PIPE_ALL>()` / `SetAtomicNone()` |
+| `set_mask_norm`/`set_vector_mask` 初始化与收尾 | 模板 `.h` 与 bf16 `.cpp` 入口两行均已恢复(r11,`.h` 紧跟 `SetAtomicNone()`,`.cpp` 按基线位置在 `SetAtomicNone()` 之前);基线 `.cpp` 的循环内与出口 mask 恢复行不再恢复(count API 每次调用自设自恢复 mask) |
+| `get_block_num()`/`get_block_idx()`/`block_idx`/`block_num` | `GetBlockNum()`/`GetBlockIdx()`(返回 int64_t,显式转 int) |
+
+**包络计数**:原实现的向量 config 以 repeat_dtype(模板)/repeat_cal(bf16)个 repeat、全掩码、连续 stride 处理数据,处理的 lane 数是 repeat 数 × 每 repeat lane 数(≥ 精确 token 数,循环内恒定,尾 tile 也不缩小)。GM 写回按 32B 块取整会把这些尾部 lane 带出 GM,原 repeat 语义会将其刷新为已搬入数据的计算结果;Level-2 count 若改传精确元素数,尾部 lane 会保留陈旧 UB 内容,属于行为变更。因此迁移统一取 repeat 包络作为 count,保持逐位一致。
+
+**预存在缺陷(迁移保持原行为,未顺手修)**:
+
+- 模板:当 `dim*sizeof(CalType)` 非 32B 整倍数(fp16 dim%16、float dim%8),按 token 多 burst 搬运的相邻 burst 实际间隔是 ceil32(token_len) > token_len,burst 逐行漂移越过行边界,读到错位数据;同一形状下 GM 写回的块取整也会越过输出行尾。DataCopyParams 以同值平移,行为与迁移前一致。
+- 模板:`tokens_per_tile` 因整除截断后,尾 tile 的向量包络会处理到上一轮残留的 UB 内容(包络计数保持该行为)。
+- bf16:`max_dim = DIV_ROUND_UP(UB_SIZE, 30) = 6554`,而 `padded_dim = ROUND_UP(dim_split, 64)`,当 `dim_split ∈ (6528, 6554]`(如 dim=6554)时 padded_dim=6592,总布局 30×6592=197760B 超出 UB_SIZE(196608)达 1152B,存在越界写隐患;原实现同样如此。
+
+**验证**:`tests/kernels/silu_and_mul.py` 18 场景(fp32/fp16/bf16 × dim 2304/6400 × 无 clamp/limit=2/limit=10)迁移前后均 PASS;另以固定 seed 做了 24 例基线 vs 迁移后输出 md5 对拍(上述 18 例 + 6 个小 token 数尾 tile 情形),全部**逐位一致**。
