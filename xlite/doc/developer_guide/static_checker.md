@@ -33,23 +33,41 @@ Stages: `pre-commit` hooks run on every local commit; `manual` hooks run only in
 
 ## Usage
 
-One-time setup (from any directory in the repo). `--install-hooks` also builds every hook environment up front — the first commit then needs no network, and env-build failures (e.g. behind a proxy) surface here with a clear message instead of stalling the first commit. On node-less machines use plain `pre-commit install`: environments build lazily per stage, and the CI-only hooks (markdownlint) never build locally at all:
+### Local development
+
+One-time setup (from any directory in the repo). Plain `pre-commit install` writes only the git hook
+scripts; each hook environment builds lazily the first time its stage runs, so a local machine never
+builds the CI-only environments (markdownlint's node, clang-tidy's package) and needs no node:
 
 ```bash
-pre-commit install --install-hooks   # node-less machines: pre-commit install
+pre-commit install
 ```
+
+To pre-build the local environments and verify the whole tree in one step — also the way to surface
+env-build failures (e.g. behind a proxy) with a clear message instead of stalling the first commit:
+
+```bash
+pre-commit run --all-files
+```
+
+Avoid `pre-commit install --install-hooks`: it eagerly builds every environment in the config
+regardless of stage, including the CI-only ones, and fails outright on machines without node.
 
 After that, hooks run automatically on `git commit`. Hooks that modify files
 (`ruff-check`, `ruff-format`) fail the commit and leave the fixes
 in the working tree — `git add` the touched files and commit again.
 
-Fast whole-tree check of the commit-time set (no CANN build tree, no mypy, no clang-tidy, no node):
+Run specific hooks on specific files:
 
 ```bash
-pre-commit run --all-files                     # commit-stage hooks over the whole tree
+pre-commit run ruff-check --files .gitcode/run_ci_checks.py
 ```
 
-Full pre-PR verification (CI parity, includes mypy and clang-tidy). Runs from the repository root or from `xlite/` (whose `.gitcode` symlinks to `../.gitcode`):
+### CI (pre-PR parity and the bot)
+
+Full verification is the CI set: the commit-time hooks plus the manual-stage ones (mypy,
+clang-tidy, markdownlint, binding-contract). Runs from the repository root or from `xlite/`
+(whose `.gitcode` symlinks to `../.gitcode`):
 
 ```bash
 python .gitcode/run_static_checks.py            # or: pre-commit run --all-files --hook-stage manual
@@ -57,11 +75,14 @@ python .gitcode/run_static_checks.py --cpp-only
 python .gitcode/run_static_checks.py --python-only
 ```
 
-Run specific hooks on specific files:
+CI machines need node >=18 on PATH for markdownlint (`language_version: system` fails fast when
+absent instead of downloading). The CI bot (`.gitcode/pr_ci_bot.py`) runs this entry in an isolated
+worktree per PR and posts one results comment per head.
 
-```bash
-pre-commit run ruff-check --files .gitcode/run_ci_checks.py
-```
+The local/CI split is enforced by the stages, not by convention: `stages` is what pre-commit
+selects hooks by, so a local commit cannot run a CI-only hook (a manual-stage hook is not even
+selectable — `pre-commit run markdownlint` errors with "No hook with id `markdownlint` in stage
+`pre-commit`"), and the CI entry runs `--hook-stage manual`, so it cannot skip them.
 
 ## Fixing findings
 

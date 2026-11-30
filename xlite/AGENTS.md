@@ -33,7 +33,7 @@ If a local version of agent instructions is present as `AGENTS.local.md` and not
 
 ## Static checks
 
-Linting runs through `pre-commit` (`xlite/.pre-commit-config.yaml`; a symlink at the repo root keeps standard pre-commit commands working). Install once with `pre-commit install --install-hooks`.
+Linting runs through `pre-commit` (`xlite/.pre-commit-config.yaml`; a symlink at the repo root keeps standard pre-commit commands working). Install once with `pre-commit install` — environments build lazily per stage, so the CI-only hooks (markdownlint, clang-tidy) never build locally.
 Run before submitting a PR: `python .gitcode/run_static_checks.py` (CI parity). Use `--cpp-only` or `--python-only` for targeted checks when appropriate.
 Only run after concluding the current task and before submitting a PR. Do not run on the fly during development unless necessary to verify a specific change.
 

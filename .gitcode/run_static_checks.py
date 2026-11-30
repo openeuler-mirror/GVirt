@@ -6,7 +6,8 @@ symlink at the repo root lets plain pre-commit commands work). This
 script is the CI entry point: it runs every hook over the whole tree,
 including the CI-only (manual stage) checks, and auto-installs pre-commit
 when missing so existing CI images keep working. Commit-time hooks run
-automatically via `pre-commit install --install-hooks`.
+automatically via `pre-commit install` (environments build lazily per
+stage, so the CI-only ones never build on a developer machine).
 
 The CI harness (.gitcode/run_ci_checks.py) invokes this from its trusted
 .gitcode copy with --worktree set to the PR worktree and --config pointing
