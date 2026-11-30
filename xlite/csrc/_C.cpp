@@ -1852,7 +1852,8 @@ void AllGather(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType 
     rt.Synchronize();
 }
 
-void ReduceScatter(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType = 0)
+void ReduceScatter(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType = 0,
+                   uint32_t copySize = COPY_SIZE)
 {
     XTensor _in, _out;
 
@@ -1860,11 +1861,12 @@ void ReduceScatter(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commT
     InitXTensor(_out, out, DBG_LOC);
 
     enum commType type = commType == 1 ? DP : TP;
-    XliteOpReduceScatter(rt, _in, _out, type, type == DP, DBG_LOC);
+    XliteOpReduceScatter(rt, _in, _out, type, type == DP, DBG_LOC, copySize);
     rt.Synchronize();
 }
 
-void AllReduce(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType = 0)
+void AllReduce(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType = 0,
+               uint32_t copySize = COPY_SIZE)
 {
     XTensor _in, _out;
 
@@ -1872,7 +1874,7 @@ void AllReduce(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType 
     InitXTensor(_out, out, DBG_LOC);
 
     enum commType type = commType == 1 ? DP : TP;
-    XliteOpAllReduceSum(rt, _in, _out, type, type == DP, DBG_LOC);
+    XliteOpAllReduceSum(rt, _in, _out, type, type == DP, DBG_LOC, copySize);
     rt.Synchronize();
 }
 
@@ -5101,10 +5103,12 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("comm_type") = static_cast<int64_t>(0)})
         .def("reduce_scatter", op<&ReduceScatter>,
              {torch::arg("rt"), torch::arg("out"), torch::arg("in_"),
-              torch::arg("comm_type") = static_cast<int64_t>(0)})
+              torch::arg("comm_type") = static_cast<int64_t>(0),
+              torch::arg("copy_size") = static_cast<int64_t>(COPY_SIZE)})
         .def("all_reduce", op<&AllReduce>,
              {torch::arg("rt"), torch::arg("out"), torch::arg("in_"),
-              torch::arg("comm_type") = static_cast<int64_t>(0)})
+              torch::arg("comm_type") = static_cast<int64_t>(0),
+              torch::arg("copy_size") = static_cast<int64_t>(COPY_SIZE)})
         .def("alltoallv", op<&AlltoAllV>,
              {torch::arg("rt"), torch::arg("out"), torch::arg("in_"), torch::arg("send_counts"),
               torch::arg("recv_counts"), torch::arg("sdispls"), torch::arg("rdispls"),

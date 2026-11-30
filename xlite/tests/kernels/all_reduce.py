@@ -72,3 +72,38 @@ print(
     end="",
     flush=True,
 )
+
+# Consecutive-collective stress: identical shapes recycle the pool staging
+# address across back-to-back calls, and per-iteration distinct payloads make
+# cross-call data bleed fail loudly. Ranks other than rank 0 crawl with tiny
+# copy chunks (copy_size knob) — the deterministic stand-in for a contended
+# device — so rank 0's next staging copy lands while they are still fetching:
+# without the trailing exit barrier this fails every round; with it, rank 0's
+# collective cannot complete before the crawlers finish fetching.
+stress_iters = int(os.getenv("CCL_STRESS_ITERS", "50"))
+dim1, dim2 = 512, 7168
+copy_size = 32 if rank != 0 else 32768
+with torch.device("npu"):
+    x = torch.empty(dim1, dim2, dtype=torch.float)
+    z = torch.empty(dim1, dim2, dtype=torch.float)
+for it in range(stress_iters):
+    v = 1.0 + 100.0 * it
+    x.fill_(v)
+    torch.npu.synchronize()
+    all_reduce(rt, z, x, comm_type=comm_type, copy_size=copy_size)
+    expected = torch.full((dim1, dim2), world_size * v, dtype=torch.float, device="npu")
+    if not torch.equal(z, expected):
+        nbad = (z != expected).sum().item()
+        print(
+            f"AllReduce ({domain}) stress round {it}: {nbad}/{z.numel()} elements corrupted "
+            f"(sample {z[0, 0].item()}, expected {expected[0, 0].item()}) at rank {rank}",
+            flush=True,
+        )
+        passed = False
+        break
+
+print(
+    f"***** AllReduce ({domain}) stress {'passed' if passed else 'failed'} on rank {rank}! *****\n",
+    end="",
+    flush=True,
+)
