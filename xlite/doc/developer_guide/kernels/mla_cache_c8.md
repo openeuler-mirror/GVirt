@@ -52,11 +52,11 @@ UB 使用两套缓冲，`512/64` 配置下在 Ascend A3 上每核共 12 KiB，�
 
 K 和 PE 使用连续 DMA；scale 行可能不足 32 字节，使用按字节长度的 DMA。组内计算使用向量指令，外层循环分配 token，内层循环逐组独立量化。
 
-`XliteOpMlaPrepare` 在 SFA-C8 模式使用融合内核，复用本文件中的 `mla_cache_c8_quant` 分组量化；RMSNorm 仍使用模型的 `normEps`。读取端见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md)。
+`XliteOpMlaPrepare` 在 SFA-C8 模式使用融合内核，复用本文件中的 `mla_cache_c8_quant` 分组量化（helper 内部已按 AscendC 迁移，但形参签名保持 `__ubuf__` 裸指针，见文末迁移说明）；RMSNorm 仍使用模型的 `normEps`。读取端见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`mla_cache_c8`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`)为纯 AIV kernel,在函数入口自 UB 偏移 0 为两套 token 级乒乓缓冲顺序累进 `__ubuf__` 指针:每套依次排布搬入行(`inputs`)、K/PE/scale 连续打包行(`packed`)、整行 fp32 数据(`xBuf`)、单组计算临时(`tmpBuf`/`amaxBufs`/`factorBufs`)与 fp16 中转行(`halfBuf`),每套末尾按 `UB_BANKGROUP_ROW_SIZE=512B` 行对齐垫片推进,尾部 `assert(off <= UB_SIZE)` 收口。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每核一份。
+`mla_cache_c8`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`)为纯 AIV kernel,在函数入口自 UB 偏移 0 为两套 token 级乒乓缓冲顺序累进偏移并同址双重绑定:各段以 `(TPosition::VECCALC, 字节偏移, 容量)` 三参构造 `LocalTensor` 视图供 AscendC API 使用,`packed`/`xBuf`/`tmpBuf`/`amaxBufs`/`factorBufs` 的裸 `__ubuf__` 指针数组同步保留(供保持 CCE 形参签名的 `mla_cache_c8_quant` 调用);每套依次排布搬入行(`inputs`)、K/PE/scale 连续打包行(`packed`)、整行 fp32 数据(`xBuf`)、单组计算临时(`tmpBuf`/`amaxBufs`/`factorBufs`)与 fp16 中转行(`halfBuf`),每套末尾按 `UB_BANKGROUP_ROW_SIZE=512B` 行对齐垫片推进,尾部 `assert(off <= UB_SIZE)` 收口。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每核一份。
 
 dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B),latent INT8 / PE BF16 / scale FP32 由 `packed` 行内混排。典型配置取 `tests/kernels/mla_cache_c8.py` 的默认 `latentDim=512、ropeDim=64`(即模型 latent 档 `D=512、R=64`),`groupSize=128、groupNum=D/128=4`,每 token 打包行 `cacheBytes=D+2R+4×groupNum=656` B。
 
@@ -83,3 +83,32 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 - 两套乒乓各 5888 B(未对齐),加 2×256 B 行对齐垫片共 12288 B(恰 12 KiB,与上文「每核共 12 KiB」一致),仅占 UB 6.3%,非常宽裕;
 - 大头是整行 fp32 暂存 `xBuf`(每套 2048 B)与搬入/打包行 `inputs`/`packed`(每套 1024/768 B);latentDim 增大时线性部分约 18 B/维(`inputs`/`packed`/`xBuf`/`halfBuf` 两套共 2×(2+1+4+2) B);
 - 容量来源:kernel 内 `assert(off <= UB_SIZE)`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`);host 侧 `XliteOpMlaCacheC8`(`csrc/op.cpp` 的 `XliteOpMlaCacheC8`)校验 `latentDim%128==0`、`ropeDim*sizeof(Dtype)` 按 32B 对齐,但不设 D 的显式上界——更大的 latentDim 由该 assert 兜底。
+
+## AscendC 迁移说明(路线 A:保结构换 API)
+
+`csrc/kernels/mla_cache_c8.h` 已由 CCE 内联 API 迁移到 AscendC 官方 API:保留原函数骨架、UB 字节偏移布局(0 基窗口,占用表不变)、`SetFlag`/`WaitFlag` 手工流水编排、`__DAV_C220_VEC__` 守卫与 `MLA_CACHE_C8_FUNC_DEFINE` 入口宏(`#else` 空桩不变,launch stub `aclrtlaunch_mla_cache_c8_bfloat16_t` 签名不变),只逐条替换 CCE 调用。本算子特有的处理:
+
+| 迁移点 | AscendC 处理 |
+|---|---|
+| 共享 helper `mla_cache_c8_quant` 形参签名 | 保持 `__ubuf__ float*` 裸指针不变(两处调用方仍持裸指针:GatherMask 的 KmUbView 绑定、norm.h 裸指针 helper 与打包行内部槽位寻址;内部 kernel_macro `ReduceMax` 亦为裸指针签名);函数体内以 `reinterpret_cast<uint64_t>(ptr)` 取该指针的 UB 字节偏移,`(TPosition::VECCALC, addr, size)` 三参构造同址 `LocalTensor<float>` 视图——"CCE 形参 helper 内部 AscendC 化"的首例绑定样本 |
+| kernel_macro.h 树归约 `ReduceMax` | 原样保留裸指针调用(跨 repeat 树归约与 AscendC 高层归约不等价;该 helper 自管 mask 且出口恢复全掩码) |
+| 1-lane 标量链(`SetMask(1)` + repeat-1 + 末尾掩码恢复) | `Duplicate`/`Div`/`Muls` 各传 count=1:Level-2 API 每次调用自设自恢复 mask,仅 lane 0 参与,与原位掩码语义一致,掩码恢复行删除 |
+| `vabs` / `vmuls` fp32 全宽调用 | `Abs`/`Muls`,count = fp32Rep × 64 = groupSize 的 repeat 包络(groupSize=128 恒整除,包络=精确) |
+| UB 标量读/写 `*amaxBuf` / `*scale` / `*factorBuf` | `LocalTensor::GetValue/SetValue`(同为 `__inout_pipe__(S)` 标量访问,配合保留的 V↔S 事件编排) |
+| `ConvertInput`(BF16→FP32 升精度 vconv) | `Cast(..., RoundMode::CAST_NONE, latentDim)`(升精度仅支持 NONE;原 repeat = latentDim/64 恰整除,包络=精确) |
+| `vconv_f322f16o` / `vconv_f162s8r` | `Cast(..., CAST_ODD, latentDim)` / `Cast(LocalTensor<int8_t>, ..., CAST_RINT, latentDim)`(dav_c220 实现直落同名原语,stride 与原调用一致) |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(K/PE 路径) | count 形态 `DataCopy`:host 已强制 `latentDim%128==0` 与 `ropeDim*sizeof(Dtype)` 按 32B 对齐,原分派恒走块计数路径,count 形态与其逐字节等价 |
+| scale 写回(<32B 字节粒度,原 `align_b16` 原语) | `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`(blockLen 为字节语义;`packed+scaleOffset` 恒偶数地址,满足 b16 的 2B 对齐) |
+| 全局 `set_atomic_none` + `set_mask_norm` + `set_vector_mask` 初始化 | `SetAtomicNone()` 后恢复 `set_mask_norm()` + `set_vector_mask((uint64_t)-1, (uint64_t)-1)` 两行 legacy 内建(与保留文件一致;全部向量计算为 Level-2 count API,保留的 kernel_macro `ReduceMax` 自管 mask,入口全掩码为保守初态) |
+| GM 标量读 `((__gm__ int32_t *)slots)[row]` | `slotsGm.GetValue(row)`(`GlobalTensor` 入口绑定一次,行寻址走 `operator[]` 视图) |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
+
+计数语义:本内核全部 repeat 形参被 64/128 整除(host 强制 `latentDim%128==0`,groupSize=128 常量),repeat 包络恒等于精确元素数,不存在"块取整写回依赖包络刷新尾 lane"的场景;写回路径恒为字节精确(块计数 `DataCopy` 或 `DataCopyPad` 精确字节),迁移前后 GM 字节逐位一致。
+
+验证:`tests/kernels/mla_cache_c8.py` 全部 22 场景(9 个 `mla_cache_c8` 直达场景 + 13 个经 `mla_prepare` 融合内核触达共享 `mla_cache_c8_quant` 的场景)迁移前基线与迁移后均 PASS(NPU 实测,基线/迁移后二进制分别构建;日志 `agent_log_scripts/ascendc_migration/mla_cache_c8/test_baseline.log` / `test_after.log`,两份日志逐行一致)。
+
+### 预存在特性(迁移前后行为一致,未顺手修,备案)
+
+- `mla_cache_c8_quant` 的 vabs/vmuls 包络按 `groupSize/64` 向下取整:groupSize 非 64 整倍时余数 lane 不参与计算(现两处调用方均传常量 128,不可达);
+- `assert(off <= UB_SIZE)` 在 release(NDEBUG)下为空操作,超大 latentDim 的 UB 溢出实际由硬件报错兜底;
+- `mla_prepare_c8.h`(仍 CCE)与本内核共用 `mla_cache_c8_quant`:helper 内部 AscendC 化对两条调用路径同步生效,`mla_prepare` 侧 13 个场景已随上表验证一并回归通过。
