@@ -72,8 +72,10 @@ doc/conventions/
 | `dInt` | dense MLP 中间维（前 nDense 层） | `sharedIS` | shared expert 中间维（replicated 不切分） |
 | `E_phy` | E + numRedundantExperts（EPLB 物理专家总数） | `V` | vocabSize（head 输出维，TP 切分） |
 | `oG`/`oLR` | oGroups / oLoraRank（V4 输出低秩分组） | `win` | windowSize（SWA 滑窗宽） |
-| `compR` | compress_ratios 逐层值（0/4/128） | `coff` | 压缩器输出系数 = 1 + overlap |
+| `compR` | compress_ratios 逐层值（V4：0/4/128；V4.1：0/1/2） | `coff` | 压缩器输出系数 = 1 + overlap |
 | `nHashLayers` | hash 选路层数（层 0..n-1） | `hcIters`/`hcEps` | MHC Sinkhorn 轮数 / 稳定项 |
+| `mAllDp` | M·dpSize（DP AllGather 后的全量 token 数） | `candK`/`candB` | candidateTopkBlocks / candidateBlockSize（V4.1 两级 top-k 第 1 级） |
+| `ngramCols` | engram n-gram 哈希列数 (max_ngram_size−1)·n_heads | `engHD` | engramHeadDim（engram 查表行宽） |
 | `normEps` | RMSNorm epsilon | | |
 
 ### 记号说明与举例要求
