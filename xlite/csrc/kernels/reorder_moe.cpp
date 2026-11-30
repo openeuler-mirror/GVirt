@@ -16,7 +16,7 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
                                           uint32_t hiddenSize, uint32_t localStart,
                                           uint32_t localEnd, uint32_t forward, uint32_t elemBytes)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -27,13 +27,13 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
 
     // distribute pairs across blocks
     uint32_t pairStart, pairEnd;
-    uint32_t remain = numPairs % block_num;
-    uint32_t avg = numPairs / block_num;
-    if (block_idx < remain) {
-        pairStart = block_idx * avg + block_idx;
+    uint32_t remain = numPairs % GetBlockNum();
+    uint32_t avg = numPairs / GetBlockNum();
+    if (GetBlockIdx() < remain) {
+        pairStart = GetBlockIdx() * avg + GetBlockIdx();
         pairEnd = pairStart + avg + 1;
     } else {
-        pairStart = block_idx * avg + remain;
+        pairStart = GetBlockIdx() * avg + remain;
         pairEnd = pairStart + avg;
     }
 
@@ -43,8 +43,20 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // --- load counts into UB ---
     uint32_t countsBytes = moeEpSize * nRoutedExperts * sizeof(int32_t);
 
+    GlobalTensor<int32_t> countsGm;
+    countsGm.SetGlobalBuffer((__gm__ int32_t *)counts);
+    GlobalTensor<int8_t> inputGm;
+    inputGm.SetGlobalBuffer((__gm__ int8_t *)input);
+    GlobalTensor<int8_t> outputGm;
+    outputGm.SetGlobalBuffer((__gm__ int8_t *)output);
+
+    // The offset tables keep raw __ubuf__ pointers for the scalar (S-pipe)
+    // reads/writes; the MTE-touched buffers (counts staging load and the data
+    // ping-pong halves) bind LocalTensors at the same addresses.
     uint64_t off = 0;
     __ubuf__ int32_t *countsBuf = (__ubuf__ int32_t *)((uintptr_t)off);
+    LocalTensor<int32_t> countsLocal(TPosition::VECCALC, (uint32_t)off,
+                                     ROUND_UP(countsBytes, VECTOR_MAX_BYTESIZE) / sizeof(int32_t));
     off += ROUND_UP(countsBytes, VECTOR_MAX_BYTESIZE);
     // expertOffsets[0..nLocalExperts): running offset of each expert in expert-grouped layout
     __ubuf__ int32_t *expertOffsets = (__ubuf__ int32_t *)((uintptr_t)off);
@@ -52,7 +64,7 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // chunkOffsets[0..moeEpSize): token offset of each source chunk in source-grouped layout
     __ubuf__ int32_t *chunkOffsets = (__ubuf__ int32_t *)((uintptr_t)off);
     off += ROUND_UP(moeEpSize * sizeof(int32_t), VECTOR_MAX_BYTESIZE);
-    __ubuf__ uint8_t *dataBuf[2];
+    LocalTensor<int8_t> dataBuf[2];
     // The three offset tables above must leave room for the copy staging area;
     // otherwise UB_SIZE - off would underflow uint32 and the staging copy would
     // run past UB.
@@ -62,13 +74,14 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // MTE2 load of sub-chunk k+1 can overlap the MTE3 store of sub-chunk k.
     uint32_t chunkBufSize = ROUND_DOWN(dataBufSize / 2, BLOCK_SIZE);
     assert(chunkBufSize >= BLOCK_SIZE);
-    dataBuf[0] = (__ubuf__ uint8_t *)((uintptr_t)off);
-    dataBuf[1] = dataBuf[0] + chunkBufSize;
+    dataBuf[0] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, chunkBufSize);
+    dataBuf[1] =
+        LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off + chunkBufSize, chunkBufSize);
 
-    copy_gm_to_ubuf(countsBuf, (__gm__ int32_t *)counts, 0, 1,
-                    DIV_ROUND_UP(countsBytes, BLOCK_SIZE), 0, 0);
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    DataCopy(countsLocal, countsGm,
+             DataCopyParams(1, (uint16_t)DIV_ROUND_UP(countsBytes, BLOCK_SIZE), 0, 0));
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
     // --- compute chunkOffsets and expertOffsets from counts ---
     int32_t chunkAccum = 0;
@@ -85,14 +98,14 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
             running += countsBuf[i * nRoutedExperts + e];
         }
     }
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
 
     // --- iterate all pairs, each block copies its assigned pairs ---
     uint32_t tileBytes = hiddenSize * elemBytes;
 
     // Seed both MTE3->MTE2 flags so the first wait of each buffer can consume.
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Copy engine, split.cpp protocol: sub-chunk k is loaded into dataBuf[k % 2]
     // and stored one sub-chunk later from dataBuf[(k-1) % 2], so MTE2 (GM->UB)
@@ -102,7 +115,7 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // is not a hazard — the event flags alone guard UB buffer reuse.
     uint32_t curr = 0;
     bool hasPending = false;
-    __gm__ uint8_t *pendDst = nullptr;
+    uint64_t pendDstOff = 0;
     uint32_t pendBytes = 0;
     uint32_t p = 0;
     for (uint32_t i = 0; i < moeEpSize; i++) {
@@ -133,18 +146,17 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
                     // Store the previous sub-chunk from dataBuf[1 - curr].
                     if (hasPending) {
                         uint32_t wbuf = 1 - curr;
-                        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-                        CopyUbufToGmAligned(pendDst, dataBuf[wbuf], pendBytes);
-                        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+                        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+                        CopyUbufToGmAligned(outputGm[pendDstOff], dataBuf[wbuf], pendBytes);
+                        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
                     }
 
                     // Load this sub-chunk into dataBuf[curr].
-                    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
-                    CopyGmToUbufAligned(dataBuf[curr], (__gm__ uint8_t *)input + srcByteOff + bo,
-                                        chunk);
-                    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+                    CopyGmToUbufAligned(dataBuf[curr], inputGm[srcByteOff + bo], chunk);
+                    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
-                    pendDst = (__gm__ uint8_t *)output + dstByteOff + bo;
+                    pendDstOff = dstByteOff + bo;
                     pendBytes = chunk;
                     hasPending = true;
                     curr = 1 - curr;
@@ -160,15 +172,15 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // Flush the last buffered sub-chunk.
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned(pendDst, dataBuf[wbuf], pendBytes);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+        CopyUbufToGmAligned(outputGm[pendDstOff], dataBuf[wbuf], pendBytes);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
     // Drain both staging halves before kernel exit.
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void reorder_moe(GM_ADDR input, GM_ADDR output, GM_ADDR counts,
