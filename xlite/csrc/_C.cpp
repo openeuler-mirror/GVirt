@@ -83,6 +83,8 @@ struct CModelAttnMetaV2 : torch::CustomClassHolder {
 
 void CheckBlockTablesSeqMapping(const CModelAttnMetaV2 &attnMeta);
 
+struct RuntimeHolder;  // defined below; named here for InitTensorPoolFor's parameter
+
 class _CModel : public torch::CustomClassHolder
 {
 public:
@@ -134,6 +136,8 @@ public:
                    at::Tensor &output, std::vector<at::Tensor> &auxOutputs, uint64_t currStream);
     size_t GetTensorPoolSize(int dbg);
     [[nodiscard]] std::vector<int64_t> GetCollectiveMsgBytes() const;
+    // Not const: the dummy forward inside rounds _c.maxBatchedTokens.
+    int64_t InitTensorPoolFor(const c10::intrusive_ptr<RuntimeHolder> &rt);
 
     enum XModelAttnType attnType = XMODEL_ATTN_MHA;
 
@@ -4049,6 +4053,25 @@ struct RuntimeHolder : torch::CustomClassHolder {
     }
 };
 
+// Lives on the model side: `Runtime` is registered before `Model`, so only this direction
+// can name the other class in its schema. The runtime stays a pure executor.
+int64_t _CModel::InitTensorPoolFor(const c10::intrusive_ptr<RuntimeHolder> &rt)
+{
+    if (!rt || !_model) {
+        return -1;
+    }
+    const std::vector<int64_t> sizes = GetCollectiveMsgBytes();
+    if (sizes.size() != 3) {
+        return -1;
+    }
+    // The caller no longer sees the size, so report it here (rank 0 only).
+    const size_t sizeMB = GetTensorPoolSize(0);
+    if (rt->rt->rankId() == 0) {
+        std::cout << "Xlite runtime pool size: " << sizeMB << " MB" << std::endl;
+    }
+    return rt->initTensorPool(static_cast<double>(sizeMB), sizes[0], sizes[1], sizes[2]);
+}
+
 struct ConfigHolder : torch::CustomClassHolder {
     XModelConfig cfg;
 
@@ -4372,9 +4395,10 @@ static int64_t model_get_tensor_pool_size(const c10::intrusive_ptr<_CModel> &sel
     return static_cast<int64_t>(self->GetTensorPoolSize(static_cast<int>(dbg)));
 }
 
-static std::vector<int64_t> model_get_collective_msg_bytes(const c10::intrusive_ptr<_CModel> &self)
+static int64_t model_init_tensor_pool_for(const c10::intrusive_ptr<_CModel> &self,
+                                          const c10::intrusive_ptr<RuntimeHolder> &rt)
 {
-    return self->GetCollectiveMsgBytes();
+    return self->InitTensorPoolFor(rt);
 }
 
 // ===========================================================================
@@ -5062,7 +5086,7 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("deepstack_input") = std::vector<at::Tensor>{},
               torch::arg("input_ids") = torch::arg::none()})
         .def("get_tensor_pool_size", &model_get_tensor_pool_size, "", {torch::arg("dbg") = 0})
-        .def("get_collective_msg_bytes", &model_get_collective_msg_bytes, "");
+        .def("init_tensor_pool_for", &model_init_tensor_pool_for, "", {torch::arg("rt")});
 
     m.class_<CoreAssignerHolder>("CoreAssigner")
         .def(torch::init<double>(), "", {torch::arg("prefill_ratio")})
