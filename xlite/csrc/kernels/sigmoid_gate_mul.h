@@ -20,7 +20,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                  uint32_t gateDim, bool attnFp32 = false, bool siluGate = false)
 {
     assert(!(add != nullptr && attnFp32));
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -38,87 +38,119 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     uint64_t dtypeLen = ROUND_UP(actualTileBytes, UB_BUF_ALIGN_SIZE);
     uint64_t f32Len = ROUND_UP(tile * sizeof(float), UB_BUF_ALIGN_SIZE);
 
+    // The attnFp32 path re-views the attnIn slots (and the attn GM base) as
+    // float, so each address carries one LocalTensor/GlobalTensor per concrete
+    // dtype actually used on it.
     uint64_t off = 0;
-    __ubuf__ Dtype *attnIn0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> attnIn0(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)((attnFp32 ? f32Len : dtypeLen) / sizeof(Dtype)));
+    LocalTensor<float> attnInF0(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)((attnFp32 ? f32Len : dtypeLen) / sizeof(float)));
     off += attnFp32 ? f32Len : dtypeLen;
-    __ubuf__ Dtype *gateIn0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> gateIn0(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ float *attnF0 = (__ubuf__ float *)off;
+    LocalTensor<float> attnF0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ float *gateF0 = (__ubuf__ float *)off;
+    LocalTensor<float> gateF0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ Dtype *out0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> out0(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
 
-    __ubuf__ Dtype *attnIn1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> attnIn1(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)((attnFp32 ? f32Len : dtypeLen) / sizeof(Dtype)));
+    LocalTensor<float> attnInF1(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)((attnFp32 ? f32Len : dtypeLen) / sizeof(float)));
     off += attnFp32 ? f32Len : dtypeLen;
-    __ubuf__ Dtype *gateIn1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> gateIn1(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ float *attnF1 = (__ubuf__ float *)off;
+    LocalTensor<float> attnF1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ float *gateF1 = (__ubuf__ float *)off;
+    LocalTensor<float> gateF1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ Dtype *out1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> out1(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
 
     // Fused addend: input tile + FP32 sum buffer, one pair per pingpong slot.
-    __ubuf__ Dtype *addBuf0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> addBuf0(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ float *addF0 = (__ubuf__ float *)off;
+    LocalTensor<float> addF0(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ Dtype *addBuf1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> addBuf1(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ float *addF1 = (__ubuf__ float *)off;
+    LocalTensor<float> addF1(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
 
-    __ubuf__ float *rawGate = (__ubuf__ float *)off;
+    LocalTensor<float> rawGate(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ float *ones = (__ubuf__ float *)off;
-    vector_dup(ones, float(1), DIV_ROUND_UP(tile, calcPad), 1, 0, 8, 0);
-    pipe_barrier(PIPE_V);
+    LocalTensor<float> ones(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
+    Duplicate(ones, float(1), tile);
+    PipeBarrier<PIPE_V>();
 
-    __ubuf__ Dtype *attnIn[2] = {attnIn0, attnIn1};
-    __ubuf__ Dtype *gateIn[2] = {gateIn0, gateIn1};
-    __ubuf__ float *attnF[2] = {attnF0, attnF1};
-    __ubuf__ float *gateF[2] = {gateF0, gateF1};
-    __ubuf__ Dtype *outBuf[2] = {out0, out1};
-    __ubuf__ Dtype *addBuf[2] = {addBuf0, addBuf1};
-    __ubuf__ float *addF[2] = {addF0, addF1};
+    LocalTensor<Dtype> attnIn[2] = {attnIn0, attnIn1};
+    LocalTensor<float> attnInF[2] = {attnInF0, attnInF1};
+    LocalTensor<Dtype> gateIn[2] = {gateIn0, gateIn1};
+    LocalTensor<float> attnF[2] = {attnF0, attnF1};
+    LocalTensor<float> gateF[2] = {gateF0, gateF1};
+    LocalTensor<Dtype> outBuf[2] = {out0, out1};
+    LocalTensor<Dtype> addBuf[2] = {addBuf0, addBuf1};
+    LocalTensor<float> addF[2] = {addF0, addF1};
 
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    GlobalTensor<Dtype> attnGm;
+    GlobalTensor<float> attnF32Gm;
+    GlobalTensor<Dtype> gateGm;
+    GlobalTensor<Dtype> outGm;
+    GlobalTensor<Dtype> addGm;
+    attnGm.SetGlobalBuffer(attn);
+    attnF32Gm.SetGlobalBuffer((__gm__ float *)attn);
+    gateGm.SetGlobalBuffer(gate);
+    outGm.SetGlobalBuffer(out);
+    // add may be null (fused add disabled); the tensor is only indexed under
+    // add != nullptr, so binding the null base is safe.
+    addGm.SetGlobalBuffer(add);
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     int curr = 0;
     const bool broadcast = (gateDim == 1 && !siluGate);
 
-    for (uint32_t token = block_idx; token < numTokens; token += uint32_t(block_num)) {
+    for (uint32_t token = GetBlockIdx(); token < numTokens; token += uint32_t(GetBlockNum())) {
         float sig = 0.0f;
         if (broadcast) {
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-            CopyGmToUbufAligned(gateIn[curr], gate + token, static_cast<uint32_t>(sizeof(Dtype)));
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                vconv_bf162f32(gateF[curr], gateIn[curr], 1, 1, 1, 8, 4);
-            } else {
-                vconv_f162f32(gateF[curr], gateIn[curr], 1, 1, 1, 8, 4);
-            }
-            pipe_barrier(PIPE_V);
-            vmuls(gateF[curr], gateF[curr], (float)-1.0, 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            vexp(gateF[curr], gateF[curr], 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            vadds(gateF[curr], gateF[curr], (float)1.0, 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            vdiv(gateF[curr], ones, gateF[curr], 1, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_S, EVENT_ID2);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID2);
-            sig = gateF[curr][0];
-            set_flag(PIPE_S, PIPE_V, EVENT_ID2);
-            wait_flag(PIPE_S, PIPE_V, EVENT_ID2);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+            // Single-element broadcast gate: sizeof(Dtype) bytes (2 or 4) is never a
+            // 32B multiple, so the helper always takes its byte-granular branch.
+            CopyGmToUbufAligned(gateIn[curr], gateGm[token], sizeof(Dtype));
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Cast(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, (uint32_t)calcPad);
+            PipeBarrier<PIPE_V>();
+            Muls(gateF[curr], gateF[curr], (float)-1.0, calcPad);
+            PipeBarrier<PIPE_V>();
+            Exp(gateF[curr], gateF[curr], calcPad);
+            PipeBarrier<PIPE_V>();
+            Adds(gateF[curr], gateF[curr], (float)1.0, calcPad);
+            PipeBarrier<PIPE_V>();
+            Div(gateF[curr], ones, gateF[curr], calcPad);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            sig = gateF[curr].GetValue(0);
+            SetFlag<HardEvent::S_V>(EVENT_ID2);
+            WaitFlag<HardEvent::S_V>(EVENT_ID2);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         }
 
         for (uint32_t col = 0; col < dim; col += static_cast<uint32_t>(tile)) {
@@ -128,106 +160,90 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
             }
             int actualLen = calcNum * sizeof(Dtype);
             int repeat = DIV_ROUND_UP(static_cast<int>(calcNum), calcPad);
+            // vecCount carries the repeat envelope so the count APIs cover the whole
+            // tile's lanes, matching the block-rounded GM writeback.
+            int vecCount = repeat * calcPad;
 
-            __gm__ Dtype *attnPtr = attn + token * dim + col;
-            __gm__ Dtype *outPtr = out + token * dim + col;
+            uint32_t tokenOff = token * dim + col;
 
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
             if (attnFp32) {
-                CopyGmToUbufAligned((__ubuf__ float *)attnIn[curr],
-                                    (__gm__ float *)attn + token * dim + col,
-                                    calcNum * sizeof(float));
+                CopyGmToUbufAligned(attnInF[curr], attnF32Gm[tokenOff],
+                                    (uint32_t)(calcNum * sizeof(float)));
             } else {
-                CopyGmToUbufAligned(attnIn[curr], attnPtr, actualLen);
+                CopyGmToUbufAligned(attnIn[curr], attnGm[tokenOff], (uint32_t)actualLen);
             }
             if (!broadcast) {
-                __gm__ Dtype *gatePtr = gate + token * dim + col;
-                CopyGmToUbufAligned(gateIn[curr], gatePtr, actualLen);
+                CopyGmToUbufAligned(gateIn[curr], gateGm[tokenOff], (uint32_t)actualLen);
             }
             if (add != nullptr) {
-                CopyGmToUbufAligned(addBuf[curr], add + token * dim + col, actualLen);
+                CopyGmToUbufAligned(addBuf[curr], addGm[tokenOff], (uint32_t)actualLen);
             }
 
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-            if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                if (!attnFp32) {
-                    vconv_bf162f32(attnF[curr], attnIn[curr], repeat, 1, 1, 8, 4);
-                }
-                if (!broadcast) {
-                    vconv_bf162f32(gateF[curr], gateIn[curr], repeat, 1, 1, 8, 4);
-                }
-                if (add != nullptr) {
-                    vconv_bf162f32(addF[curr], addBuf[curr], repeat, 1, 1, 8, 4);
-                }
-            } else {
-                if (!attnFp32) {
-                    vconv_f162f32(attnF[curr], attnIn[curr], repeat, 1, 1, 8, 4);
-                }
-                if (!broadcast) {
-                    vconv_f162f32(gateF[curr], gateIn[curr], repeat, 1, 1, 8, 4);
-                }
-                if (add != nullptr) {
-                    vconv_f162f32(addF[curr], addBuf[curr], repeat, 1, 1, 8, 4);
-                }
+            if (!attnFp32) {
+                Cast(attnF[curr], attnIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+            }
+            if (!broadcast) {
+                Cast(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+            }
+            if (add != nullptr) {
+                Cast(addF[curr], addBuf[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
             }
             if (attnFp32) {
-                vadds(attnF[curr], (__ubuf__ float *)attnIn[curr], 0.0f, repeat, 1, 1, 8, 8);
+                Adds(attnF[curr], attnInF[curr], 0.0f, vecCount);
             }
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             if (broadcast) {
-                vmuls(attnF[curr], attnF[curr], sig, repeat, 1, 1, 8, 8);
+                Muls(attnF[curr], attnF[curr], sig, vecCount);
             } else {
                 if (siluGate) {
-                    vadds(rawGate, gateF[curr], 0.0f, repeat, 1, 1, 8, 8);
-                    pipe_barrier(PIPE_V);
+                    Adds(rawGate, gateF[curr], 0.0f, vecCount);
+                    PipeBarrier<PIPE_V>();
                 }
                 // sigmoid(gate) = 1 / (1 + exp(-gate))
-                vmuls(gateF[curr], gateF[curr], (float)-1.0, repeat, 1, 1, 8, 8);
-                pipe_barrier(PIPE_V);
-                vexp(gateF[curr], gateF[curr], repeat, 1, 1, 8, 8);
-                pipe_barrier(PIPE_V);
-                vadds(gateF[curr], gateF[curr], (float)1.0, repeat, 1, 1, 8, 8);
-                pipe_barrier(PIPE_V);
-                vdiv(gateF[curr], ones, gateF[curr], repeat, 1, 1, 1, 8, 8, 8);
-                pipe_barrier(PIPE_V);
+                Muls(gateF[curr], gateF[curr], (float)-1.0, vecCount);
+                PipeBarrier<PIPE_V>();
+                Exp(gateF[curr], gateF[curr], vecCount);
+                PipeBarrier<PIPE_V>();
+                Adds(gateF[curr], gateF[curr], (float)1.0, vecCount);
+                PipeBarrier<PIPE_V>();
+                Div(gateF[curr], ones, gateF[curr], vecCount);
+                PipeBarrier<PIPE_V>();
                 if (siluGate) {
-                    vmul(gateF[curr], gateF[curr], rawGate, repeat, 1, 1, 1, 8, 8, 8);
-                    pipe_barrier(PIPE_V);
+                    Mul(gateF[curr], gateF[curr], rawGate, vecCount);
+                    PipeBarrier<PIPE_V>();
                 }
                 // Keep the gate activation and attention multiply in FP32.
-                vmul(attnF[curr], attnF[curr], gateF[curr], repeat, 1, 1, 1, 8, 8, 8);
+                Mul(attnF[curr], attnF[curr], gateF[curr], vecCount);
             }
-            pipe_barrier(PIPE_V);
+            PipeBarrier<PIPE_V>();
 
             if (add != nullptr) {
-                vadd(attnF[curr], attnF[curr], addF[curr], repeat, 1, 1, 1, 8, 8, 8);
-                pipe_barrier(PIPE_V);
+                Add(attnF[curr], attnF[curr], addF[curr], vecCount);
+                PipeBarrier<PIPE_V>();
             }
 
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + curr);
-            if constexpr (std::is_same_v<Dtype, float16_t>) {
-                vconv_f322f16r(outBuf[curr], attnF[curr], repeat, 1, 1, 4, 8);
-            } else {
-                vconv_f322bf16r(outBuf[curr], attnF[curr], repeat, 1, 1, 4, 8);
-            }
-            pipe_barrier(PIPE_V);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
+            Cast(outBuf[curr], attnF[curr], RoundMode::CAST_RINT, (uint32_t)vecCount);
+            PipeBarrier<PIPE_V>();
 
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            CopyUbufToGmAligned(outPtr, outBuf[curr], actualLen);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + curr);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            CopyUbufToGmAligned(outGm[tokenOff], outBuf[curr], (uint32_t)actualLen);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
             curr = 1 - curr;
         }
     }
 
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
 }
 
 #define SIGMOID_GATE_MUL_FUNC_DEFINE(dtype)                                                     \
