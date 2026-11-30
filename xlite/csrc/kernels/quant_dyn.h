@@ -21,7 +21,7 @@ public:
 
     __aicore__ inline void Init()
     {
-        set_atomic_none();
+        SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
     }
@@ -37,11 +37,13 @@ public:
                                             GM_ADDR pnumTokens, uint64_t m, uint64_t k,
                                             uint64_t taskRatio = 1)
     {
-        this->xGm = reinterpret_cast<__gm__ dtype *>(x);
-        this->zGm = reinterpret_cast<__gm__ int8_t *>(z);
-        this->scalesGm = reinterpret_cast<__gm__ float *>(scales);
+        this->xGm.SetGlobalBuffer(reinterpret_cast<__gm__ dtype *>(x));
+        this->zGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(z));
+        this->scalesGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scales));
         if (pnumTokens != nullptr) {
-            uint32_t pnumTokensValue = *((__gm__ uint32_t *)pnumTokens);
+            GlobalTensor<uint32_t> pnumTokensGm;
+            pnumTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(pnumTokens));
+            uint32_t pnumTokensValue = pnumTokensGm.GetValue(0);
             this->m = pnumTokensValue < m ? pnumTokensValue : m;
         } else {
             this->m = m;
@@ -116,17 +118,41 @@ private:
         uint32_t repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / this->kPad;
         this->rows = MIN(MIN(rowMax, repeatMax), (uint32_t)this->tileRows);
 
-        this->x1 = reinterpret_cast<__ubuf__ dtype *>((uintptr_t)0);
-        this->x2 = this->x1 + this->rows * this->kPad;
-        this->xf32 = reinterpret_cast<__ubuf__ float *>(this->x2 + this->rows * this->kPad);
-        this->z1 = reinterpret_cast<__ubuf__ int8_t *>(this->xf32 + this->rows * this->kPad);
-        this->z2 = this->z1 + this->rows * this->kPad;
-        this->xAbs = reinterpret_cast<__ubuf__ float *>(this->z2 + this->rows * this->kPad);
-        this->xf16 = reinterpret_cast<__ubuf__ half *>(this->xAbs + this->kPad);
-        // vmax instruction requires rowAbs buffer 32B align
-        this->rowAbs = reinterpret_cast<__ubuf__ float *>(this->xf16 + this->rows * this->kPad);
-        this->scaleStage = reinterpret_cast<__ubuf__ float *>(this->rowAbs + this->rows * 8);
-        assert((uint64_t)(this->scaleStage + 2 * this->rows) <= UB_SIZE);
+        // ** UB layout ** (byte offsets from the window start; LocalTensors
+        // bind each segment through the (TPosition, addr, size) ctor, no
+        // TPipe).
+        // Per-row items: 12 * rows * kPad
+        //   x1,x2 [rows,kPad] dtype, xf32 [rows,kPad] float,
+        //   z1,z2 [rows,kPad] int8, xf16 [rows,kPad] half
+        // Fixed items: 4 * kPad + 40 * rows
+        //   xAbs [kPad] float, rowAbs [rows,8] float (32B slot per row),
+        //   scaleStage [2*rows] float
+        // The Max instruction requires the rowAbs buffer 32B aligned; every
+        // segment start is a kPad-multiple (>= 256B for 2-byte dtypes).
+        uintptr_t off = 0;
+        this->x1 = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(dtype);
+        this->x2 = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(dtype);
+        this->xf32 = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(float);
+        this->z1 = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(int8_t);
+        this->z2 = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(int8_t);
+        this->xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        // Same-address raw view: the kernel_macro.h tree-reduction ReduceMax
+        // keeps its CCE __ubuf__ signature (retained surface); a
+        // __ubuf__ pointer's integer value IS its UB byte offset.
+        this->xAbsRaw = reinterpret_cast<__ubuf__ float *>(off);
+        off += this->kPad * sizeof(float);
+        this->xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        off += this->rows * this->kPad * sizeof(half);
+        this->rowAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->rows * 8);
+        off += this->rows * 8 * sizeof(float);
+        this->scaleStage = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * this->rows);
+        off += 2 * this->rows * sizeof(float);
+        assert(off <= UB_SIZE);
     }
 
     // After TaskTilesInit initializes a batch of loads, each idx processes one tile.
@@ -153,12 +179,13 @@ private:
         const uint32_t kLoop = this->kLoop;
         const uint32_t kPad = this->kPad;
 
-        __ubuf__ dtype *xBufs[2] = {this->x1, this->x2};
-        __ubuf__ int8_t *zBufs[2] = {this->z1, this->z2};
-        auto *xf32 = this->xf32;
-        auto *xAbs = this->xAbs;
-        auto *xf16 = this->xf16;
-        auto *rowAbs = this->rowAbs;
+        LocalTensor<dtype> xBufs[2] = {this->x1, this->x2};
+        LocalTensor<int8_t> zBufs[2] = {this->z1, this->z2};
+        auto &xf32 = this->xf32;
+        auto &xAbs = this->xAbs;
+        __ubuf__ float *xAbsRaw = this->xAbsRaw;  // raw-pointer ReduceMax arg
+        auto &xf16 = this->xf16;
+        auto &rowAbs = this->rowAbs;
 
         const uint32_t end = start + rowCount;
         int eId = 0;
@@ -181,53 +208,59 @@ private:
                 // the stores (real kSize bytes).
                 uint32_t kRepeats = kPad / VECTOR_MAX_NUM_OF_FP32;
 
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + xId);  // xBufs[xId] free from prev convert
-                // one burst per row: GM rows stride k, UB rows padded to kPad
-                copy_gm_to_ubuf(xBufs[xId], this->xGm + (uint64_t)base * k + kOffset, 0, r,
-                                kSize * sizeof(dtype) / 32, (k - kSize) * sizeof(dtype) / 32,
-                                (kPad - kSize) * sizeof(dtype) / 32);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + xId);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);  // xBufs[xId] free from prev convert
+                // 2D burst: r bursts of kSize elements, GM row gap (k - kSize)
+                // and UB row pad (kPad - kSize), both in 32B blocks — the
+                // contiguous Copy* helpers cannot express the gaps.
+                DataCopy(xBufs[xId], this->xGm[(uint64_t)base * k + kOffset],
+                         DataCopyParams(r, kSize * sizeof(dtype) / BLOCK_SIZE,
+                                        (k - kSize) * sizeof(dtype) / BLOCK_SIZE,
+                                        (kPad - kSize) * sizeof(dtype) / BLOCK_SIZE));
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
 
                 // whole-group FP16/BF16 -> FP32; the slot is dead right after
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + xId);
-                convert_input<dtype>(xf32, xBufs[xId], r * kRepeats);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + xId);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
+                // Upcast envelope: r * kRepeats repeats x 64 fp32 lanes =
+                // r * kPad elements (full padded batch).
+                ConvertInput(xf32, xBufs[xId], r * kRepeats);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
                 xId = 1 - xId;
 
                 for (uint32_t i = 0; i < r; i++) {
-                    vabs(xAbs, xf32 + i * kPad, kRepeats, 1, 1, 8, 8);
-                    pipe_barrier(PIPE_V);
-                    ReduceMax(xAbs, xAbs, kSize);
+                    // Envelope: kRepeats repeats x 64 fp32 lanes = kPad elements.
+                    Abs(xAbs, xf32[i * kPad], (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+                    PipeBarrier<PIPE_V>();
+                    ReduceMax(xAbsRaw, xAbsRaw, kSize);
                     // move the scalar result to rowAbs[i]: ReduceMax's dst needs a k-sized
                     // scratch, so reduce in place; chunk 0 copies lane 0 into the slot with
-                    // a masked vmax, later chunks merge into it
-                    SetMask(1);
+                    // a count-1 Max, later chunks merge into it
                     if (loop == 0) {
-                        vmax(rowAbs + i * 8, xAbs, xAbs, 1, 1, 1, 1, 8, 8, 8);
+                        Max(rowAbs[i * 8], xAbs, xAbs, 1);
                     } else {
-                        vmax(rowAbs + i * 8, rowAbs + i * 8, xAbs, 1, 1, 1, 1, 8, 8, 8);
+                        Max(rowAbs[i * 8], rowAbs[i * 8], xAbs, 1);
                     }
-                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
-                    pipe_barrier(PIPE_V);
+                    PipeBarrier<PIPE_V>();
                 }
             }
-            set_flag(PIPE_V, PIPE_S, EVENT_ID0);  // absmax table visible to S
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);  // absmax table visible to S
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
             // S: all scales at once; stage [0,r) = scale (absmax/127),
             // [rows, rows+r) = 127/absmax for phase 2 re-scale
             for (uint32_t i = 0; i < r; i++) {
-                float absmax = float(*(rowAbs + i * 8));
-                *(scaleStage + i) = absmax / float(127);
-                *(scaleStage + this->rows + i) = float(127) / absmax;
+                float absmax = this->rowAbs.GetValue(i * 8);
+                this->scaleStage.SetValue(i, absmax / float(127));
+                this->scaleStage.SetValue(this->rows + i, float(127) / absmax);
             }
-            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            copy_ubuf_to_gm_align_b32(this->scalesGm + base, scaleStage, 0, 1, r * sizeof(float), 0,
-                                      0, 0, 0);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);  // also gates V issue: scaleStage consumed
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            // r * sizeof(float) bytes in one b32-granularity burst (Ext params
+            // keep the uint32 byte length of the legacy align_b32 call).
+            DataCopyPad(this->scalesGm[base], this->scaleStage,
+                        DataCopyExtParams(1, r * sizeof(float), 0, 0, 0));
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);  // also gates V issue: scaleStage consumed
 
             // ---- phase 2: rescale and emit, chunk by chunk. KLoop == 1
             // keeps xf32 resident from phase 1 — no re-read; wider k
@@ -239,39 +272,47 @@ private:
                 uint32_t kRepeats = kPad / VECTOR_MAX_NUM_OF_FP32;
 
                 if (kLoop > 1) {
-                    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + xId);
-                    // one burst per row: GM rows stride k, UB rows padded to kPad
-                    copy_gm_to_ubuf(xBufs[xId], this->xGm + (uint64_t)base * k + kOffset, 0, r,
-                                    kSize * sizeof(dtype) / 32, (k - kSize) * sizeof(dtype) / 32,
-                                    (kPad - kSize) * sizeof(dtype) / 32);
-                    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + xId);
-                    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + xId);
-                    convert_input<dtype>(xf32, xBufs[xId], r * kRepeats);
-                    pipe_barrier(PIPE_V);
-                    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + xId);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
+                    // 2D burst: r bursts of kSize elements, mirrored gaps.
+                    DataCopy(xBufs[xId], this->xGm[(uint64_t)base * k + kOffset],
+                             DataCopyParams(r, kSize * sizeof(dtype) / BLOCK_SIZE,
+                                            (k - kSize) * sizeof(dtype) / BLOCK_SIZE,
+                                            (kPad - kSize) * sizeof(dtype) / BLOCK_SIZE));
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
+                    // Upcast envelope: r * kPad elements.
+                    ConvertInput(xf32, xBufs[xId], r * kRepeats);
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
                     xId = 1 - xId;
                 }
 
                 // per-row re-scale from the (resident or reloaded) xf32 chunk, then
                 // fp32→fp16(ODD)→int8(RINT) cast chain
                 for (uint32_t i = 0; i < r; i++) {
-                    float scaleRec = float(*(scaleStage + this->rows + i));
-                    vmuls(xf32 + i * kPad, xf32 + i * kPad, scaleRec, kRepeats, 1, 1, 8, 8);
-                    pipe_barrier(PIPE_V);
+                    float scaleRec = this->scaleStage.GetValue(this->rows + i);
+                    // Envelope: kRepeats repeats x 64 fp32 lanes = kPad elements.
+                    Muls(xf32[i * kPad], xf32[i * kPad], scaleRec,
+                         (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+                    PipeBarrier<PIPE_V>();
                 }
-                vconv_f322f16o(xf16, xf32, r * kRepeats, 1, 1, 4, 8);
-                pipe_barrier(PIPE_V);
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + eId);  // zBufs[eId] free from prev MTE3
-                vconv_f162s8r(zBufs[eId], xf16, r * kPad / VECTOR_MAX_NUM_OF_FP16, 1, 1, 4, 8);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + eId);  // zBufs[eId] ready for MTE3
+                // Envelope: r * kRepeats repeats x 64 lanes = r * kPad elements.
+                Cast(xf16, xf32, RoundMode::CAST_ODD, r * kRepeats * VECTOR_MAX_NUM_OF_FP32);
+                PipeBarrier<PIPE_V>();
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + eId);  // zBufs[eId] free from prev MTE3
+                // Envelope: (r * kPad / 128) repeats x 128 lanes = r * kPad elements.
+                Cast(zBufs[eId], xf16, RoundMode::CAST_RINT, r * kPad);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eId);  // zBufs[eId] ready for MTE3
 
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + eId);
-                // z chunk [r, kSize] UB -> GM (2D burst, mirrored gaps)
-                copy_ubuf_to_gm(this->zGm + (uint64_t)base * k + kOffset, zBufs[eId], 0, r,
-                                kSize / 32, (kPad - kSize) / 32, (k - kSize) / 32);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + eId);
+                // z chunk [r, kSize] UB -> GM (2D burst, mirrored gaps);
+                // int8 blockLen in 32B blocks.
+                DataCopy(this->zGm[(uint64_t)base * k + kOffset], zBufs[eId],
+                         DataCopyParams(r, kSize / BLOCK_SIZE, (kPad - kSize) / BLOCK_SIZE,
+                                        (k - kSize) / BLOCK_SIZE));
 
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + eId);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + eId);
                 eId = 1 - eId;
             }
         }
@@ -279,18 +320,18 @@ private:
 
     __aicore__ inline void SetFlagsMultiRow()
     {
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     }
 
     __aicore__ inline void WaitFlagsMultiRow()
     {
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
     }
 
     // ---- single-row path (tileRows == 1: no ping-pong, no batching, ----
@@ -302,15 +343,26 @@ private:
         //   s_x [kPad] dtype, s_xf32 [kPad] float, s_z [kPad] int8,
         //   s_xf16 [kPad] half, s_xAbs [kPad] float, s_scaleUbuf [8] float (32B aligned)
         // Total = (2+4+1+2+4)*kPad + 32  <  multi-row minimum
-        this->s_x = reinterpret_cast<__ubuf__ dtype *>((uintptr_t)0);
-        this->s_xf32 = reinterpret_cast<__ubuf__ float *>(this->s_x + this->kPad);
-        this->s_z = reinterpret_cast<__ubuf__ int8_t *>(this->s_xf32 + this->kPad);
-        this->s_xf16 = reinterpret_cast<__ubuf__ half *>(this->s_z + this->kPad);
-        this->s_xAbs = reinterpret_cast<__ubuf__ float *>(this->s_xf16 + this->kPad);
-        // 32B-aligned for copy_ubuf_to_gm_align_b32
-        this->s_scaleUbuf = reinterpret_cast<__ubuf__ float *>(
-            (uintptr_t)ROUND_UP((uintptr_t)(this->s_xAbs + this->kPad), 32));
-        assert((uint64_t)(this->s_scaleUbuf + 8) <= UB_SIZE);
+        // Each segment binds one LocalTensor through the (TPosition, addr,
+        // size) ctor, no TPipe.
+        uintptr_t off = 0;
+        this->s_x = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        off += this->kPad * sizeof(dtype);
+        this->s_xf32 = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        off += this->kPad * sizeof(float);
+        this->s_z = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        off += this->kPad * sizeof(int8_t);
+        this->s_xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        off += this->kPad * sizeof(half);
+        this->s_xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        // Same-address raw view for the raw-pointer ReduceMax helper.
+        this->s_xAbsRaw = reinterpret_cast<__ubuf__ float *>(off);
+        off += this->kPad * sizeof(float);
+        // 32B-aligned for the b32-granularity scale DMA (DataCopyPad below)
+        off = ROUND_UP(off, 32);
+        this->s_scaleUbuf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 8);
+        off += 8 * sizeof(float);
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void RunTileByIdxSingleRow(int64_t idx)
@@ -334,50 +386,52 @@ private:
             uint32_t kSize = MIN(kPad, k - kOffset);
             uint32_t kRepeats = kPad / VECTOR_MAX_NUM_OF_FP32;
 
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-            copy_gm_to_ubuf(this->s_x, this->xGm + (uint64_t)row * k + kOffset, 0, 1,
-                            kSize * sizeof(dtype) / 32, 0, 0);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            // Single burst, no gaps: kSize elements (kSize * sizeof(dtype)
+            // is 32B-aligned since the host rejects ragged k).
+            DataCopy(this->s_x, this->xGm[(uint64_t)row * k + kOffset], kSize);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            convert_input<dtype>(this->s_xf32, this->s_x, kRepeats);
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            // Upcast envelope: kRepeats repeats x 64 lanes = kPad elements.
+            ConvertInput(this->s_xf32, this->s_x, kRepeats);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
-            // vabs → ReduceMax (result in s_xAbs[0]) → merge into s_scaleUbuf[0]
-            vabs(this->s_xAbs, this->s_xf32, kRepeats, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            ReduceMax(this->s_xAbs, this->s_xAbs, kSize);
-            SetMask(1);
+            // Abs → ReduceMax (result in s_xAbs[0]) → merge into s_scaleUbuf[0]
+            // Envelope: kRepeats repeats x 64 lanes = kPad elements.
+            Abs(this->s_xAbs, this->s_xf32, (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+            PipeBarrier<PIPE_V>();
+            ReduceMax(this->s_xAbsRaw, this->s_xAbsRaw, kSize);
+            // count-1 Max: only lane 0 participates (scalar merge into the slot)
             if (loop == 0) {
-                vmax(this->s_scaleUbuf, this->s_xAbs, this->s_xAbs, 1, 1, 1, 1, 8, 8, 8);
+                Max(this->s_scaleUbuf, this->s_xAbs, this->s_xAbs, 1);
             } else {
-                vmax(this->s_scaleUbuf, this->s_scaleUbuf, this->s_xAbs, 1, 1, 1, 1, 8, 8, 8);
+                Max(this->s_scaleUbuf, this->s_scaleUbuf, this->s_xAbs, 1);
             }
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
-            pipe_barrier(PIPE_V);
+            PipeBarrier<PIPE_V>();
         }
 
         // V→S: absmax scalar visible to S pipe
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
         // ---- S pipe: compute scale and scaleRec as scalars ----
         // scale = absmax / 127 → overwrite s_scaleUbuf[0] for MTE3 DMA to GM
         // (PIPE_S direct GM write is unreliable on 910B for small data).
-        // scaleRec = 127 / absmax → kept as S-pipe scalar, passed to vmuls.
-        float absmax = float(*this->s_scaleUbuf);
+        // scaleRec = 127 / absmax → kept as S-pipe scalar, passed to Muls.
+        float absmax = this->s_scaleUbuf.GetValue(0);
         float scale = absmax / float(127);
         this->s_scaleRec = float(127) / absmax;
-        *this->s_scaleUbuf = scale;
+        this->s_scaleUbuf.SetValue(0, scale);
 
-        // S→MTE3: DMA scale to GM
-        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm_align_b32(this->scalesGm + row, this->s_scaleUbuf, 0, 1, sizeof(float), 0,
-                                  0, 0, 0);
-        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);  // gates V: scale DMA done
+        // S→MTE3: DMA scale to GM (one float in one b32-granularity burst)
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyPad(this->scalesGm[row], this->s_scaleUbuf,
+                    DataCopyExtParams(1, sizeof(float), 0, 0, 0));
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);  // gates V: scale DMA done
 
         // ---- phase 2: rescale and emit ----
         for (uint32_t loop = 0; loop < kLoop; loop++) {
@@ -387,48 +441,52 @@ private:
 
             if (kLoop > 1) {
                 // Reload x chunk (kLoop==1: xf32 still resident from phase 1)
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                copy_gm_to_ubuf(this->s_x, this->xGm + (uint64_t)row * k + kOffset, 0, 1,
-                                kSize * sizeof(dtype) / 32, 0, 0);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                convert_input<dtype>(this->s_xf32, this->s_x, kRepeats);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                DataCopy(this->s_x, this->xGm[(uint64_t)row * k + kOffset], kSize);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                // Upcast envelope: kPad elements.
+                ConvertInput(this->s_xf32, this->s_x, kRepeats);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             }
 
-            // Single-row vmuls with scalar scaleRec (S→V sync for scalar visibility)
-            set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-            vmuls(this->s_xf32, this->s_xf32, this->s_scaleRec, kRepeats, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            // Single-row Muls with scalar scaleRec (S→V sync for scalar visibility)
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+            // Envelope: kRepeats repeats x 64 lanes = kPad elements.
+            Muls(this->s_xf32, this->s_xf32, this->s_scaleRec,
+                 (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+            PipeBarrier<PIPE_V>();
 
             // fp32→fp16(ODD)→int8(RINT) cast chain (same as multi-row)
-            vconv_f322f16o(this->s_xf16, this->s_xf32, kRepeats, 1, 1, 4, 8);
-            pipe_barrier(PIPE_V);
+            // Envelope: kRepeats repeats x 64 lanes = kPad elements.
+            Cast(this->s_xf16, this->s_xf32, RoundMode::CAST_ODD,
+                 kRepeats * VECTOR_MAX_NUM_OF_FP32);
+            PipeBarrier<PIPE_V>();
 
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-            vconv_f162s8r(this->s_z, this->s_xf16, kPad / VECTOR_MAX_NUM_OF_FP16, 1, 1, 4, 8);
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            // Envelope: (kPad / 128) repeats x 128 lanes = kPad elements.
+            Cast(this->s_z, this->s_xf16, RoundMode::CAST_RINT, kPad);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            copy_ubuf_to_gm(this->zGm + (uint64_t)row * k + kOffset, this->s_z, 0, 1, kSize / 32, 0,
-                            0);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopy(this->zGm[(uint64_t)row * k + kOffset], this->s_z, kSize);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
     }
 
     __aicore__ inline void SetFlagsSingleRow()
     {
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
     __aicore__ inline void WaitFlagsSingleRow()
     {
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
     // ---- shared members ----
@@ -439,30 +497,36 @@ private:
     // Per-launch group plan + UB layout, derived once in TaskTilesInit.
     uint32_t kLoop = 1;
     uint32_t kPad = 1;
-    __gm__ dtype *xGm = nullptr;
-    __gm__ int8_t *zGm = nullptr;
-    __gm__ float *scalesGm = nullptr;
+    // GM row addressing goes through operator[] element-offset views; the UB
+    // members below are bound (3-arg ctor) in TaskTilesInit*Row before any use.
+    GlobalTensor<dtype> xGm;
+    GlobalTensor<int8_t> zGm;
+    GlobalTensor<float> scalesGm;
 
     // ---- multi-row members ----
     uint32_t rows = 1;
-    __ubuf__ dtype *x1 = nullptr;
-    __ubuf__ dtype *x2 = nullptr;
-    __ubuf__ float *xf32 = nullptr;
-    __ubuf__ int8_t *z1 = nullptr;
-    __ubuf__ int8_t *z2 = nullptr;
-    __ubuf__ float *xAbs = nullptr;
-    __ubuf__ half *xf16 = nullptr;
-    __ubuf__ float *rowAbs = nullptr;
-    __ubuf__ float *scaleStage = nullptr;
+    LocalTensor<dtype> x1;
+    LocalTensor<dtype> x2;
+    LocalTensor<float> xf32;
+    LocalTensor<int8_t> z1;
+    LocalTensor<int8_t> z2;
+    LocalTensor<float> xAbs;
+    LocalTensor<half> xf16;
+    LocalTensor<float> rowAbs;
+    LocalTensor<float> scaleStage;
+    // Same-address raw view of xAbs for the kernel_macro.h ReduceMax helper
+    // (CCE __ubuf__ signature, deliberately retained).
+    __ubuf__ float *xAbsRaw = nullptr;
 
     // ---- single-row members ----
-    __ubuf__ dtype *s_x = nullptr;
-    __ubuf__ float *s_xf32 = nullptr;
-    __ubuf__ int8_t *s_z = nullptr;
-    __ubuf__ half *s_xf16 = nullptr;
-    __ubuf__ float *s_xAbs = nullptr;
-    __ubuf__ float *s_scaleUbuf = nullptr;  // 32B-aligned, 1 float repack for MTE3 DMA
-    float s_scaleRec = 0.0f;                // S-pipe scalar, passed directly to vmuls
+    LocalTensor<dtype> s_x;
+    LocalTensor<float> s_xf32;
+    LocalTensor<int8_t> s_z;
+    LocalTensor<half> s_xf16;
+    LocalTensor<float> s_xAbs;
+    LocalTensor<float> s_scaleUbuf;       // 32B-aligned, 1 float repack for MTE3 DMA
+    __ubuf__ float *s_xAbsRaw = nullptr;  // same address as s_xAbs, for ReduceMax
+    float s_scaleRec = 0.0f;              // S-pipe scalar, passed directly to Muls
 };
 
 #define QUANT_DYN_FUNC_DEFINE(dtype)                                                         \
