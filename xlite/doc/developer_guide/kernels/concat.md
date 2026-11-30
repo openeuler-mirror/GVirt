@@ -52,7 +52,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 
 ### 流水线同步
 
-初始各 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 一次预置两个半区可用（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段（wait MTE2→MTE3 + CopyUbufToGmAligned + set MTE3→MTE2）/ 读当前段（wait MTE3→MTE2 + CopyGmToUbufAligned + set MTE2→MTE3）"用对应 EVENT_ID 握手；末尾 `wait_flag` ID0/1 + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。搬运原语按字节数 32B/2B/1B 对齐自适应（`csrc/kernels/kernel_macro.h` 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned`），因此任意奇数字节尾段（如 bf16 奇数宽度、int8 尾巴）都能正确搬运。
+初始各 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 一次预置两个半区可用（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段（wait MTE2→MTE3 + CopyUbufToGmAligned + set MTE3→MTE2）/ 读当前段（wait MTE3→MTE2 + CopyGmToUbufAligned + set MTE2→MTE3）"用对应 EVENT_ID 握手；末尾 `wait_flag` ID0/1 + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。搬运原语按字节数 32B/2B/1B 对齐自适应（kernel_macro.h 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned` 分派逻辑，张量签名直调，见下节），因此任意奇数字节尾段（如 bf16 奇数宽度、int8 尾巴）都能正确搬运。
 
 ### 边界处理与 host 侧校验
 
@@ -83,3 +83,22 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 - 单个子段上限 `segBufSize = 98304 B`（半个 UB）：单行（单输入）超过它时在输入内连续再切，行宽小于它时按输入/包边界切分（见上文「子段分解与乒乓搬运」）；
 - 无 kernel 侧容量断言；容量相关的 host 侧控制只有按 `totalBytes` 缩放 block 数（`CopyKernelBlockNum`，tilePerCore≈2MB）与超过 8 个输入回退 `aclrtMemcpyAsync`（见上文「边界处理与 host 侧校验」）；
 - 乒乓以 `EVENT_ID0/1` 区分两个半区，读当前段与写上一段重叠（见上文「流水线同步」）。
+
+## AscendC 迁移说明（CCE → AscendC，路线 A）
+
+`concat_kernel` 已按路线 A（保结构换 API）从 CCE 内联迁移到 AscendC：函数骨架、乒乓 UB 半区布局（字节偏移 0 与 `UB_SIZE/2`）、MTE3↔MTE2 事件种子与逐子段握手编排、`concat`/`concat_col` 入口签名与 `__DAV_C220_VEC__` 守卫全部原样保留，仅把每条 CCE 调用替换为 AscendC 等价 API，搬运字节语义逐位一致。逐项映射：
+
+| 原 CCE | AscendC | 备注 |
+|---|---|---|
+| `(__ubuf__ uint8_t *)dataBuf[2]`（裸整数定址 0 / halfBuf） | `LocalTensor<uint8_t>(TPosition::VECCALC, addr, segBufSize)` 数组 | 三参构造绑定同一 UB 窗口，字节包络（两半 × 96KB）不变 |
+| `(__gm__ uint8_t *)inputs[idx] + off` / `(__gm__ uint8_t *)out + off` | `GlobalTensor<uint8_t>` 入口逐输入绑定一次，`gm[byteOff]` 视图寻址 | `operator[](uint64_t)` 为字节偏移，与原裸指针算术等价 |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`（kernel_macro.h helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），`concat_kernel` 调用点传 `LocalTensor` / `GlobalTensor` 子视图 | 32B 整倍数 → `DataCopy` count 形态（内部即 `copy_gm_to_ubuf/copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余 → `DataCopyPad`（uint8_t 落 `copy_*_align_b8`，与原 helper 偶数尺寸所选 b16 搬运字节一致，R3 unpack_activation 实证） |
+| `set_flag` / `wait_flag(PIPE_MTE3, PIPE_MTE2 / PIPE_MTE2, PIPE_MTE3, EVENT_ID0+buf)` | `SetFlag` / `WaitFlag<HardEvent::MTE3_MTE2 / MTE2_MTE3>` | 事件编排逐条平移，动态 EVENT_ID 为运行时实参 |
+| `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` | |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
+| `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` 后原样保留（legacy 内建形式） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态 |
+
+共享 helper（`kernel_macro.h`）对齐分派的两点说明：
+
+- **字节粒度 pad 路径用 `DataCopyExtParams`（`blockLen` 为 uint32）而非 `DataCopyParams`（`blockLen` 为 uint16）**：子段上限 98304 B（半个 UB），65535 B 以上且非 32B 对齐的子段会截断 uint16 blockLen 造成长度错误；原 CCE `copy_*_align_b8/b16` 的 `lenBurst` 本就是 uint32，ext 形态在 dav_c220 直落同一 intrinsic、字段值一一相同，保住全尺寸语义（当前测试未覆盖 >64KB 非对齐段，属生产可入路径，故必须保留）。GM→UB 方向第 4 参 `DataCopyPadExtParams<uint8_t>()` 须显式传（本 arch 无默认值），全 0 NSDMI 恰等价原 helper 的全 0 padding 实参。
+- 原 helper 按字节数奇偶在 b16/b8 间选择、不看地址奇偶；uint8_t 的 `DataCopyPad` 统一落 b8（1B 对齐）。偶数字节数行为与 b16 一致（已实证）；"偶数尺寸 + 奇数 GM 地址"（需前置输入字节宽为奇数、后续偶宽输入才出现）在原实现走 b16 属潜在缺陷场景，迁移后走 b8 反而正确——常规输入（各输入字节宽全偶，平坦偏移恒偶）不会触达，属行为差异备案。

@@ -29,7 +29,7 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
                                      uint64_t s7, uint32_t nInputs, uint32_t numPackets,
                                      uint64_t totalSize)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -39,6 +39,14 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
 
     GM_ADDR inputs[XLITE_CONCAT_SPLIT_MAX_INPUTS] = {in0, in1, in2, in3, in4, in5, in6, in7};
     uint64_t sizes[XLITE_CONCAT_SPLIT_MAX_INPUTS] = {s0, s1, s2, s3, s4, s5, s6, s7};
+
+    // Byte-wise GM views of the raw input/output buffers, bound once at entry.
+    GlobalTensor<uint8_t> inGms[XLITE_CONCAT_SPLIT_MAX_INPUTS];
+    for (uint32_t i = 0; i < nInputs; i++) {
+        inGms[i].SetGlobalBuffer((__gm__ uint8_t *)inputs[i]);
+    }
+    GlobalTensor<uint8_t> outGm;
+    outGm.SetGlobalBuffer((__gm__ uint8_t *)out);
 
     // running in-row (column) offset at which each input starts in an output row
     uint64_t inOff[XLITE_CONCAT_SPLIT_MAX_INPUTS] = {0};
@@ -53,17 +61,17 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
     // half.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
-    __ubuf__ uint8_t *dataBuf[PINGPONG] = {
-        (__ubuf__ uint8_t *)((uintptr_t)0),
-        (__ubuf__ uint8_t *)((uintptr_t)halfBuf),
-    };
     uint32_t segBufSize = halfBuf;  // max bytes per sub-segment
+    LocalTensor<uint8_t> dataBuf[PINGPONG] = {
+        LocalTensor<uint8_t>(TPosition::VECCALC, 0, segBufSize),
+        LocalTensor<uint8_t>(TPosition::VECCALC, halfBuf, segBufSize),
+    };
 
     uint64_t totalBytes = (uint64_t)numPackets * totalSize;
 
     // Seed both MTE3->MTE2 flags so the first wait of each buffer can consume.
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Walk the flat output range [0, totalBytes) in sub-segments, each <=
     // segBufSize and cut on input boundaries. Block-stride so all blocks share
@@ -74,8 +82,8 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
     uint64_t pendDstOff = 0;  // flat output offset of the sub-segment awaiting write
     uint32_t pendSize = 0;
 
-    for (uint64_t bo = (uint64_t)block_idx * segBufSize; bo < totalBytes;
-         bo += (uint64_t)block_num * segBufSize) {
+    for (uint64_t bo = (uint64_t)GetBlockIdx() * segBufSize; bo < totalBytes;
+         bo += (uint64_t)GetBlockNum() * segBufSize) {
         uint32_t remain = (uint32_t)((bo + segBufSize > totalBytes) ? totalBytes - bo : segBufSize);
 
         // Read sub-segments of [bo, bo+remain) from scattered inputs into
@@ -102,17 +110,16 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
             // to the contiguous output.
             if (hasPending) {
                 uint32_t wbuf = 1 - curr;
-                wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-                CopyUbufToGmAligned((__gm__ uint8_t *)out + pendDstOff, dataBuf[wbuf], pendSize);
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+                CopyUbufToGmAligned(outGm[pendDstOff], dataBuf[wbuf], pendSize);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
             }
 
             // Read this sub-segment from the strided input row into dataBuf[curr].
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
-            CopyGmToUbufAligned(
-                dataBuf[curr],
-                (__gm__ uint8_t *)inputs[idx] + (uint64_t)pkt * sizes[idx] + localOff, take);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+            CopyGmToUbufAligned(dataBuf[curr], inGms[idx][(uint64_t)pkt * sizes[idx] + localOff],
+                                take);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
             pendDstOff = segDstOff;
             pendSize = take;
@@ -127,14 +134,14 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
     // Flush the last buffered sub-segment.
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned((__gm__ uint8_t *)out + pendDstOff, dataBuf[wbuf], pendSize);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
+        CopyUbufToGmAligned(outGm[pendDstOff], dataBuf[wbuf], pendSize);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void concat(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_ADDR in2,
