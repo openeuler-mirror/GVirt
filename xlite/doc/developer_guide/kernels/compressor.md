@@ -83,7 +83,13 @@ host 校验见 `csrc/op.cpp` 的 `XliteOpCompressor` 的 `compCheck` 校验 lamb
 
 dtype 分派见 `csrc/op.cpp` 的 `XliteOpCompressor`(关键字 `compressKv.dtype`,按 `compressKv.dtype` 选;`compressKv.ptr == nullptr` 的 C8 模式改按 `weightedSum.dtype` 选)。kernel 为 `__DAV_C220_VEC__`、任务类型 `KERNEL_TYPE_MIX_AIV_1_0`(`csrc/kernels/compressor.h` 的 `compressor`(关键字 `KERNEL_TYPE_MIX_AIV_1_0`),纯 AIV)。
 
+> **已知预存在缺陷(备案,迁移未改变)**:`compressor_float` 实例的 fp32 写出侧(dtype 转换与 `head_dim*sizeof(float)` 字节写回)以 `weightedSum` 为 fp32 前提,而 host `compCheck` 强制 `weightedSum.dtype ∈ {BF16, FP16}` 且当前无 fp32 `compressKv` 的测试覆盖——该组合若经 host 进入(`compressKv.dtype == FP32`),写回会按 4B 元素越出 2B 行边界且转换段为 `ConvertOutput` 对 float 的空操作。迁移按原语义逐位保留,修复需另行决策。
+
 ## 实现原理
+
+### AscendC 实现说明
+
+本内核已按**路线 A**(保结构换 API)完成 CCE→AscendC 迁移:函数骨架、UB 布局、事件编排与迁移前逐字节一致;每个 UB 段经 `(TPosition, addr, size)` 三参构造绑 `LocalTensor`,GM 侧 `SetGlobalBuffer` 一次 + `gm[elemOffset]` 视图寻址(state 行地址来自 paged 块表查找,逐 burst 重绑),GM 标量读走 `GlobalTensor::GetValue`(同一 `__gm__` 解引用);全掩码 repeat 型指令换成携带 repeat 包络计数的 Level-2 count 调用,分块路径的 `SetMask(dCur)` 窗口折叠为逐调用 Level-0 `mask[]` 实参(写入同一掩码寄存器值,fp32 掩码取低 64 位、逐 repeat 生效)。dtype 转换与 32B 对齐字节写出直调共享 helper `ConvertOutput`/`CopyUbufToGmAligned`(`kernel_macro.h`):非分块路径整行转换(前驱 softmax 留全掩码,helper 内 `isSetMask=false` 的 Cast 直接读寄存器);分块路径在调用点显式 `SetMask(dCur)` 编程低 `dCur` lane 窗口再调 helper(32 元素 slice 单 repeat 覆盖,等价迁移前的掩码窗口形态)。内核入口保守保留 `set_mask_norm()+set_vector_mask(-1,-1)` 掩码模式钉死(防同核上一内核残留 count 模式,保留判据)。
 
 ### 总体流程
 
@@ -108,7 +114,7 @@ state 按 paged 块表寻址(`csrc/kernels/compressor.h` 的 `state_block_id` / 
 
 ### 加权求和 softmax_weighted_sum
 
-`softmax_weighted_sum`(`csrc/kernels/compressor.h` 的 `softmax_weighted_sum`)计算 `out = sum_k softmax(score[k]+ape[k]) * kv[k]`,8 步:`score += ape` → `max` → `sub` → `exp` → `sum` → `div` → `mul(kv)` → `sum`。`dCur > 0`(分块路径)时用 `SetMask(dCur)` 仅计算低 `dCur` lane,UB 步长不变,完成后恢复全 mask。`kv` 与 `out` 可别名(vmul 先消费 kv 再写 out)。
+`softmax_weighted_sum`(`csrc/kernels/compressor.h` 的 `softmax_weighted_sum`)计算 `out = sum_k softmax(score[k]+ape[k]) * kv[k]`,8 步:`score += ape` → `max` → `sub` → `exp` → `sum` → `div` → `mul(kv)` → `sum`。`dCur > 0`(分块路径)时每条指令经 Level-0 `mask[]` 实参仅计算低 `dCur` lane(等价旧 `SetMask(dCur)` 写入的同一掩码寄存器值,fp32 掩码取低 64 位、逐 repeat 生效),UB 步长不变;`dCur == 0` 时 mask 为全 1。每次调用自带掩码,不再依赖恢复全 mask 的收尾行。`kv` 与 `out` 可别名(Mul 先消费 kv 再写 out)。
 
 ### 窗口加载 load_window
 
@@ -119,15 +125,15 @@ state 按 paged 块表寻址(`csrc/kernels/compressor.h` 的 `state_block_id` / 
 
 ### 非分块路径(ratio=2/4)
 
-`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `if (!useTiled)` 非分块分支)。overlap 时 mergeSize=2*ratio,前半 `[0,ratio)` = 上一窗口 `[:head_dim]`(从 state 读),后半 `[ratio,2*ratio)` = 当前窗口 `[head_dim:]`。`noPredecessor`(overlap 且 `bStart<ratio`,即首个窗口)跳过前半加载、用 `vector_dup` 填 0(kv)/-inf(score)。ape 处理:state 行已含 ape(spill 时烘焙),gmKv 行按**连续后缀** `vadd` 预加 ape,随后 softmax 以 `ape=null` 运行(避免重复加)。乒乓:加载(MTE2)↔ 计算(V)↔ 写回(MTE3)用 `EVENT_ID0/1`(MTE2↔V)与 `EVENT_ID2/3`(V↔MTE3)交叉同步,`curr = 1-curr`。
+`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `if (!useTiled)` 非分块分支)。overlap 时 mergeSize=2*ratio,前半 `[0,ratio)` = 上一窗口 `[:head_dim]`(从 state 读),后半 `[ratio,2*ratio)` = 当前窗口 `[head_dim:]`。`noPredecessor`(overlap 且 `bStart<ratio`,即首个窗口)跳过前半加载、用 `Duplicate` 填 0(kv)/-inf(score)。ape 处理:state 行已含 ape(spill 时烘焙),gmKv 行按**连续后缀** `Add` 预加 ape,随后 softmax 以 `ape=null` 运行(避免重复加)。乒乓:加载(MTE2)↔ 计算(V)↔ 写回(MTE3)用 `EVENT_ID0/1`(MTE2↔V)与 `EVENT_ID2/3`(V↔MTE3)交叉同步,`curr = 1-curr`。
 
 ### 分块路径(ratio=128, overlap=0)
 
-`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `} else {` 分块列切片分支,`const uint32_t slice = calcPad / 2`)。head_dim 按列切成 `slice = 32` float 的 `nSlice` 片,逐片完成全部块的 compress(降低 UB 占用:head_dim=512/ratio=128 时约 128KB ≤ 192KB)。每片内 `SetMask(dCur)` 屏蔽到当前列宽,ape 预加同样按连续后缀 `vadd`。片间复用同一套乒乓缓冲。该路径无 overlap、无 noPredecessor 填充。
+`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `} else {` 分块列切片分支,`const uint32_t slice = calcPad / 2`)。head_dim 按列切成 `slice = 32` float 的 `nSlice` 片,逐片完成全部块的 compress(降低 UB 占用:head_dim=512/ratio=128 时约 128KB ≤ 192KB)。每片内以 Level-0 `mask[]`(等价旧 `SetMask(dCur)` 的掩码寄存器值)屏蔽到当前列宽,ape 预加同样按连续后缀 `Add`。片间复用同一套乒乓缓冲。该路径无 overlap、无 noPredecessor 填充。
 
 ### 流水线同步
 
-compress pass 与两个 spill 子函数均用 MTE2(载入)↔ V(计算)↔ MTE3(写回)的 `set_flag/wait_flag` 计数事件 ID 交叉同步(无 S 管线标量归约——`softmax_weighted_sum` 全向量),乒乓双缓冲隐藏搬运延迟。spill 子函数进入前预设全部依赖 flag(`csrc/kernels/compressor.h` 的 `compressor_spill_prefill_to_state`(关键字 `set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2)` 预设段)、`compressor_decode_token_state`(关键字 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0)` 预设段))、结束时 `wait_flag` 清空(`csrc/kernels/compressor.h` 的 `compressor_spill_prefill_to_state`(关键字 `wait_flag` 清空段)、`compressor_decode_token_state`(关键字 `wait_flag` 清空段))。compress pass 末尾 `pipe_barrier(PIPE_ALL)`(`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `pipe_barrier(PIPE_ALL)`))保证 state 写完成后再进 norm/rope。norm/rope 尾部因核间切分同一 `totalBlockIdx` 区间,每核只读自写行,无需跨核 GM 屏障。
+compress pass 与两个 spill 子函数均用 MTE2(载入)↔ V(计算)↔ MTE3(写回)的 `SetFlag`/`WaitFlag`(AscendC `HardEvent` 形态,事件 ID 交叉计数)同步(无 S 管线标量归约——`softmax_weighted_sum` 全向量),乒乓双缓冲隐藏搬运延迟。spill 子函数进入前预设全部依赖 flag(`csrc/kernels/compressor.h` 的 `compressor_spill_prefill_to_state`(关键字 `SetFlag<HardEvent::MTE3_V>(EVENT_ID2)` 预设段)、`compressor_decode_token_state`(关键字 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)` 预设段))、结束时 `WaitFlag` 清空(`csrc/kernels/compressor.h` 的 `compressor_spill_prefill_to_state`(关键字 `WaitFlag` 清空段)、`compressor_decode_token_state`(关键字 `WaitFlag` 清空段))。compress pass 末尾 `PipeBarrier<PIPE_ALL>()`(`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `PipeBarrier<PIPE_ALL>`))保证 state 写完成后再进 norm/rope。norm/rope 尾部因核间切分同一 `totalBlockIdx` 区间,每核只读自写行,无需跨核 GM 屏障。
 
 ### 关键内存布局要点
 
