@@ -32,15 +32,20 @@ public:
                                 GM_ADDR g, uint32_t bsz, uint32_t seqlen, uint32_t num_v_heads,
                                 uint32_t logFp32 = 0, uint32_t biasFp32 = 0, uint32_t gFp32 = 0)
     {
-        set_atomic_none();
+        SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        this->b = (__gm__ Dtype *)b;
-        this->a = (__gm__ Dtype *)a;
-        this->A_log = (__gm__ Dtype *)A_log;
-        this->dt_bias = (__gm__ Dtype *)dt_bias;
-        this->beta = (__gm__ Dtype *)beta;
-        this->g = (__gm__ Dtype *)g;
+        bGm.SetGlobalBuffer((__gm__ Dtype *)b);
+        aGm.SetGlobalBuffer((__gm__ Dtype *)a);
+        A_logGm.SetGlobalBuffer((__gm__ Dtype *)A_log);
+        dt_biasGm.SetGlobalBuffer((__gm__ Dtype *)dt_bias);
+        betaGm.SetGlobalBuffer((__gm__ Dtype *)beta);
+        gGm.SetGlobalBuffer((__gm__ Dtype *)g);
+        // A_log/dt_bias/g additionally carry float views: the fp32-gated paths
+        // read/write them as real float.
+        A_logF32Gm.SetGlobalBuffer((__gm__ float *)A_log);
+        dt_biasF32Gm.SetGlobalBuffer((__gm__ float *)dt_bias);
+        gF32Gm.SetGlobalBuffer((__gm__ float *)g);
 
         this->bsz = bsz;
         this->seqlen = seqlen;
@@ -51,230 +56,253 @@ public:
 
         num = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 32);
         calcRepeat = DIV_ROUND_UP(num, 8);
+        // vecCount is the repeat envelope (calcRepeat x 64 fp32 lanes), so the
+        // Level-2 count APIs cover the same lanes the repeat form did.
+        vecCount = calcRepeat * (VECTOR_MAX_BYTESIZE / sizeof(float));
 
+        // UB layout: zero-based slot offsets, every slot 256B-aligned.
         uint64_t off = 0;
         uint64_t stride = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 256) * 256;
         if constexpr (!(std::is_same<Dtype, float>::value)) {
-            conv_b = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+            conv_b = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
+                                        (uint32_t)(stride / sizeof(Dtype)));
             off += stride;
-            conv_a = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+            conv_a = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
+                                        (uint32_t)(stride / sizeof(Dtype)));
             off += stride;
-            conv_A_log = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+            conv_A_log = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
+                                            (uint32_t)(stride / sizeof(Dtype)));
             off += stride;
-            conv_dt_bias = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+            conv_dt_bias = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
+                                              (uint32_t)(stride / sizeof(Dtype)));
             off += stride;
         }
         stride = DIV_ROUND_UP(num_v_heads * sizeof(float), 256) * 256;
-        b_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        b_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                   (uint32_t)(stride / sizeof(float)));
         off += stride;
-        a_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        a_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                   (uint32_t)(stride / sizeof(float)));
         off += stride;
-        A_log_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        A_log_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                       (uint32_t)(stride / sizeof(float)));
         off += stride;
-        dt_bias_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        dt_bias_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                         (uint32_t)(stride / sizeof(float)));
         off += stride;
-        beta_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        beta_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                      (uint32_t)(stride / sizeof(float)));
         off += stride;
-        g_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        g_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                   (uint32_t)(stride / sizeof(float)));
         off += stride;
-        ones_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        ones_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                      (uint32_t)(stride / sizeof(float)));
     }
 
     __aicore__ inline void Beta()
     {
-        vector_dup(ones_buf, float(1), DIV_ROUND_UP(num_v_heads, 64), 1, 0, 8, 0);
-        pipe_barrier(PIPE_V);
+        // ones covers the full repeat envelope (DIV_ROUND_UP(num_v_heads, 64) x 64
+        // lanes).
+        int lanesPerRepeat = VECTOR_MAX_BYTESIZE / sizeof(float);
+        int onesCount = DIV_ROUND_UP(num_v_heads, lanesPerRepeat) * lanesPerRepeat;
+        Duplicate(ones_buf, (float)1.0, onesCount);
+        PipeBarrier<PIPE_V>();
+        // The dtype<->fp32 casts use non-canonical symmetric repeat strides (8/8
+        // instead of the canonical 8/4): the Level-2 Cast auto-strides would change
+        // behavior for repeat>1, so the Casts below stay in the Level-0 form with
+        // the strides passed verbatim under a full mask.
+        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
         for (int i = 0; i < bsz * seqlen; i++) {
             if (i % GetBlockNum() != GetBlockIdx())
                 continue;
             int bOffset = num_v_heads * i;
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                copy_gm_to_ubuf(b_buf, b + bOffset, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE2);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                DataCopy(b_buf, bGm[bOffset], DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE2>();
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                copy_gm_to_ubuf(conv_b, b + bOffset, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE2);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                if constexpr (std::is_same<Dtype, float16_t>::value) {
-                    vconv_f162f32(b_buf, conv_b, calcRepeat, 1, 1, 8, 8);
-                } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    vconv_bf162f32(b_buf, conv_b, calcRepeat, 1, 1, 8, 8);
-                }
-                pipe_barrier(PIPE_V);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                DataCopy(conv_b, bGm[bOffset], DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE2>();
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                Cast(b_buf, conv_b, RoundMode::CAST_NONE, fullMask, castRepeat,
+                     UnaryRepeatParams{1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
             }
 
             // -x
-            vmuls(b_buf, b_buf, (float)-1.0, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Muls(b_buf, b_buf, (float)-1.0, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // e^-x
-            vexp(b_buf, b_buf, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Exp(b_buf, b_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // 1 + e^-x
-            vadds(b_buf, b_buf, (float)1.0, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Adds(b_buf, b_buf, (float)1.0, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // sigmoid(x) = 1 / (1 + e^-x)
-            vdiv(b_buf, ones_buf, b_buf, calcRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Div(b_buf, ones_buf, b_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             if constexpr (std::is_same<Dtype, float>::value) {
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                copy_ubuf_to_gm(beta + bOffset, b_buf, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE3);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopy(betaGm[bOffset], b_buf, DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE3>();
             } else {
-                if constexpr (std::is_same<Dtype, float16_t>::value) {
-                    vconv_f322f16(conv_b, b_buf, calcRepeat, 1, 1, 8, 8);
-                } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    vconv_f322bf16r(conv_b, b_buf, calcRepeat, 1, 1, 8, 8);
-                }
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                copy_ubuf_to_gm(beta + bOffset, conv_b, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE3);
+                // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for
+                // the lossy f32->f16/bf16 conversions; the per-dtype pick exists
+                // because dav_c220 implements the CAST_NONE spelling only for
+                // f32->f16 (no f32->bf16 CAST_NONE instruction).
+                constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
+                                                 ? RoundMode::CAST_NONE
+                                                 : RoundMode::CAST_RINT;
+                Cast(conv_b, b_buf, kRound, fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopy(betaGm[bOffset], conv_b, DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE3>();
             }
         }
     }
 
     __aicore__ inline void Decay()
     {
+        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
+        const uint32_t gateBytes = num_v_heads * sizeof(float);
         // load A_log
         if (logFp32 || std::is_same<Dtype, float>::value) {
-            CopyGmToUbufAligned(A_log_buf, (__gm__ float *)A_log, num_v_heads * sizeof(float));
-            pipe_barrier(PIPE_MTE2);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            CopyGmToUbufAligned(A_log_buf, A_logF32Gm, gateBytes);
+            PipeBarrier<PIPE_MTE2>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         } else {
-            copy_gm_to_ubuf(conv_A_log, A_log, 0, num, 1, 0, 0);
-            pipe_barrier(PIPE_MTE2);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            if constexpr (std::is_same<Dtype, float16_t>::value) {
-                vconv_f162f32(A_log_buf, conv_A_log, calcRepeat, 1, 1, 8, 8);
-            } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                vconv_bf162f32(A_log_buf, conv_A_log, calcRepeat, 1, 1, 8, 8);
-            }
-            pipe_barrier(PIPE_V);
+            DataCopy(conv_A_log, A_logGm, DataCopyParams(num, 1, 0, 0));
+            PipeBarrier<PIPE_MTE2>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Cast(A_log_buf, conv_A_log, RoundMode::CAST_NONE, fullMask, castRepeat,
+                 UnaryRepeatParams{1, 1, 8, 8});
+            PipeBarrier<PIPE_V>();
         }
         // e^x
-        vexp(A_log_buf, A_log_buf, calcRepeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        Exp(A_log_buf, A_log_buf, vecCount);
+        PipeBarrier<PIPE_V>();
 
         // -(e^x)
-        vmuls(A_log_buf, A_log_buf, (float)-1.0, calcRepeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        Muls(A_log_buf, A_log_buf, (float)-1.0, vecCount);
+        PipeBarrier<PIPE_V>();
 
         // load dt_bias
         if (biasFp32 || std::is_same<Dtype, float>::value) {
-            CopyGmToUbufAligned(dt_bias_buf, (__gm__ float *)dt_bias, num_v_heads * sizeof(float));
-            pipe_barrier(PIPE_MTE2);
+            CopyGmToUbufAligned(dt_bias_buf, dt_biasF32Gm, gateBytes);
+            PipeBarrier<PIPE_MTE2>();
         } else {
-            copy_gm_to_ubuf(conv_dt_bias, dt_bias, 0, num, 1, 0, 0);
-            pipe_barrier(PIPE_MTE2);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            if constexpr (std::is_same<Dtype, float16_t>::value) {
-                vconv_f162f32(dt_bias_buf, conv_dt_bias, calcRepeat, 1, 1, 8, 8);
-            } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                vconv_bf162f32(dt_bias_buf, conv_dt_bias, calcRepeat, 1, 1, 8, 8);
-            }
-            pipe_barrier(PIPE_V);
+            DataCopy(conv_dt_bias, dt_biasGm, DataCopyParams(num, 1, 0, 0));
+            PipeBarrier<PIPE_MTE2>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Cast(dt_bias_buf, conv_dt_bias, RoundMode::CAST_NONE, fullMask, castRepeat,
+                 UnaryRepeatParams{1, 1, 8, 8});
+            PipeBarrier<PIPE_V>();
         }
         // load a and calc decay
         for (int i = 0; i < bsz * seqlen; i++) {
             if (i % GetBlockNum() != GetBlockIdx())
                 continue;
             int aOffset = num_v_heads * i;
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                copy_gm_to_ubuf(a_buf, a + aOffset, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE2);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                DataCopy(a_buf, aGm[aOffset], DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE2>();
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
-                copy_gm_to_ubuf(conv_a, a + aOffset, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE2);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                if constexpr (std::is_same<Dtype, float16_t>::value) {
-                    vconv_f162f32(a_buf, conv_a, calcRepeat, 1, 1, 8, 8);
-                } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    vconv_bf162f32(a_buf, conv_a, calcRepeat, 1, 1, 8, 8);
-                }
-                pipe_barrier(PIPE_V);
+                DataCopy(conv_a, aGm[aOffset], DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE2>();
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                Cast(a_buf, conv_a, RoundMode::CAST_NONE, fullMask, castRepeat,
+                     UnaryRepeatParams{1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
             }
 
             // x = a + dt_bias
-            vadd(a_buf, a_buf, dt_bias_buf, calcRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Add(a_buf, a_buf, dt_bias_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // e^x
-            vexp(a_buf, a_buf, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Exp(a_buf, a_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // 1 + e^x
-            vadds(a_buf, a_buf, (float)1.0, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Adds(a_buf, a_buf, (float)1.0, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // softplus(x) = ln(1 + e^x)
-            vln(a_buf, a_buf, calcRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Ln(a_buf, a_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             // g = -e^A_log * softplus(x)
-            vmul(a_buf, a_buf, A_log_buf, calcRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Mul(a_buf, a_buf, A_log_buf, vecCount);
+            PipeBarrier<PIPE_V>();
 
             if (gFp32 || std::is_same<Dtype, float>::value) {
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                CopyUbufToGmAligned((__gm__ float *)g + aOffset, a_buf,
-                                    num_v_heads * sizeof(float));
-                pipe_barrier(PIPE_MTE3);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                CopyUbufToGmAligned(gF32Gm[aOffset], a_buf, gateBytes);
+                PipeBarrier<PIPE_MTE3>();
             } else {
-                if constexpr (std::is_same<Dtype, float16_t>::value) {
-                    vconv_f322f16(conv_a, a_buf, calcRepeat, 1, 1, 8, 8);
-                } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    vconv_f322bf16r(conv_a, a_buf, calcRepeat, 1, 1, 8, 8);
-                }
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                copy_ubuf_to_gm(g + aOffset, conv_a, 0, num, 1, 0, 0);
-                pipe_barrier(PIPE_MTE3);
+                // Same per-dtype round-mode pick as the Beta() output cast: the two
+                // spellings are numerically the same RNE, but dav_c220 implements
+                // CAST_NONE only for f32->f16.
+                constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
+                                                 ? RoundMode::CAST_NONE
+                                                 : RoundMode::CAST_RINT;
+                Cast(conv_a, a_buf, kRound, fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopy(gGm[aOffset], conv_a, DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE3>();
             }
         }
     }
 
 private:
-    __gm__ Dtype *b;
-    __gm__ Dtype *a;
-    __gm__ Dtype *A_log;
-    __gm__ Dtype *dt_bias;
-    __gm__ Dtype *beta;
-    __gm__ Dtype *g;
+    GlobalTensor<Dtype> bGm;
+    GlobalTensor<Dtype> aGm;
+    GlobalTensor<Dtype> A_logGm;
+    GlobalTensor<Dtype> dt_biasGm;
+    GlobalTensor<Dtype> betaGm;
+    GlobalTensor<Dtype> gGm;
+    GlobalTensor<float> A_logF32Gm;
+    GlobalTensor<float> dt_biasF32Gm;
+    GlobalTensor<float> gF32Gm;
 
-    __ubuf__ Dtype *conv_b;
-    __ubuf__ Dtype *conv_a;
-    __ubuf__ Dtype *conv_A_log;
-    __ubuf__ Dtype *conv_dt_bias;
-    __ubuf__ float *beta_buf;
-    __ubuf__ float *g_buf;
-    __ubuf__ float *b_buf;
-    __ubuf__ float *a_buf;
-    __ubuf__ float *A_log_buf;
-    __ubuf__ float *dt_bias_buf;
-    __ubuf__ float *ones_buf;
+    LocalTensor<Dtype> conv_b;
+    LocalTensor<Dtype> conv_a;
+    LocalTensor<Dtype> conv_A_log;
+    LocalTensor<Dtype> conv_dt_bias;
+    LocalTensor<float> beta_buf;
+    LocalTensor<float> g_buf;
+    LocalTensor<float> b_buf;
+    LocalTensor<float> a_buf;
+    LocalTensor<float> A_log_buf;
+    LocalTensor<float> dt_bias_buf;
+    LocalTensor<float> ones_buf;
 
     uint32_t bsz;
     uint32_t seqlen;
@@ -283,6 +311,7 @@ private:
 
     int num;
     int calcRepeat;
+    int vecCount;
 };
 
 #define BETA_DECAY_FUNC_DEFINE(dtype)                                                  \
