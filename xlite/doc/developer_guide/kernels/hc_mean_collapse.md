@@ -8,7 +8,7 @@ GLM-5.3-Flash MHC(Multi-Hyper-Connection)多流均值坍缩算子(无权重版),
 y[m, j] = (1 / hcMult) * Σ_{h=0}^{hcMult-1} x[m, h*hidden + j]
 ```
 
-累加在 fp32 中完成(与 PyTorch bf16 `.mean()` 内部上转型为 fp32 的行为一致,见 `tests/kernels/hc_mean_collapse.py` 的参考实现 `x.view(m, hc_mult, hidden).float().mean(dim=1)`),最后转回输入 dtype。每流缩放因子 `1/hcMult` 被折叠进 vaxpy 累加器,无需单独的 vmuls 遍。
+累加在 fp32 中完成(与 PyTorch bf16 `.mean()` 内部上转型为 fp32 的行为一致,见 `tests/kernels/hc_mean_collapse.py` 的参考实现 `x.view(m, hc_mult, hidden).float().mean(dim=1)`),最后转回输入 dtype。每流缩放因子 `1/hcMult` 被折叠进 Axpy 累加器(迁移前为 vaxpy),无需单独的 Muls 遍。
 
 ## 输入输出参数
 
@@ -36,7 +36,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 - 维度合法性:`m`/`hcMult`/`hidden` 均不得为 0;`input.shape == [m, hcMult*hidden]`、`output.shape == [m, hidden]`;
 - `hidden % 64 != 0` 直接抛错:kernel 内 Dtype→fp32 转换按 64 元素为一个 repeat 单元推进,不处理 hidden 余数,非 64 倍数的 hidden 会写越界 UB 缓冲(支持任意 hidden 需 kernel 侧尾部修复,留作后续);
 - **UB 192KB 预算校验**:host 按 kernel 的 UB 分配(inDtype + outDtype + xFp32 + yCalc,各段按 `UB_BUF_ALIGN_SIZE=32B` 向上取整)镜像计算 `ubNeed`,超过 `kUbBytes = 192*1024`(kernel_macro.h NpuArch 2201 的 `UB_SIZE`)即抛错——kernel 侧 `assert` 在 release 编译下不可靠,故 host 侧 fail-closed 兜底;
-- dtype 校验:input/output dtype 必须一致,且仅接受 BF16/FP16(fp32 hidden state 不是受支持的运行配置,`convert_input`/`convert_output` 也没有 float 特化);
+- dtype 校验:input/output dtype 必须一致,且仅接受 BF16/FP16(fp32 hidden state 不是受支持的运行配置,kernel 的降精度舍入按 dtype 分叉,无 fp32→fp32 恒等路径);
 - dummy runtime 或空张量直接返回;block 数取 `PickMinBlockNum(rt.aivNum, m)`;binding 同步。
 
 ## 支持的数据类型
@@ -83,10 +83,10 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 每 token 循环体(`csrc/kernels/hc_mean_collapse.h` 的 `hc_mean_collapse`):
 
-1. **MTE2 载入**:逐 h 把 `hcMult` 路残差行从 GM 拷入 `inDtype`(`CopyGmToUbufAligned`,每段 `hidden*sizeof(Dtype)` 字节),`pipe_barrier(PIPE_MTE2)` 后 `set/wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0)` 交接给 V;
-2. **Dtype→fp32 转换**:`convert_input` 分块执行——以 `calcPad = VECTOR_MAX_BYTESIZE / sizeof(float)`(每满向量 fp32 元素数)为单元,`totalRep = hcMult * vecRep`(`vecRep = DIV_ROUND_UP(hidden, calcPad)`)个 repeat 按 `VECTOR_MAX_REPEAT` 上限切 chunk,写入 `xFp32`;
-3. **fp32 均值累加**:`vector_dup(yCalc, 0.0f, vecRep, ...)` 清零累加器,随后对每路 h 执行 `vaxpy(yCalc, xFp32 + h*hidden, invHcMult, vecRep, 1, 1, 8, 8)`——即 `yCalc += invHcMult * xFp32[h]`,`1/hcMult` 的缩放被折叠进 vaxpy 系数,K 次 vaxpy 后 `yCalc` 即均值,无需独立 vmuls 遍;
-4. **fp32→Dtype 转换与写回**:`convert_output(outDtype, yCalc, vecRep)` 转回 Dtype,`set/wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0)` 后 `CopyUbufToGmAligned` 把 `outDtype` 存入 GM 输出行 `yRow`。
+1. **MTE2 载入**:逐 h 把 `hcMult` 路残差行从 GM 拷入 `inDtype`(`CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,每段 `hidden*sizeof(Dtype)` 字节),`PipeBarrier<PIPE_MTE2>` 后 `SetFlag/WaitFlag<HardEvent::MTE2_V>(EVENT_ID0)` 交接给 V;
+2. **Dtype→fp32 转换**:`ConvertInput(xFp32[chunk*calcPad], inDtype[chunk*calcPad], rep)` 直调用分块执行——以 `calcPad = VECTOR_MAX_BYTESIZE / sizeof(float)`(每满向量 fp32 元素数)为单元,`totalRep = hcMult * vecRep`(`vecRep = DIV_ROUND_UP(hidden, calcPad)`)个 repeat 按 `VECTOR_MAX_REPEAT` 上限切 chunk,写入 `xFp32`;
+3. **fp32 均值累加**:`Duplicate(yCalc, 0.0f, vecRep*calcPad)` 清零累加器,随后对每路 h 执行 `Axpy(yCalc, xFp32[h*hidden], invHcMult, vecRep*calcPad)`——即 `yCalc += invHcMult * xFp32[h]`,`1/hcMult` 的缩放被折叠进 Axpy 系数,K 次 Axpy 后 `yCalc` 即均值,无需独立 Muls 遍;
+4. **fp32→Dtype 转换与写回**:`ConvertOutput(outDtype, yCalc, vecRep)` 直调用转回 Dtype(舍入模式由 helper 按 dtype 分派:fp16 `CAST_NONE`/bf16 `CAST_RINT`——数值同义均为就近舍入,分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 实现),`SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` 后 `CopyUbufToGmAligned` 把 `outDtype` 存入 GM 输出行 `yRow`。
 
 ### 流水线同步(自排空,免尾排)
 
@@ -100,5 +100,42 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 - 模板入口:`csrc/kernels/hc_mean_collapse.h` 的 `hc_mean_collapse` 模板函数
 - 导出宏(BF16/FP16 与非向量核空实现):`csrc/kernels/hc_mean_collapse.h` 的 `HC_MEAN_COLLAPSE_FUNC_DEFINE`
 - UB 分配与预算:`csrc/kernels/hc_mean_collapse.h` 的 `hc_mean_collapse`(关键字 `inDtype`/`outDtype`/`xFp32`/`yCalc`)
-- vaxpy 均值累加:`csrc/kernels/hc_mean_collapse.h` 的 `hc_mean_collapse`(关键字 `vaxpy(yCalc, xFp32 + h * hidden, invHcMult`)
+- vaxpy/Axpy 均值累加:`csrc/kernels/hc_mean_collapse.h` 的 `hc_mean_collapse`(关键字 `Axpy(yCalc, xFp32[h * hidden], invHcMult`)
 - host 封装与约束:`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`
+
+## AscendC 迁移说明
+
+2026-11 将 `csrc/kernels/hc_mean_collapse.h` 从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A(保结构换 API)**,与 `add.h`/`muls.h` 同批样板。
+
+### 迁移方式(`csrc/kernels/hc_mean_collapse.h`)
+
+保留原函数骨架、UB 四段布局(字节偏移自 0 累积、段长按 32B 向上取整)、自排空的每轮 set/wait flag 流水编排、`__DAV_C220_VEC__` 守卫与 `HC_MEAN_COLLAPSE_FUNC_DEFINE` 入口宏(导出 stub 签名不变),仅做调用替换:
+
+| 迁移前(CCE) | 迁移后(AscendC) |
+|---|---|
+| `reinterpret_cast<__ubuf__ T *>(off)` 裸指针 | `LocalTensor<T>(TPosition::VECCALC, off, 段容量)` 三参构造绑址(不引入 TPipe) |
+| `__gm__ Dtype *` 指针算术(`xBase`/`yRow`) | `GlobalTensor` 入口 `SetGlobalBuffer` 一次,`gm[elemOff]` 偏移视图 |
+| UB 段内子窗口指针算术(`inDtype + h*hidden`、`xFp32 + chunk*calcPad`) | `LocalTensor::operator[]` 元素偏移视图(`inDtype[h*hidden]`、`xFp32[chunk*calcPad]`) |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(raw 指针形态) | 同名张量化共享 helper 直调用(helper 内部按 32B 对齐性分派块计数 `DataCopy`/字节粒度 `DataCopyPad`;2 字节源恒偶,`align_b8` 分支不可达) |
+| `convert_input`(=`vconv_f162f32`/`vconv_bf162f32`) | `ConvertInput(xFp32[chunk*calcPad], inDtype[chunk*calcPad], rep)` 直调用(升精度无损即 CAST_NONE,dtype 由模板参数区分) |
+| `vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate(yCalc, 0.0f, vecRep*calcPad)`(count 取原 repeat 包络) |
+| `vaxpy(yCalc, xFp32 + h*hidden, invHcMult, vecRep, ...)` | `Axpy(yCalc, xFp32[h*hidden], invHcMult, vecRep*calcPad)`(Level-2 count,底层同一条 vaxpy 指令;声明在 `kernel_operator_vec_ternary_scalar_intf.h`) |
+| `convert_output`(fp16: 无后缀 `vconv_f322f16`;bf16: `vconv_f322bf16r`) | `ConvertOutput(outDtype, yCalc, vecRep)` 直调用(helper 内部按 dtype 分派舍入模式:fp16 `CAST_NONE`/bf16 `CAST_RINT`——两种模式数值同义,有精度损失的转换 `CAST_NONE` 即按就近舍入(CANN RoundMode 文档),并非"截尾 vs 就近"的数值分叉;分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 指令实现,设备实测统一 CAST_NONE 时 bf16 输出保留残值) |
+| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`、`PipeBarrier<PIPE_X>()`(MTE2→V、V→MTE3、MTE3→MTE2、MTE3→V 四对事件逐条平移,ID 与编排不变) |
+| `set_atomic_none()` | `SetAtomicNone()`;`set_mask_norm`/`set_vector_mask(-1,-1)` 两行按 r11 检视恢复 legacy 形式(紧跟 `SetAtomicNone()`,防前序 kernel 残留掩码模式) |
+
+### 行为与数值一致性
+
+- UB 布局逐字节一致:inDtype/outDtype/xFp32/yCalc 四段偏移与段长公式不变,`assert(off <= UB_SIZE)` 保留,典型配置仍占 122880 B/192KB;
+- **降精度舍入模式按 dtype 分派**:fp16 记 `CAST_NONE`、bf16 记 `CAST_RINT`——按 CANN RoundMode 文档,有精度损失的转换 `CAST_NONE` 与 `CAST_RINT` 同义(均为就近舍入),并非"截尾 vs 就近"的数值分叉;保留分派仅因 dav_c220 上 f32→bf16 的 `CAST_NONE` 没有指令实现(设备实测:统一 `CAST_NONE` 时 bf16 输出保留残值、恢复 `CAST_RINT` 通过)。该分派现已收口在 `ConvertOutput`(`kernel_macro.h`)内部,本内核调用形态为单条直调;
+- 包络计数语义:host 强制 `hidden % 64 == 0`,`vecRep*calcPad == hidden`、`totalRep*calcPad == hcMult*hidden` 精确成立,`ConvertInput`/`ConvertOutput` 的 repeat 包络与 Level-2 count 的精确包络在本内核所有合法 shape 下相等,无 cast.h 那类尾部 lane 携带问题;
+- 事件 choreography 逐条平移:迭代内 MTE2→V / V→MTE3 与跨迭代 MTE3→MTE2 / MTE3→V 四对 set-wait 的顺序、EVENT_ID0 配对与自排空结构全部保持,免尾排特性不变。
+
+### 验证结果(NPU 实测,910B3)
+
+- `tests/kernels/hc_mean_collapse.py`:bf16/fp16 各 4 个计算场景(m∈{1,4,8}×hcMult=4×hidden=4096、m=2×hcMult=2×hidden=128)+ 2 个 host 拒绝场景,**ALL PASS**,与迁移前基线逐场景一致;
+- **逐位一致性探针**:固定 seed 下 6 个场景(m=3/hcMult=4/hidden=4096 双 dtype、m=2/hcMult=5/hidden=4096 双 dtype 覆盖 totalRep=320 的 255+65 chunk 余数、m=2/hcMult=2/hidden=128 双 dtype)在迁移前后两套二进制下的输出 **md5 完全一致**(`agent_log_scripts/ascendc_migration/hc_mean_collapse/out_baseline.bin` vs `out_after.bin`,cmp 无差异)。
+
+### 预存在缺陷
+
+无新增。`hidden % 64 != 0` 由 host fail-closed 拒绝(kernel 不处理尾部),UB 预算由 host `HcMeanUbNeed` 把守,迁移未改变这两条边界的行为。
