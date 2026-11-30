@@ -3483,11 +3483,10 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                     if (width < 2 || width > 4 || convDim % 64 != 0 ||
                         _c.linearKeyHeadDim % 16 != 0 || _c.linearValueHeadDim % 64 != 0 ||
                         _c.linearKeyHeadDim > 128 || _c.linearValueHeadDim > 128 ||
-                        c0.shape.size() != 3 || c0.shape[1] < width - 1 ||
-                        c0.shape[2] != convDim || c0.stride.size() != 3 || c0.stride[2] != 1 ||
-                        c0.stride[1] != convDim || c0.stride[0] < c0.shape[1] * convDim ||
-                        c1.shape.size() != 4 || c1.shape[1] != nLocalVHeads ||
-                        c1.shape[2] != _c.linearValueHeadDim ||
+                        c0.shape.size() != 3 || c0.shape[1] < width - 1 || c0.shape[2] != convDim ||
+                        c0.stride.size() != 3 || c0.stride[2] != 1 || c0.stride[1] != convDim ||
+                        c0.stride[0] < c0.shape[1] * convDim || c1.shape.size() != 4 ||
+                        c1.shape[1] != nLocalVHeads || c1.shape[2] != _c.linearValueHeadDim ||
                         c1.shape[3] != _c.linearKeyHeadDim || c1.stride.size() != 4 ||
                         c1.stride[3] != 1 || c1.stride[2] != _c.linearKeyHeadDim ||
                         c1.stride[1] != _c.linearKeyHeadDim * _c.linearValueHeadDim ||

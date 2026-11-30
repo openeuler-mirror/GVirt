@@ -565,7 +565,6 @@ class AttnMetaV2:
             block tables; NOT supported yet, must stay ``None``.
     """
 
-
     lens: torch.Tensor = ...
     """Per-sample query lengths, shape ``[batch]`` int32 device."""
     cached_lens: torch.Tensor = ...
@@ -4572,9 +4571,14 @@ def linear_att_conv_and_silu_paged(
     Layout 1 uses [P,rows,C] and offset zero. Layout 2 uses the full
     interleaved [P,rows,3*C] pool with channel offsets 0/C/2*C.
 
-    Resolved indices are 1D. Raw tables are 2D with contiguous columns and require
-    contiguous INT32 ``cached_lens`` and a positive ``state_block_size``.
-    ``aligned=False`` selects column zero; otherwise column ``cached_lens // state_block_size``.
+    Three selector modes are supported:
+    - Resolved 1D INT32 indices, without ``cached_lens``.
+    - Raw 2D tables with contiguous columns, contiguous INT32 ``cached_lens``,
+      and a positive ``state_block_size``. ``aligned=False`` selects column zero;
+      otherwise column ``cached_lens // state_block_size`` is selected.
+    - Widened 2D tables without ``cached_lens``, as used by model decode. Column
+      zero of the supplied table view is selected; ``state_block_size`` and
+      ``aligned`` do not participate in page lookup.
     All tensors must reside on the runtime's NPU. Null pages are never updated.
     Raw-table rows with nonpositive ``cached_lens`` are padding and never access state.
     """
@@ -4735,9 +4739,14 @@ def recurrent_gated_delta_rule_paged(
     Physical page padding and storage offsets are supported. INT32 page IDs
     <= 0 produce zero output and never access/update state. Q/K must already
     be normalized. The binding synchronizes; model execution launches directly.
-    Resolved indices are 1D. Raw tables are 2D with contiguous columns and require
-    contiguous INT32 ``cached_lens`` and a positive ``state_block_size``.
-    ``aligned=False`` selects column zero; otherwise column ``cached_lens // state_block_size``.
+    Three selector modes are supported:
+    - Resolved 1D INT32 indices, without ``cached_lens``.
+    - Raw 2D tables with contiguous columns, contiguous INT32 ``cached_lens``,
+      and a positive ``state_block_size``. ``aligned=False`` selects column zero;
+      otherwise column ``cached_lens // state_block_size`` is selected.
+    - Widened 2D tables without ``cached_lens``, as used by model decode. Column
+      zero of the supplied table view is selected; ``state_block_size`` and
+      ``aligned`` do not participate in page lookup.
     All tensors must reside on the runtime's NPU.
     Raw-table rows with nonpositive ``cached_lens`` are padding and never access state.
     """

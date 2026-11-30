@@ -27,8 +27,8 @@ def prepare_xlite_attnmeta_v2(
 
     One block_tables / slot_mapping entry per block_sizes element, matching
     C++'s per-kv-cache slotMapping/blockTables vectors. Hybrid models pass
-    gdn_state_pages ([batch] int32, nonzero) which is appended as
-    block_tables[1] = mamba state indices [batch, 1] (block id == state slot).
+    gdn_state_pages ([batch] or [batch, C] int32, nonzero), which is appended as
+    block_tables[1] = mamba state indices [batch, C] (block id == state slot).
 
     compress_ratios: the PER-LAYER CXA compress ratio list (DeepSeek-V4:
     44 entries incl. the trailing MTP phantom 0). When given, the CXA planes
@@ -89,7 +89,8 @@ def prepare_xlite_attnmeta_v2(
     # NOTE: pybind def_readwrite assignment copies the list in — the table
     # list must be complete BEFORE assigning meta.block_tables.
     if gdn_state_pages is not None:
-        block_tables.append(gdn_state_pages.to(torch.int32).to(tokens.device, non_blocking=True).reshape(-1, 1))
+        gdn_table = gdn_state_pages.to(torch.int32).to(tokens.device, non_blocking=True)
+        block_tables.append(gdn_table.reshape(batch, -1))
     meta.block_tables = block_tables
     meta.slot_mapping = slot_mapping
 

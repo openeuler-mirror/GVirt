@@ -174,7 +174,9 @@ def _kda_token_step(cur, k_cpu, q_cpu, v_cpu, beta_b, g1_b, a_log_cpu, dt_bias_c
     return out, cur
 
 
-def check_prefill_case(rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False):
+def check_prefill_case(
+    rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False, widened=False
+):
     tokens = sum(seg_lens)
     pages, offset = len(seg_lens) + 4, 32
     logical = vh * vd * kd
@@ -197,6 +199,12 @@ def check_prefill_case(rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_b
     if null_page:
         order[0] = 0
     indices = torch.tensor(order, dtype=torch.int32, device="npu")
+    if widened:
+        # Non-spec C=6 row: col0 and col1 alias the live page, col2 stays
+        # null, and the conv tail follows readRow=0/writeRows=K-1.
+        indices = torch.zeros(1, 6, dtype=torch.int32, device="npu")
+        indices[0, [0, 1, 3]] = order[0]
+        indices[0, 5] = 3
     starts = torch.tensor([0] + list(torch.cumsum(torch.tensor(seg_lens), 0)), dtype=torch.int32, device="npu")
     # Alternate fresh (initial=0: zero start, page overwritten at commit) and
     # continue (initial=1: keep and update the page's existing content).
@@ -356,6 +364,9 @@ def run(device):
         check_prefill_case(rt, torch.bfloat16, torch.float32, [4, 0, 2], 2, 2, 64, 64, 0.5, eff_scale)
         check_prefill_case(rt, torch.bfloat16, torch.float32, [3, 1, 5, 2], 2, 4, 64, 128, 0.5, eff_scale)
         check_prefill_case(rt, torch.bfloat16, torch.float32, [2, 3], 2, 2, 64, 64, 0.5, eff_scale, null_page=True)
+        # C=6 non-spec span 2: token 1 targets the null col2 snapshot, so the
+        # final state must fall back to the col0 live page.
+        check_prefill_case(rt, torch.bfloat16, torch.float32, [2], 2, 2, 64, 64, 0.5, eff_scale, widened=True)
     check_gate_dtype_reject(rt)
     print("PASS KDA safe-gate paged recurrent: all cases", flush=True)
 

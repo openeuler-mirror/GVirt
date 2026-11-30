@@ -209,23 +209,38 @@ def check_case_layout2(rt, dtype, kh=2, vh=6, kd=128, vd=128):
     for s in range(3):
         torch.testing.assert_close(cos[s], expected[s], rtol=0.025, atol=0.004)
     torch.testing.assert_close(cr2.cpu(), ref_cr2, rtol=0, atol=0)
-    # Decode handoff continues from the same interleaved pages.
+    # Decode handoff uses the complete C=6 table, as runtime does. Column zero
+    # stays null so a legacy col0 read fails; nonzero readRow values distinguish
+    # the explicit Conv acceptance window and overlap the shifted destination.
+    decode_raw, decode_conv, ref_decode_raw, ref_decode_conv = page_tensor((batch + 2, width + 1, 3 * channels), dtype)
     ids = torch.tensor([3, 1], dtype=torch.int32, device="npu")
+    read_rows = [1, 2]
+    for b, page in enumerate(pages):
+        read_row = read_rows[b]
+        decode_conv[page, read_row : read_row + width - 1].copy_(conv2[page])
+        ref_decode_conv[page, read_row : read_row + width - 1].copy_(ref_conv2[page])
+    table = torch.zeros(2, 6, dtype=torch.int32, device="npu")
+    table[:, 3] = ids
+    table[:, 4] = torch.tensor(read_rows, dtype=torch.int32, device="npu")
+    table[:, 5] = width - 1
     for s, (x_s, w_s) in enumerate(streams):
         xd = (torch.randn(2, channels) * 0.2).to(dtype)
         yd_ref = torch.empty_like(xd)
         for b, page in enumerate(pages):
-            window = torch.cat((ref_conv2[page, :, s * channels : (s + 1) * channels].float(), xd[b : b + 1].float()))
+            read_row = read_rows[b]
+            channel_slice = slice(s * channels, (s + 1) * channels)
+            history = ref_decode_conv[page, read_row : read_row + width - 1, channel_slice].float().clone()
+            window = torch.cat((history, xd[b : b + 1].float()))
             yd_ref[b] = torch.nn.functional.silu((window * w_s.float().T).sum(0)).to(dtype)
-            ref_conv2[page, :, s * channels : (s + 1) * channels] = window[1:].to(dtype)
+            ref_decode_conv[page, : width - 1, channel_slice] = window[1:].to(dtype)
         xd_npu = xd.to("npu")
         yd = torch.empty_like(xd_npu)
         torch.npu.synchronize()
         linear_att_conv_and_silu_paged(
-            rt, xd_npu, conv2, w_s.to("npu"), yd, ids, state_layout=2, chan_offset=s * channels
+            rt, xd_npu, decode_conv, w_s.to("npu"), yd, table, state_layout=2, chan_offset=s * channels
         )
         torch.testing.assert_close(yd.cpu(), yd_ref, rtol=0.025, atol=0.004)
-    torch.testing.assert_close(cr2.cpu(), ref_cr2, rtol=0, atol=0)
+    torch.testing.assert_close(decode_raw.cpu(), ref_decode_raw, rtol=0, atol=0)
     print(f"PASS layout2 {dtype}: Hk/Hv={kh}/{vh}, K/V={kd}/{vd}", flush=True)
 
 
@@ -302,10 +317,18 @@ def check_rejections(rt):
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices", ids.cpu()),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "starts", starts[:1]),
         (recurrent_gated_delta_rule_prefill_paged, ssm_args, "num_value_heads", 4097),
-        (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices",
-         torch.ones(1, 2, dtype=torch.int32, device="npu")),
-        (recurrent_gated_delta_rule_prefill_paged, ssm_args, "indices",
-         torch.ones(1, 4, dtype=torch.int32, device="npu").expand(2, 4)),
+        (
+            recurrent_gated_delta_rule_prefill_paged,
+            ssm_args,
+            "indices",
+            torch.ones(1, 2, dtype=torch.int32, device="npu"),
+        ),
+        (
+            recurrent_gated_delta_rule_prefill_paged,
+            ssm_args,
+            "indices",
+            torch.ones(1, 4, dtype=torch.int32, device="npu").expand(2, 4),
+        ),
     ]
     for function, kwargs, name, bad_tensor in cases:
         kwargs = dict(kwargs)
@@ -399,6 +422,87 @@ def check_verify_span(rt):
     print("PASS verify snapshots, acceptance read window, shift-by-one and page guards", flush=True)
 
 
+def check_non_spec_widened_ssm(rt, dtype, columns, span):
+    """Exercise non-spec live-page spans and widened-table decode."""
+    dim, page = 64, 3
+    starts = torch.tensor([0, span], dtype=torch.int32, device="npu")
+    initial = torch.ones(1, dtype=torch.int32, device="npu")
+    # Non-spec widened row: col 0 and the first snapshot column both name the
+    # live page, unused snapshot columns stay null, and the conv tail follows
+    # the usual readRow=0/writeRows=K-1 contract. The SSM op ignores that tail.
+    table = torch.zeros(1, columns, dtype=torch.int32)
+    table[0, [0, 1, columns - 3]] = page
+    table[0, columns - 1] = 3
+    indices = table.to("npu")
+    state = (torch.randn(5, 1, dim, dim) * 0.01).to("npu", dtype)
+    before = state.cpu().clone()
+    q = torch.nn.functional.normalize(torch.randn(span, dim), dim=-1).to(dtype)
+    k = torch.nn.functional.normalize(torch.randn(span, dim), dim=-1).to(dtype)
+    v = (torch.randn(span, dim) * 0.1).to(dtype)
+    beta = torch.rand(span, 1).to(dtype)
+    g = (-torch.rand(span, 1)).to(dtype)
+    q_f, k_f, v_f, beta_f, g_f = (x.float() for x in (q, k, v, beta, g))
+    current = before[page, 0].float().clone()
+    expected = []
+    for t in range(span):
+        current *= g_f[t].exp()
+        delta = (v_f[t] - current @ k_f[t]) * beta_f[t]
+        current += delta[:, None] * k_f[t][None, :]
+        expected.append((current @ q_f[t] / math.sqrt(dim)).to(dtype))
+    # Only col 1 aliases the live page; later snapshot columns are null, so the
+    # span-final token must fall back to col 0 and persist the final state.
+    qn, kn, vn, bn, gn = (x.to("npu") for x in (q, k, v, beta, g))
+    out = torch.empty_like(vn)
+    torch.npu.synchronize()
+    recurrent_gated_delta_rule_prefill_paged(
+        rt=rt,
+        query=qn,
+        key=kn,
+        value=vn,
+        beta=bn,
+        g=gn,
+        state=state,
+        out=out,
+        indices=indices,
+        starts=starts,
+        initial=initial,
+        num_key_heads=1,
+        num_value_heads=1,
+        k_dim=dim,
+        v_dim=dim,
+    )
+    rtol, atol = {
+        torch.bfloat16: (0.025, 0.001),
+        torch.float16: (0.004, 0.0002),
+        torch.float32: (0.0001, 0.000002),
+    }[dtype]
+    torch.testing.assert_close(out.cpu(), torch.stack(expected), rtol=rtol, atol=atol)
+    torch.testing.assert_close(state[page, 0].cpu(), current.to(dtype), rtol=rtol, atol=atol)
+    assert torch.equal(state[[0, 1, 2, 4]].cpu(), before[[0, 1, 2, 4]])
+
+    # Decode through the same C>=5 table without cached_lens, continuing from
+    # the rounded live state produced by the non-spec span above.
+    qd = torch.nn.functional.normalize(torch.randn(1, dim), dim=-1).to(dtype)
+    kd = torch.nn.functional.normalize(torch.randn(1, dim), dim=-1).to(dtype)
+    vd = (torch.randn(1, dim) * 0.1).to(dtype)
+    bd = torch.rand(1, 1).to(dtype)
+    gd = (-torch.rand(1, 1)).to(dtype)
+    qd_f, kd_f, vd_f, bd_f, gd_f = (x.float() for x in (qd, kd, vd, bd, gd))
+    current = state[page, 0].cpu().float()
+    current *= gd_f[0].exp()
+    delta = (vd_f[0] - current @ kd_f[0]) * bd_f[0]
+    current += delta[:, None] * kd_f[0][None, :]
+    expected_decode = (current @ qd_f[0] / math.sqrt(dim)).to(dtype).unsqueeze(0)
+    qdn, kdn, vdn, bdn, gdn = (x.to("npu") for x in (qd, kd, vd, bd, gd))
+    output_decode = torch.empty_like(vdn)
+    torch.npu.synchronize()
+    recurrent_gated_delta_rule_paged(rt, qdn, kdn, vdn, bdn, gdn, state, output_decode, indices, 1, 1, dim, dim)
+    torch.testing.assert_close(output_decode.cpu(), expected_decode, rtol=rtol, atol=atol)
+    torch.testing.assert_close(state[page, 0].cpu(), current.to(dtype), rtol=rtol, atol=atol)
+    assert torch.equal(state[[0, 1, 2, 4]].cpu(), before[[0, 1, 2, 4]])
+    print(f"PASS non-spec widened SSM + decode {dtype}: C={columns}, span={span}", flush=True)
+
+
 def check_verify_layout2(rt, dtype, span, offset):
     """Interleaved MTP history, mixed spans, null pages and per-stream guards."""
     rows, channels = 3, 64
@@ -457,12 +561,16 @@ def main(device):
     rt = Runtime(device, size=64)
     check_verify_span(rt)
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        for columns in (6, 7):
+            for span in range(2, columns - 3):
+                check_non_spec_widened_ssm(rt, dtype, columns, span)
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
         for state_dtype in dict.fromkeys((dtype, torch.float32)):
             for kd, vd in ((16, 64), (64, 128), (128, 128)):
                 check_case(rt, dtype, state_dtype, [1, 0, 65, 3, 7], kd=kd, vd=vd)
     for length in (512, 1024, 4096):
         check_case(rt, torch.bfloat16, torch.float32, [length, 1], kh=1, vh=3)
-    for dtype in (torch.bfloat16, torch.float16):
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
         check_case_layout2(rt, dtype, kd=16, vd=64)
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         check_verify_layout2(rt, dtype, span=3, offset=2)
@@ -473,7 +581,8 @@ def main(device):
     check_rejections(rt)
     print(
         "PASS 21 packed prefill cases (2 interleaved), 38 continuation updates, 19 SSM + 19 Conv "
-        "decode handoffs, verify-span snapshots and 5 layout2 verify cases",
+        "decode handoffs, 9 non-spec widened SSM spans + 9 widened SSM decodes, C>=5 Conv decode, "
+        "verify-span snapshots and 5 layout2 verify cases",
         flush=True,
     )
 

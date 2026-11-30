@@ -20,10 +20,18 @@ state 支持两种布局形态，由 `state_layout` 选择：
 | state_layout | kw-only 标量 | uint32_t，Python 默认 1 | 仅允许 1（split page）或 2（SD merged page） |
 | chan_offset | kw-only 标量 | uint32_t，Python 默认 0 | 本流列切片的元素偏移，host 侧直接加到 state 基指针上；layout1 必须为 0，layout2 用 `0/C/2C` 区分 q/k/v |
 
-Decode 还支持二维 raw block table：列连续、行可有 padding，另传连续
-`cached_lens`、正的 `state_block_size` 和 `aligned`。非 aligned 模式选择第零列；
-aligned 模式选择 `cached_lens // state_block_size`。该 raw-table decode 约定要求
-cached_lens 为正；fresh 请求应调用带 initial flags 的 Prefill 入口。
+Decode 还支持二维 legacy raw block table：列连续、行可有 padding，另传连续
+`cached_lens`、正的 `state_block_size` 和 `aligned`。该 cached-length 模式仅接受
+`C <= 4`；非 aligned 模式选择第零列，aligned 模式选择
+`cached_lens // state_block_size`，且要求 cached_lens 为正，fresh 请求应调用带
+initial flags 的 Prefill 入口。`C >= 5` 保留给 hybrid MTP widened table，decode
+binding 会拒绝它与 `cached_lens` 的组合；MTP Conv verify 使用 Prefill 入口，decode
+不会从 cached length 推断 `C-3`、`readRow` 或 `writeRows` 列语义。
+
+`cached_lens=nullptr` 时，完整 `C >= 5` 表由 decode 直接读取 `C-3` 的 Conv
+live page 和 `C-2` 的 `readRow`，预取 `[readRow, readRow+K-2]` 历史；单 token
+计算后将移位后的 `K-1` 行写回页首。`C-1` 在该路径恒为 `K-1`，无需单独决定
+写回范围。legacy/narrow 表仍使用第 0 列和第 0 行。
 
 ## 支持的数据类型
 
@@ -142,7 +150,7 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 |---|---|
 | `(__ubuf__ T *)off` 裸指针成员（Init 累计偏移） | `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造拷贝赋值，UB 偏移逐字节不变 |
 | `__gm__ Dtype *state/input/weight/output` 指针算术 | `GlobalTensor<Dtype>` 入口 `SetGlobalBuffer` 一次，`gm[elemOff]` 视图寻址（页基址改存 `pageBase` 元素偏移） |
-| `__gm__ int32_t *stateIndices/cachedLens` | `GdnStatePage` 共享 helper 的 table 入参已张量化为 `GlobalTensor<int32_t>`，直接喂 `stateIndicesGm` 视图（标量读同走该视图）；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
+| `__gm__ int32_t *stateIndices/cachedLens` | `GdnStatePage` 共享 helper 的 table 入参已张量化为 `GlobalTensor<int32_t>`，直接喂 `stateIndicesGm` 视图（标量读同走该视图）；legacy/narrow decode 经 `GdnStatePage`，完整 widened decode 从同一视图直读 `C-3/C-2`；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h helper） | 调用点直调共享 helper（张量签名）；迁移期临时内联的类内 `DmaGmIn`/`DmaUbOut` 分发已删除 |
 | `ConvUbToFloat` 的 `SetMask(take)`/`set_vector_mask` + `vconv_f162f32`/`bf162f32` 分块 | `Cast(dstF[done], src[done], CAST_NONE, take)`（Level-2，升精度 dtype 分支收敛）；本核全部 nElem 为 64 的倍数，全掩码 repeat 包络与精确 count 覆盖同一 lane 集；循环内逐点掩码管理与尾部恢复删除 |
 | `convert_output`/`convert_input`（共享 helper，raw vconv） | prefill 往返/写回与 `SiLU64(roundConv)` 路径直调共享 `ConvertOutput`/`ConvertInput`（repeat 包络，逐参同迁移前）；迁移前即内联 `vconv` 分叉的四处（SiLU 尾转换、updateState、null-page、终态 history）保留逐 dtype `Cast` + `kRound` 分派：两拼写语义同为就近偶（CANN RoundMode 文档），dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写，f32→bf16 须用 CAST_RINT |

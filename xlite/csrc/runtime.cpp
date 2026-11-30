@@ -1359,7 +1359,7 @@ void XRuntime::ForwardThreadLoop()
             _fwdHandlers[task.kind](*this, task);
             RecordOutputEvent(task.seq);
         } catch (...) {
-            fprintf(stderr, "XFWD rank=%u fwd-thread exception\n", rankId());
+            (void)fprintf(stderr, "XFWD rank=%u fwd-thread exception\n", rankId());
             // The caller queued a wait on this slot's notify before submitting
             // (wait-before-signal). Signal completion even on failure, otherwise that
             // stream blocks forever and the error never surfaces.

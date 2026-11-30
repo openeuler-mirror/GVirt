@@ -36,12 +36,21 @@ is the MTP layout (`W = C-4` snapshot columns, so
 | `C-2` | conv readRow | `accepted - 1` | `0` |
 | `C-1` | conv writeRows | `K-1+span-1` | `K-1` |
 
+The single-token decode entry points reject `cached_lens` for `C >= 5`.
+Cached-length column selection is only the legacy raw-table mode (`C <= 4`);
+decode does not infer MTP snapshot or Conv `readRow/writeRows` semantics from
+`cached_lens`. MTP verify spans use the prefill entry points. Standalone
+non-speculative SSM decode consumes the already-resolved column 0 with
+`cached_lens=nullptr`.
+
 Rules: the adapter rewrites column 0 (and the snapshot columns) before every
 forward via masked scatter; entries hold page ids where page zero is null.
 Kernels: token `t` of span `[start, end)` writes column `1+(t-start)` while it
-lies within `[1, C-4]` (zero = skip); the span-final token beyond those columns
-commits to the column-0 page (this is exactly the `C == 1` legacy behavior for
-long prefills). Column `C-3` is never a snapshot target: the conv rolling
+lies within `[1, C-4]` (zero = skip). The span-final token commits to the
+column-0 page when its snapshot target is null or beyond those columns, so
+non-speculative rows persist their final live state for every span length;
+this is exactly the `C == 1` legacy behavior for long prefills.
+Column `C-3` is never a snapshot target: the conv rolling
 window must stay on the live page, because under `mamba_cache_mode "none"`
 the scheduler never promotes accepted pages, so a window that followed
 `accepted - 1` would jump pages whenever acceptance varies between steps and
@@ -96,15 +105,3 @@ segments. Layout 1 retains the standard `[pages, rows, channels]` contract.
 Kpool tails are
 FP32 `[tail_blocks, ring_rows, 2*index_head_dim]` with
 `ring_rows >= indexKpool`, normally `indexKpool+num_spec`.
-
-## 6. Deployment validation
-
-Build GVirt/xlite against CANN 9.2.0 and deploy both its extension and
-`libxlite.so`, then deploy the matching vllm-ascend sources. Target environment:
-vLLM 0.32.0 (empty target), torch 2.10.0, torch_npu 2.10.0.post7.
-Run `tests/kernels/gdn_prefill_paged.py`, the kpool chain test, and GLM5 KDA
-tests on NPU before end-to-end validation. GLM-5.3-Flash w8a8 TP8 acceptance
-uses eager MTP with num_spec=1, xlite graph enabled and full_mode=false.
-Check startup without shims, accepted/drafts metrics, precision_short.py
-(10 questions twice), and absence of Tracebacks. Hardware results must be
-reported separately from source/static checks.

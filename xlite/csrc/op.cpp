@@ -3223,6 +3223,10 @@ static void CheckGdnPageMetadata(const XTensor &indices, const XTensor *cachedLe
                          indices.stride.size() == 2 && indices.stride[1] == 1 &&
                          indices.stride[0] >= indices.shape[1];
     bool valid = indices.dtype == INT32 && (table1d || table2d);
+    if (valid && cachedLens != nullptr && table2d && indices.shape[1] >= 5) {
+        throw std::runtime_error(
+            "GDN decode: cached_lens is unsupported for widened MTP tables (C >= 5)");
+    }
     if (cachedLens != nullptr) {
         valid = valid && table2d && blockSize != 0 && cachedLens->dtype == INT32 &&
                 cachedLens->shape.size() == 1 && cachedLens->numel >= batch &&
@@ -3264,12 +3268,13 @@ void XliteOpConv1dAndSiLUPaged(XRuntime &rt, XTensor &state, XTensor &input, XTe
         output.stride != std::vector<size_t>{channels, 1} ||
         weight.stride != (weight.shape.size() == 2 ? std::vector<size_t>{width, 1}
                                                    : std::vector<size_t>{width, width, 1}) ||
-        channels == 0 || channels % 64 != 0 || state.shape.size() != 3 || state.shape[1] < width - 1 ||
-        state.shape[0] < 2 || state.shape[0] > UINT32_MAX || state.shape[2] != stateChannels ||
-        state.stride.size() != 3 || state.stride[2] != 1 || state.stride[1] != stateRowStride ||
-        state.stride[0] < state.shape[1] * stateRowStride || stateIndices.dtype != INT32 ||
-        weight.shape[0] != channels || (stateLayout == 1 && chanOffset != 0) ||
-        chanOffset > stateChannels - channels || chanOffset % 64 != 0) {
+        channels == 0 || channels % 64 != 0 || state.shape.size() != 3 ||
+        state.shape[1] < width - 1 || state.shape[0] < 2 || state.shape[0] > UINT32_MAX ||
+        state.shape[2] != stateChannels || state.stride.size() != 3 || state.stride[2] != 1 ||
+        state.stride[1] != stateRowStride || state.stride[0] < state.shape[1] * stateRowStride ||
+        stateIndices.dtype != INT32 || weight.shape[0] != channels ||
+        (stateLayout == 1 && chanOffset != 0) || chanOffset > stateChannels - channels ||
+        chanOffset % 64 != 0) {
         throw std::runtime_error("conv: unsupported native SD page descriptor");
     }
     KERNEL_PTR_TYPE(conv1d_and_silu_paged) * launchKernel;
@@ -4120,8 +4125,7 @@ static void Conv1dPrefillImpl(XRuntime &rt, XTensor &state, XTensor &input, XTen
         stateIndices.shape[0] < batch || stateIndices.shape[1] > UINT32_MAX ||
         (stateIndices.shape[1] != 1 && stateIndices.shape[1] < 3) ||
         stateIndices.stride != std::vector<size_t>{stateIndices.shape[1], 1} ||
-        weight.shape[0] != channels ||
-        (stateLayout == 1 && chanOffset != 0) ||
+        weight.shape[0] != channels || (stateLayout == 1 && chanOffset != 0) ||
         chanOffset > stateChannels - channels || chanOffset % 64 != 0) {
         throw std::runtime_error("conv: unsupported native SD page descriptor");
     }
@@ -4142,9 +4146,9 @@ static void Conv1dPrefillImpl(XRuntime &rt, XTensor &state, XTensor &input, XTen
         uint32_t tableColumns;
         GdnTableGeometry(stateIndices, tableRowStride, tableColumns);
         kernel(std::min(rt.aivNum, batch * (channels / 64)), rt.stream, stateBase, input.ptr,
-               weight.ptr, output.ptr, batch, channels, width, stateIndices.ptr,
-               state.stride[0], stateLayout, state.shape[0], starts->ptr, initial->ptr,
-               tableRowStride, tableColumns, input.shape[0]);
+               weight.ptr, output.ptr, batch, channels, width, stateIndices.ptr, state.stride[0],
+               stateLayout, state.shape[0], starts->ptr, initial->ptr, tableRowStride, tableColumns,
+               input.shape[0]);
         return;
     }
 }
@@ -4189,7 +4193,7 @@ static void RecurrentPrefillImpl(XRuntime &rt, XTensor &query, XTensor &key, XTe
          (stateIndices->numel < batch || stateIndices->stride != std::vector<size_t>{1})) ||
         (stateIndices->shape.size() == 2 &&
          (stateIndices->shape[0] < batch || stateIndices->shape[1] > UINT32_MAX ||
-         (stateIndices->shape[1] != 1 && stateIndices->shape[1] < 5) ||
+          (stateIndices->shape[1] != 1 && stateIndices->shape[1] < 5) ||
           stateIndices->stride.size() != 2 || stateIndices->stride[1] != 1 ||
           stateIndices->stride[0] != stateIndices->shape[1])) ||
         (stateIndices->shape.size() != 1 && stateIndices->shape.size() != 2)) {

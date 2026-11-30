@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
+
 from xlite._C import (
     Runtime,
     conv1d_and_silu_prefill_paged,
@@ -103,9 +104,7 @@ def check_handoff(rt, heads, state_dtype, rows):
         -5.0,
         1e-6,
     )
-    torch.testing.assert_close(
-        output.cpu(), expected.reshape(2, channels).cpu(), rtol=0.035, atol=0.002
-    )
+    torch.testing.assert_close(output.cpu(), expected.reshape(2, channels).cpu(), rtol=0.035, atol=0.002)
     # Bound state error separately from BF16 output error. A failure here is a
     # diagnostic finding, not proof that any particular rounding step caused it.
     actual, reference = state.cpu().float(), expected_state.cpu().float()
@@ -118,20 +117,13 @@ def check_handoff(rt, heads, state_dtype, rows):
         "max",
         error.abs().max().item(),
         "rms_ratio",
-        (
-            error.square().mean().sqrt()
-            / reference.square().mean().sqrt().clamp_min(1e-8)
-        ).item(),
+        (error.square().mean().sqrt() / reference.square().mean().sqrt().clamp_min(1e-8)).item(),
         flush=True,
     )
-    assert (
-        error.square().mean().sqrt() <= 0.01 * reference.square().mean().sqrt() + 1e-6
-    )
+    assert error.square().mean().sqrt() <= 0.01 * reference.square().mean().sqrt() + 1e-6
     assert error.abs().max() <= 0.005
     saved_state = saved.as_strided(state.shape, state.stride())
-    torch.testing.assert_close(
-        state[[0, 2, 4]].cpu(), saved_state[[0, 2, 4]], rtol=0, atol=0
-    )
+    torch.testing.assert_close(state[[0, 2, 4]].cpu(), saved_state[[0, 2, 4]], rtol=0, atol=0)
     for page in range(pages):
         torch.testing.assert_close(
             raw[page * pitch + heads * dim * dim : (page + 1) * pitch].cpu(),
@@ -194,9 +186,7 @@ def check_handoff(rt, heads, state_dtype, rows):
         -5.0,
         1e-6,
     )
-    torch.testing.assert_close(
-        output.cpu(), expected.reshape(4, channels).cpu(), rtol=0.035, atol=0.002
-    )
+    torch.testing.assert_close(output.cpu(), expected.reshape(4, channels).cpu(), rtol=0.035, atol=0.002)
     actual, reference = state.cpu().float(), expected_state.cpu().float()
     error = actual - reference
     print(
@@ -207,23 +197,16 @@ def check_handoff(rt, heads, state_dtype, rows):
         "max",
         error.abs().max().item(),
         "rms_ratio",
-        (
-            error.square().mean().sqrt()
-            / reference.square().mean().sqrt().clamp_min(1e-8)
-        ).item(),
+        (error.square().mean().sqrt() / reference.square().mean().sqrt().clamp_min(1e-8)).item(),
         flush=True,
     )
-    assert (
-        error.square().mean().sqrt() <= 0.01 * reference.square().mean().sqrt() + 1e-6
-    )
+    assert error.square().mean().sqrt() <= 0.01 * reference.square().mean().sqrt() + 1e-6
     assert error.abs().max() <= 0.005
     assert torch.count_nonzero(state[0]) == 0
 
     conv_pitch = rows * 3 * channels + 128
     storage = torch.zeros(pages * conv_pitch, device="npu", dtype=torch.bfloat16)
-    conv = storage.as_strided(
-        (pages, rows, 3 * channels), (conv_pitch, 3 * channels, 1)
-    )
+    conv = storage.as_strided((pages, rows, 3 * channels), (conv_pitch, 3 * channels, 1))
     weight = random_input(4, 3 * channels)
     prefill = causal_conv1d(
         random_input(tokens, 3 * channels),
@@ -257,9 +240,7 @@ def check_handoff(rt, heads, state_dtype, rows):
             state_layout=2,
             chan_offset=stream * channels,
         )
-        torch.testing.assert_close(
-            out.cpu(), expected[:, channel_slice].cpu(), rtol=0.035, atol=0.002
-        )
+        torch.testing.assert_close(out.cpu(), expected[:, channel_slice].cpu(), rtol=0.035, atol=0.002)
     torch.testing.assert_close(conv.cpu(), reference_conv.cpu(), rtol=0, atol=0)
     expected_storage = before.clone()
     expected_storage.as_strided(conv.shape, conv.stride()).copy_(reference_conv.cpu())
@@ -277,8 +258,7 @@ def check_handoff(rt, heads, state_dtype, rows):
             run_mode=1,
             num_accepted_tokens=accepted,
         )
-        locs = torch.tensor([[3, 0, 0, 0, 0, 4], [1, 0, 0, 0, 0, 4]],
-                            device="npu", dtype=torch.int32)
+        locs = torch.tensor([[3, 0, 0, 3, 0, 4], [1, 0, 0, 1, 0, 4]], device="npu", dtype=torch.int32)
         for stream in range(3):
             channel_slice = slice(stream * channels, (stream + 1) * channels)
             xs = x[:, channel_slice].contiguous()
@@ -286,24 +266,20 @@ def check_handoff(rt, heads, state_dtype, rows):
             out = torch.empty_like(xs)
             torch.npu.synchronize()
             conv1d_and_silu_prefill_paged(
-                rt,
-                xs,
-                conv,
-                ws,
-                out,
-                locs,
-                verify_starts,
-                initial,
+                rt=rt,
+                input=xs,
+                state=conv,
+                weight=ws,
+                output=out,
+                indices=locs,
+                starts=verify_starts,
+                initial=initial,
                 state_layout=2,
                 chan_offset=stream * channels,
             )
-            torch.testing.assert_close(
-                out.cpu(), expected[:, channel_slice].cpu(), rtol=0.035, atol=0.002
-            )
+            torch.testing.assert_close(out.cpu(), expected[:, channel_slice].cpu(), rtol=0.035, atol=0.002)
         expected_storage = before.clone()
-        expected_storage.as_strided(conv.shape, conv.stride()).copy_(
-            reference_conv.cpu()
-        )
+        expected_storage.as_strided(conv.shape, conv.stride()).copy_(reference_conv.cpu())
         torch.testing.assert_close(storage.cpu(), expected_storage, rtol=0, atol=0)
     print(
         f"PASS native -> xlite: heads={heads}, state={state_dtype}, conv_rows={rows}",
@@ -318,7 +294,7 @@ def main():
     args = parser.parse_args()
     torch.npu.set_device(args.device)
     # xlite context must precede every NPU tensor allocation.
-    rt = Runtime(args.device, 64)
+    rt = Runtime(args.device, size=64)
     for heads in args.heads:
         for dtype in (torch.float32, torch.bfloat16):
             for rows in (3, 4):

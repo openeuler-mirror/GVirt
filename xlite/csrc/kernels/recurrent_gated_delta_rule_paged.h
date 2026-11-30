@@ -614,15 +614,18 @@ public:
                     MatVec(stateF, q, outF);
                     StoreVector(outGm[vo], outF, 64);
                     // MTP widened table: token t of span [start, end) snapshots
-                    // to column 1+(t-start) while within [1, C-4] (0 = skip);
-                    // the span-final token beyond the snapshot columns commits
-                    // to the col-0 page (legacy long-prefill behavior).
+                    // to column 1+(t-start) while within [1, C-4]. A zero page
+                    // skips, except on the span-final token: it falls back to
+                    // col 0 so a non-spec row (only col 1 names the live page)
+                    // always persists its final state. A final token beyond the
+                    // snapshot columns keeps the legacy col-0 commit.
                     uint64_t rowBase = (uint64_t)b * tableRowStride;
                     uint32_t col = (uint32_t)(t - start) + 1;
                     int32_t writePage = 0;
                     if (tableColumns > 3 && col < tableColumns - 3) {
                         writePage = indicesView.GetValue(rowBase + col);
-                    } else if (t == end - 1) {
+                    }
+                    if (writePage == 0 && t == end - 1) {
                         writePage = indicesView.GetValue(rowBase);
                     }
                     if (writePage > 0 && (uint32_t)writePage < numPages) {

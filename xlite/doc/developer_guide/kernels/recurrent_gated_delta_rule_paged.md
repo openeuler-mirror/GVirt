@@ -31,6 +31,14 @@ Q/K 由调用者预先 L2 归一化,kernel 对 Q 施加 `1/sqrt(K)`。
 | cached_lens(decode raw 表) | 输入 | `[B]` | int32 | 各请求已缓存长度 |
 | starts / initial(prefill) | 输入 | 连续 `int32[B+1]` / `int32[B]` | int32 | 段边界 / 初态标志(initial=0 忽略原页从零状态开始,非零从当前页继续) |
 
+decode 的 `cached_lens` raw-table 模式仅接受 `C <= 4`。`C >= 5` 按 hybrid MTP
+widened-table 契约保留，decode binding 会拒绝它与 `cached_lens` 的组合；non-spec
+SSM decode 省略 `cached_lens` 并读取已解析的第 0 列，不会从 cached length 推断
+snapshot 列。MTP verify span 使用 Prefill 入口。
+
+基础与 KDA widened prefill 的最终 token 若快照目标为空页，则回退写第 0 列；
+非 spec 行（仅第 1 列别名 live page）因此对任意 span 长度都持久化最终状态。
+
 约束(host `csrc/op.cpp` 的 `XliteOpRecurrentGatedDeltaRulePaged` 与 `RecurrentPrefillImpl`):Hk/Hv 为正且 Hk 整除 Hv;K 是 16 的倍数且不超过 128;V 是 64 的倍数且不超过 128(即 64 或 128);**prefill 另要求 `Hv <= XLITE_GDN_GATE_CAP = 4096`**(`csrc/gdn_metadata.h` 的 `XLITE_GDN_GATE_CAP`,门控行 UB 缓冲 `decayRow`/`betaRow` 各容纳 4096 个 FP32 元素)。state 页描述符要求 `shape[1..3] == (Hv, V, K)` 且 dim-0 步长不小于 `Hv*V*K`。
 
 ## 支持的数据类型

@@ -449,9 +449,10 @@ public:
     // One task owns a sequence/head/V tile throughout the query. FP32 scratch
     // remains in UB; each token's snapshot follows the widened page table:
     // token t of span [start, end) writes column 1+(t-start) while that lies
-    // within [1, C-4] (0 = skip); the span-final token beyond the snapshot
-    // columns commits to the col-0 page (legacy long-prefill behavior).
-    // Column C-3 is reserved for the conv page and is never a snapshot target.
+    // within [1, C-4] (0 = skip). The span-final token falls back to col 0
+    // when its snapshot target is null, so non-spec rows always persist their
+    // final state; a final token beyond the snapshot columns keeps the legacy
+    // col-0 commit. Column C-3 is reserved for the conv page.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {
         GlobalTensor<int32_t> boundsGm;
@@ -526,7 +527,8 @@ public:
                 int32_t writePage = 0;
                 if (tableColumns > 3 && col < tableColumns - 3) {
                     writePage = indicesTableGm.GetValue(rowBase + col);
-                } else if (t == end - 1) {
+                }
+                if (writePage == 0 && t == end - 1) {
                     writePage = indicesTableGm.GetValue(rowBase);
                 }
                 if (writePage > 0 && (uint32_t)writePage < numPages) {

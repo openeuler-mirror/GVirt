@@ -260,23 +260,32 @@ public:
         // Wait for the b-2 compute/writeback to release this buffer to MTE2.
         WaitFlag<HardEvent::MTE3_MTE2>(id);
 
-        int32_t page = GdnStatePage(stateIndicesGm, cachedLens, b, tableRowStride, tableColumns,
-                                    stateBlockSize, aligned != 0);
+        // Full MTP tables keep Conv on its live page, independent of the SSM
+        // read/snapshot columns. Single-token decode reads the explicit
+        // acceptance row; legacy/narrow tables retain resolved col0, row0.
+        uint64_t rowBase = (uint64_t)b * tableRowStride;
+        bool widened = cachedLens == nullptr && tableColumns > 4;
+        int32_t page = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 3)
+                               : GdnStatePage(stateIndicesGm, cachedLens, b, tableRowStride,
+                                              tableColumns, stateBlockSize, aligned != 0);
+        int32_t readRow = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
         if (page > 0 && (uint32_t)page < numPages) {
             uint64_t pageBase = (uint64_t)page * statePageStride;
             if constexpr (std::is_same<Dtype, float>::value) {
                 for (int r = 0; r < rows; ++r) {
-                    CopyGmToUbufAligned(sf[r * kChanTile],
-                                        stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        kChanTile * sizeof(float));
+                    CopyGmToUbufAligned(
+                        sf[r * kChanTile],
+                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        kChanTile * sizeof(float));
                 }
                 CopyGmToUbufAligned(sf[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
                                     kChanTile * sizeof(float));
             } else {
                 for (int r = 0; r < rows; ++r) {
-                    CopyGmToUbufAligned(sr[r * kChanTile],
-                                        stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        kChanTile * sizeof(Dtype));
+                    CopyGmToUbufAligned(
+                        sr[r * kChanTile],
+                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        kChanTile * sizeof(Dtype));
                 }
                 CopyGmToUbufAligned(sr[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
                                     kChanTile * sizeof(Dtype));
@@ -369,10 +378,11 @@ public:
     }
 
     // Paged path: vLLM-Ascend GDN conv pages. Per page layout is
-    // [stateRows, channels] (stateRows = K-1) with channels contiguous, which
-    // is the SD orientation used on Ascend. window = [row0..row(K-2), input];
-    // new state = [row1..row(K-2), input]. All rows/inputs are contiguous
-    // 64-channel slices, so no vgather-based window assembly is needed.
+    // [stateRows, channels] (stateRows >= K-1) with channels contiguous.
+    // Legacy/narrow tables read row0; full MTP tables read their explicit
+    // readRow. The shifted K-1 result rows are committed to the page head.
+    // All rows/inputs are contiguous 64-channel slices, so no vgather-based
+    // window assembly is needed.
     __aicore__ inline void ProcessPaged()
     {
         int K = (int)kernelDim;
