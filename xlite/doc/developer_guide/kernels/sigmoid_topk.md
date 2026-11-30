@@ -48,7 +48,7 @@ sigmoid_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias, float scale,
 | dtype 变体 | 源文件 | 说明 |
 |---|---|---|
 | `sigmoid_topk_float` | `csrc/kernels/sigmoid_topk_float.cpp` | scores/weightsMap 为 fp32 |
-| `sigmoid_topk_bfloat16_t` | `csrc/kernels/sigmoid_topk_bfloat16_t.cpp` | scores/weightsMap 为 bf16(核内 fp32 计算,输出 `vconv_f322bf16r` 转回) |
+| `sigmoid_topk_bfloat16_t` | `csrc/kernels/sigmoid_topk_bfloat16_t.cpp` | scores/weightsMap 为 bf16(核内 fp32 计算,输出经共享 `ConvertOutput`(bf16 `CAST_RINT`,即原 `vconv_f322bf16r`) 转回) |
 
 dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indices 须 INT32、routingMap 须 BIT1)。纯向量核。
 
@@ -56,29 +56,57 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 
 ### 任务划分
 
-`Run`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Run`):token 维跨核交错(`tokenIdx = block_idx; tokenIdx += block_num`,`SigmoidTopK::Run` 内 token 循环),每 token 独立。恒等索引 `indicesIn` 在循环外预取一次(`SigmoidTopK::Run` 开头 `copy_gm_to_ubuf_align_b32(indicesIn, ...)`),紧接 `SigmoidTopK::InitSortTail` 把排序补齐尾部的 lane 填成 `FLOAT_MIN`/索引 0;`biasIn` 在每 token 的 `CopyInScores` 中搬入(bias 是 fp32,见 `SigmoidTopK::CopyInScores`)——**当 bias 为空指针时跳过该次搬运**,改为在 `Run` 里用 `vector_dup` 把 `biasIn` 清零一次(`calcRepeat*64*4 == pad`,恰好覆盖整个缓冲区),使 `CalcGroupScores` 里两处无条件的 `vadd(..., biasIn, ...)` 成为加 0.0 的精确 no-op,无需为有/无 bias 复制两套分支。
+`Run`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Run`):token 维跨核交错(`tokenIdx = GetBlockIdx(); tokenIdx += GetBlockNum()`,`SigmoidTopK::Run` 内 token 循环),每 token 独立。恒等索引 `indicesIn` 在循环外预取一次(`SigmoidTopK::Run` 开头 `DataCopyPad(indicesInUb, ...)`),紧接 `SigmoidTopK::InitSortTail` 把排序补齐尾部的 lane 填成 `FLOAT_MIN`/索引 0;`biasIn` 同样在循环前一次性搬入(bias 是 fp32,`SigmoidTopK::Run` 开头的 has-bias 分支)——**当 bias 为空指针时跳过该次搬运**,改为在 `Run` 里用 `Duplicate` 把 `biasIn` 清零一次(`calcRepeat*64*4 == pad`,恰好覆盖整个缓冲区),使 `CalcGroupScores` 里两处无条件的 `Add(..., biasInUb, ...)` 成为加 0.0 的精确 no-op,无需为有/无 bias 复制两套分支。空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员。
 
 ### 单 token 流水(6 阶段)
 
 1. **`InitOutBuf`**(`SigmoidTopK::InitOutBuf`):清零输出位图与权重行;
 2. **`CopyInScores`**(`SigmoidTopK::CopyInScores`):得分 + bias 搬入(bf16 经 `scoresInTmp` 中转);
-3. **`CalcSigmoid`**(`SigmoidTopK::CalcSigmoid`):bf16 转 fp32 后,`vector_dup(0)` + `vsub` 得 `-x`,`vexp`、`vadd`(+1)、`vdiv` 得 `1/(1+exp(-x))`,存入 `calc_unbiased`。其中在 `vsub` 后即 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)` 提前释放搬入缓冲(`SigmoidTopK::CalcSigmoid` 内提前释放 MTE2 段),使**下一 token 的得分搬入与本 token 的 exp/div 计算重叠**;
+3. **`CalcSigmoid`**(`SigmoidTopK::CalcSigmoid`):bf16 经共享 `ConvertInput`(升精度 `CAST_NONE`)转 fp32 后,`Duplicate(0)` + `Sub` 得 `-x`,`Exp`、`Add`(+1)、`Div` 得 `1/(1+exp(-x))`,存入 `calc_unbiased`。其中在 `Sub` 后即 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 提前释放搬入缓冲(`SigmoidTopK::CalcSigmoid` 内提前释放 MTE2 段),使**下一 token 的得分搬入与本 token 的 exp/div 计算重叠**;
 4. **`CalcGroupScores`**(`SigmoidTopK::CalcGroupScores`):
    - `nGroup == 1`:直接 `scores = calc_unbiased + bias`(`SigmoidTopK::CalcGroupScores` 内 `nGroup == 1` 分支),无分组;
-   - `nGroup > 1`:`calc = calc_unbiased + bias`;对每组做 `vbitsort`(组内按 `SORT_BLOCK_SIZE=32` 位排序),S 管线取 `sortTmp[0] + sortTmp[2]` 即**组内 top2 之和**作为组得分(降序排序的前两个值载荷位于偏移 0 和 2,`SigmoidTopK::CalcGroupScores` 内组循环 `sortTmp[0] + sortTmp[2]`);再对 `nTopkGroup` 个组得分 `vbitsort` + `vreducev2` 抽出被选组号 `groupIndices`;最后 S 管线把被选组的 `calc`(biased 得分)与 `indicesIn`(对应索引段)按组拷贝拼接成连续候选区 `scores`/`indices`(每组 `nExpertsPerGroup` 个,`SigmoidTopK::CalcGroupScores` 内 `copy_ubuf_to_ubuf` 拼接循环),未选组专家即被剔除;
-5. **`SelectTopK`**(`SigmoidTopK::SelectTopK`)—— **排序式 topk + 多块循环归并**(候选长度 `nScores` 超过 4 个 32 元素块时,如 256 专家/8 组×4 组=128 候选)。由于 `vmrgsort4` 是**无条件 4 路归并**,排序宽度必须 ≥ `4*SORT_BLOCK_SIZE = 128`;当 `nScores < 128`(如 GLM-4.7-Flash 的 64 专家)时用 `nSortScores = max(nScores, 128)` 补齐,并把 `scores`/`indices`/`indicesIn`/`sortTmp`/`sortMrgTmp` 按补齐后的宽度定尺。补出的 lane 由 `SigmoidTopK::InitSortTail` 一次性填 `FLOAT_MIN`/索引 0——必然排在最后,既抢不到 topK 名额,也不会给 `vgather` 喂越界索引。注意 `nGroup == 1` 时 `CalcGroupScores` 的 `vadd` 按 `calcRepeat` 整 repeat 写 `scores`,专家数非 64 整数倍(如 96)时写宽越过 `nRoutedExperts` 覆写补齐段:因此 `SelectTopK` 排序前先调 `SigmoidTopK::PadScoresTail` 每 token 重钉 `FLOAT_MIN`(S 标量写,两侧 `PIPE_ALL` 栅栏分别保序于 V 管线写入/读取);`nGroup > 1` 拼接循环恰好只写 `nScores` 个 lane,一次性填充仍然有效:
-   - `vbitsort(sortTmp, scores, ...)` 对全部候选按 32 一组位排序;
-   - `vmrgsort4` 先归并前 4 块(`validBits=0xF`),结果拷回 `sortTmp`;
-   - `for i in 4..4+tailLen`:`vmrgsort4` 二路归并("累计结果" + "下一块",`validBits=0b11`,长度编码 `32*i | 32<<16`)逐块并入(`SigmoidTopK::SelectTopK` 内 `for (i = 4; ...)` 归并循环)——tailLen = `nSortScores/32 - 4`,实现为 `nSortBlocks > 4 ? nSortBlocks - 4 : 0`,避免 `nScores < 128` 时 uint64 下溢;
-   - `vreducev2` 抽 topK 索引 `indicesTopK`;`vmuls(idx, 4)` 把索引转字节偏移,`vgather` 从 `calc_unbiased`(pre-bias sigmoid)按索引收集权重 `weightsTopK`(`SigmoidTopK::SelectTopK` 内 `vgather(calc_unbiased)`);
-   - `normTopKProb` 时 `ReduceSum`+`vbrcb`+`vdiv` 归一;`vmuls` 乘 `scale`;
+   - `nGroup > 1`:`calc = calc_unbiased + bias`;对每组做 `Sort32`(proposal API,2201 落 `vbitsort` 原语;组内按 `SORT_BLOCK_SIZE=32` 位排序),S 管线取 `sortTmp[0] + sortTmp[2]` 即**组内 top2 之和**作为组得分(降序排序的前两个值载荷位于偏移 0 和 2,`SigmoidTopK::CalcGroupScores` 内组循环 `sortTmpUb.GetValue(0) + GetValue(2)`);再对 `nTopkGroup` 个组得分 `Sort32` + `vreducev2`(经 GatherMask 非弃用立即数形态发射)抽出被选组号(存入 `groupIndicesUb` 视图,原 `groupIndices` raw 槽位已由该视图替代);最后 S 管线把被选组的 `calc`(biased 得分)与 `indicesIn`(对应索引段)按组拷贝拼接成连续候选区 `scores`/`indices`(每组 `nExpertsPerGroup` 个,`SigmoidTopK::CalcGroupScores` 内 `DataCopy`(UB→UB) 拼接循环),未选组专家即被剔除;
+5. **`SelectTopK`**(`SigmoidTopK::SelectTopK`)—— **排序式 topk + 多块循环归并**(候选长度 `nScores` 超过 4 个 32 元素块时,如 256 专家/8 组×4 组=128 候选)。由于 `vmrgsort4` 是**无条件 4 路归并**(AscendC `MrgSort` 落同一条原语),排序宽度必须 ≥ `4*SORT_BLOCK_SIZE = 128`;当 `nScores < 128`(如 GLM-4.7-Flash 的 64 专家)时用 `nSortScores = max(nScores, 128)` 补齐,并把 `scores`/`indices`/`indicesIn`/`sortTmp`/`sortMrgTmp` 按补齐后的宽度定尺。补出的 lane 由 `SigmoidTopK::InitSortTail` 一次性填 `FLOAT_MIN`/索引 0——必然排在最后,既抢不到 topK 名额,也不会给 `Gather` 喂越界索引。注意 `nGroup == 1` 时 `CalcGroupScores` 的 `Add` 按 `calcRepeat` 整 repeat 写 `scores`,专家数非 64 整数倍(如 96)时写宽越过 `nRoutedExperts` 覆写补齐段:因此 `SelectTopK` 排序前先调 `SigmoidTopK::PadScoresTail` 每 token 重钉 `FLOAT_MIN`(S 标量写,两侧 `PIPE_ALL` 栅栏分别保序于 V 管线写入/读取);`nGroup > 1` 拼接循环恰好只写 `nScores` 个 lane,一次性填充仍然有效:
+   - `Sort32(sortTmp, scores, ...)` 对全部候选按 32 一组位排序;
+   - `MrgSort` 先归并前 4 块(`validBit=0xF`),结果经 `DataCopy` 拷回 `sortTmp`;
+   - `for i in 4..4+tailLen`:`MrgSort` 二路归并("累计结果" + "下一块",`validBit=0b11`,长度编码 `32*i | 32<<16`)逐块并入(`SigmoidTopK::SelectTopK` 内 `for (i = 4; ...)` 归并循环)——tailLen = `nSortScores/32 - 4`,实现为 `nSortBlocks > 4 ? nSortBlocks - 4 : 0`,避免 `nScores < 128` 时 uint64 下溢;
+   - `vreducev2`(经 GatherMask 非弃用立即数形态发射)抽 topK 索引 `indicesTopK`;`Muls`(int32 视图, Level-0)把索引 ×4 转字节偏移,`Gather` 从 `calc_unbiased`(pre-bias sigmoid)按索引收集权重 `weightsTopK`(`SigmoidTopK::SelectTopK` 内 `Gather(calcUnbiasedU32)` 段);
+   - `normTopKProb` 时 `ReduceSum`(helper)+`Brcb`+`Div`(Level-0) 归一;`Muls` 乘 `scale`;
 6. **`FillOutMap` / `CopyOutMap`**(`SigmoidTopK::FillOutMap` 与 `CopyOutMap`):S 管线标量循环 `bitmapSet` + 稀疏权重 scatter,bf16 转换后位图与权重行搬出到 GM。
 
-### UB 内存布局与同步
+### CCE→AscendC 迁移面与保留面
+
+本内核已完成路线 A 迁移(`csrc/kernels/sigmoid_topk.h`),CCE 内联调用替换为 AscendC API,函数骨架、UB 布局、事件编排与数值逐位不变:
+
+| 原 CCE 调用 | AscendC 替换 | 备注 |
+|---|---|---|
+| `copy_gm_to_ubuf_align_b32` / `copy_ubuf_to_gm_align_b32` | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | 按首元素 `sizeof` 编译期选 b32/b16 原语(与原直调同一条),字节长度不变;GM 侧 `operator[]` 元素偏移视图定址 |
+| `copy_ubuf_to_ubuf` | `DataCopy`(UB→UB,`DataCopyParams`) | 同字段替换(nBurst=blockCount、lenBurst=blockLen[32B 块]、gap=0),impl(`DataCopyUB2UBImpl`)落同一条原语 |
+| `vector_dup`(repeat 粒度、连续 dst) | `Duplicate`(Level-2 count) | count 包络 = repeat × 64 lanes,覆盖区间与原 repeat 写逐位一致 |
+| `vsub`/`vadd`/`vdiv`/`vexp`(连续 stride) | `Sub`/`Add`/`Div`/`Exp`(Level-2 count) | 同上包络;原地 `Sub(x, x, y)` 合法(向量单元先读后写) |
+| `vconv_bf162f32` / `vconv_f322bf16r`(`set_vector_1src_xt` 打包) | 共享 `ConvertInput`/`ConvertOutput`(Level-0 全掩码 repeat 形态) | 升精度仅 `NONE`(fp16/bf16 双向);bf16 出口 `RINT` 即 round-to-nearest-even;包络 = repeat×64 == 原 count 精确值 |
+| `vbitsort` | `Sort32`(proposal API) | 经 `VbitsortCal` 落同一条原语,repeat 原样传递 |
+| `vmrgsort4` | `MrgSort`(proposal API 6 参公共形态) | config(`repeat[7:0]\|validBit[11:8]\|suspension[12]`)与 lengths(每 16bit 一路)的打包和原手工位拼逐位一致;`isExhaustedSuspension=false`(默认)时无 S 管线副作用(`sortedNum` 不写出);未用路绑同址视图,validBit 硬件屏蔽 |
+| `vgather(dst, idx, (uint64_t)base, dstRep, rep)` | `Gather`(Level-0:`dst, src, srcOffset, srcBaseOffset, mask, repeatTime, dstRepStride`) | **vgather 首个迁移样本**:impl 内 `offsetAddr = (uint64_t)srcLocal + srcBaseOffset`,把 src 绑 base 原址的 u32 视图、`srcBaseOffset=0` 即等价原裸地址实参;**mask 形参按元素计**(64 = 全掩码 repeat=1,Level-2 count 形态内部即如此传),`dstRepStride` 原值保留(repeat=1 下不生效) |
+| `vbrcb(dst, src, dstBlk, dstRep, rep)` | `Brcb`(`repeatTime` + `BrcbRepeatParams{dstBlk, dstRep}`) | **vbrcb 首个迁移样本**:落同一条原语,步长原值传递;impl 入口 `ResetMask()` 在全掩码状态下为 no-op |
+| `vmuls`(int32 索引 ×4,`srcBlk=0` 非规范 stride) | `Muls`(Level-0:`mask[]` + `UnaryRepeatParams`) | src 步长 0 = repeat 内 8 个源块复读同一 32B 块(索引按 k%8 复读),Level-2 会改取规范 stride 改变行为,必须 Level-0 显式传原值 |
+| `vdiv`(src1 步长 `0,0` 广播读归一和) | `Div`(Level-0:`mask[]` + `BinaryRepeatParams`) | 同上理由;与 `Brcb` 输出的数据流按原指令组合逐位保持 |
+| `vmuls`(规范 stride) | `Muls`(Level-2,count=64) | 常规替换 |
+| `set_flag`/`wait_flag`/`pipe_barrier`/`set_atomic_none`/`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`/`PipeBarrier`/`SetAtomicNone`/`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变(含 `S_MTE3`、`S_V`/`V_S` 双向) |
+| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | bias 的空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员;排序/归约缓冲按 int32/uint32 语义各绑一个同址视图(`Gather`/`Brcb`/`Muls` 调用面) |
+| UB 标量读写 `*(p + i)` / `p[i]` | `LocalTensor::SetValue/GetValue` | S 管线同一条解引用 |
+
+**迁移面注记**(`vreducev2` 已于 R16 换出;树归约 helper 仍属共享头 CCE 签名保留面):
+
+- `vreducev2` ×2(组选路抽组号、`SelectTopK` 抽 topK 索引):R16 换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),两处调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
+- `kernel_macro.h` 的 `ReduceSum`/`SetMask`/`bitmapSet` helper:共享头,按 `__ubuf__` 裸指针交互(`reduceTmp`/`weightsTopK`/`routingMapOut` 等槽位为此保留 raw 指针地址簿);
+- `set_mask_norm`/`set_vector_mask` 全局初始化与恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)、`SetMask` 及 Level-0 `Muls`/`Div` 不自管掩码状态(判据),不可删。
+
+**迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。
 
 `Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配:`scoresIn`/`biasIn`/`routingMapOut`/`weightsOut`/`calc_unbiased`/`calc`/`reduceTmp` 各一份 pad;**被排序触碰的** `indicesIn`/`scores`/`indices` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmp`/`sortMrgTmp` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScores`/`groupIndices`/`weightsTopK`/`indicesTopK` 各一个 256B 向量块;bf16 额外 `scoresInTmp`/`weightsOutTmp`。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
 
-同步轨道:V↔MTE2 EVENT_ID0(得分搬入)、MTE3↔V EVENT_ID0/1(位图/权重搬出)、V↔S EVENT_ID0(排序结果供标量读,如组 top2、被选组拼接)。`CalcSigmoid` 中提前释放 MTE2 轨道实现 token 间搬入/计算重叠是本算子流水的一个特点(`SigmoidTopK::CalcSigmoid` 内 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)` 提前释放段)。
+同步轨道:V↔MTE2 EVENT_ID0(得分搬入)、MTE3↔V EVENT_ID0/1(位图/权重搬出)、V↔S EVENT_ID0(排序结果供标量读,如组 top2、被选组拼接)。`CalcSigmoid` 中提前释放 MTE2 轨道实现 token 间搬入/计算重叠是本算子流水的一个特点(`SigmoidTopK::CalcSigmoid` 内 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 提前释放段)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
