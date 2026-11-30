@@ -35,11 +35,11 @@ host 校验 `input.dtype == INT8 && shape 为 2D && shape[1] % 2 == 0`(`csrc/op.
 ### 分块与多 Block 并行
 
 - 无 k 切块,整行一次搬入(`k_pad = ROUND_UP(k, 256)` 按 INT8 向量粒度对齐);
-- 行间按 block 跨步认领:每个 block 处理 `n = ceil((m - block_idx) / block_num)` 行,行号自 `block_idx` 起按 `block_num` 跨步推进(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `uint32_t n = (m - block_idx + block_num - 1) / block_num`),输入/输出各 ping-pong。
+- 行间按 block 跨步认领:每个 block 处理 `n = ceil((m - GetBlockIdx()) / GetBlockNum())` 行,行号自 `GetBlockIdx()` 起按 `GetBlockNum()` 跨步推进(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `uint32_t n = (m - GetBlockIdx() + GetBlockNum() - 1) / GetBlockNum()`),输入/输出各 ping-pong。
 
 ### tile overlap 三级解耦流水
 
-每个 block 对自己认领的行做三级重叠:迭代 `i` 同时执行 `store(i-1)` ∥ `load(i+1)` ∥ `compute(i)`(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `store row (i-1)`/`Load row (i+1)`/`Compute row (i)` 注释块)。关键在于 **MTE2/MTE3 的 DMA 指令先于 V 的 `wait_flag` 下发**:V 即便阻塞在等待上,已派发的 load/store 仍在推进,使访存与计算真正重叠。结构为 prologue(载入第 0、1 行并算第 0 行)→ 稳态循环(store 上一行 + 预取下一行 + 计算当前行)→ epilogue(store 末行)→ drain 清算残留 flag(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `Prologue`/`Steady state`/`Epilogue`/`Drain` 注释块)。
+每个 block 对自己认领的行做三级重叠:迭代 `i` 同时执行 `store(i-1)` ∥ `load(i+1)` ∥ `compute(i)`(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `store row (i-1)`/`Load row (i+1)`/`Compute row (i)` 注释块)。关键在于 **MTE2/MTE3 的 DMA 指令先于 V 的 `WaitFlag` 下发**:V 即便阻塞在等待上,已派发的 load/store 仍在推进,使访存与计算真正重叠。结构为 prologue(载入第 0、1 行并算第 0 行)→ 稳态循环(store 上一行 + 预取下一行 + 计算当前行)→ epilogue(store 末行)→ drain 清算残留 flag(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `Prologue`/`Steady state`/`Epilogue`/`Drain` 注释块)。
 
 ### UB 内存布局(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`)
 
@@ -48,28 +48,50 @@ host 校验 `input.dtype == INT8 && shape 为 2D && shape[1] % 2 == 0`(`csrc/op.
 | in_buf_0 / in_buf_1 | k_pad (int8) | 输入行 ping-pong |
 | low_and_buf | k_pad (int8) | `x & 0x0F` 结果 |
 | work_fp16 | k_pad × half | 低 nibble 的 fp16 工作区 |
-| vand_mask_buf | k_pad × half | 0x0F0F 掩码(int16 视图) |
+| vand_mask | k_pad × half 槽(int16 视图) | 0x0F0F 掩码 |
 | fp16_buf | k_pad × half | 原值 fp16,后用作高 nibble fp16 |
 | out_low_0/1, out_high_0/1 | kh_pad (int8) | 低/高 nibble 的 INT4-packed 输出 ping-pong(kh_pad = ROUND_UP(k/2, 256)) |
 
 ### 流水线同步(MTE2 / V / MTE3)
 
-三管线事件协议,`eid = EVENT_ID0/1` ping-pong,循环前预置 4 条 `set_flag`(每 eid 两个方向):`V→MTE2` 各一条把两个 in 缓冲标记为已释放(首次 `unpack_load` 不阻塞),`MTE3→V` 各一条把两个 out 缓冲标记为空闲(首次 `unpack_compute` 不阻塞);结尾对称地以 4 条 `wait_flag` 排空残余事件:
+三管线事件协议,`eid = EVENT_ID0/1` ping-pong,循环前预置 4 条 `SetFlag`(每 eid 两个方向):`V→MTE2` 各一条把两个 in 缓冲标记为已释放(首次 `unpack_load` 不阻塞),`MTE3→V` 各一条把两个 out 缓冲标记为空闲(首次 `unpack_compute` 不阻塞);结尾对称地以 4 条 `WaitFlag` 排空残余事件:
 
-- `unpack_load`:`wait_flag(V→MTE2, eid)` 等 V 释放 in 缓冲 → GM→UB → `set_flag(MTE2→V, eid)` 就绪;
-- `unpack_compute`:`wait_flag(MTE2→V, eid)` 等输入就绪;`vand`/`vconv` 读完输入后 `set_flag(V→MTE2, eid)` 释放 in 缓冲;`wait_flag(MTE3→V, eid)` 等上一轮 store 回收 out 缓冲,INT4 打包(`vconv_f162s4`/`vconv_f162s4f`)后 `set_flag(V→MTE3, eid)` 交给写出;
-- `unpack_store`:`wait_flag(V→MTE3, eid)` 等输出就绪 → 两行 UB→GM → `set_flag(MTE3→V, eid)` 回收 out 缓冲。
+- `unpack_load`:`WaitFlag<HardEvent::V_MTE2>(eid)` 等 V 释放 in 缓冲 → GM→UB → `SetFlag<HardEvent::MTE2_V>(eid)` 就绪;
+- `unpack_compute`:`WaitFlag<HardEvent::MTE2_V>(eid)` 等输入就绪;`And`/`Cast` 读完输入后 `SetFlag<HardEvent::V_MTE2>(eid)` 释放 in 缓冲;`WaitFlag<HardEvent::MTE3_V>(eid)` 等上一轮 store 回收 out 缓冲,INT4 打包(`Cast(CAST_NONE)`/`Cast(CAST_FLOOR)`)后 `SetFlag<HardEvent::V_MTE3>(eid)` 交给写出;
+- `unpack_store`:`WaitFlag<HardEvent::V_MTE3>(eid)` 等输出就绪 → 两行 UB→GM → `SetFlag<HardEvent::MTE3_V>(eid)` 回收 out 缓冲。
 
-`vand_mask` 常量在循环外一次性 `vector_dup` 生成:以 int16 视图写 0x0F0F,使 int8 数据按 16bit 字与掩码对齐做按位与(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `0x0f0f`)。
+`vand_mask` 常量在循环外一次性 `Duplicate` 生成:以 int16 视图写 0x0F0F,使 int8 数据按 16bit 字与掩码对齐做按位与(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`,关键字 `0x0f0f`)。
 
 ### 关键计算步骤(`csrc/kernels/unpack_activation.h` 的 `unpack_activation`)
 
 对输入行 x(int8,k 字节,每字节两个 INT4):
 
-1. **低 nibble 路径**:`vand(low_and, x, 0x0F0F)`(int16 视图)得每字节两个 [0,15] 的 nibble → `vconv_s82f16` 转 fp16([0.0, 15.0])→ `vadds(-8.0)` 平移到 [-8, 7];
-2. **高 nibble 路径**:`vconv_s82f16(x)` 转 fp16 → `vmuls(0.0625)` 即除以 16,fp16 除法配合 vconv 的舍入实现 floor 语义,得 [-8, 7];
-3. **INT4 打包**:`vconv_f162s4` 把低 nibble fp16 打包为 INT4-packed(`out_low`),`vconv_f162s4f` 把高 nibble fp16 打包(`out_high`;`f` 变体带 floor 舍入);
-4. **写出**:`unpack_store` 经 `CopyUbufToGmAligned` 把低/高两行分别写到 `act_out + (2r)·(k/2)` 与 `act_out + (2r+1)·(k/2)`(`csrc/kernels/unpack_activation.h` 的 `unpack_store`)。
+1. **低 nibble 路径**:`And(low_and_i16, in_i16, 0x0F0F 掩码)`(int16 视图)得每字节两个 [0,15] 的 nibble → `Cast(CAST_NONE)` 转 fp16([0.0, 15.0])→ `Adds(-8.0)` 平移到 [-8, 7];
+2. **高 nibble 路径**:`Cast(CAST_NONE)`(int8→half)转 fp16 → `Muls(0.0625)` 即除以 16,fp16 乘法配合 cast 的舍入实现 floor 语义,得 [-8, 7];
+3. **INT4 打包**:`Cast(out_low, work_fp16, CAST_NONE)` 把低 nibble fp16 打包为 INT4-packed(`out_low`),`Cast(out_high, fp16_buf, CAST_FLOOR)` 把高 nibble fp16 打包(`out_high`;FLOOR 即原 `f` 变体舍入);
+4. **写出**:`unpack_store` 经 32B 分派的 `DataCopy`/`DataCopyPad` 把低/高两行分别写到 `act_out + (2r)·(k/2)` 与 `act_out + (2r+1)·(k/2)`(`csrc/kernels/unpack_activation.h` 的 `unpack_store`)。
+
+### AscendC 迁移说明(路线 A)
+
+内核已从 CCE 内联 API 迁移到 AscendC 官方 API(路线 A:保结构换 API)。函数骨架、三级解耦流水编排、`__DAV_C220_VEC__` 守卫、`UNPACK_ACTIVATION_FUNC_DEFINE` 入口宏(launch stub 签名不变)全部保留;UB 偏移布局与迁移前逐字节一致。替换映射(逐条与 dav_c220 实现核对,Level-2 调用落到同一条 CCE 指令、同 stride):
+
+| 原 CCE | AscendC | 说明 |
+|---|---|---|
+| `__ubuf__` 裸指针 + `reinterpret_cast` 双视图 | `LocalTensor(TPosition::VECCALC, addr, numel)` 三参构造;输入/low_and 槽绑 int8+int16 两个视图、输出槽绑 int4b_t+int8 两个视图(同地址) | ping-pong 数组聚合初始化 |
+| `__gm__` 行指针 `packed_gm + gm_row * k` | `GlobalTensor<int8_t>` + `gm[elemOffset]` 视图 | |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(共享 helper) | 恢复共享 helper 张量化直调(32B 整倍数 → 块计数 `DataCopy`;否则 → 字节粒度 `DataCopyPad`,分派内置) | int8 绑定下 pad 分支落 `align_b8` 原语,搬运字节与原内联三分派一致;load 传 `k` 字节、store 传 `k_half` 字节 |
+| `vand(dst, s0, s1, rep, 1,1,1,8,8,8)` | `And(dst, s0, s1, count)` | dav_c220 实现即同一条 `vand`,stride {1,1,1,8,8,8} |
+| `vconv_s82f16(dst, src, rep, 1,1,8,4)` | `Cast(dst, src, RoundMode::CAST_NONE, count)` | int8→half 仅支持 CAST_NONE |
+| `vmuls` / `vadds` | `Muls` / `Adds` | 标量算子,Level-2 |
+| `vconv_f162s4` / `vconv_f162s4f` | `Cast(LocalTensor<int4b_t>, …, CAST_NONE)` / `Cast(…, CAST_FLOOR)` | S4 打包 cast 的 dst 用 `int4b_t` LocalTensor;无后缀=CAST_NONE、`f`=CAST_FLOOR |
+| `vector_dup(mask, 0x0f0f, rep, 1,1,8,0)` | `Duplicate(mask, 0x0f0f, count)` | |
+| `set_flag` / `wait_flag` / `pipe_barrier(PIPE_V)` | `SetFlag` / `WaitFlag<HardEvent::A_B>` / `PipeBarrier<PIPE_V>` | 事件编排逐条平移,eid 仍为 EVENT_ID0/1 |
+| `set_atomic_none()` + `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复**(紧跟原子设置) | 全部向量算子为 Level-2 count API,自管 mask;恢复入口 mask 与 48 个保留文件一致,防前序算子残留 count 模式 |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
+
+计数语义取**包络计数**(repeat × 每 repeat lane 数,即 `fp16_rep × VECTOR_MAX_NUM_OF_FP16` 与 `int16_rep × VECTOR_MAX_NUM_OF_INT16`),不取精确 `k`:迁移前的 repeat 写法把 [k, k_pad) 的垃圾 lane 一并算进并写进 out 缓冲 padding 区(INT4 打包按 64B 整行写),GM 写出恒为字节精确,两种计数对 GM 结果一致,但改精确计数属行为变更(S4 双输入交替场景实证有 FAIL 风险),按迁移纪律保持包络。同理,`And` 的 int16 包络(2×kh_pad 字节)可越过 low_and_buf 的 k_pad 字节上界写进 work_fp16 头部,越界部分随后被同一 `unpack_compute` 内的 `Cast` 整体覆写(读侧 in_buf 越界仅为读相邻缓冲的垃圾尾),均不产生可见影响——这是迁移前即存在的包络副作用,行为原样保持。
+
+验证(Ascend910B3 / CANN 9.1.0,迁移前后二进制各跑一遍):`tests/kernels/unpack_activation.py` 三场景 `[20,64]`/`[100,6144]`/`[20000,2048]` 全 PASS;非对齐探针 `[8,130]`(load pad、store 奇数字节 65)/`[5,34]`/`[3,96]`(load 32B 整块、store pad)迁移前后均 PASS,字节粒度搬运路径行为一致;固定 seed 的 7 组 shape 输出与迁移前基线**逐位一致**(`torch.equal`)。UB 包络(9×k_pad + 4×kh_pad)与迁移前一致。
 
 注意 k_pad 与 fp16 缓冲按 k 字节分配:一个 int8 字节展开成一个 fp16 值(两个 nibble 各一个),fp16 视图下 `fp16_rep = k_pad / VECTOR_MAX_NUM_OF_FP16`。
 
@@ -89,7 +111,7 @@ host 校验 `input.dtype == INT8 && shape 为 2D && shape[1] % 2 == 0`(`csrc/op.
 | `in_buf_0`/`in_buf_1` | k_pad | int8_t | 2(事件 EVENT_ID0/1,MTE2↔V) | `k_pad` B | 12288 |
 | `low_and_buf` | k_pad | int8_t | 1 | `k_pad` B | 6144 |
 | `work_fp16` | k_pad | half | 1 | `k_pad*sizeof(half)` B | 12288 |
-| `vand_mask_buf` | k_pad | half(int16 视图) | 1 | `k_pad*sizeof(half)` B | 12288 |
+| `vand_mask` | k_pad | int16_t(原 half 槽) | 1 | `k_pad*sizeof(half)` B | 12288 |
 | `fp16_buf` | k_pad | half | 1 | `k_pad*sizeof(half)` B | 12288 |
 | `out_low_0`/`out_low_1` | kh_pad | int8_t(INT4-packed) | 2(事件 EVENT_ID0/1,V↔MTE3) | `kh_pad` B | 6144 |
 | `out_high_0`/`out_high_1` | kh_pad | int8_t(INT4-packed) | 2(与 `out_low` 同 eid) | `kh_pad` B | 6144 |
@@ -104,5 +126,5 @@ host 校验 `input.dtype == INT8 && shape 为 2D && shape[1] % 2 == 0`(`csrc/op.
 要点:
 
 - 布局对 k 定长,总占用 = 9×k_pad + 4×kh_pad;`assert(off <= UB_SIZE)` 给出整行输入的硬上界 k=17664(此时占用 194816 B,99.1% 顶满),MSD 典型 hiddenSize(≤8K)余量充足;
-- 三个 fp16 工作区(`work_fp16`/`vand_mask_buf`/`fp16_buf`,合计 36864 B)占 54.5%,是占用大头——int8→fp16 的逐元素展开(1B→2B)使 fp16 侧缓冲天然双倍;
-- 输入/输出各两份乒乓(in 缓冲 MTE2↔V、out 缓冲 V↔MTE3,共用 EVENT_ID0/1 两条 eid),循环前 4 条 `set_flag` 预置使首拍不阻塞;断言即容量来源,host 侧无 UB 相关校验。
+- 三个 fp16 工作区(`work_fp16`/`vand_mask`/`fp16_buf`,合计 36864 B)占 54.5%,是占用大头——int8→fp16 的逐元素展开(1B→2B)使 fp16 侧缓冲天然双倍;
+- 输入/输出各两份乒乓(in 缓冲 MTE2↔V、out 缓冲 V↔MTE3,共用 EVENT_ID0/1 两条 eid),循环前 4 条 `SetFlag` 预置使首拍不阻塞;断言即容量来源,host 侧无 UB 相关校验。
