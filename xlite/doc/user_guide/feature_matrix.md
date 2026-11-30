@@ -26,19 +26,19 @@
 | Speculative Decoding(ExtractHiddenStates) | ✅ | ✅ |
 | Speculative Decoding(DSpark) | ✅ | ✅ |
 | Speculative Decoding(DFlash) | ✅ | ✅ |
-| EPLB | ✅ | ✅ |
+| EPLB | ❌ | ❌ |
 | EP | ✅ | ✅ |
 | Flashcomm1 | N/A | ✅ |
 | Fuse Muls Add | N/A | ✅ |
 | KV Cache Pool | ✅ | ✅ |
 | Lmhead TP | ✅ | ✅ |
 | MLAPO | N/A | ✅ |
-| Multimodal Inputs | 🟠 | ✅ |
+| Multimodal Inputs | ✅ | ✅ |
 | Multistream Moe | N/A | ✅ |
 | Npugraph Ex | N/A | ✅ |
 | Shared Expert DP | ✅ | ✅ |
 | Short Request First | ✅ | ✅ |
-| Quantization W4A8 | ❌ | ❌ |
+| Quantization W4A8 | ✅ | ✅ |
 | Quantization W8A8 | ✅ | ✅ |
 | Tensor Parallel | ✅ | ✅ |
 | Weight NZ | ✅ | ✅ |
