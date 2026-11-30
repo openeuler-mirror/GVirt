@@ -46,7 +46,7 @@ state 与 g 可独立为 FP32(由 `stateFp32` / `gateFp32` launch 标志选择);
 
 ## 实现原理
 
-实现在 `csrc/kernels/recurrent_gated_delta_rule_paged.h` 的 `RecurrentGatedDeltaRulePaged`(模板类,decode 入口 `Process` → `ProcessHead`,prefill 入口 `ProcessPrefill`)。全程 FP32 计算:FP16/BF16 输入经 `LoadVector`/`LoadState`(MTE2 + `convert_input`)升精度进 UB,写出经 `convert_output` 降回原 dtype(`ioTmp`/`stateTmp` 中转)。
+实现在 `csrc/kernels/recurrent_gated_delta_rule_paged.h` 的 `RecurrentGatedDeltaRulePaged`(模板类,decode 入口 `Process` → `ProcessHead`,prefill 入口 `ProcessPrefill`)。全程 FP32 计算:FP16/BF16 输入经 `LoadVector`/`LoadState`(MTE2 + 类内 `ConvertInput`,即 `Cast` 升精度)进 UB,写出经 `ConvertOutput`(`Cast` 降精度;两 dtype 的舍入拼写语义同为就近偶——CANN RoundMode 文档,但 dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写,f32→bf16 须用 CAST_RINT)降回原 dtype(`ioTmp`/`stateTmp` 中转)。
 
 ### 任务划分与 UB 状态驻留
 
@@ -57,7 +57,7 @@ state 与 g 可独立为 FP32(由 `stateFp32` / `gateFp32` launch 标志选择);
 
 ### DMA / 计算重叠
 
-- **decode**:state tile 双缓冲乒乓(`EVENT_ID3/4`):计算第 `t` 个 tile 前 `LoadStateIssue` 预取第 `t+1` 块(`LoadStateFinish` 等待并按需转 FP32),当前块计算完立即 `StoreStateIssue` 异步写回 GM——写回入队后以同号 `set_flag(PIPE_MTE3, PIPE_MTE2)` 报告缓冲空闲,下一次 `LoadStateIssue` 以 `wait_flag(PIPE_MTE3, PIPE_MTE2)` 等 DMA 写完(循环前对两个 eid 预置该方向 `set_flag`,循环后两条 `wait_flag` 等末次写回;`FinishStore` 的 `EVENT_ID0` 排空只用于 `StoreVector`/`StoreState` 串行路径,不参与此乒乓)。
+- **decode**:state tile 双缓冲乒乓(`EVENT_ID3/4`):计算第 `t` 个 tile 前 `LoadStateIssue` 预取第 `t+1` 块(`LoadStateFinish` 等待并按需转 FP32),当前块计算完立即 `StoreStateIssue` 异步写回 GM——写回入队后以同号 `SetFlag<HardEvent::MTE3_MTE2>` 报告缓冲空闲,下一次 `LoadStateIssue` 以 `WaitFlag<HardEvent::MTE3_MTE2>` 等 DMA 写完(循环前对两个 eid 预置该方向 `SetFlag`,循环后两条 `WaitFlag` 等末次写回;`FinishStore` 的 `EVENT_ID0` 排空只用于 `StoreVector`/`StoreState` 串行路径,不参与此乒乓)。
 - **prefill**:
     - **门控批量预取**(`LoadGates`):每 `gateChunk = MIN(256, GATE_CAP/Hv)` 个 token 的 `exp(g)` 与 beta 一次成批搬入 UB 行 `decayRow`/`betaRow`(FP32,元素数 `n*Hv <= GATE_CAP`),避免逐 token 标量读 GM;
     - **q/k/v 乒乓预取**(`PrefetchIssue`/`PrefetchFinish`):FP16/BF16 经 `qStage/kStage/vStage` 中转,计算 token `i` 时预取 `i+1` 的三组输入,GM 加载与 V 计算重叠;每 token 的 64 行输出经 `StoreVector` 逐 token 写回;
@@ -65,10 +65,10 @@ state 与 g 可独立为 FP32(由 `stateFp32` / `gateFp32` launch 标志选择);
 
 ### 核心向量步骤(单 token,`ProcessHead` / `ProcessPrefill` 内联)
 
-1. `vmuls` state 衰减 `S *= exp(g)`;
-2. `MatVec`(`vmul` + `vcadd` 行归约,K=128 时折半相加再归约)得 `S@k`;
-3. `vsub`/`vmuls` 计算 `Delta = beta*(v - S@k)`;
-4. `vbrcb` 把每个 Delta 标量广播为 32B 块,`vmul`+`vadd` 外积更新 `S += Delta ⊗ k`(vmul/vadd 分离规避 A2 vmadd 广播冒险);
+1. `Muls` state 衰减 `S *= exp(g)`(整 tile 64×K 一次包络);
+2. `MatVec`(Level-0 `Mul` + `ReduceRepeat<SUM>` 行归约,K=128 时折半 `Add` 再归约)得 `S@k`;
+3. `Sub`/`Muls` 计算 `Delta = beta*(v - S@k)`(64 行逐元素);
+4. `Brcb` 把每个 Delta 标量广播为 32B 块,Level-0 `Mul`+`Add` 外积更新 `S += Delta ⊗ k`(分离规避 A2 vmadd 广播冒险);
 5. `MatVec(state, q/sqrt(K))` 得 64 行输出。
 
 ### 页语义与边界处理
@@ -121,10 +121,81 @@ KDA safe-gate 用同一骨架的变体入口（当前 GLM-5.3-Flash 使用）,�
 - **beta 原始输入**:kernel 内 fp32 `sigmoid(b)`(native `beta_is_preprocessed=False`),不再要求调用者预处理;
 - **safe_gate 按 K 行衰减**:gate 输入为原始 `[T, Hk*K]`(逐 K head 逐维),kernel 内 fp32 计算 `gate = lowerBound * sigmoid(exp(A_log[h]) * (g1 + dt_bias))`,按 K 行施加 log-decay(state 每 K 行一个 `exp(gate[k])` 广播 `vmul`),而非基础变体的每 head 标量 `g`;
 - **A_log / dt_bias 参数**:`a_log` 为 FP32 `[Hk]`、`dt_bias` 为 FP32 `[Hk*K]`(host 校验,`csrc/op.cpp` 的 `XliteOpRecurrentGatedDeltaRuleKdaPaged`);
-- **L2 归一化核内完成**:q/k 在 kernel 内做 `rstd = rsqrt(sum(x^2) + norm_eps)` 归一化(基础变体要求调用者预归一化),q 额外乘 `scale` 标量。
+- **L2 归一化核内完成**:q/k 在 kernel 内做 `rstd = rsqrt(sum(x^2) + norm_eps)` 归一化(基础变体要求调用者预归一化),q 额外乘 `scale` 标量;
+- **实现面已迁移 AscendC(路线 A)**:函数骨架、UB 布局(字节偏移逐字节一致)与事件编排保持不变,仅逐条调用替换——对齐拷贝直调共享 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(张量签名),`convert_input` 升精度在掩码安全点直调共享 `ConvertInput`,`convert_output` 降精度保留内联逐 dtype `Cast` 分派(f16 `CAST_NONE`、bf16 `CAST_RINT`;两拼写语义同为就近偶,dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写),行广播/跨步 `vmul`/`vadd`(src0/src1 stride=0 广播、行跨步 repStride)→ Level-0 `Mul`/`Add` 携带 `mask[]`(逐调用写入同一掩码寄存器值,尾部 `set_vector_mask` 恢复随每调用自管而删除),repeat=1 连续型 `SetMask` 窗口 → Level-2 精确 lane 计数(count 掩码折叠,同 lane 集),全掩码连续 repeat 型指令 → Level-2 包络计数(repeat×64 lane,保持尾部 lane 越写行为),单条 `vcadd` → `ReduceRepeat<ReduceType::SUM>`(逐实参平移),`vbrcb` → `Brcb`(delta/deltaBlocks 同址 uint32 双视图),`vector_dup` → `Duplicate`;入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 按保守保留判据保留,核信息沿用 `GetBlockIdx`/`GetBlockNum`(纯 AIV,subblockdim==1);共享的 `kernel_macro.h` 树归约 `ReduceSum` 保留 CCE 签名(内核内以裸指针别名调用)。
 
 入口与基础变体一一对应:`recurrent_gated_delta_rule_kda_paged`(decode,raw 块表同样支持 `cached_lens`/`state_block_size`/`aligned`)与 `recurrent_gated_delta_rule_kda_prefill_paged`(packed prefill,`starts`/`initial` 契约相同)。维度约束与基础变体一致(K 16 的倍数 ≤128,V 64 的倍数 ≤128,Hk 整除 Hv);dtype 实例同为 FP32/FP16/BF16 三套(`csrc/kernels/recurrent_gated_delta_rule_kda_paged_{float,float16_t,bfloat16_t}.cpp`、`recurrent_gated_delta_rule_kda_prefill_paged_{float,float16_t,bfloat16_t}.cpp`)。测试见 `tests/kernels/recurrent_gated_delta_rule_kda_paged.py`。
 
 ## 验证
 
 `tests/kernels/recurrent_gated_delta_rule_paged.py` 验证 dtype、分组头、维度、raw-table 页选择和非法 descriptor;`tests/kernels/gdn_prefill_paged.py` 对独立 FP32 recurrence 校验 fresh/续算/ragged/空段、混合单/多 token、null 页、分组头、pitch 与跨阶段交接;`tests/models/gdn_paged.py` 验证小型混合模型的 V1/V2 metadata 和分段执行一致性。
+
+## AscendC 迁移备注（路线 A，2026-11-26）
+
+本内核已按路线 A 从 CCE 内联 API 迁移到 AscendC 官方 API：函数骨架、UB
+布局（0 基累计偏移逐字节不变，含 FP32 路径五个转换暂存区 0 增量的 `std::is_same`
+条件分支）、事件/栅栏编排（decode 状态乒乓 `EVENT_ID3/4`、prefill 门控与 token
+乒乓 `EVENT_ID0`、标量读 V_S/S_V、float beta 直达 MTE2_S，顺序逐条不变）、
+`__DAV_C220_VEC__` 守卫、`#else` 空桩与 `RECURRENT*_FUNC_DEFINE` 入口宏全部保留，
+launch stub 签名不变；仅逐条替换调用面。本核为纯 AIV 向量核（两入口均以
+`rt.aivNum` launch，无 KERNEL_TASK_TYPE/subblockdim 配置，subblockdim==1），
+`GetBlockIdx()`/`GetBlockNum()` 原有 AscendC 形态保留（MIX 陷阱不适用）。
+逐条映射如下：
+
+| 迁移前(CCE) | 迁移后(AscendC) |
+|---|---|
+| `(__ubuf__ T *)off` 裸指针成员（Init 累计偏移） | `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造拷贝赋值，UB 偏移逐字节不变 |
+| `__gm__ Dtype *q/k/v/beta/g/out` 指针算术 | `GlobalTensor<Dtype>` 入口 `SetGlobalBuffer` 一次，`gm[elemOff]` 视图寻址 |
+| `(__gm__ float *)gGm`（gateFp32 读法）/ `(__gm__ float*)stateGm`（stateFp32 读法）/ `(__gm__ Dtype*)stateGm` 双视 | 同址双绑定：`gGmF32`、`stateFloatGm`/`stateDtypeGm` 各按具体类型 `SetGlobalBuffer` 同一 GM 地址（dtype 各绑一个） |
+| `__gm__ int32_t *indicesGm/cachedLens` | `GdnStatePage` 共享 helper 的 table 入参已张量化为 `GlobalTensor<int32_t>`，直接喂 `indicesView` 视图（prefill 标量读同走该视图）；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h helper） | 调用点直调共享 helper（张量签名）；迁移期临时内联的类内 `DmaGmIn`/`DmaUbOut` 分发已删除。**本核 pad 分支可达**（门控标量 2B/4B、`LoadGates` 的 `n*Hv*4` 任意偶数字节），`DataCopyPad` 按 sizeof(T) 选 b32/b16/b8，与原 helper 按 4B/2B 尺寸选 b16/b8 字节载荷逐位一致（同字节不同原语，设备实证） |
+| `convert_input`/`convert_output`（共享 helper，tailLen=0 形态） | 类内 `ConvertInput`/`ConvertOutput` = `Cast` 取原 repeat 包络（`DIV_ROUND_UP(count,64)*64` lane）：升精度 CAST_NONE；降精度保留 dtype 舍入拼写分派（f16=CAST_NONE、bf16=CAST_RINT，两拼写语义同为就近偶，dav_c220 仅为 f32→f16 实现 CAST_NONE）；float 为 no-op，与旧模板 `if constexpr` 链一致。**保留为类成员而不改调共享 `ConvertInput`/`ConvertOutput`**：共享形态发裸 vconv 读调用方掩码寄存器，而本核 `StoreVector`/`StoreStateIssue` 调用点处于 Level-0 部分掩码残留之后；Level-2 count 形态自设自恢复掩码 |
+| `SetMask(N)` + repeat 型 `vmul`/`vadd`（MatVec 列循环、状态更新外积；src1/块广播 repStride=0） | 逐调用 Level-0 `Mul`/`Add` + `VecMask` 位掩码对 `uint64_t mask[2]`（复刻 kernel_macro.h `SetMask` 寄存器语义：mask[0]=lane 0..63、mask[1]=lane 64..127）+ `BinaryRepeatParams` 逐位平移——repeat 维/块内广播与部分列尾掩码均不可折叠 Level-2（compressor 判据） |
+| `vcadd(dst, src, rep, 1, 1, srcRep, 0)`（单条行归约） | `ReduceRepeat<ReduceType::SUM>(dst, src, mask, rep, 1, 1, srcRep)`——dav_c220 impl 直落同一条 `vcadd` 逐参 |
+| K=128 折半 `vadd(product+64, product, product+64, 64, 1,1,1, 16,16,16)` | Level-0 `Add(..., mask{-1,0}, (uint8_t)64, BinaryRepeatParams(1,1,1,16,16,16))`（norm.h 同形实证） |
+| MatVec else 尾 `vadd(dst, dst, reduceTail, 1, …, 8,8,8)`（全掩码连续 repeat=1） | Level-2 `Add(dst, dst, reduceTail, 64)` |
+| `vmuls`/`vsub`/`vexp`（repeat 型全掩码） | `Muls`/`Sub`/`Exp` Level-2，count 取 repeat×64 包络：q 衰减 `DIV_ROUND_UP(K,64)*64`；整 tile 缩放/清零 `repeat=K` → `64*K`；`LoadGates` 门控行 `DIV_ROUND_UP(n*Hv,64)*64`；delta 64 行逐元素 = 64（`delta[0..63]` 全部是 `vcadd` 的逐行实结果，非 padding） |
+| `vector_dup(outF/stateF, 0.0f, rep, …)` | `Duplicate(…, (int32_t)(rep*64))`（包络计数） |
+| `vbrcb((__ubuf__ uint32_t*)deltaBlocks, (__ubuf__ uint32_t*)delta, 1, 8, 8)` | `Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8))`——`delta`/`deltaBlocks` 各加同址 `LocalTensor<uint32_t>` 双视图；vbrcb 参数序 (dstBlk, dstRep, rep) 原样平移，8 repeat × 每 repeat 8 块 = 64 行块 |
+| `bounds[b]`/`hasInitial[b]`/`indicesGm[b]` GM 标量读、`decayRow[0]`/`betaRow[i*Hv+h]` UB 标量读 | `GlobalTensor::GetValue` / `LocalTensor::GetValue`（同一解引用） |
+| `set_flag`/`wait_flag`（MTE2_V/V_MTE2/V_MTE3/MTE3_V/MTE3_MTE2/V_S/S_V/MTE2_S，含 `EVENT_ID3/4` 运行时 ID） | `SetFlag`/`WaitFlag<HardEvent::…>` 逐条平移，事件 ID 与编排不变（运行时 id 实参合法） |
+| `pipe_barrier(PIPE_V)` | `PipeBarrier<PIPE_V>()` |
+| `set_atomic_none()` | `SetAtomicNone()` |
+
+**掩码初始化保守保留**：入口 `set_mask_norm(); set_vector_mask(-1,-1);` 按判据保留（本核含 Level-0 位掩码调用与 `Brcb`，只写掩码值、不设掩码
+模式，入口把 mode 钉在 norm 防同核上一 kernel 残留 count 模式）；循环内逐点掩码
+管理（`SetMask` 调用与各处 `set_vector_mask(-1,-1)` 恢复）全部删除，其余调用均
+自设自恢复。
+
+**包络计数**：原全掩码 repeat 型指令迁移后 count 统一取 repeat × 64 lane 包络。
+本核多数调用点包络与精确元素数重合（K/V 均 64 对齐、tile 64 行）；不重合处为
+有意保留的预存在行为——`ConvertInput`/`ConvertOutput` 的升/降精度对 staging 的
+块取整越读越写（如 K=96 时 q/k 中转读到加载元素之外、`LoadDecayBetaStage` 的
+count=1 64-lane 包络），传精确 count 会静默修掉尾部 lane 刷新＝行为变更（vconv 包络原则），迁移按包络计数逐位保持。
+
+**验证结果（NPU 910B3，chip 5，迁移前后基线逐场景一致）**：
+
+- `tests/kernels/recurrent_gated_delta_rule_paged.py`（decode 入口 × legacy/none/align
+  三种 raw 表模式 × {bf16,fp16,fp32} × {激活 dtype, FP32 state} × K∈{16..128 步进
+  16} 与 B=1/4/16 大 batch 组合，165 用例 495 递推步 + 8 descriptor 拒绝 + raw
+  metadata 设备拒绝，168 条 PASS）：全部通过，PASS 行与迁移前基线逐字节一致；
+- `tests/kernels/gdn_native_pages.py`（decode 入口与已迁 conv1d 组合页路径，12 条
+  PASS）：全部通过，与基线一致；
+- `tests/kernels/gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
+  13 项拒绝校验，23 条 PASS）：全部通过，与基线一致；
+- 迁移后再复跑两轮（decode/prefill 各一轮 + clang-format 后重建产物全量三测），
+  结果稳定不变。
+
+**预存在缺陷与行为备注**：
+
+- 无迁移引入缺陷。FP32 激活 + `gateFp32=0` 的 `LoadGates`/`LoadDecayBetaStage`
+  非 gateFp32 分支为不可达路径（host `g.dtype==FP32 → gateFp32=1` 恒成立），
+  `ConvertInput` 对 float 保持 no-op，与旧 `convert_input` 的 `if constexpr` 链
+  行为一致；
+- FP32 路径 `stateTmp`/`stateTmp2` 与 `qF` 同址（原 0 增量布局），该 dtype 下
+  两槽从不写入，别名无影响——UB 布局按原样保留；
+- `delta`/`deltaBlocks` 的 u32 视图仅承载 `Brcb` 的原位类型需求，字节地址与
+  读写集合不变；
+- KDA 变体（`recurrent_gated_delta_rule_kda_paged.h`）已由后续提交迁移为
+  AscendC 实现（骨架同本核；其 fp16/bf16 舍入拼写、helper 直调与成员去重的
+  r11 修正见该内核源码，测试 `tests/kernels/recurrent_gated_delta_rule_kda_paged.py`）。
