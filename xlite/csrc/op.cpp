@@ -815,6 +815,17 @@ void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out)
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // The kernel stages whole rows with block-aligned GM/UB DMA windows: a
+    // row width (in1.shape[1]) that is not a 32B multiple misaligns both the
+    // GM row addresses and the t2_out UB window, which the device rejects
+    // with a vector-core 507035 (verified: legacy and current builds both
+    // fault identically). No host check existed, so reject here instead of
+    // letting the kernel die on the device.
+    if (in1.shape[1] % 16 != 0) {  // 32B / 2B dtype = 16 elements
+        throw std::runtime_error(std::string(__func__) +
+                                 ": row width (in1.shape[1]) must be a multiple of 16 (32B) for "
+                                 "fp16/bf16 rows");
+    }
     KERNEL_PTR_TYPE(add) * launchKernel;
     if (EachXDtype(FP16, in1, in2, out)) {
         launchKernel = aclrtlaunch_add_float16_t;
