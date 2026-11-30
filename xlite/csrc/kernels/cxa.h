@@ -101,17 +101,12 @@ public:
         this->swaSegWidth = windowSize == 0 ? 0 : windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
         this->qkStride = swaSegWidth + kvSize;
 
-        // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2 kernel
-        // and Init runs on both the AIC and the AIV; AscendC GetBlockIdx() returns
-        // a subblock-flattened index on the AIV (get_block_idx() *
-        // get_subblockdim() + get_subblockid()) while the AIC sees the raw block
-        // id, so the two sides would disagree on this ping-pong scores split
-        // (AIC writes the QK/SV slots, AIV reads them for softmax) and on the
-        // per-batch task rotation, desynchronizing the CrossCoreWaitFlag /
-        // CrossCoreSetFlag (ffts) handshake.
-        // They are only interchangeable when subblockdim == 1 (pure AIV kernels).
-        // RunAic may use GetBlockIdx()/GetBlockNum(): on the AIC they return the
-        // raw values. get_subblockid -> GetSubBlockIdx is 1:1 (raw subblock id).
+        // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2
+        // kernel and Init runs on both the AIC and the AIV, where
+        // GetBlockIdx() differs (subblock-flattened on the AIV vs. raw block
+        // id on the AIC), so the AscendC form would desynchronize the
+        // ping-pong scores split and the CrossCore (ffts) handshake.
+        // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
         this->scores[0].SetGlobalBuffer((__gm__ Dtype *)scores +
                                         block_idx * XLITE_MAX_M0 * qkStride);
         this->scores[1].SetGlobalBuffer((__gm__ Dtype *)scores +
@@ -133,11 +128,9 @@ public:
         SetAtomicNone();
         set_nd_para((uint64_t)1);
 
-        // Cross-core handshake (AIC side): CrossCoreSetFlag<2, PIPE_FIX> /
-        // CrossCoreWaitFlag replace ffts_cross_core_sync / wait_flag_dev (the dav_c220
-        // impl encodes the same config word 1 | mode<<4 | flag<<8 internally; mode 2 =
-        // inner-group aic/aiv sync). Flag 0 = QK scores done (AIC->AIV), flag 1 =
-        // softmax done (AIV->AIC, waited below).
+        // Cross-core handshake (AIC side), inner-group mode 2: flag 0 = QK
+        // scores done (AIC->AIV), flag 1 = softmax done (AIV->AIC, waited
+        // below).
 
         int lastBatchIdx, lastQueryTaskOffset, lastQueryTaskLen, last, lastMhOffset, lastCalcLen;
         int lastAbsQueryStart = 0;
@@ -264,17 +257,16 @@ public:
     __aicore__ inline void RunAiv()
     {
         SetAtomicNone();
-        // The raw mask init stays (conservative keep):
-        // the softmax callees (softmax_attn_aiv.h) still mix retained
-        // CCE-surface tree-reduction helpers (ReduceMaxV2/ReduceSumV2) with
-        // Level-0 masked calls that only write the mask register without
-        // restoring the mode, so entry state is pinned at norm + full mask.
-        // The callees re-init identically at their own entries.
+        // The raw mask init stays (conservative keep): the softmax callees
+        // (softmax_attn_aiv.h) mix Level-0 masked calls, which only set the
+        // mask register without restoring the mode, with tree-reduction
+        // helpers (ReduceMaxV2/ReduceSumV2) that read the mask register, so
+        // the entry state stays pinned at norm + full mask (the callees
+        // re-init identically at their own entries).
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        // Cross-core handshake (AIV side): flag 1 = softmax done (AIV->AIC), set
-        // below; flag 0 = QK done (AIC->AIV), waited below. Same CrossCore* encoding
-        // as RunAic (mode 2 = inner-group aic/aiv sync).
+        // Cross-core handshake (AIV side), inner-group mode 2: flag 1 = softmax
+        // done (set below), flag 0 = QK done (waited below).
 
         int totalIdx = 0;
         int curr = 0;
