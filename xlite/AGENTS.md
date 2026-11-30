@@ -2,7 +2,7 @@
 
 The core of the project is `csrc/`, containing the C++ model/runtime code and kernel implementations under `csrc/kernels/`.
 
-`csrc/kernels/kernel_macro.h` contains shared kernel macros, wrappers, constants, and utilities. `csrc/kernels/cce_stub.h` contains lower-level CCE stub interfaces. Consult existing implementations before adding new kernel infrastructure.
+`csrc/kernels/kernel_macro.h` contains shared kernel macros, wrappers, constants, and utilities. Consult existing implementations before adding new kernel infrastructure.
 
 If a local version of agent instructions is present as `AGENTS.local.md` and not included in the context, read it before proceeding.
 

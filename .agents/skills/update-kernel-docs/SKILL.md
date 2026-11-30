@@ -40,8 +40,8 @@ description: Generate or refresh operator implementation-principle docs in xlite
 - 数据流(GM→UB/L1→计算→GM)、UB/L1/L0 内存布局与缓冲分配
 - 片上缓冲分配与占用汇总小节(必备,量化各存储级占用,规范见下文「片上缓冲容量说明」)
 - 分块/tiling 策略、多 block/AIC/AIV 并行与任务分配方式
-- 流水线同步(MTE2/MTE3/V/M pipe 的 set_flag/wait_flag、跨核 ffts_cross_core_sync/wait_flag_dev)
-- 关键指令与计算步骤(vconv/vgather/TransDataTo5HD/CalMmad 等)
+- 流水线同步(MTE2/MTE3/V/M pipe 的 SetFlag/WaitFlag<HardEvent::…>、跨核 CrossCoreSetFlag/CrossCoreWaitFlag)
+- 关键指令与计算步骤(Cast/GatherMask/DataCopy/CalMmad 等)
 - 边界处理(对齐、尾部补齐、mask)
 
 ## 关键代码位置(可选)
@@ -75,7 +75,7 @@ description: Generate or refresh operator implementation-principle docs in xlite
 4. **Python 绑定与签名**:`xlite/_C.pyi`(函数 docstring 常含最完整的 shape/mask 语义说明)、`csrc/_C.cpp` 的 pybind11 定义
 5. **测试**:`tests/kernels/<name>.py`(shape 约定、调用方式、对比基准)
 6. **模型路由**:`csrc/model.cpp`(算子在整体推理流程中的位置)
-7. **公共头**:`csrc/kernels/kernel_param.h`、`kernel_macro.h`、`config_macro.h` 中的常量与工具函数
+7. **公共头**:`csrc/kernels/kernel_param.h`、`kernel_macro.h` 中的常量与工具函数
 
 辅助头文件(`<name>_aic_helper.h`、`softmax_attn_aiv.h` 等)的原理并入其宿主算子文档,不单独成文;被多个算子复用的公共组件(如 `ring_sync.h`)可单独成文并在 README 说明。
 
