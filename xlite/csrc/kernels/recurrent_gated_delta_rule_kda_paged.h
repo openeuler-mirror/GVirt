@@ -11,16 +11,6 @@
  *     per k row: state[k,:] *= exp(gate[k]) -one broadcast vmul per tile.
  *   - A_log [Hk] / dt_bias [Hk*K] are fp32 parameters.
  *   - q/k L2-normalized in-kernel; q additionally scaled by `scale`.
- *
- * Route A AscendC migration: same function skeleton, byte-identical UB layout
- * (cumulative byte offsets), manual flag choreography and kernel entry macros
- * as the legacy CCE version; only the per-call surface is swapped. The legacy
- * convert_input/convert_output and aligned-copy helpers are inlined per dtype
- * (fp16 keeps the truncating vconv_f322f16 = CAST_NONE, bf16 the
- * vconv_f322bf16r = CAST_RINT fork); SetMask bit-mask windows ride the Level-0
- * mask[] argument (the same register value kernel_macro.h's SetMask wrote),
- * full-mask repeat ops become Level-2 counts over the identical repeat*64-lane
- * envelope, and the single vcadd becomes ReduceRepeat.
  */
 #pragma once
 #include "kernel_operator.h"
@@ -28,10 +18,8 @@
 #include "../gdn_metadata.h"
 
 #ifdef __DAV_C220_VEC__
-// The fp32 mask-register value kernel_macro.h's SetMask(len) writes, split into
-// the AscendC Level-0 mask[] element order {low word, high word}: fp32 vector
-// windows take the low word, len > 64 spills into the high word (SetMask's own
-// branch structure, bit for bit).
+// Level-0 mask[] element order {low word, high word}: fp32 vector windows take
+// the low word, len > 64 spills into the high word.
 inline __aicore__ void KdaMask(uint32_t len, uint64_t (&maskArr)[2])
 {
     uint64_t temp = len % 64;
@@ -63,12 +51,9 @@ public:
                                 uint32_t stateBlockSize, uint32_t aligned)
     {
         SetAtomicNone();
-        // The mask init stays raw CCE on purpose (conservative retention,
-        // migration guide 8.1/8.11): the Level-0 broadcast Mul/Add below only
-        // write the mask register value, never the mode, so pinning norm mode at
-        // entry protects against a count-mode residue left by a previous kernel
-        // on this core. Every Level-2/Level-0 call sets and owns its own mask;
-        // the legacy per-point mask management drops out.
+        // Pin norm mode + full mask at entry: a previous kernel on this core
+        // may leave a count-mode/partial mask residue (mask state never
+        // self-restores).
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         qGm.SetGlobalBuffer((__gm__ Dtype *)query);
@@ -83,10 +68,8 @@ public:
         stateF32Gm.SetGlobalBuffer((__gm__ float *)state);
         stateDtypeGm.SetGlobalBuffer((__gm__ Dtype *)state);
         outGm.SetGlobalBuffer((__gm__ Dtype *)out);
-        // indices/cachedLens keep raw __gm__ pointers: the shared gdn_metadata.h
-        // GdnStatePage helper keeps its CCE signature; indicesTableGm mirrors
-        // indices for scalar reads (same-address dual binding).
-        indicesGm = (__gm__ int32_t *)indices;
+        // The page table is read through the indicesTableGm tensor view
+        // (GdnStatePage takes it); cachedLens stays a raw __gm__ pointer.
         indicesTableGm.SetGlobalBuffer((__gm__ int32_t *)indices);
         this->batch = batch;
         this->kHeads = kHeads;
@@ -105,9 +88,8 @@ public:
         this->stateBlockSize = stateBlockSize;
         this->aligned = aligned;
 
-        // UB slots bind via the (TPosition, addr, size) LocalTensor ctor at the
-        // same cumulative byte offsets the legacy __ubuf__ pointer arithmetic
-        // produced; copy assignment overwrites the whole address_ triple.
+        // UB slots bind via the (TPosition, addr, size) LocalTensor ctor at
+        // cumulative byte offsets.
         uint64_t off = 0;
         ioTmp = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(Dtype));
         off += 512;
@@ -145,55 +127,25 @@ public:
         scalarFRaw = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 256;
         assert(off <= UB_SIZE);
-        // Legacy vector_dup ran repeat=DIV_ROUND_UP(kDim,64) under the full
-        // mask; Level-2 keeps the same repeat*64-lane envelope.
+        // Full-mask repeat envelope: DIV_ROUND_UP(kDim, 64) x 64 lanes.
         Duplicate(onesF, 1.0f, (int32_t)(DIV_ROUND_UP(kDim, 64) * 64));
         PipeBarrier<PIPE_V>();
-    }
-
-    // AscendC inline of the legacy kernel_macro.h CopyGmToUbufAligned /
-    // CopyUbufToGmAligned dispatch: a 32B-multiple byte size takes the
-    // element-count DataCopy (byte-equal to the block-count copy), anything
-    // else the byte-granular DataCopyPad (blockLen in BYTES; the GM->UB
-    // direction passes the explicit DataCopyPadExtParams 4th argument).
-    // Events/barriers stay at the call sites exactly as the legacy code.
-    template <typename T>
-    __aicore__ inline void DmaGmIn(const LocalTensor<T> &dst, const GlobalTensor<T> &src,
-                                   uint32_t bytes)
-    {
-        if (bytes % BLOCK_SIZE == 0) {
-            DataCopy(dst, src, bytes / sizeof(T));
-        } else {
-            DataCopyPad(dst, src, DataCopyExtParams(1, bytes, 0, 0, 0), DataCopyPadExtParams<T>());
-        }
-    }
-
-    template <typename T>
-    __aicore__ inline void DmaUbOut(const GlobalTensor<T> &dst, const LocalTensor<T> &src,
-                                    uint32_t bytes)
-    {
-        if (bytes % BLOCK_SIZE == 0) {
-            DataCopy(dst, src, bytes / sizeof(T));
-        } else {
-            DataCopyPad(dst, src, DataCopyExtParams(1, bytes, 0, 0, 0));
-        }
     }
 
     __aicore__ inline void LoadVector(const LocalTensor<float> &dst, const GlobalTensor<Dtype> &src,
                                       uint32_t count)
     {
         if constexpr (std::is_same<Dtype, float>::value) {
-            DmaGmIn(dst, src, count * sizeof(Dtype));
+            CopyGmToUbufAligned(dst, src, count * sizeof(Dtype));
         } else {
-            DmaGmIn(ioTmp, src, count * sizeof(Dtype));
+            CopyGmToUbufAligned(ioTmp, src, count * sizeof(Dtype));
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if constexpr (!std::is_same<Dtype, float>::value) {
-            // Legacy convert_input: full-mask repeats of 64 fp32 lanes; the
-            // Cast count keeps that repeat*64-lane envelope (tail lanes beyond
-            // count read the same stale ioTmp bytes the legacy vconv did).
-            Cast(dst, ioTmp, RoundMode::CAST_NONE, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
+            // Full-mask repeat envelope: tail lanes beyond count refresh the
+            // same stale ioTmp bytes.
+            ConvertInput(dst, ioTmp, (uint16_t)DIV_ROUND_UP(count, 64));
             PipeBarrier<PIPE_V>();
             // The next load reuses ioTmp; a V barrier alone does not prevent
             // its MTE2 write from overtaking this conversion's UB read.
@@ -206,22 +158,23 @@ public:
                                        const LocalTensor<float> &src, uint32_t count)
     {
         if constexpr (!std::is_same<Dtype, float>::value) {
-            // Legacy convert_output rounding fork: fp16 truncates (no-suffix
-            // vconv_f322f16 = CAST_NONE), bf16 rounds to nearest even
-            // (vconv_f322bf16r = CAST_RINT); repeat*64-lane envelope as above.
-            if constexpr (std::is_same<Dtype, float16_t>::value) {
-                Cast(ioTmp, src, RoundMode::CAST_NONE, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
-            } else {
-                Cast(ioTmp, src, RoundMode::CAST_RINT, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
-            }
+            // f32->Dtype downcast over the repeat*64-lane envelope, kept inline:
+            // the shared ConvertOutput reads the caller's mask register and this
+            // site runs right after Level-0 partial-mask ops. CAST_NONE and
+            // CAST_RINT both denote round-to-nearest-even (CANN RoundMode doc),
+            // but dav_c220 implements the CAST_NONE spelling only for f32->f16;
+            // f32->bf16 must take the CAST_RINT spelling.
+            constexpr RoundMode kRound =
+                std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
+            Cast(ioTmp, src, kRound, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
             PipeBarrier<PIPE_V>();
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         if constexpr (std::is_same<Dtype, float>::value) {
-            DmaUbOut(dst, src, count * sizeof(Dtype));
+            CopyUbufToGmAligned(dst, src, count * sizeof(Dtype));
         } else {
-            DmaUbOut(dst, ioTmp, count * sizeof(Dtype));
+            CopyUbufToGmAligned(dst, ioTmp, count * sizeof(Dtype));
         }
         FinishStore();
     }
@@ -238,11 +191,11 @@ public:
     // FP32 parameter scalar (A_log); `exponent` applies exp in-vector.
     __aicore__ inline float LoadScalarF32(const GlobalTensor<float> &src, bool exponent)
     {
-        DmaGmIn(scalarF, src, sizeof(float));
+        CopyGmToUbufAligned(scalarF, src, sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (exponent) {
-            // Legacy vexp repeat=1 under the full mask = 64-lane envelope.
+            // 64-lane envelope.
             Exp(scalarF, scalarF, (int32_t)64);
             PipeBarrier<PIPE_V>();
         }
@@ -257,8 +210,7 @@ public:
     // Sigmoid in fp32 on a contiguous lane buffer: 1 / (1 + exp(-x)).
     __aicore__ inline void SigmoidLane(const LocalTensor<float> &lane, uint32_t repeats)
     {
-        // Legacy repeat-form ops ran under the full mask; Level-2 keeps the
-        // same 64-lane-per-repeat envelope (repeats * 64).
+        // Level-2 counts keep the 64-lane-per-repeat envelope (repeats * 64).
         int32_t lanes = (int32_t)(repeats * 64);
         Muls(lane, lane, (float)-1.0, lanes);
         PipeBarrier<PIPE_V>();
@@ -286,7 +238,7 @@ public:
     // Per-head dt_bias slice [kDim], fp32 parameter.
     __aicore__ inline void LoadDtBias(uint32_t kh)
     {
-        DmaGmIn(dtBiasF, dtBiasGm[(uint64_t)kh * kDim], kDim * sizeof(float));
+        CopyGmToUbufAligned(dtBiasF, dtBiasGm[(uint64_t)kh * kDim], kDim * sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
@@ -318,8 +270,7 @@ public:
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim - col), maskArr);
             // Level-0: src1 repeat stride 0 broadcasts the gF[col] chunk
-            // across all 64 state rows; mask[] carries the legacy SetMask
-            // window (low word), so the trailing restore drops out.
+            // across all 64 state rows (mask[] carries the low-word window).
             Mul(stateF[col], stateF[col], gF[col], maskArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
@@ -330,8 +281,7 @@ public:
     __aicore__ inline void L2Norm(const LocalTensor<float> &buf, float scaleMul)
     {
         for (uint32_t col = 0; col < kDim; col += 64) {
-            // Count-mask folding of the legacy SetMask window (repeat=1 with
-            // contiguous strides): the same MIN(64, kDim-col) lanes compute.
+            // Only the first MIN(64, kDim - col) lanes compute (count-masked).
             Mul(product[col], buf[col], buf[col], (int32_t)MIN(64u, kDim - col));
             PipeBarrier<PIPE_V>();
         }
@@ -359,17 +309,17 @@ public:
     {
         uint32_t count = 64 * kDim;
         if (stateFp32 || std::is_same<Dtype, float>::value) {
-            DmaGmIn(stateF, stateF32Gm[offset], count * 4);
+            CopyGmToUbufAligned(stateF, stateF32Gm[offset], count * 4);
         } else {
-            DmaGmIn(stateTmp, stateDtypeGm[offset], count * sizeof(Dtype));
+            CopyGmToUbufAligned(stateTmp, stateDtypeGm[offset], count * sizeof(Dtype));
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (!stateFp32) {
             if constexpr (!std::is_same<Dtype, float>::value) {
-                // Legacy convert_input over count/64 repeats; count is a
-                // multiple of 64 so the envelope equals the exact element count.
-                Cast(stateF, stateTmp, RoundMode::CAST_NONE, (uint32_t)(count / 64 * 64));
+                // Full-mask repeat envelope: count is a multiple of 64, so the
+                // envelope equals the exact element count.
+                ConvertInput(stateF, stateTmp, (uint16_t)(count / 64));
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -380,22 +330,23 @@ public:
         uint32_t count = 64 * kDim;
         if (!stateFp32) {
             if constexpr (!std::is_same<Dtype, float>::value) {
-                // Legacy convert_output rounding fork (fp16 truncates, bf16
-                // rounds to nearest even), count-multiple-of-64 envelope.
-                if constexpr (std::is_same<Dtype, float16_t>::value) {
-                    Cast(stateTmp, stateF, RoundMode::CAST_NONE, (uint32_t)(count / 64 * 64));
-                } else {
-                    Cast(stateTmp, stateF, RoundMode::CAST_RINT, (uint32_t)(count / 64 * 64));
-                }
+                // Same f32->Dtype downcast fork as StoreVector, kept inline for
+                // the same mask-state reason (site runs after Level-0
+                // partial-mask ops); count is a multiple of 64, so the envelope
+                // equals the exact element count.
+                constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
+                                                 ? RoundMode::CAST_NONE
+                                                 : RoundMode::CAST_RINT;
+                Cast(stateTmp, stateF, kRound, (uint32_t)(count / 64 * 64));
                 PipeBarrier<PIPE_V>();
             }
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         if (stateFp32 || std::is_same<Dtype, float>::value) {
-            DmaUbOut(stateF32Gm[offset], stateF, count * 4);
+            CopyUbufToGmAligned(stateF32Gm[offset], stateF, count * 4);
         } else {
-            DmaUbOut(stateDtypeGm[offset], stateTmp, count * sizeof(Dtype));
+            CopyUbufToGmAligned(stateDtypeGm[offset], stateTmp, count * sizeof(Dtype));
         }
         FinishStore();
     }
@@ -414,27 +365,24 @@ public:
         }
         if (kDim == 128) {
             // Fold into the upper half to avoid multi-repeat src0/dst overlap.
-            // Both ops ran under the mask the last column iteration left
-            // (SetMask(64): low word full); mask[] carries that value.
+            // mask[] gates the 64 low lanes.
             uint64_t maskArr[2];
             KdaMask(64, maskArr);
             Add(product[64], product, product[64], maskArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, 16, 16, 16));
             PipeBarrier<PIPE_V>();
-            ReduceRepeat<ReduceType::SUM>(dst, product[64], maskArr, (int32_t)64, 1, 1, 16);
+            WholeReduceSum(dst, product[64], maskArr, (int32_t)64, 1, 1, 16);
         } else {
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim), maskArr);
-            ReduceRepeat<ReduceType::SUM>(dst, product, maskArr, (int32_t)64, 1, 1,
-                                          (int32_t)rowStride);
+            WholeReduceSum(dst, product, maskArr, (int32_t)64, 1, 1, (int32_t)rowStride);
             if (kDim > 64) {
                 PipeBarrier<PIPE_V>();
                 uint64_t tailArr[2];
                 KdaMask(kDim - 64, tailArr);
-                ReduceRepeat<ReduceType::SUM>(reduceTail, product[64], tailArr, (int32_t)64, 1, 1,
-                                              (int32_t)rowStride);
+                WholeReduceSum(reduceTail, product[64], tailArr, (int32_t)64, 1, 1,
+                               (int32_t)rowStride);
                 PipeBarrier<PIPE_V>();
-                // Legacy vadd ran repeat=1 under the restored full mask.
                 Add(dst, dst, reduceTail, (int32_t)64);
             }
         }
@@ -449,8 +397,7 @@ public:
         if (page <= 0 || (uint32_t)page >= numPages) {
             // Page zero is vLLM's null block; never dereference or update it.
             assert(page <= 0 || (uint32_t)page < numPages);
-            // Legacy vector_dup repeat=vDim/64 under the full mask; vDim is a
-            // multiple of 64 so the envelope equals vDim.
+            // vDim is a multiple of 64, so the envelope equals vDim.
             Duplicate(outF, 0.0f, (int32_t)vDim);
             PipeBarrier<PIPE_V>();
             StoreVector(outGm[vo], outF, vDim);
@@ -477,9 +424,8 @@ public:
             PipeBarrier<PIPE_V>();
             Muls(delta, delta, beta, (int32_t)64);
             PipeBarrier<PIPE_V>();
-            // Each delta scalar becomes one 32B block, reused across K blocks.
-            // Legacy vbrcb reinterpreted both fp32 buffers as uint32; the u32
-            // LocalTensor views bind the same addresses.
+            // Each delta scalar becomes one 32B block, reused across K blocks;
+            // the u32 LocalTensor views bind the same fp32 addresses.
             Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8));
             PipeBarrier<PIPE_V>();
             uint32_t rowStride = kDim / 8;
@@ -524,7 +470,6 @@ public:
             int32_t page = indicesTableGm.GetValue(b);
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
-                // Legacy vector_dup repeat=1 under the full mask = 64 lanes.
                 Duplicate(outF, 0.0f, (int32_t)64);
                 PipeBarrier<PIPE_V>();
                 for (int32_t t = start; t < end; ++t) {
@@ -539,8 +484,7 @@ public:
             if (hasInitialGm.GetValue(b)) {
                 LoadState(offset);
             } else {
-                // Legacy vector_dup repeat=kDim under the full mask; the
-                // envelope kDim*64 covers the whole 64-row state tile.
+                // The kDim*64 envelope covers the whole 64-row state tile.
                 Duplicate(stateF, 0.0f, (int32_t)(kDim * 64));
                 PipeBarrier<PIPE_V>();
             }
@@ -595,20 +539,19 @@ private:
     // bind the same GM_ADDR (call sites select by the stateFp32 flag).
     GlobalTensor<float> stateF32Gm;
     GlobalTensor<Dtype> stateDtypeGm;
-    // indices/cachedLens stay raw __gm__ pointers for the shared gdn_metadata.h
-    // GdnStatePage helper (CCE signature); indicesTableGm is the same-address
-    // GlobalTensor view for scalar reads.
-    __gm__ int32_t *indicesGm, *cachedLens;
+    // indicesTableGm is the page-table tensor view (GdnStatePage / scalar
+    // reads); cachedLens stays a raw __gm__ pointer (GdnStatePage consumes it).
     GlobalTensor<int32_t> indicesTableGm;
+    __gm__ int32_t *cachedLens;
     uint64_t tableRowStride;
     uint32_t tableColumns, stateBlockSize, aligned;
     LocalTensor<Dtype> ioTmp, stateTmp;
     LocalTensor<float> qF, kF, vF, gF, dtBiasF, onesF, stateF, product, delta, outF;
     LocalTensor<float> reduceTail, deltaBlocks, scalarF;
     // Same-address uint32 views of delta/deltaBlocks for the Brcb lane
-    // broadcast (legacy vbrcb reinterpret casts), plus raw aliases of
-    // scalarF/product for the shared kernel_macro.h ReduceSum helper
-    // (CCE __ubuf__ signature).
+    // broadcast, plus raw aliases of scalarF/product for the shared
+    // kernel_macro.h ReduceSum helper (keeps its CCE __ubuf__ signature this
+    // round; tree-reduction helpers are not tensorized yet).
     LocalTensor<uint32_t> deltaU32, deltaBlocksU32;
     __ubuf__ float *scalarFRaw, *productRaw;
     uint32_t batch, kHeads, vHeads, kDim, vDim, numPages, stateFp32;
