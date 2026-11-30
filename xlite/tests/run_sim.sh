@@ -12,7 +12,7 @@
 #   XLITE_SIM_WORK       work dir for shim/venv/build/out (default ~/.cache/xlite-sim)
 #   XLITE_SIM_VENV       venv dir (default $XLITE_SIM_WORK/venv)
 #   XLITE_SIM_PYTHON     interpreter for uv (default 3.11)
-#   XLITE_SIM_TORCH      torch version (default 2.9.1; xlite requires <=2.10.0)
+#   XLITE_SIM_TORCH      torch version (default 2.9.1; xlite requires >=2.5.1)
 #   XLITE_SIM_TORCH_NPU  torch-npu version (default 2.9.1)
 #   XLITE_SIM_OUT        msprof output dir (default $XLITE_SIM_WORK/out)
 #   XLITE_SIM_BUILD      CMake build dir (default $XLITE_SIM_WORK/build)

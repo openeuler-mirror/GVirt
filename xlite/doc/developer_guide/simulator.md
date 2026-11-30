@@ -142,7 +142,7 @@ the optional per-instruction call-stack annotation, not the timings.
 | `XLITE_SIM_WORK` | `~/.cache/xlite-sim` | work dir for shim, venv, build and output |
 | `XLITE_SIM_VENV` | `$XLITE_SIM_WORK/venv` | Python venv |
 | `XLITE_SIM_PYTHON` | `3.11` | interpreter for `uv venv` |
-| `XLITE_SIM_TORCH` | `2.9.1` | torch version (xlite requires `<=2.10.0`) |
+| `XLITE_SIM_TORCH` | `2.9.1` | torch version (xlite requires `>=2.5.1`) |
 | `XLITE_SIM_TORCH_NPU` | `2.9.1` | must match the torch version |
 | `XLITE_SIM_OUT` | `$XLITE_SIM_WORK/out` | `msprof` output dir |
 | `XLITE_SIM_BUILD` | `$XLITE_SIM_WORK/build` | CMake build dir (out of tree) |
