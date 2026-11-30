@@ -16,7 +16,7 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
                                     uint64_t s3, uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7,
                                     uint32_t nOutputs, uint32_t numPackets, uint64_t totalSize)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -34,15 +34,23 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
         outOff[i] = outOff[i - 1] + sizes[i - 1];
     }
 
+    // GM views of the input and every output, bound once at entry.
+    GlobalTensor<uint8_t> inGm;
+    inGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(in));
+    GlobalTensor<uint8_t> outGm[XLITE_CONCAT_SPLIT_MAX_INPUTS];
+    for (uint32_t i = 0; i < nOutputs; i++) {
+        outGm[i].SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(outputs[i]));
+    }
+
     // Ping-pong UB staging: two halves. Each sub-segment is read into one half
     // at UB offset 0 (MTE3 reads UB sources block-aligned, so we always start a
     // segment at offset 0 of its half), then written out from that half while
     // the next segment is read into the other half.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
-    __ubuf__ uint8_t *dataBuf[PINGPONG] = {
-        (__ubuf__ uint8_t *)((uintptr_t)0),
-        (__ubuf__ uint8_t *)((uintptr_t)halfBuf),
+    LocalTensor<uint8_t> dataBuf[PINGPONG] = {
+        LocalTensor<uint8_t>(TPosition::VECCALC, 0, halfBuf),
+        LocalTensor<uint8_t>(TPosition::VECCALC, halfBuf, halfBuf),
     };
     uint32_t segBufSize = halfBuf;  // max bytes per sub-segment
 
@@ -54,8 +62,8 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
     uint64_t totalBytes = (uint64_t)numPackets * totalSize;
 
     // Seed both MTE3->MTE2 flags so the first wait of each buffer can consume.
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Walk the flat source range in sub-segments, each <= segBufSize and cut on
     // output/packet boundaries. Sub-segment i is read into dataBuf[i%2]; the
@@ -66,8 +74,8 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
     uint64_t pendGbo = 0;
     uint32_t pendSize = 0;
 
-    for (uint64_t gbo = (uint64_t)block_idx * segBufSize; gbo < totalBytes;
-         gbo += (uint64_t)block_num * segBufSize) {
+    for (uint64_t gbo = (uint64_t)GetBlockIdx() * segBufSize; gbo < totalBytes;
+         gbo += (uint64_t)GetBlockNum() * segBufSize) {
         uint32_t remain =
             (uint32_t)((gbo + segBufSize > totalBytes) ? totalBytes - gbo : segBufSize);
 
@@ -93,7 +101,7 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
             // Write out the previous buffered sub-segment from dataBuf[1-curr].
             if (hasPending) {
                 uint32_t wbuf = 1 - curr;
-                wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
                 // pendGbo maps to (pkt', o', localOff'); recompute (cheap, nOutputs<=8).
                 uint32_t wpkt = (uint32_t)(pendGbo / totalSize);
                 uint64_t winPkt = pendGbo % totalSize;
@@ -102,16 +110,15 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
                     wo++;
                 }
                 uint64_t wlocalOff = winPkt - outOff[wo];
-                CopyUbufToGmAligned(
-                    (__gm__ uint8_t *)outputs[wo] + (uint64_t)wpkt * sizes[wo] + wlocalOff,
-                    dataBuf[wbuf], pendSize);
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+                CopyUbufToGmAligned(outGm[wo][(uint64_t)wpkt * sizes[wo] + wlocalOff],
+                                    dataBuf[wbuf], pendSize);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
             }
 
             // Read this sub-segment into dataBuf[curr] at offset 0.
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
-            CopyGmToUbufAligned(dataBuf[curr], (__gm__ uint8_t *)in + segGbo, take);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+            CopyGmToUbufAligned(dataBuf[curr], inGm[segGbo], take);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
             pendGbo = segGbo;
             pendSize = take;
@@ -126,7 +133,7 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
     // Flush the last buffered sub-segment.
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
-        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + wbuf);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
         uint32_t wpkt = (uint32_t)(pendGbo / totalSize);
         uint64_t winPkt = pendGbo % totalSize;
         uint32_t wo = 0;
@@ -134,14 +141,14 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
             wo++;
         }
         uint64_t wlocalOff = winPkt - outOff[wo];
-        CopyUbufToGmAligned((__gm__ uint8_t *)outputs[wo] + (uint64_t)wpkt * sizes[wo] + wlocalOff,
-                            dataBuf[wbuf], pendSize);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + wbuf);
+        CopyUbufToGmAligned(outGm[wo][(uint64_t)wpkt * sizes[wo] + wlocalOff], dataBuf[wbuf],
+                            pendSize);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void split(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_ADDR out2,
