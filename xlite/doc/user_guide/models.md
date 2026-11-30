@@ -13,13 +13,13 @@ xlite 支持以下大语言模型的推理部署：
 | Qwen3.8-27B | ✅ |
 | DeepSeek-V3/3.1/R1 | ✅ |
 | DeepSeek-V4 | ✅ |
-| DeepSeek-V4.1 | (规划中) |
+| DeepSeek-V4.1 | ✅ |
 | GLM-4.7 | ✅ |
 | GLM-4.7-Flash | ✅ |
 | GLM-5/5.1 | ✅ |
 | GLM-5.2 | ✅ |
 | GLM-5.3 | ✅ |
-| GLM-5.3-Flash | (规划中) |
+| GLM-5.3-Flash | ✅ |
 | MiniMax-M2.5/2.7 | ✅ |
 | Qwen3-VL-8B | ✅ |
 | Qwen3-VL-30B-A3B | ✅ |
