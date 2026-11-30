@@ -32,7 +32,7 @@ topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR outIndices, GM_ADDR queryL
 
 | dtype 变体 | 源文件 | 说明 |
 |---|---|---|
-| `topk_bfloat16_t` | `csrc/kernels/topk_bfloat16_t.cpp` | scores 为 bf16(核内 `vconv_bf162f32` 转 fp32 再排序) |
+| `topk_bfloat16_t` | `csrc/kernels/topk_bfloat16_t.cpp` | scores 为 bf16(核内 `Cast` 转 fp32 再排序) |
 | `topk_float` | `csrc/kernels/topk_float.cpp` | scores 为 fp32 |
 
 dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indices 为 INT32)。纯向量核(`__DAV_C220_VEC__`,以 `rt.aivNum` launch)。
@@ -47,18 +47,40 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 每行的处理(`XliteTopK::Run` 内 query 循环体,关键字 `initTopk`/`Sort`/`FillOutScores`):
 
-1. **`initTopk()`**(`XliteTopK::initTopk`):把当前全局候选缓冲 `topkBuf[0]` 初始化为 topK 个 `(-inf, 0)`(值+索引)对 —— 用偶/奇 mask 的两次 `vector_dup` 分别填充 2048 个 float 的 `-inf` 与 0;
+1. **`initTopk()`**(`XliteTopK::initTopk`):把当前全局候选缓冲 `topkBuf[0]` 初始化为 topK 个 `(-inf, 0)`(值+索引)对 —— 用偶/奇 lane 掩码的两次 `Duplicate`(Level-0 `mask[]` 形态,`mask[0]`/`mask[1]` 为低/高 64 位掩码,内部落同一条 `vector_dup`)分别填充 2048 个 float 的 `-inf` 与 0;
 2. **chunk 循环**:`for (processed = 0; processed < len;)` 每次取 `length = min(len - processed, CHUNK_SIZE=2048)`(`XliteTopK::Run` 内 chunk 循环,常量定义 `csrc/kernels/topk.h` 的 `CHUNK_SIZE`);
-   - `CopyInIndices/CopyInScores`:该 chunk 的索引与得分 GM→UB(乒乓交替);
-   - `PadInputs`(`XliteTopK::PadInputs`):不足 2048 时尾块用 `vector_dup` 填 `-inf`(float)或 `-3.4e38`(bf16,避免 bf16 的 inf 表示问题),mask 精确控制尾部对齐;
-   - `ConvertInput`(`XliteTopK::ConvertInput`):bf16 时 `vconv_bf162f32` 统一转 fp32;
+   - `CopyInIndices/CopyInScores`:该 chunk 的索引与得分 GM→UB(`DataCopyPad` + `DataCopyExtParams` 按 sizeof(dtype) 编译期落 b16/b32 align 原语,乒乓交替);
+   - `PadInputs`(`XliteTopK::PadInputs`):不足 2048 时尾块填 `-inf`(float)或 `-3.4e38`(bf16,避免 bf16 的 inf 表示问题)—— 尾段用 Level-0 `mask[]` 形态的 `Duplicate`(基址对齐 vbatch 边界,掩码精确 gate 尾 lanes),整段用 count 形态 `Duplicate`;
+   - `ConvertInput`(共享 helper,`csrc/kernels/kernel_macro.h`):bf16 时升精度 `Cast`(`CAST_NONE`)统一转 fp32(全掩码 repeat 包络 == 原 count 包络,len 恒为 CHUNK_SIZE,fp32 路径为 no-op);
    - `Sort(CHUNK_SIZE, current)`(`XliteTopK::Sort`):
-     - `vbitsort(scratch0, scoresIn, indicesIn, 2048/32)`:64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素);
-     - `MrgSort(scratch0, scratch1, repeat, &localSort)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,最终结果缓冲指针经出参 `&localSort` 直接写回(新 API 以 `dst` 指针出参取代旧 `dstBufIdx` 三元选择,默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
-     - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 `vmrgsort4`(只开 2 个有效队列,`validBits=0b11`,两队列长度均为 2048)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对(队列长度编码 `blockSize | blockSize<<16`);
-3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBuf[current]`,`vreducev2`(mode=2,隔 2 取 1)抽出索引载荷,`copy_ubuf_to_gm` 写到 `outIndicesGm + mIdx*topK`。
+     - `Sort32(scratch, scoresIn, indicesIn, 2048/32)`(AscendC proposal API):64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素),2201 上落同一条 `vbitsort` 原语;
+     - `MrgSort(scratch0, scratch1, repeat, &localSort)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,保留的 CCE 签名壳 helper):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,最终结果缓冲指针经出参 `&localSort` 直接写回(新 API 以 `dst` 指针出参取代旧 `dstBufIdx` 三元选择,默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
+     - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 AscendC `MrgSort`(proposal API,只开 2 个有效队列 `validBit=0b11`,两队列长度均为 2048;2201 上落同一条 `vmrgsort4`)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对;
+3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBuf[current]`,`GatherMask`(非弃用立即数形态,pattern 2 = 奇 lane 隔 2 取 1;dst/src 直接传 `topkBufU32` 张量视图)抽出索引载荷,`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
 
-因此本算法本质是 **k 路归并式流式 topk**:维护一个始终有序的 topK 候选集,每个 2048 chunk 完整排序后与候选集做一次二路归并,复杂度 O(len/2048 × 归并代价),无需堆或位图,完全由 `vbitsort`/`vmrgsort4` 硬件排序指令承担。
+因此本算法本质是 **k 路归并式流式 topk**:维护一个始终有序的 topK 候选集,每个 2048 chunk 完整排序后与候选集做一次二路归并,复杂度 O(len/2048 × 归并代价),无需堆或位图,完全由 `vbitsort`/`vmrgsort4` 硬件排序指令承担(经 AscendC `Sort32`/`MrgSort` proposal API 下发)。
+
+### CCE→AscendC 迁移面与保留面
+
+本内核已完成路线 A 迁移(`csrc/kernels/topk.h`),CCE 内联调用替换为 AscendC API:
+
+| 原 CCE 调用 | AscendC 替换 | 备注 |
+|---|---|---|
+| `copy_gm_to_ubuf_align_b32`/`_b16`、`copy_ubuf_to_gm_align_b32` | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | uint32/int32 恒落 b32 同一条原语;**fp32 得分搬入原走 b16、现按 `LocalTensor<float>` 落 b32**(同字节不同原语,与 int4→b32 轮备案同款,设备逐位一致);bf16 得分仍落 b16 |
+| `vector_dup`(偶/奇 lane 掩码) | `Duplicate` Level-0 `mask[]` 形态 | `mask[0]`/`mask[1]` 为低/高 64 位;impl 内 `set_vector_mask(mask[1], mask[0])` 后发同一条 `vector_dup`,repeat/stride 实参一致 |
+| `vconv_bf162f32`(`set_vector_1src_xt` 打包) | 共享 `ConvertInput`(Level-0 全掩码 repeat 形态) | 升精度仅支持 `CAST_NONE`;包络 = repeat×64 == 原 count 精确值(len 恒为 CHUNK_SIZE) |
+| `vbitsort` | `Sort32`(proposal API) | 2201 上经 `VbitsortCal` 落同一条 `vbitsort` 原语(AIV 路径) |
+| `vmrgsort4`(`Merge2`/`Merge4`) | `MrgSort`(proposal API 6 参公共形态:`MrgSortSrcList` + `elementCountList` + `validBit` + `repeatTime`) | config(`repeat[7:0]` \| `validBit[11:8]` \| `suspension[12]`)与 lengths(每 16bit 一路)打包与原手工位拼逐位一致;未用路绑 src 同址视图(validBit 硬件屏蔽,与原 nullptr 槽位等价)。注意 3 参 `MrgSort4(MrgSort4Info)` 形态在 2201 上是 unsupported 空转,勿用 |
+| `set_flag`/`wait_flag`、`pipe_barrier`、`set_atomic_none`、`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`、`PipeBarrier`、`SetAtomicNone`、`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变 |
+| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;仅 DumpBuffer 调试与 kernel_macro.h `MrgSort` helper 触达的槽位(`indicesIn`/`scoresInTmp`/`topkBuf`/`scratch`)保留 raw 指针地址簿,其余槽位只绑 LocalTensor 视图 |
+
+**有意保留的 CCE 表面**(与树归约 helper 同类;`ffts_cross_core_sync` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
+
+- `vreducev2`:R16 已换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),各调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
+- `kernel_macro.h` 的 `MrgSort` helper:共享头,按 `__ubuf__` 裸指针交互,返回的 `localSort` 指针经 `reinterpret_cast<uint64_t>` 取偏移后绑成 `LocalTensor` 再喂 `Merge2`;
+- `set_mask_norm`/`set_vector_mask` 全局与恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)与 Level-0 `Duplicate` 不自管掩码状态(判据:存在不自管掩码的指令时不可删)。
+
+**迁移陷阱(设备实证)**:PadInputs 的尾部填充不能折叠成 `Duplicate(buf[len], …)` 的 count 形态——元素粒度基址非 32B 对齐直接 507035(len=1 的 bf16 用例复现);掩码写法必须把基址对齐在 vbatch(64/128 元素,256B)边界,越界尾 lanes 用 `mask[]` gate,即保持原两条指令的结构(尾段 Level-0 mask + 整段 count)。
 
 当 `len < topK` 时,参考实现用最后一个索引补齐(`tests/kernels/topk.py` 的 `generate_sequences` padding 分支),kernel 输出中 padding 部分为候选集残余(值 `-inf`,索引 0)。
 
@@ -80,11 +102,11 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 ### 流水线同步
 
-MTE2 搬入与 V 计算用计数事件 ID0(数据)/ID1(得分搬入的上一轮释放)配对;`PipeBarrier<PIPE_ALL>` 在工作项切换时确保 UB 状态干净(`XliteTopK::Run` 内 `pipe_barrier(PIPE_ALL)`)。S 管线在循环前读 `queryLensIn`/`cachedLensIn`(`XliteTopK::Run` 内 MTE2→S 的 `set_flag`/`wait_flag` 配对)。
+MTE2 搬入与 V 计算用计数事件 ID0(数据)/ID1(得分搬入的上一轮释放)配对;`PipeBarrier<PIPE_ALL>` 在工作项切换时确保 UB 状态干净(`XliteTopK::Run` 内 `PipeBarrier<PIPE_ALL>()`)。S 管线在循环前读 `queryLensIn`/`cachedLensIn`(`XliteTopK::Run` 内 MTE2→S 的 `SetFlag`/`WaitFlag<HardEvent::MTE2_S>` 配对,读走 `LocalTensor::GetValue`)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/topk.h` 的 `XliteTopK::Init`)自偏移 0 起在 UB 上顺序累进排布全部槽位,一律按 fp32 字节数定尺(`pad = ROUND_UP(topK, VECTOR_MAX_NUM_OF_FP32)*4`),bf16 路径在 `scratch` 之后追加 `scoresInTmp`;排序、归并与候选集全程 fp32,GM 得分按 CHUNK_SIZE=2048 分块流式搬入,行长不参与定尺。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores 元素类型(fp32/bf16),bf16 经 `scoresInTmp` 中转后 `vconv_bf162f32` 进 `scoresIn`。典型配置:topK=2048(算子唯一支持值)、numBatches=8(测试最大 batch;`queryLensIn`/`cachedLensIn` 是仅有的随 numBatches 缩放的槽位)、maxSeqLen=131072(不影响布局)。两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽。
+`Init`(`csrc/kernels/topk.h` 的 `XliteTopK::Init`)自偏移 0 起在 UB 上顺序累进排布全部槽位,一律按 fp32 字节数定尺(`pad = ROUND_UP(topK, VECTOR_MAX_NUM_OF_FP32)*4`),bf16 路径在 `scratch` 之后追加 `scoresInTmp`;排序、归并与候选集全程 fp32,GM 得分按 CHUNK_SIZE=2048 分块流式搬入,行长不参与定尺。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores 元素类型(fp32/bf16),bf16 经 dtype 中转槽(`scoresDtypeUb` 视图,原 `scoresInTmp` 槽位)后由共享 `ConvertInput` 转 fp32 进 `scoresInF32`。典型配置:topK=2048(算子唯一支持值)、numBatches=8(测试最大 batch;`queryLensIn`/`cachedLensIn` 是仅有的随 numBatches 缩放的槽位)、maxSeqLen=131072(不影响布局)。两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽。
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 
