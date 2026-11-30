@@ -70,18 +70,18 @@ host 约束(`csrc/op.cpp` 的 `XliteOpDsaCpGatherMLA`):全 BF16 张量、INT32 �
 
 ### dsa_cp_metadata(`csrc/kernels/dsa_cp_metadata.cpp` 的 `dsa_cp_metadata`)
 
-单核标量 kernel(launch grid=1)。标量 GM 访问经数据 cache,元数据可能刚被上一层的 DMA 更新,故读前与写后都对涉及 cache line 做 `DataCacheCleanAndInvalid`(`csrc/kernels/dsa_cp_metadata.cpp` 的 `dsa_cp_metadata`,关键字 `DataCacheCleanAndInvalid`)。请求按 `i = block_idx; i < batch; i += block_num` 轮转(实际 grid=1 单核串行),`local_slot_mapping` 由全部核轮转写恒等值。
+单核标量 kernel(launch grid=1)。标量 GM 访问经数据 cache,元数据可能刚被上一层的 DMA 更新,故读前与写后都对涉及 cache line 做 `DataCacheCleanAndInvalid`(`csrc/kernels/dsa_cp_metadata.cpp` 的 `dsa_cp_metadata`,关键字 `DataCacheCleanAndInvalid`)。请求按 `i = GetBlockIdx(); i < batch; i += GetBlockNum()` 轮转(实际 grid=1 单核串行),`local_slot_mapping` 由全部核轮转写恒等值。
 
 ### dsa_cp_write_kv_cache_by_slot(`csrc/kernels/dsa_cp_write_kv_cache_by_slot.cpp` 的 `dsa_cp_write_kv_cache_by_slot`)
 
-AIV 多核按 token 轮转(`t = block_idx; t < num_tokens; t += block_num`),每核独立读自己的 `slot_mapping` 元素(读前 `DataCacheCleanAndInvalid`)。每行经一个 UB 中转缓冲按 `UB_SIZE` 分段 GM→UB→GM;输入地址按 `t * inputStrideBytes` 行距(支持 packed AllGather 缓冲的 pitch),输出地址按 `(slot/blockSize)*blockStrideBytes + (slot%blockSize)*tokenBytes`。MTE2/MTE3 用 `EVENT_ID0` 单事件握手:初始 `set_flag(PIPE_MTE3, PIPE_MTE2)` 置缓冲空闲,搬入前 `wait_flag(MTE3→MTE2)`、搬入后 `set_flag(MTE2→MTE3)`,写出前 `wait_flag(MTE2→MTE3)`、写出后 `set_flag(MTE3→MTE2)` 回收。负 slot 直接跳过。
+AIV 多核按 token 轮转(`t = GetBlockIdx(); t < num_tokens; t += GetBlockNum()`),每核独立读自己的 `slot_mapping` 元素(读前 `DataCacheCleanAndInvalid`)。每行经一个 UB 中转缓冲按 `UB_SIZE` 分段 GM→UB→GM;输入地址按 `t * inputStrideBytes` 行距(支持 packed AllGather 缓冲的 pitch),输出地址按 `(slot/blockSize)*blockStrideBytes + (slot%blockSize)*tokenBytes`。MTE2/MTE3 用 `EVENT_ID0` 单事件握手:初始 `SetFlag<HardEvent::MTE3_MTE2>` 置缓冲空闲,搬入前 `WaitFlag<HardEvent::MTE3_MTE2>`、搬入后 `SetFlag<HardEvent::MTE2_MTE3>`,写出前 `WaitFlag<HardEvent::MTE2_MTE3>`、写出后 `SetFlag<HardEvent::MTE3_MTE2>` 回收。负 slot 直接跳过。
 
 ### dsa_cp_gather_mla(`csrc/op.cpp` 的 `XliteOpDsaCpGatherMLA`)
 
 host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 1. **组容量** `groupCapacity = min(shardLen, 2 * aicNum)`:每 cube core 两个 query,配合 `mla_v2` dense-per-query 模式的流水(一个 query 的 softmax 与下一个 query 的 QK 重叠),同时限制展开 KV workspace 峰值(`kDense/peDense [groupCapacity, topK, dim]`)。
-2. **`dsa_cp_gather_metadata`**(`csrc/kernels/dsa_cp_gather_metadata.cpp` 的 `dsa_cp_gather_metadata`,单核标量):把组内每个 query token 展开为独立"单 token 请求"——`groupQueryStartLoc[row] = row`、`groupQueryLens[row] = 1`、`groupCachedLens[row] = cachedLens[request] + query - requestBegin`(因果前缀含本 prefill chunk 内更早的 token)、`groupRequestIds[row] = request`。同样以 `DataCacheCleanAndInvalid` 维护标量一致性,末尾 `pipe_barrier(PIPE_ALL)`。
+2. **`dsa_cp_gather_metadata`**(`csrc/kernels/dsa_cp_gather_metadata.cpp` 的 `dsa_cp_gather_metadata`,单核标量):把组内每个 query token 展开为独立"单 token 请求"——`groupQueryStartLoc[row] = row`、`groupQueryLens[row] = 1`、`groupCachedLens[row] = cachedLens[request] + query - requestBegin`(因果前缀含本 prefill chunk 内更早的 token)、`groupRequestIds[row] = request`。同样以 `DataCacheCleanAndInvalid` 维护标量一致性,末尾 `PipeBarrier<PIPE_ALL>()`。
 3. **`gather_sparse_kv_cache_per_query`**(`csrc/kernels/gather_sparse_kv_cache_per_query.h` 的 `gather_sparse_kv_cache_per_query`,AIV 多核):任务二维展平为 `query × topK chunk`(`CNT_ONE_LOOP=32` 个 KV 行一批,含 padding chunk),按 `task % block_num` 分核。要点:
    - `groupCachedLens` 分窗口搬入 UB(剩余 UB 全部用作 `queryWindow`),`groupRequestIds` 直接 GM 读(DCache 去重);
    - **稠密行短路**:候选数 `cachedLen + 1 <= topK` 的行不读 `topk_indices`,slot `i` 直接映射 token `offsetInTopk + i`(与 [indexer_topk](indexer_topk.md) 的稠密模板、[gather_sparse_kv_cache](gather_sparse_kv_cache.md) 的头部有效约定一致);`blockSize % 32` 保证整 chunk 落在同一物理块;
@@ -161,3 +161,26 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 - [tests/kernels/dsa_cp.py](../../../tests/kernels/dsa_cp.py):metadata 逐 rank 重构全局序列、cache 写入 gap/pitch/负 slot 精确比对、`dsa_cp_reorder_wo` 块置换(INT8 字节精确比对,覆盖单/多子块、尾子块与毒化输出缓冲)、局部全头 attention 对比 FP32 参考实现;
 - [tests/kernels/dsa_cp_comm.py](../../../tests/kernels/dsa_cp_comm.py):torchrun 双卡验证集体通信边界(Norm/AllGather 分片恒等);
 - [tests/kernels/mla.py](../../../tests/kernels/mla.py) 的 `check_dsa_cp_gather_mla`(以 `--dsa-cp` 运行):含短/长历史、多请求、稠密行、乱序/降序索引、pitched block tables、多组溢出等 case,与 FP32 参考实现对比。
+
+## AscendC 迁移说明(CCE → AscendC,路线 A)
+
+本族 4 个 kernel(`dsa_cp_metadata` / `dsa_cp_gather_metadata` / `dsa_cp_write_kv_cache_by_slot` / `dsa_cp_reorder_wo`)已按路线 A(保结构换 API)从 CCE 内联迁移到 AscendC:函数骨架、UB/GM 布局、事件编排、`extern "C"` 入口签名与 `__DAV_C220_VEC__` 守卫全部原样保留,仅把每条 CCE 调用替换为 AscendC 等价 API,搬运字节与标量语义逐位一致。族内共用逐项映射:
+
+| 原 CCE | AscendC | 备注 |
+|---|---|---|
+| `(__ubuf__ uint8_t *)buffer[2]`(裸整数定址 0 / bufBytes)/ `reinterpret_cast<__ubuf__ uint8_t *>(0)` | `LocalTensor<uint8_t>(TPosition::VECCALC, addr, size)` 数组 / 单张量 | 三参构造绑定同一 UB 窗口;`dsa_cp_reorder_wo` 两半各 `bufBytes=96KB`,`dsa_cp_write_kv_cache_by_slot` 单缓冲 `UB_SIZE=192KB`,字节包络不变 |
+| `(__gm__ uint8_t *)input + off` 等裸指针算术 | `GlobalTensor<uint8_t>` 入口绑定一次 + `gm[byteOff]` 视图寻址 | `operator[](uint64_t)` 为元素(=字节)偏移,与原裸指针算术等价 |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(kernel_macro.h helper,裸指针签名) | 同名共享 helper 直调(张量签名,`kernel_macro.h`),`dsa_cp_reorder_wo` / `dsa_cp_write_kv_cache_by_slot` 调用点传 `LocalTensor<uint8_t>` / `GlobalTensor<uint8_t>` 子视图 | 32B 整倍数 → `DataCopy` count 形态(内部即 `copy_gm_to_ubuf`/`copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`);其余 → `DataCopyPad`(uint8_t 落 `copy_*_align_b8`,与原 helper 偶数尺寸所选 b16 搬运字节一致,concat 轮实证) |
+| `((__gm__ int32_t *)p)[i]` 标量读 / `= v` 标量写 | `GlobalTensor<int32_t>` + `GetValue(i)` / `SetValue(i, v)` | 同一条 `__gm__` 解引用/存储,隐式类型转换与原句完全一致 |
+| kernel_macro.h 的 `DataCacheCleanAndInvalid(__gm__ void*)` wrapper(内部裸 2 参 `dcci(gm, 0)`) | 官方 `DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(gmView)` | dav_c220 实现即 `DcciGMImpl` 落同一条 2 参 `dcci(ptr, SINGLE_CACHE_LINE)`,地址与 cache line 模式逐位一致,不再依赖共享头 wrapper |
+| `set_flag` / `wait_flag(PIPE_MTE3, PIPE_MTE2 / PIPE_MTE2, PIPE_MTE3, EVENT_ID0[+半区号])` | `SetFlag` / `WaitFlag<HardEvent::MTE3_MTE2 / MTE2_MTE3>` | 事件编排逐条平移(reorder_wo 双事件 + 半区号、write_kv 单事件轮转) |
+| `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` | |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
+| `set_atomic_none()` | `SetAtomicNone()` | 防御性初始化,保留 |
+
+迁移特有决策与备案:
+
+- **共享 helper 的字节粒度 pad 路径用 `DataCopyExtParams`(`blockLen` 为 uint32)而非 `DataCopyParams`(uint16)**:write_kv 的行段可达 192KB、reorder_wo 子块可达 96KB,非 32B 对齐且 >65535B 的段会截断 uint16 `blockLen` 造成长度错误;原 CCE `copy_*_align_b8/b16` 的 `lenBurst` 本就是 uint32,ext 形态在 dav_c220 直落同一 intrinsic、字段值一一相同,保住全尺寸语义。GM→UB 方向第 4 参 `DataCopyPadExtParams<uint8_t>()` 须显式传(本 arch 无默认值),全 0 NSDMI 恰等价原 helper 的全 0 padding 实参。
+- **两个 metadata kernel 仍无片上缓冲**:`GetValue`/`SetValue` 即标量 `__gm__` 读写(非 const 张量上不触发 super-kernel 的 dcci 变体,`__ASCENDC_SUPER_KERNEL_ENABLE_GM_GET_SET_VALUE_DCCI__` 未定义),`DataCacheCleanAndInvalid` 换官方 2 模板参重载后与原 wrapper 为同一 `dcci` 指令,一致性协议不变。
+- `dsa_cp_reorder_wo` 的 NZ `blockBytes` 恒为 32B 整倍数(16 行 × 32B 列字节)、`bufBytes` 32B 对齐,运行期实际恒走 `DataCopy` 块计数路径;pad 分支仅为与原 helper 的任意尺寸语义对齐而保留(同 concat 轮)。
+- `dsa_cp_gather_mla` 链路中的 `gather_sparse_kv_cache_per_query` 与 `mla_v2` 不属本族文件,本轮未迁移,其 CCE 调用保持原样。
