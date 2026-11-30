@@ -16,34 +16,46 @@
 
 #ifdef __DAV_C220_VEC__
 template <typename OutDtype>
-__aicore__ inline void dequant_c8_rows(__ubuf__ OutDtype *dst, __ubuf__ int8_t *input,
-                                       __ubuf__ half *halfValues, __ubuf__ float *x, int32_t count,
+__aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
+                                       const LocalTensor<int8_t> &input,
+                                       const LocalTensor<half> &halfValues,
+                                       const LocalTensor<float> &x, int32_t count,
                                        uint32_t kvLoraRank, uint32_t inputStride,
                                        uint32_t scaleOffset)
 {
     constexpr uint32_t groupSize = 128;
     uint32_t groupNum = kvLoraRank / groupSize;
 
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
+    // Strided row conversion (dst row pitch = kvLoraRank halves in 32B blocks,
+    // src byte pitch = inputStride): Level-2 auto strides cannot express it, so
+    // keep the Level-0 Cast with explicit repeat strides under a full mask.
+    const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     for (uint32_t group = 0; group < groupNum; ++group) {
-        vconv_s82f16(halfValues + group * groupSize, input + group * groupSize, count, 1, 1,
-                     kvLoraRank * sizeof(half) / BLOCK_SIZE, inputStride / BLOCK_SIZE);
+        Cast(halfValues[group * groupSize], input[group * groupSize], RoundMode::CAST_NONE,
+             fullMask, (uint8_t)count,
+             UnaryRepeatParams{1, 1, (uint8_t)(kvLoraRank * sizeof(half) / BLOCK_SIZE),
+                               (uint8_t)(inputStride / BLOCK_SIZE)});
     }
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
     uint32_t repeats = count * kvLoraRank / VECTOR_MAX_NUM_OF_FP32;
-    convert_input(x, halfValues, repeats);
-    pipe_barrier(PIPE_V);
+    ConvertInput(x, halfValues, repeats);
+    PipeBarrier<PIPE_V>();
     for (int i = 0; i < count; ++i) {
-        auto scales = reinterpret_cast<__ubuf__ float *>(
-            input + i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE) + scaleOffset);
+        // Scale rows live at byte offset scaleOffset + i * scaleStride inside
+        // the int8 input buffer; rebind the row as float.
+        LocalTensor<float> scalesUb =
+            input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
+                .ReinterpretCast<float>();
         for (uint32_t group = 0; group < groupNum; ++group) {
-            float s = scales[group];
+            float s = scalesUb.GetValue(group);
             uint32_t valueOffset = i * kvLoraRank + group * groupSize;
-            vmuls(x + valueOffset, x + valueOffset, s, 2, 1, 1, 8, 8);
+            // One group is 128 contiguous fp32 lanes.
+            Muls(x[valueOffset], x[valueOffset], s, (int32_t)groupSize);
         }
     }
-    pipe_barrier(PIPE_V);
-    convert_output(dst, x, repeats);
+    PipeBarrier<PIPE_V>();
+    ConvertOutput(dst, x, repeats);
 }
 
 template <typename Dtype, typename OutDtype = Dtype>
@@ -55,17 +67,42 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     uint32_t peCacheStride = 0, uint32_t compressRatio = 1,
     uint32_t burstCopySize = GM_UB_BURST_SIZE, GM_ADDR scaleCache = nullptr)
 {
-    set_atomic_none();
+    SetAtomicNone();
+    // Pin norm mode + full mask at entry: ConvertInput/ConvertOutput (called by
+    // dequant_c8_rows) are shared kernel_macro.h helpers that emit bare vconv
+    // reading the caller's mask state; a previous kernel on this core may leave
+    // a count-mode/partial mask residue (mask state never self-restores).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    __gm__ Dtype *kCacheGm = (__gm__ Dtype *)kCache;
-    __gm__ int32_t *blockTablesGm = (__gm__ int32_t *)blockTables;
-    __gm__ int32_t *topkIndicesGm = (__gm__ int32_t *)topkIndices;
-    __gm__ OutDtype *kDenseGm = (__gm__ OutDtype *)kDenseCache;
+    GlobalTensor<Dtype> kCacheGm;
+    GlobalTensor<int32_t> blockTablesGm;
+    // topkIndices holds the kernel's uint32_t token positions; the uint32_t
+    // binding pairs with the uint32_t LocalTensor below (int32 at GM level,
+    // same bytes).
+    GlobalTensor<uint32_t> topkIndicesGm;
+    GlobalTensor<OutDtype> kDenseGm;
+    GlobalTensor<int32_t> queryStartLocGm;
+    GlobalTensor<int32_t> queryLensGm;
+    GlobalTensor<int32_t> cachedLensGm;
+    GlobalTensor<float> scaleCacheGm;
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE  // NOPE: no position embedding, i.e., only gather K
-    __gm__ OutDtype *peCacheGm = (__gm__ OutDtype *)peCache;
-    __gm__ OutDtype *peDenseGm = (__gm__ OutDtype *)peDenseCache;
+    GlobalTensor<OutDtype> peCacheGm;
+    GlobalTensor<OutDtype> peDenseGm;
+#endif
+    kCacheGm.SetGlobalBuffer((__gm__ Dtype *)kCache);
+    blockTablesGm.SetGlobalBuffer((__gm__ int32_t *)blockTables);
+    topkIndicesGm.SetGlobalBuffer((__gm__ uint32_t *)topkIndices);
+    kDenseGm.SetGlobalBuffer((__gm__ OutDtype *)kDenseCache);
+    queryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+    queryLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+    cachedLensGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+    // null base for the non-C8 instantiations: bound but never dereferenced
+    // (every use sits under the int8_t branch).
+    scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+    peCacheGm.SetGlobalBuffer((__gm__ OutDtype *)peCache);
+    peDenseGm.SetGlobalBuffer((__gm__ OutDtype *)peDenseCache);
 #endif
 
     constexpr uint32_t tokensPerTask =
@@ -95,32 +132,39 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     uint32_t burstCopyCnt =
         CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u, MIN(tokensPerTask, blockSize));
 
+    // UB layout: `off` offsets accumulate from 0 (C8 groups 512B-aligned first);
+    // the rotating buffers bind LocalTensor views via the 3-arg ctor.
     uint64_t off = 0;
-    __ubuf__ OutDtype *kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ uint32_t *topks[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<OutDtype> kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<uint32_t> topks[GATHER_SPARSE_KV_CACHE_BUF_NUM];
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    __ubuf__ OutDtype *peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<OutDtype> peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
 #endif
-    __ubuf__ int8_t *inputBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ half *halfBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ float *xBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<int8_t> inputBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<half> halfBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<float> xBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
         if constexpr (std::is_same<Dtype, int8_t>::value) {
             off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
-            inputBuf[b] = reinterpret_cast<__ubuf__ int8_t *>(off);
+            inputBuf[b] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, inputBufBytes);
             off += inputBufBytes;
-            halfBuf[b] = reinterpret_cast<__ubuf__ half *>(off);
+            halfBufs[b] =
+                LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, tokensPerTask * kvLoraRank);
             off += tokensPerTask * kvLoraRank * sizeof(half);
-            xBuf[b] = reinterpret_cast<__ubuf__ float *>(off);
+            xBufs[b] =
+                LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, tokensPerTask * kvLoraRank);
             off += tokensPerTask * kvLoraRank * sizeof(float);
         }
-        kBufs[b] = reinterpret_cast<__ubuf__ OutDtype *>((uintptr_t)off);
+        kBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
+                                         kHeadBytesPad / sizeof(OutDtype));
         off += kHeadBytesPad;
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        peBufs[b] = reinterpret_cast<__ubuf__ OutDtype *>((uintptr_t)off);
+        peBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
+                                          peHeadBytesPad / sizeof(OutDtype));
         off += peHeadBytesPad;
 #endif
-        topks[b] = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
+        topks[b] = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
+                                         topkBytesPad / sizeof(uint32_t));
         off += topkBytesPad;
     }
     if constexpr (std::is_same<Dtype, int8_t>::value) {
@@ -128,11 +172,14 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     }
     uint32_t windowBytes = ROUND_DOWN((UB_SIZE - off) / 3u, BLOCK_SIZE);
     uint32_t maxBatchSize = windowBytes / sizeof(int32_t);
-    __ubuf__ int32_t *queryStartLocUb = reinterpret_cast<__ubuf__ int32_t *>((uintptr_t)off);
+    LocalTensor<int32_t> queryStartLocUb(TPosition::VECCALC, (uint32_t)off,
+                                         windowBytes / sizeof(int32_t));
     off += windowBytes;
-    __ubuf__ int32_t *queryLensUb = reinterpret_cast<__ubuf__ int32_t *>((uintptr_t)off);
+    LocalTensor<int32_t> queryLensUb(TPosition::VECCALC, (uint32_t)off,
+                                     windowBytes / sizeof(int32_t));
     off += windowBytes;
-    __ubuf__ int32_t *cachedLensUb = reinterpret_cast<__ubuf__ int32_t *>((uintptr_t)off);
+    LocalTensor<int32_t> cachedLensUb(TPosition::VECCALC, (uint32_t)off,
+                                      windowBytes / sizeof(int32_t));
     off += windowBytes;
     if constexpr (!std::is_same<Dtype, int8_t>::value) {
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
@@ -154,32 +201,32 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     int32_t queryStart, queryLen, cachedLen;
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
         if constexpr (std::is_same<Dtype, int8_t>::value) {
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + b);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + b);
         } else {
-            set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0 + b);     // topks[b]
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + b);  // kBufs[b]/peBufs[b]
+            SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topks[b]
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // kBufs[b]/peBufs[b]
         }
     }
     // TODO: Recheck C8 scheduling performance and token grouping after tail skipping.
     uint32_t validIdx = 0;
     for (uint32_t curBatch = 0; curBatch < batch; curBatch++) {
         if (curBatch >= batchEnd) {
-            set_flag(PIPE_S, PIPE_MTE2, EVENT_ID4);
-            wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID4);
+            SetFlag<HardEvent::S_MTE2>(EVENT_ID4);
+            WaitFlag<HardEvent::S_MTE2>(EVENT_ID4);
             batchStart = curBatch;
             batchEnd = MIN(batchStart + maxBatchSize, batch);
-            CopyGmToUbufAligned(queryStartLocUb, (__gm__ int32_t *)queryStartLoc + batchStart,
-                                (batchEnd - batchStart) * sizeof(int32_t));
-            CopyGmToUbufAligned(queryLensUb, (__gm__ int32_t *)queryLens + batchStart,
-                                (batchEnd - batchStart) * sizeof(int32_t));
-            CopyGmToUbufAligned(cachedLensUb, (__gm__ int32_t *)cachedLens + batchStart,
-                                (batchEnd - batchStart) * sizeof(int32_t));
-            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID4);
-            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID4);
+            uint32_t windowLen = batchEnd - batchStart;
+            CopyGmToUbufAligned(queryStartLocUb, queryStartLocGm[batchStart],
+                                windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(queryLensUb, queryLensGm[batchStart], windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(cachedLensUb, cachedLensGm[batchStart],
+                                windowLen * sizeof(int32_t));
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         }
-        queryStart = queryStartLocUb[curBatch - batchStart];
-        queryLen = queryLensUb[curBatch - batchStart];
-        cachedLen = cachedLensUb[curBatch - batchStart];
+        queryStart = queryStartLocUb.GetValue(curBatch - batchStart);
+        queryLen = queryLensUb.GetValue(curBatch - batchStart);
+        cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
         uint64_t tasks = (uint64_t)(sequential ? 1 : queryLen) * indexCnt;
         for (uint64_t idx = 0; idx < tasks;) {
             uint32_t offsetInQuery = idx / indexCnt;
@@ -198,7 +245,7 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
             }
             idx++;
             validIdx++;
-            if (validIdx % block_num != block_idx) {  // assign task to vector core
+            if (validIdx % GetBlockNum() != GetBlockIdx()) {  // assign task to vector core
                 continue;
             }
 
@@ -206,15 +253,15 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
             uint64_t outputOffset = (uint64_t)inOffset * topK + offsetInTopk;
             if constexpr (std::is_same<Dtype, int8_t>::value) {
                 // Inputs and outputs share the bank until its output DMA completes.
-                wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + curr);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
             }
             // Address computation (scalar core)
-            __gm__ int32_t *blkTbGm = blockTablesGm + blockTableStride * curBatch;
+            GlobalTensor<int32_t> blkTbGm = blockTablesGm[(uint64_t)(blockTableStride * curBatch)];
             if (denseRow && !std::is_same<Dtype, int8_t>::value) {
                 // Identity template: a dense row's topk result is [0, pos] + dummies, so
                 // slot i maps to token offsetInTopk + i; topkIndices is not read, and
                 // blockSize % CNT_ONE_LOOP keeps the whole chunk in one physical block.
-                uint32_t blk = blkTbGm[offsetInTopk / blockSize];
+                uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
                 uint32_t base = offsetInTopk % blockSize;
                 for (int i = 0; i < cnt; i++) {
                     physBlock[i] = blk;
@@ -223,31 +270,36 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
             } else {
                 if (!denseRow) {
                     if constexpr (!std::is_same<Dtype, int8_t>::value) {
-                        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0 + curr);  // acquire `topks[curr]`
+                        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // acquire `topks[curr]`
                     }
-                    // the GM source is only 4B-aligned in general (topK * inOffset +
-                    // offsetInTopk is an int32 element offset); CopyGmToUbufAligned would pick
-                    // the 32B-block variant by size alone
-                    copy_gm_to_ubuf_align_b16(topks[curr], topkIndicesGm + outputOffset, 0, 1,
-                                              cnt * sizeof(int32_t), 0, 0, 0, 0);
-                    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0 + curr);
-                    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0 + curr);
+                    // The GM source is only 4B-aligned in general (an int32
+                    // element offset), so keep the byte-granular DataCopyPad: the
+                    // shared helper would pick the 32B-block DataCopy by size
+                    // alone, which requires a 32B-aligned source. The uint32
+                    // binding lands on the b32 primitive, which accepts that 4B
+                    // alignment.
+                    DataCopyPad(topks[curr], topkIndicesGm[outputOffset],
+                                DataCopyExtParams(1, cnt * sizeof(int32_t), 0, 0, 0),
+                                DataCopyPadExtParams<uint32_t>());
+                    SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
+                    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
                 }
                 for (int i = 0; i < cnt; i++) {
-                    uint32_t tokPos = denseRow ? offsetInTopk + i : topks[curr][i];
-                    physBlock[i] = blkTbGm[tokPos / blockSize];  // DCache reduces duplicate reads
+                    uint32_t tokPos = denseRow ? offsetInTopk + i : topks[curr].GetValue(i);
+                    physBlock[i] =
+                        blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
                     physInBlockOffset[i] = tokPos % blockSize;
                 }
                 if constexpr (!std::is_same<Dtype, int8_t>::value) {
-                    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0 + curr);  // release `topks[curr]`
+                    SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // release `topks[curr]`
                 }
             }
 
-            __ubuf__ Dtype *kInput;
+            LocalTensor<Dtype> kInput;
             if constexpr (std::is_same<Dtype, int8_t>::value) {
                 kInput = inputBuf[curr];
             } else {
-                wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);  // acquire chunk buffers
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);  // acquire chunk buffers
                 kInput = kBufs[curr];
             }
             // Burst copy-in: consecutive ascending/descending indices in the same block
@@ -273,53 +325,61 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
                 // Source token range: [srcTok, srcTok + iBurst) of `blk`, ascending;
                 // `blk` is a physical block id, so its GM pitch is the cache's dim-0 stride
                 uint32_t srcTok = dir >= 0 ? blkOffset : blkOffset + 1 - iBurst;
+                uint32_t kInBytes = iBurst * kvLoraRank * sizeof(Dtype);
                 CopyGmToUbufAligned(
-                    kInput + i * kvLoraRank,
-                    kCacheGm + (uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
-                        (uint64_t)srcTok * kvLoraRank,
-                    iBurst * kvLoraRank * sizeof(Dtype));
+                    kInput[i * kvLoraRank],
+                    kCacheGm[(uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
+                             (uint64_t)srcTok * kvLoraRank],
+                    kInBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+                uint32_t peInBytes = iBurst * perPeBytes;
                 CopyGmToUbufAligned(
-                    peBufs[curr] + i * ropeHeadDim,
-                    peCacheGm +
-                        (uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
-                        (uint64_t)srcTok * ropeHeadDim,
-                    iBurst * perPeBytes);
+                    peBufs[curr][i * ropeHeadDim],
+                    peCacheGm[(uint64_t)blk *
+                                  MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
+                              (uint64_t)srcTok * ropeHeadDim],
+                    peInBytes);
 #endif
                 if constexpr (std::is_same<Dtype, int8_t>::value) {
                     uint64_t slot = (uint64_t)blk * blockSize + srcTok;
-                    copy_gm_to_ubuf_align_b32(inputBuf[curr] + splitScaleOffset + i * scaleStride,
-                                              (__gm__ float *)scaleCache + slot * groupNum, 0,
-                                              iBurst, groupNum * sizeof(float), 0, 0, 0, 0);
+                    // Per-token scale rows as one multi-burst b32 copy: blockCount
+                    // = iBurst contiguous bursts of groupNum * 4B each, strides 0
+                    // (the shared helper cannot express a multi-burst copy).
+                    DataCopyPad(
+                        inputBuf[curr][(uint32_t)(splitScaleOffset + i * scaleStride)]
+                            .ReinterpretCast<float>(),
+                        scaleCacheGm[slot * groupNum],
+                        DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
+                        DataCopyPadExtParams<float>());
                 }
             }
             if constexpr (std::is_same<Dtype, int8_t>::value) {
-                auto input = inputBuf[curr];
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 // This scalar wait orders prior topks reads before later chunk loads.
                 // Recheck topks reuse if this wait or the index-prefetch schedule changes.
-                set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-                dequant_c8_rows(kBufs[curr], input, halfBuf[curr], xBuf[curr], cnt, kvLoraRank,
-                                kvLoraRank, splitScaleOffset);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+                dequant_c8_rows(kBufs[curr], inputBuf[curr], halfBufs[curr], xBufs[curr], cnt,
+                                kvLoraRank, kvLoraRank, splitScaleOffset);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             } else {
-                set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
-                wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
             }
 
-            // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst
-            CopyUbufToGmAligned(kDenseGm + outputOffset * kvLoraRank, kBufs[curr], cnt * perKBytes);
+            // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst.
+            uint32_t kOutBytes = cnt * perKBytes;
+            CopyUbufToGmAligned(kDenseGm[outputOffset * kvLoraRank], kBufs[curr], kOutBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-            CopyUbufToGmAligned(peDenseGm + outputOffset * ropeHeadDim, peBufs[curr],
-                                cnt * perPeBytes);
+            uint32_t peOutBytes = cnt * perPeBytes;
+            CopyUbufToGmAligned(peDenseGm[outputOffset * ropeHeadDim], peBufs[curr], peOutBytes);
 #endif
             if constexpr (std::is_same<Dtype, int8_t>::value) {
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + curr);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
             } else {
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);  // release chunk buffers
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);  // release chunk buffers
             }
 
             curr = (curr + 1) % GATHER_SPARSE_KV_CACHE_BUF_NUM;
@@ -328,10 +388,10 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
 
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
         if constexpr (std::is_same<Dtype, int8_t>::value) {
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4 + b);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + b);
         } else {
-            wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0 + b);     // topks[b]
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + b);  // chunk buffers
+            WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topks[b]
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // chunk buffers
         }
     }
 }
