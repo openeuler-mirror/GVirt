@@ -22,7 +22,7 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
                                                  uint32_t nRoutedExperts,
                                                  uint32_t totalPhysicalExperts, uint32_t elemBytes)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -36,31 +36,71 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
     uint32_t rInRowBytes = DIV_ROUND_UP(nRoutedExperts, 8);
     uint32_t rOutRowBytes = DIV_ROUND_UP(totalPhysicalExperts, 8);
 
+    GlobalTensor<uint8_t> wInGm;
+    wInGm.SetGlobalBuffer((__gm__ uint8_t *)wIn);
+    GlobalTensor<uint8_t> rInGm;
+    rInGm.SetGlobalBuffer((__gm__ uint8_t *)rIn);
+    GlobalTensor<uint8_t> wOutGm;
+    wOutGm.SetGlobalBuffer((__gm__ uint8_t *)wOut);
+    GlobalTensor<uint8_t> rOutGm;
+    rOutGm.SetGlobalBuffer((__gm__ uint8_t *)rOut);
+    GlobalTensor<uint8_t> log2phyGm;
+    log2phyGm.SetGlobalBuffer((__gm__ uint8_t *)log2phy);
+
     // UB layout: log2phy | wInRow | wOutRow | rInRow | rOutRow. Each segment is rounded up to
-    // VECTOR_MAX_BYTESIZE (256B) so the vector_dup zeroing (one 256B repeat) cannot overrun
-    // into the next segment (same pattern as permutation.cpp).
-    __ubuf__ uint8_t *base = (__ubuf__ uint8_t *)get_imm(0);
-    __ubuf__ uint32_t *log2phyUbuf = (__ubuf__ uint32_t *)base;
-    __ubuf__ uint8_t *wInRow = base + ROUND_UP(log2phyBytes, VECTOR_MAX_BYTESIZE);
-    __ubuf__ uint8_t *wOutRow = wInRow + ROUND_UP(wInRowBytes, VECTOR_MAX_BYTESIZE);
-    __ubuf__ uint8_t *rInRow = wOutRow + ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE);
-    __ubuf__ uint8_t *rOutRow = rInRow + ROUND_UP(rInRowBytes, VECTOR_MAX_BYTESIZE);
+    // VECTOR_MAX_BYTESIZE (256B) so the Duplicate zeroing (one 256B repeat) cannot overrun
+    // into the next segment (same pattern as permutation.cpp). The raw __ubuf__ pointers below
+    // carry the S-pipe scalar accesses (log2phy reads, per-expert byte scatter, bitmap
+    // test/set); the LocalTensors bind the same addresses for the MTE staging copies and the
+    // vector zeroing.
+    uint32_t log2phyAddr = 0;
+    uint32_t wInRowAddr = log2phyAddr + ROUND_UP(log2phyBytes, VECTOR_MAX_BYTESIZE);
+    uint32_t wOutRowAddr = wInRowAddr + ROUND_UP(wInRowBytes, VECTOR_MAX_BYTESIZE);
+    uint32_t rInRowAddr = wOutRowAddr + ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE);
+    uint32_t rOutRowAddr = rInRowAddr + ROUND_UP(rInRowBytes, VECTOR_MAX_BYTESIZE);
+
+    __ubuf__ uint32_t *log2phyUbuf = (__ubuf__ uint32_t *)((uintptr_t)log2phyAddr);
+    __ubuf__ uint8_t *wInRow = (__ubuf__ uint8_t *)((uintptr_t)wInRowAddr);
+    __ubuf__ uint8_t *wOutRow = (__ubuf__ uint8_t *)((uintptr_t)wOutRowAddr);
+    __ubuf__ uint8_t *rInRow = (__ubuf__ uint8_t *)((uintptr_t)rInRowAddr);
+    __ubuf__ uint8_t *rOutRow = (__ubuf__ uint8_t *)((uintptr_t)rOutRowAddr);
+
+    LocalTensor<uint8_t> log2phyUb(TPosition::VECCALC, log2phyAddr,
+                                   ROUND_UP(log2phyBytes, VECTOR_MAX_BYTESIZE));
+    LocalTensor<uint8_t> wInRowUb(TPosition::VECCALC, wInRowAddr,
+                                  ROUND_UP(wInRowBytes, VECTOR_MAX_BYTESIZE));
+    LocalTensor<uint8_t> wOutRowUb(TPosition::VECCALC, wOutRowAddr,
+                                   ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE));
+    LocalTensor<uint8_t> rInRowUb(TPosition::VECCALC, rInRowAddr,
+                                  ROUND_UP(rInRowBytes, VECTOR_MAX_BYTESIZE));
+    LocalTensor<uint8_t> rOutRowUb(TPosition::VECCALC, rOutRowAddr,
+                                   ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE));
+    // uint32 views over the two zeroed rows: Duplicate needs a typed tensor; the
+    // element count covers the same 256B-rounded segment.
+    LocalTensor<uint32_t> wOutRowZero(
+        TPosition::VECCALC, wOutRowAddr,
+        ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
+    LocalTensor<uint32_t> rOutRowZero(
+        TPosition::VECCALC, rOutRowAddr,
+        ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
+    uint32_t wOutZeroCount =
+        DIV_ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
+    uint32_t rOutZeroCount =
+        DIV_ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
 
     // Load log2phy once per block (small: nRoutedExperts * 4B). The S-pipe reads it
     // inside the loop; a full barrier guarantees the MTE2 load completes first.
-    CopyGmToUbufAligned((__ubuf__ uint8_t *)log2phyUbuf, (__gm__ uint8_t *)log2phy, log2phyBytes);
-    pipe_barrier(PIPE_ALL);
+    CopyGmToUbufAligned(log2phyUb, log2phyGm, log2phyBytes);
+    PipeBarrier<PIPE_ALL>();
 
-    // Per-token phases are serialized with pipe_barrier(PIPE_ALL): the scalar S-pipe scatter
+    // Per-token phases are serialized with PipeBarrier<PIPE_ALL>: the scalar S-pipe scatter
     // reads wInRow/rInRow (loaded by MTE2) and reads/writes wOutRow/rOutRow (zeroed by V), so
     // each phase needs a full drain. Heavier than set_flag/wait_flag pairing but trivially correct.
-    for (uint32_t t = block_idx; t < M; t += block_num) {
+    for (uint32_t t = GetBlockIdx(); t < M; t += GetBlockNum()) {
         // ===== weights scatter: wOut[t, log2phy[L]] = wIn[t, L] =====
-        CopyGmToUbufAligned(wInRow, (__gm__ uint8_t *)wIn + (uint64_t)t * wInRowBytes, wInRowBytes);
-        // CCE vector_dup rejects uint8_t*; cast to a typed UB pointer (byte-equivalent zeroing).
-        vector_dup((__ubuf__ uint32_t *)wOutRow, 0, DIV_ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE),
-                   1, 1, 8, 1);
-        pipe_barrier(PIPE_ALL);  // wInRow loaded, wOutRow zeroed
+        CopyGmToUbufAligned(wInRowUb, wInGm[(uint64_t)t * wInRowBytes], wInRowBytes);
+        Duplicate(wOutRowZero, (uint32_t)0, (int32_t)wOutZeroCount);
+        PipeBarrier<PIPE_ALL>();  // wInRow loaded, wOutRow zeroed
         for (uint32_t L = 0; L < nRoutedExperts; L++) {
             uint32_t phy = log2phyUbuf[L];
             __ubuf__ uint8_t *dst = wOutRow + (uint64_t)phy * elemBytes;
@@ -69,16 +109,14 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
                 dst[k] = src[k];
             }
         }
-        pipe_barrier(PIPE_ALL);  // scatter done
-        CopyUbufToGmAligned((__gm__ uint8_t *)wOut + (uint64_t)t * wOutRowBytes, wOutRow,
-                            wOutRowBytes);
-        pipe_barrier(PIPE_ALL);  // store done, UB reusable next iteration
+        PipeBarrier<PIPE_ALL>();  // scatter done
+        CopyUbufToGmAligned(wOutGm[(uint64_t)t * wOutRowBytes], wOutRowUb, wOutRowBytes);
+        PipeBarrier<PIPE_ALL>();  // store done, UB reusable next iteration
 
         // ===== routing bit scatter: if bit(t,L) in rIn → set bit(t, log2phy[L]) in rOut =====
-        CopyGmToUbufAligned(rInRow, (__gm__ uint8_t *)rIn + (uint64_t)t * rInRowBytes, rInRowBytes);
-        vector_dup((__ubuf__ uint32_t *)rOutRow, 0, DIV_ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE),
-                   1, 1, 8, 1);
-        pipe_barrier(PIPE_ALL);  // rInRow loaded, rOutRow zeroed
+        CopyGmToUbufAligned(rInRowUb, rInGm[(uint64_t)t * rInRowBytes], rInRowBytes);
+        Duplicate(rOutRowZero, (uint32_t)0, (int32_t)rOutZeroCount);
+        PipeBarrier<PIPE_ALL>();  // rInRow loaded, rOutRow zeroed
         __ubuf__ uint64_t *rInRow64 = (__ubuf__ uint64_t *)rInRow;
         __ubuf__ uint64_t *rOutRow64 = (__ubuf__ uint64_t *)rOutRow;
         for (uint32_t L = 0; L < nRoutedExperts; L++) {
@@ -86,10 +124,9 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
                 bitmapSet(rOutRow64, log2phyUbuf[L]);
             }
         }
-        pipe_barrier(PIPE_ALL);  // bit-set done
-        CopyUbufToGmAligned((__gm__ uint8_t *)rOut + (uint64_t)t * rOutRowBytes, rOutRow,
-                            rOutRowBytes);
-        pipe_barrier(PIPE_ALL);  // store done, UB reusable next iteration
+        PipeBarrier<PIPE_ALL>();  // bit-set done
+        CopyUbufToGmAligned(rOutGm[(uint64_t)t * rOutRowBytes], rOutRowUb, rOutRowBytes);
+        PipeBarrier<PIPE_ALL>();  // store done, UB reusable next iteration
     }
 }
 
