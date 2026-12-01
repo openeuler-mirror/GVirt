@@ -49,7 +49,7 @@ ATOL = 1e-2
 RTOL = 1e-2
 
 # ---------------------------------------------------------------------------
-# models × work cross-product (mirrors tests/kernels/attention.py):
+# models × work cross-product (mirrors tests/kernels/test_attention.py):
 #   `models` = the orthogonal model config (ratio, overlap, dtype) — 3 ratios
 #   × 2 dtypes. `work` = the workload, each item tagged by category {prefill,
 #   mix, decode} with a ratio-relative spec_builder so the SAME item runs under
@@ -350,7 +350,7 @@ def check_close(name, ref, out, conf, atol=ATOL, rtol=RTOL):
 
 def run_batch(name, ratio, overlap, test_dtype, request_specs, flags=None):
     """Unified single-launch body for the models×work cross-product (mirrors
-    attention.py's single body). Classifies each request spec (qlen, cached):
+    test_attention.py's single body). Classifies each request spec (qlen, cached):
       qlen>1, cached==0  -> fresh prefill        (reference_one_request)
       qlen>1, cached>0   -> single-launch continuation chunk (front window from
                             pre-filled state + tail from gmKv; ref over
@@ -1464,7 +1464,7 @@ def run_ring_state_wrap_test(name, ratio, overlap, test_dtype):
 
 
 if __name__ == "__main__":
-    # models × work cross-product (mirrors tests/kernels/attention.py).
+    # models × work cross-product (mirrors tests/kernels/test_attention.py).
     for mname, ratio, overlap, dtype in models:
         for category, suffix, spec_builder, flags in work:
             name = f"{category}_{suffix}_{mname}"

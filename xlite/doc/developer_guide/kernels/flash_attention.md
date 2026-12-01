@@ -6,7 +6,7 @@ MHA/GQA 的 flash(在线 softmax)注意力算子,是 attention 的长序列版�
 
 ## 输入输出参数
 
-Python 侧调用(规范签名见 `xlite/_C.pyi` 的 `attention`,关键字参数 `enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`;置 `enable_flash_attention=True` 即路由到本算子。`tests/kernels/attention.py` 以局部变量 `enable_flash` 按位置传入该开关,默认 `enable_flash = False`,flash 路径全量回归以该开关置 True 驱动;`tests/kernels/attention_native_tail.py` 原生参数化 `flash ∈ {False, True}`,是唯一直达本算子的在库测试):
+Python 侧调用(规范签名见 `xlite/_C.pyi` 的 `attention`,关键字参数 `enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`;置 `enable_flash_attention=True` 即路由到本算子。`tests/kernels/test_attention.py` 原生参数化 `flash ∈ {False, True}`,flash=True 一半即本算子的全量回归;`tests/kernels/test_attention_native_tail.py` 同样参数化 `flash ∈ {False, True}`(decode NaN 尾块场景),两者均直达本算子):
 
 ```python
 attention(
@@ -194,7 +194,7 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 attention 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致(`tests/kernels/attention_native_tail.py` 12 场景的逐场景 max_abs_error 与基线 md5 级一致;`attention` 156 flash 场景零误差,两轮对拍一致):
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 attention 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致(`tests/kernels/test_attention_native_tail.py` 12 场景的逐场景 max_abs_error 与基线 md5 级一致;`attention` 156 flash 场景零误差,两轮对拍一致):
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|

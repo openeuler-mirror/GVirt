@@ -6,7 +6,7 @@
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/attention.py` 的 `attention(rt, qkv_xlite, ...)` 调用点,关键字 `attention(`):
+Python 侧调用(`tests/kernels/test_attention.py` 的 `attention(rt, qkv_xlite, ...)` 调用点,关键字 `attention(`):
 
 ```python
 attention(
@@ -57,7 +57,7 @@ attention_<dtype>(input, kCache, vCache, qk, output, queryStartLoc, queryLens,
 | maxSeqLen | 标量 | - | uint32 | qk workspace 的行宽,host 取 `blockTables.shape[1] * blockSize`(`shape[1]` 为运行期宽度:V2 由 PrepareAttn 收窄,standalone 由 lens 推导收窄) |
 | zeroGm | 标量 | - | GM | host 自动提供的零缓冲(`rt._attnZeroBuffer`),非 Python API 参数;`AicHelper::Init` 用它预填零 L1B(见实现原理) |
 
-`total_tokens = sum(queryLens)`。测试中覆盖的典型配置见 `tests/kernels/attention.py` 的 `models`/`work` 配置列表(关键字 `models = [`):从 (1,1) decode 到 batch=8 混合 prefill、cached_len 最大 131071。
+`total_tokens = sum(queryLens)`。测试中覆盖的典型配置见 `tests/kernels/test_attention.py` 的 `MODELS`/`WORK` 配置列表(关键字 `MODELS = [`):从 (1,1) decode 到 batch=8 混合 prefill、cached_len 最大 131071。
 
 ## 支持的数据类型
 
@@ -74,7 +74,7 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/attention.py` 156 场景零误差、`tests/kernels/attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/test_attention.py` 156 场景零误差、`tests/kernels/test_attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|
@@ -129,7 +129,7 @@ AIC 在 QK 写完后 `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_c
 
 AIC 侧由 `AicHelper::Init`(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`)静态排布:L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓;L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排,唯 `l0aBuf[1]` 置于 `l0aSvBytes` 偏移处——QK 的 Q 固定占用 buf0,SV 阶段 buf0/buf1 乒乓,两阶段顺序执行故可复用同一 64KB。AIV 侧无 Init 静态布局:`RunAivSoftmaxLong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`)在每次调用入口按运行期参数从偏移 0 排布 UB,函数退出即释放;超长行的中间 exp 走 GM 的 `expBuf`(qk workspace 尾部 4 行),不占 UB。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB。
 
-dtype 记法:`Dtype` 为 qkv/KV cache/qk 的元素类型,fp16 与 bf16 实例化(见上文)均为 2B,故 AIC 与 UB 占用均与 dtype 无关,下表只给单占用列。典型配置取 llama_7B_TP1 的 MHA:nHeads=nKVHeads=32、headSize=128、blockSize=128(`tests/kernels/attention.py` 的 `models` 列表);`AicHelper` 的 L1/L0 布局只依赖 headSize/blockSize/`XLITE_MAX_M0`/dtype,与 nHeads/nKVHeads 无关,该配置下 `cubeKvTile` 维持 blockSize=128 不收缩。AIV 侧 UB 仅 `max`/`sum` 两槽随行宽变化,下表按最长工作负载(`work` 列表的 `(2, [131071]*2, [1]*2)` decode,qk 行宽 `maxSeqLen=131072`、`outN=131072`)计。
+dtype 记法:`Dtype` 为 qkv/KV cache/qk 的元素类型,fp16 与 bf16 实例化(见上文)均为 2B,故 AIC 与 UB 占用均与 dtype 无关,下表只给单占用列。典型配置取 llama_7B_TP1 的 MHA:nHeads=nKVHeads=32、headSize=128、blockSize=128(`tests/kernels/test_attention.py` 的 `MODELS` 列表);`AicHelper` 的 L1/L0 布局只依赖 headSize/blockSize/`XLITE_MAX_M0`/dtype,与 nHeads/nKVHeads 无关,该配置下 `cubeKvTile` 维持 blockSize=128 不收缩。AIV 侧 UB 仅 `max`/`sum` 两槽随行宽变化,下表按最长工作负载(`WORK` 列表的 `(2, [131071]*2, [1]*2)` decode,qk 行宽 `maxSeqLen=131072`、`outN=131072`)计。
 
 **AIC L1(A1/B1,容量 512KB)**
 
