@@ -72,13 +72,13 @@ tile 遍历顺序由 `GetMNBlockIdx` 按 host 传入的 swizzle(方向 Zn/Nz + �
 
 ### 测试参考
 
-[tests/kernels/einsum_mht_mhd.py](../../../tests/kernels/einsum_mht_mhd.py):fp16/bf16 × weight_nz {False, True} × (m,h,t,d) ∈ {(3,4,192,512), (5230,4,512,128), (963,8,512,128), (257,64,128,128), (257,32,128,512), (5230,4,576,128), (257,64,384,128), ...},`hdt` 用 `htd.transpose(-1,-2).contiguous()` 生成,与 `torch.einsum("mht,htd->mhd")` 对比。m=3 覆盖 mLoop==1 解码路径;m=257/h=64 与 m=257/h=32 覆盖 chunked 路径上单核跨多头（多次 `RebindGm` 头切换）与 midx/nidx 进位回绕;t=576 > 8*k0 覆盖 chunked 门槛外的大 k round-robin 路径;t=384（`4*k0 < t < 8*k0` 且非 `4*k0` 倍数）覆盖单 tile 双不等宽 B 窗口,锚定 `Matmul` 的 per-slot 窗口块数跟踪（`k4TileActualBlockNum`,见 [matmul.md](matmul.md) 的「L1 residency」）。
+[tests/kernels/test_einsum_mht_mhd.py](../../../tests/kernels/test_einsum_mht_mhd.py):fp16/bf16 × weight_nz {False, True} × (m,h,t,d) ∈ {(3,4,192,512), (5230,4,512,128), (963,8,512,128), (257,64,128,128), (257,32,128,512), (5230,4,576,128), (257,64,384,128), ...},`hdt` 用 `htd.transpose(-1,-2).contiguous()` 生成,与 `torch.einsum("mht,htd->mhd")` 对比。m=3 覆盖 mLoop==1 解码路径;m=257/h=64 与 m=257/h=32 覆盖 chunked 路径上单核跨多头（多次 `RebindGm` 头切换）与 midx/nidx 进位回绕;t=576 > 8*k0 覆盖 chunked 门槛外的大 k round-robin 路径;t=384（`4*k0 < t < 8*k0` 且非 `4*k0` 倍数）覆盖单 tile 双不等宽 B 窗口,锚定 `Matmul` 的 per-slot 窗口块数跟踪（`k4TileActualBlockNum`,见 [matmul.md](matmul.md) 的「L1 residency」）。
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C)
 
 `Matmul::Init`(`csrc/kernels/matmul.h` 的 `Matmul::Init`)按 tile 形状静态排布:L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓(bias/deqScale 的 `l1BiasBuf`/`l1DeqScaleBuf` 与 `l1bBuf` 区段衔接,本算子 `hasBias=hasDeqScale=false` 不占槽位);L0A/L0B/L0C 物理独立、各自从偏移 0 重新起排。host 侧 launch 固定传 `MATMUL_M0_N0_K0_DEFAULT_VALUE`(=(uint64_t)-1,`csrc/kernels/kernel_macro.h` 的 `MATMUL_M0_N0_K0_DEFAULT_VALUE`,调用见 `csrc/op.cpp` 的 `XliteOpEinsumMhtHdtMhd`),kernel 内解析为 `m0=128、n0=256、k0=128*BYTE_BITS/dtypeBits`(单次 Mmad 的 K 量程),并派生 `k8TileSize=8*k0`(A 的 K 方向预取窗)与 `k4TileSize=4*k0`(B 的 L1 tile);L1→L0 下搬粒度即 L0A/L0B 单片 K 深度 `k0`。本算子 `KERNEL_TYPE_AIC_ONLY`,无 AIV/UB。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。
 
-dtype 记法:`Dtype` 为 mht/hdt/mhd 三张量的元素类型,`MatDtype` 为 mmad 累加/偏置类型(实例化 `Matmul<Dtype, float, Dtype>`,见 `csrc/kernels/einsum_mht_hdt_mhd.h` 的 `EINSUM_MHT_HDT_MHD_FUNC_DEFINE`);fp16 与 bf16 均为 2B、dtypeBits=16,即 **k0=64**(`k8TileSize=512`、`k4TileSize=256`),两条路径占用相同,下表只给单占用列。缓冲大小只依赖 m0/n0/k0/dtype,与运行期 (m,h,t,d) 及 weight_nz/transpose 无关,占用列对任意形状成立;典型配置取测试形状 (m,h,t,d)=(5230,4,512,128)(`tests/kernels/einsum_mht_mhd.py`,MLA 输出吸收类调用,t=512、d=128)。
+dtype 记法:`Dtype` 为 mht/hdt/mhd 三张量的元素类型,`MatDtype` 为 mmad 累加/偏置类型(实例化 `Matmul<Dtype, float, Dtype>`,见 `csrc/kernels/einsum_mht_hdt_mhd.h` 的 `EINSUM_MHT_HDT_MHD_FUNC_DEFINE`);fp16 与 bf16 均为 2B、dtypeBits=16,即 **k0=64**(`k8TileSize=512`、`k4TileSize=256`),两条路径占用相同,下表只给单占用列。缓冲大小只依赖 m0/n0/k0/dtype,与运行期 (m,h,t,d) 及 weight_nz/transpose 无关,占用列对任意形状成立;典型配置取测试形状 (m,h,t,d)=(5230,4,512,128)(`tests/kernels/test_einsum_mht_mhd.py`,MLA 输出吸收类调用,t=512、d=128)。
 
 **AIC L1(A1/B1,容量 512KB)**
 

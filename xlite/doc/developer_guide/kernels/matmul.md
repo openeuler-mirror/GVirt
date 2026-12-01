@@ -23,13 +23,13 @@ matmul_##dtype(x, y, z, m, n, k, nz, transpose, m0, n0, k0, swizzl, bias, deqSca
 | m0, n0, k0 | 标量 | - | uint64_t | 分块尺寸；`k0` 为单次 Mmad 的 K 量程（最小量化单位，A 的 L1 预取窗 `k8TileSize = 8*k0` 与 B 的 `k4TileSize = 4*k0` 由它派生，L0A/L0B 单片 K 深度即 `k0`）；传 `(uint64_t)-1` 时由 kernel/device 侧取默认值 |
 | swizzl | 标量 | - | uint64_t | tile 遍历 swizzle 参数：高 8 位以上为 `swizzlCount`，低 8 位为 `swizzleDirection`（0=Zn，1=Nz），用于提升 L2 命中率 |
 | bias | 输入（可选） | [N] | int32（量化路径）或 float（浮点路径，bf16 时 host 先 cast 成 fp32） | 加法偏置，走 Mmad bias 表（C2） |
-| deqScale | 输入（可选） | [N]（以 uint64_t 视角） | uint64_t（低位 32bit 存 fp32/TF32） | fixpipe 反量化 scale。TF32 格式：1 符号位 + 8 指数位 + 10 尾数位，低 13 位不参与计算。Python 侧以 `[2N]` fp32 交错数组提供（偶数位为 scale、奇数位为 0，见 `tests/kernels/matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deqScale`） |
+| deqScale | 输入（可选） | [N]（以 uint64_t 视角） | uint64_t（低位 32bit 存 fp32/TF32） | fixpipe 反量化 scale。TF32 格式：1 符号位 + 8 指数位 + 10 尾数位，低 13 位不参与计算。Python 侧以 `[2N]` fp32 交错数组提供（偶数位为 scale、奇数位为 0，见 `tests/kernels/test_matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deqScale`） |
 
 Python 调用方式：
 
 - `matmul(rt, x, y, z, weight_nz, transpose)`（`tests/kernels/test_matmul.py` 的 `matmul(rt, x, y, z, ...)` 调用示例，关键字 `matmul(rt, x, y, z`）
 - `matmul_with_bias(rt, x, y, z, bias, weight_nz)`（`tests/kernels/test_matmul_with_bias.py` 的 `matmul_with_bias(...)` 调用示例，关键字 `matmul_with_bias(rt, x, y, z`）
-- `matmul_dequant(rt, x, y, bias, scale, z, weight_nz, transpose)`（`tests/kernels/matmul_int8.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x, y_in`；`tests/kernels/matmul_int4.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x_int4_pack`）
+- `matmul_dequant(rt, x, y, bias, scale, z, weight_nz, transpose)`（`tests/kernels/test_matmul_int8.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x, y_in`；`tests/kernels/test_matmul_int4.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x_int4_pack`）
 
 各接口的 `weight_nz` 参数已废弃并将被移除：传入值被忽略，NZ 权重布局由 `InitXTensor` 边界自动检测的 FRACTAL_NZ 存储格式决定（`csrc/xlite.h` 的 `IsNpuNzFormat`），matmul 类 op 据此选择 kernel 路径。
 
@@ -123,19 +123,19 @@ bias 从 L1 到 C2 的搬运以 64B 数据块为单位（`C2_DATABLOCK`），deq
 - **A**：`mROffset[i]`/`kRAOffset[i]` 记录 `l1aBuf[i]` 当前驻留的 `(mOffset, kOffset)`，`kIdx8==0` 的窗口装载前比对，命中（两个偏移都相等）则跳过 `CopyGmToL1Nd2Nz`；
 - **B**：`nROffset[i]`/`kRBOffset[i]` 同理跟踪 `l1bBuf[i]` 的 `(nOffset, kOffset)`（`kIdx4==0` 的窗口）；
 - **bias/deqScale**：`biasROffset` 跟踪唯一一份 C2 bias 表 / fixpipe buffer 的 `nOffset`，命中时跳过整段 GM→L1→C2/fbuf 装载（事件链也随之不触发，见上文 EVENT_ID4 生命周期）；
-- **`k4TileActualBlockNum[i]`**：`l1bBuf[i]` 当前驻留 B 窗口的 K 分形块数（`DIV_ROUND_UP(kRemSize, kBlockSize)`），由建立该槽位驻留的装载写入；transpose 路径的 `CopyToL0BTCol`（作 srcStride）与 `transpose=0, nz=1` 的 `CopyGmToL1`（作块数）消费。必须按槽位记录：一个 tile 的两个 B 窗口宽度可能不等（`4*k0 < k < 8*k0` 且 k 非 `4*k0` 倍数时的部分尾窗），单一共享计数会把第二窗口的块数带进第一窗口的 residency 命中，转置路径即按错误的 n 分形步距读 L1（回归锚点：`tests/kernels/einsum_mht_mhd.py` 的 (m,h,t,d)=(257,64,384,128) 用例）。
+- **`k4TileActualBlockNum[i]`**：`l1bBuf[i]` 当前驻留 B 窗口的 K 分形块数（`DIV_ROUND_UP(kRemSize, kBlockSize)`），由建立该槽位驻留的装载写入；transpose 路径的 `CopyToL0BTCol`（作 srcStride）与 `transpose=0, nz=1` 的 `CopyGmToL1`（作块数）消费。必须按槽位记录：一个 tile 的两个 B 窗口宽度可能不等（`4*k0 < k < 8*k0` 且 k 非 `4*k0` 倍数时的部分尾窗），单一共享计数会把第二窗口的块数带进第一窗口的 residency 命中，转置路径即按错误的 n 分形步距读 L1（回归锚点：`tests/kernels/test_einsum_mht_mhd.py` 的 (m,h,t,d)=(257,64,384,128) 用例）。
 
 失效与重置：
 
 - `TaskTilesInit` 与 `RebindGm` 重置全部驻留键跟踪器（`mROffset/nROffset/kRAOffset/kRBOffset/biasROffset`，不含 `k4TileActualBlockNum`）——跟踪键是 tile 偏移而非 GM 基址，换批次（einsum 换头）后旧驻留键会对上一头的数据"假命中"；`k4TileActualBlockNum` 不重置亦无害：驻留键置 -1 后任何比对必 miss，miss 进入装载块时会先于一切拷贝无条件重写块数；
-- bias/deqScale 经 L1 中转的装载会覆写 `l1bBuf[0]` 头部（`l1BiasBuf`/`l1DeqScaleBuf` 与其共享槽位，见「片上缓冲分配与占用汇总」），装载后必须把 `nROffset[0]` 置失效，否则 B 后续命中 buf0 会把 bias 的 fp32 字节当 B 分形读出（回归锚点：`tests/kernels/test_matmul_with_bias.py` 的 `BIAS_RESIDENCY_SHAPES` 与 `tests/kernels/fused_quant_matmul_dequant.py` 的 residency 用例）；
+- bias/deqScale 经 L1 中转的装载会覆写 `l1bBuf[0]` 头部（`l1BiasBuf`/`l1DeqScaleBuf` 与其共享槽位，见「片上缓冲分配与占用汇总」），装载后必须把 `nROffset[0]` 置失效，否则 B 后续命中 buf0 会把 bias 的 fp32 字节当 B 分形读出（回归锚点：`tests/kernels/test_matmul_with_bias.py` 的 `BIAS_RESIDENCY_SHAPES` 与 `tests/kernels/test_fused_quant_matmul_dequant.py` 的 residency 用例）；
 - `!residency`（关闭）时驻留判据恒假，每次装载都执行，等价于无驻留的原始行为——A/B 键跟踪器不再写入；`biasROffset`/`nROffset[0]` 的维护性写入仍在，但不参与任何判断。
 
 ### 量化路径（int8 / int4）
 
 - int8（W8A8）：`Matmul<int8_t, int32_t, half>`（`csrc/kernels/matmul.h` 的宏 `MATMUL_FUNC_DEFINE`，关键字 `Matmul<int8_t, int32_t, half>`）。A/B 以 int8 进入 Mmad，L0C 累加为 int32；fixpipe 阶段以 `VDEQF16` 模式将 int32 乘以 deqScale 向量后转 fp16 写 GM（`csrc/kernels/kernel_macro.h` 的 `CopyToGmWithDequant`，关键字 `VDEQF16`）。
-- int4（W4A4 / W4A8 激活拆分）：`Matmul<int4b_t, int32_t, half>`。dtypeBits 按 4 计（`GetDTypeBits`，`csrc/kernels/kernel_macro.h` 的 `GetDTypeBits` 宏），因此 `kBlockSize=64`、`nBlockSize`（转置时）=64，`CopyGmToL1Nd2Nz` 对 int4 把 `srcDValue/dValue` 折半（int4 两两打包进一个字节，`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`），B 转置路径的 `CopyToL0BTCol` 用 `LoadDataWithTranspose` 以 32x32x1B 分形、dstGap=3 解包搬运（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。W4A8 场景下激活先由 `unpack_activation` 拆成 `[2m, k/2]` 的 int4 打包矩阵（行交错 low/high 4bit），本算子按 int4 GEMM 计算，结果再由 `msd_merge_dequant` 合并（见 group_matmul 文档与 `tests/kernels/matmul_int4.py`）。
-- deqScale 的硬件格式：fixpipe 要求以 uint64_t 存储 fp32——高 32 位为 0、低 32 位为 fp32 二进制值（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `以uint64_t存储fp32` 注释）；有效精度为 TF32（低 13 位尾数忽略，`csrc/kernels/matmul.h` 顶部注释，关键字 `TF32 格式`）。Python 侧生成 `[2N]` fp32 数组，偶数位放 scale、奇数位补 0（`tests/kernels/matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deqScale`）。
+- int4（W4A4 / W4A8 激活拆分）：`Matmul<int4b_t, int32_t, half>`。dtypeBits 按 4 计（`GetDTypeBits`，`csrc/kernels/kernel_macro.h` 的 `GetDTypeBits` 宏），因此 `kBlockSize=64`、`nBlockSize`（转置时）=64，`CopyGmToL1Nd2Nz` 对 int4 把 `srcDValue/dValue` 折半（int4 两两打包进一个字节，`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`），B 转置路径的 `CopyToL0BTCol` 用 `LoadDataWithTranspose` 以 32x32x1B 分形、dstGap=3 解包搬运（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。W4A8 场景下激活先由 `unpack_activation` 拆成 `[2m, k/2]` 的 int4 打包矩阵（行交错 low/high 4bit），本算子按 int4 GEMM 计算，结果再由 `msd_merge_dequant` 合并（见 group_matmul 文档与 `tests/kernels/test_matmul_int4.py`）。
+- deqScale 的硬件格式：fixpipe 要求以 uint64_t 存储 fp32——高 32 位为 0、低 32 位为 fp32 二进制值（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `以uint64_t存储fp32` 注释）；有效精度为 TF32（低 13 位尾数忽略，`csrc/kernels/matmul.h` 顶部注释，关键字 `TF32 格式`）。Python 侧生成 `[2N]` fp32 数组，偶数位放 scale、奇数位补 0（`tests/kernels/test_matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deqScale`）。
 
 ### 权重 NZ 与 bias 融合
 
