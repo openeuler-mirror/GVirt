@@ -3996,6 +3996,10 @@ def gather_sparse_kv_cache(
 
     INT8 ``k_cache`` selects SFA-C8 with BF16 ``pe_cache`` and FP32 ``k_scale_cache``
     (see :func:`mla_cache_c8`).
+    Sequential mode: on SFA-C8 an empty/null ``topk_indices`` expands each
+    batch's whole causal cache, in logical token order, into a single output
+    row (``rows == batch``, one row per batch); empty ``topk_indices`` on the
+    BF16 path is rejected (sequential is C8-only).
     Both outputs are BF16; latent scales are restored before rounding to BF16.
     PE is copied from ``pe_cache``; both output buffers are required.
     C8 caches and outputs must be contiguous.
@@ -4044,9 +4048,11 @@ def gather_sparse_kv_cache(
             written in place.
         batch (int): Batch size.
         index_topk (int): Top-k tokens per query token (dense length), > 0;
-            chunked in 32-slot tasks, any positive value works (2048 is the
-            indexer_topk producer convention, not a check).
-        block_size (int): KV block size, multiple of 32.
+            chunked in 32-slot tasks (BF16) / 16-slot tasks (SFA-C8), any
+            positive value works (2048 is the indexer_topk producer
+            convention, not a check).
+        block_size (int): KV block size, a multiple of the chunk width
+            (32 BF16 / 16 SFA-C8).
         kv_lora_rank (int): KV LoRA rank, multiple of 16 (:func:`cxa` passes
             ``head_dim`` with ``rope_head_dim`` 0).
         rope_head_dim (int): Rotary head dimension, multiple of 16; 0 skips PE.
@@ -4058,9 +4064,16 @@ def gather_sparse_kv_cache(
             degenerates to token-by-token). Defaults to 16KB.
 
     Raises:
-        RuntimeError: Unsupported input dtype, kv_heads != 1, or channel input/output
-            emptiness mismatch. A 1-D ``block_tables`` is silently viewed as a
-            single ``[1, numel]`` row (no rank/width validation).
+        RuntimeError: Unsupported input dtype, kv_heads != 1, channel input/output
+            emptiness mismatch, ``index_topk`` or ``compress_ratio`` of 0,
+            ``block_size`` not a multiple of the chunk width (32 BF16 / 16
+            SFA-C8), a channel width not a multiple of 16 BF16 elements (32B
+            UB row), or empty ``topk_indices`` (sequential) on a non-C8 cache.
+        ValueError: Unsupported SFA-C8 layout (non-BF16 C8 outputs / ``pe_cache``,
+            non-contiguous C8 operands, ``kv_lora_rank % 128 != 0``, missing or
+            non-FP32 ``k_scale_cache``, or ``compress_ratio != 1``).
+        A 1-D ``block_tables`` is silently viewed as a
+        single ``[1, numel]`` row (no rank/width validation).
     """
     ...
 

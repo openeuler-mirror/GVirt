@@ -6,7 +6,14 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-"""Test SFA-C8 sparse KV gather against a dequantized reference."""
+"""Test SFA-C8 sparse KV gather against a dequantized reference.
+
+Coverage: sparse rows built from strictly descending indices, a burst_copy_size
+below one token's cache bytes (degenerates the burst copy-in to token-by-token,
+exact-compare branch), block sizes 16/128, latent/rope shapes 128/32..512/128,
+variable query lengths, and sequential mode (empty topk_indices: each batch's
+whole causal cache expands into one output row, rows == batch).
+"""
 
 import logging
 
