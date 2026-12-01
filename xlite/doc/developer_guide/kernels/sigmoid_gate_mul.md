@@ -16,7 +16,7 @@
 | dim | 标量 | - | uint32_t | 每行元素数，host 侧传 `attn.shape[1]` |
 | gateDim | 标量 | - | uint32_t | gate 的最后一维大小（1 或 dim），host 侧传 `gate.shape[1]`（`csrc/op.cpp` 的 `XliteOpSigmoidGateMul`，关键字 `gate.shape[1]`） |
 
-Python 调用方式（`tests/kernels/sigmoid_gate_mul.py` 的 `run_test`，关键字 `sigmoid_gate_mul(rt, attn, gate, out, add)`）：`sigmoid_gate_mul(rt, attn, gate, out, add=None)`。host 侧校验三者必须为 2D、行数一致、gate 最后一维为 1 或等于 dim（`csrc/op.cpp` 的 `XliteOpSigmoidGateMul`，关键字 `gate last dim must be 1`）；`add` 给定时必须为 2D 且与 attn 同形同 dtype。
+Python 调用方式（`tests/kernels/test_sigmoid_gate_mul.py` 的 `run_test`，关键字 `sigmoid_gate_mul(rt, attn, gate, out, add)`）：`sigmoid_gate_mul(rt, attn, gate, out, add=None)`。host 侧校验三者必须为 2D、行数一致、gate 最后一维为 1 或等于 dim（`csrc/op.cpp` 的 `XliteOpSigmoidGateMul`，关键字 `gate last dim must be 1`）；`add` 给定时必须为 2D 且与 attn 同形同 dtype。
 
 ## 支持的数据类型
 
@@ -131,7 +131,7 @@ sigmoid 用 `1 / (1 + exp(-x))` 分解（`csrc/kernels/sigmoid_gate_mul.h` 的 `
 三个张量为连续同形 `[T,D]`，normed 为 FP32，gate/out 为 BF16 或 FP16。
 FP32 norm 保留到 gate 乘法后再舍入，不支持 sigmoid 入口的单列广播。
 实现复用本 header，实例为 `silu_gate_mul_{bfloat16_t,float16_t}.cpp`。
-该入口不改变 `sigmoid_gate_mul` 的数学语义。测试见 `tests/kernels/silu_gate_mul.py`。
+该入口不改变 `sigmoid_gate_mul` 的数学语义。测试见 `tests/kernels/test_silu_gate_mul.py`。
 
 ## AscendC 迁移说明(路线 A,保结构换 API)
 
@@ -174,8 +174,8 @@ silu_and_mul 轮一致)。
   时无条件预留(见上文占用表),布局不变。
 - 尾 tile 的 repeat 包络会处理到槽内陈旧的尾部 lane(不写回 GM),行为与迁移前一致。
 
-**验证**:`tests/kernels/sigmoid_gate_mul.py` 112 场景(7 组 shape × fp16/bf16 × out/inplace ×
-逐元素/广播/融合加/广播+融合加)与 `tests/kernels/silu_gate_mul.py`(10 例 SiLU-gate + 20 例
+**验证**:`tests/kernels/test_sigmoid_gate_mul.py` 112 场景(7 组 shape × fp16/bf16 × out/inplace ×
+逐元素/广播/融合加/广播+融合加)与 `tests/kernels/test_silu_gate_mul.py`(10 例 SiLU-gate + 20 例
 MHA sigmoid 回归 + 4 例 rmsnorm→silu_gate 端到端)迁移前后逐场景 PASS 一致;另以固定 seed
 对 CCE 基线与 AscendC 迁移后内核做 122 例输出 md5 对拍(sigmoid 入口 2 dtype × 7 shape ×
 广播/逐元素 × 融合加/无 × out/inplace = 112 例 + silu 入口 2 dtype × 5 shape = 10 例),
