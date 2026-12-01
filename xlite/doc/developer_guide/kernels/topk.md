@@ -6,7 +6,7 @@
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/topk.py` 的 `run_test` 中 `xlite_topk` 调用):
+Python 侧调用(`tests/kernels/test_topk.py` 的 `check_topk` 中 `xlite_topk` 调用):
 
 ```python
 topk(rt, scores, indices, out_indices, query_lens, cached_lens, K)
@@ -21,9 +21,9 @@ topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR outIndices, GM_ADDR queryL
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |---|---|---|---|---|
-| scores | 输入 | `[numBatches, maxSeqLen]`(每 batch 一行,padded) | bf16 / fp32 | 得分矩阵;行内前 `queryLens[i]+cachedLens[i]` 个有效,其余为 padding(测试用 0 填充,`tests/kernels/topk.py` 的 `build_xlite_input`) |
+| scores | 输入 | `[numBatches, maxSeqLen]`(每 batch 一行,padded) | bf16 / fp32 | 得分矩阵;行内前 `queryLens[i]+cachedLens[i]` 个有效,其余为 padding(测试用 0 填充,`tests/kernels/test_topk.py` 的 `build_xlite_input`) |
 | indices | 输入 | `[maxSeqLen]` | int32 | `arange(maxSeqLen)` 恒等索引表 |
-| outIndices | 输出 | `[numBatches, topK]`(扁平 `sum*topK`?) | int32 | 注意:kernel 按 `mIdx`(全局 query 计数)× topK 写出,host 侧分配 `sum(query_lens) × K`(`tests/kernels/topk.py` 的 `run_test` 中 `torch.empty(sum(query_lens), K, ...)`) |
+| outIndices | 输出 | `[numBatches, topK]`(扁平 `sum*topK`?) | int32 | 注意:kernel 按 `mIdx`(全局 query 计数)× topK 写出,host 侧分配 `sum(query_lens) × K`(`tests/kernels/test_topk.py` 的 `check_topk` 中 `torch.empty(sum(query_lens), K, ...)`) |
 | queryLens | 输入 | `[numBatches]` | int32 | 各 batch query 长度(行数) |
 | cachedLens | 输入 | `[numBatches]` | int32 | 各 batch 已缓存长度;有效序列长 = queryLen + cachedLen |
 | maxSeqLen / numBatches / topK | — | 标量 | uint32 | maxSeqLen 来自 scores 第二维;topK 固定 2048 |
@@ -82,7 +82,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 **迁移陷阱(设备实证)**:PadInputs 的尾部填充不能折叠成 `Duplicate(buf[len], …)` 的 count 形态——元素粒度基址非 32B 对齐直接 507035(len=1 的 bf16 用例复现);掩码写法必须把基址对齐在 vbatch(64/128 元素,256B)边界,越界尾 lanes 用 `mask[]` gate,即保持原两条指令的结构(尾段 Level-0 mask + 整段 count)。
 
-当 `len < topK` 时,参考实现用最后一个索引补齐(`tests/kernels/topk.py` 的 `generate_sequences` padding 分支),kernel 输出中 padding 部分为候选集残余(值 `-inf`,索引 0)。
+当 `len < topK` 时,参考实现用最后一个索引补齐(`tests/kernels/test_topk.py` 的 `generate_sequences` padding 分支),kernel 输出中 padding 部分为候选集残余(值 `-inf`,索引 0)。
 
 ### UB 内存布局
 

@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-V4 MoE 路由门控算子(DeepSeek V4 风格,`sqrtsoftplus` 激活 + 可选 hash 选路),见 kernel 头注释(`csrc/kernels/sqrtsoftplus_hash_topk.h` 顶部 `SqrtsoftplusHashTopK` 类注释,关键字 `bias steers topk only`)。数学语义(测试参考 `tests/kernels/sqrtsoftplus_hash_topk.py` 的 `ref_gate`):
+V4 MoE 路由门控算子(DeepSeek V4 风格,`sqrtsoftplus` 激活 + 可选 hash 选路),见 kernel 头注释(`csrc/kernels/sqrtsoftplus_hash_topk.h` 顶部 `SqrtsoftplusHashTopK` 类注释,关键字 `bias steers topk only`)。数学语义(测试参考 `tests/kernels/test_sqrtsoftplus_hash_topk.py` 的 `ref_gate`):
 
 ```text
 s0 = sqrt(softplus(scores))             # 原始得分(pre-bias)
@@ -16,7 +16,7 @@ w = w / sum(w) * scale                  # 归一化(总是执行)再乘 route_sc
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/sqrtsoftplus_hash_topk.py` 中 `sqrtsoftplus_hash_topk(rt, ...)` 调用):
+Python 侧调用(`tests/kernels/test_sqrtsoftplus_hash_topk.py` 中 `sqrtsoftplus_hash_topk(rt, ...)` 调用):
 
 ```python
 sqrtsoftplus_hash_topk(
