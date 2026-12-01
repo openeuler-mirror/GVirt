@@ -14,14 +14,18 @@ gate segments to GM —
   post [K]    = 2 * sigmoid(mixes[:, K:2K] * scale[1] + base[K:2K])
   comb [K*K]  = sinkhorn(softmax(mixes[:, 2K:] * scale[2] + base[2K:]) + eps)
 No head path; hc_base is always the full [(2+K)*K] block.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_hc_split_sinkhorn.py``.
 """
 
 import sys
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, hc_split_sinkhorn
+from xlite._C import hc_split_sinkhorn
 
 
 def hc_split_sinkhorn_ref(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, eps=1e-6):
@@ -48,9 +52,6 @@ def hc_split_sinkhorn_ref(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20
     return pre, post, comb
 
 
-torch.npu.set_device(0)
-rt = Runtime(0, size=2048)
-
 HC_MULT = 4
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
 
@@ -62,13 +63,12 @@ CASES = [
 ]
 
 
-def run_case(b, s, sinkhorn_iters, eps):
+def run_case(runtime, b, s, sinkhorn_iters, eps):
     n = b * s
     torch.manual_seed(1234)
-    with torch.device("npu"):
-        mixes_3d = torch.randn(b, s, MIX_HC, dtype=torch.float32)
-        hc_scale = torch.randn(3, dtype=torch.float32)
-        hc_base = torch.randn(MIX_HC, dtype=torch.float32)
+    mixes_3d = torch.randn(b, s, MIX_HC, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(MIX_HC, dtype=torch.float32)
 
     mixes_flat = mixes_3d.view(n, MIX_HC).contiguous()
 
@@ -79,37 +79,24 @@ def run_case(b, s, sinkhorn_iters, eps):
     ref_post = ref_post.view(n, HC_MULT)
     ref_comb = ref_comb.view(n, HC_MULT * HC_MULT)
 
-    with torch.device("npu"):
-        pre = torch.empty(n, HC_MULT, dtype=torch.float32)
-        post = torch.empty(n, HC_MULT, dtype=torch.float32)
-        comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    pre = torch.empty(n, HC_MULT, dtype=torch.float32)
+    post = torch.empty(n, HC_MULT, dtype=torch.float32)
+    comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
     torch.npu.synchronize()
-    hc_split_sinkhorn(rt, mixes_flat, hc_scale, hc_base, pre, post, comb, HC_MULT, eps, sinkhorn_iters)
+    hc_split_sinkhorn(runtime, mixes_flat, hc_scale, hc_base, pre, post, comb, HC_MULT, eps, sinkhorn_iters)
     torch.npu.synchronize()
 
     tag = f"b={b} s={s} iters={sinkhorn_iters} eps={eps}"
     tol = {"pre": (1e-5, 1e-3), "post": (1e-5, 1e-3), "comb": (1e-5, 1e-3)}
-    ok = True
-    got_pairs = [("pre", pre, ref_pre), ("post", post, ref_post), ("comb", comb, ref_comb)]
-    for name, got, want in got_pairs:
+    for name, got, want in [("pre", pre, ref_pre), ("post", post, ref_post), ("comb", comb, ref_comb)]:
         atol, rtol = tol[name]
-        try:
-            torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol)
-            print(f"hc_split_sinkhorn {tag} {name} passed!")
-        except AssertionError as e:
-            ok = False
-            print(f"{e}")
-            print(f"torch_npu {name}: {want.cpu().flatten()[:8]}")
-            print(f"xlite {name}: {got.cpu().flatten()[:8]}")
-    return ok
+        torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_split_sinkhorn {tag} {name}")
+
+
+@pytest.mark.parametrize("b,s,sinkhorn_iters,eps", CASES, ids=[f"b{b}-s{s}-it{iters}" for b, s, iters, eps in CASES])
+def test_hc_split_sinkhorn(runtime_large, b, s, sinkhorn_iters, eps):
+    run_case(runtime_large, b, s, sinkhorn_iters, eps)
 
 
 if __name__ == "__main__":
-    all_ok = True
-    for b, s, iters, eps in CASES:
-        all_ok &= run_case(b, s, iters, eps)
-    if all_ok:
-        print("==== all hc_split_sinkhorn cases passed ====")
-    else:
-        print("==== some hc_split_sinkhorn cases FAILED ====")
-        sys.exit(1)
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

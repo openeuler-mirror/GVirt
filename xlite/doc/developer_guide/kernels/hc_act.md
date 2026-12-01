@@ -8,7 +8,7 @@ DeepSeek-V4 Hyper-Connection 的门控激活算子(per-token activation),一次 
 2. **`preSum=1`(融合,对应 `hc_act` op)**:kernel 内直接消费 `pre` 做 pre sum `y[m, hidden] = Σ_h pre[h] * xResid[m, h, hidden]`,只把 `post`、`comb` 写回 GM(`pre` 不落盘),输出 bf16;
 3. **`preSum=0`(拆分,对应 `hc_split_sinkhorn` op)**:把 `pre` 也写回 GM(pre sum 由独立算子 [`hc_pre`](hc_pre.md) 完成),此时 `xResid`/`yOut`/`hidden` 不用(null/0),恒为非 head 模式。
 
-数学定义(与 `tests/kernels/hc_act.py`、`tests/kernels/hc_split_sinkhorn.py` 参考实现一致):
+数学定义(与 `tests/kernels/test_hc_act.py`、`tests/kernels/test_hc_split_sinkhorn.py` 参考实现一致):
 
 ```text
 mixHc  = (2 + hcMult) * hcMult          # hcMult=4 时为 24
@@ -18,7 +18,7 @@ comb   = sinkhorn(softmax(mixes[:, 2K:] * scale[2] + base[2K:]) + eps)         #
 y      = Σ_h pre[h] * xResid[:, h, :]            # 仅 preSum=1            # [hidden]
 ```
 
-另有 head 模式(`headOnly`,对应 `hc_head`,模型最后的 Hyper-Connection 头,**仅 `preSum=1` 时出现**):`mixes` 只有 `[m, K]`、`hcScale` 只有 1 个标量、`hcBase` 只有 `[K]`,仅计算 `pre` 并做 pre sum,不算 post/comb/Sinkhorn;host 侧由 `hcBase.numel() == hcMult` 自动识别(`csrc/op.cpp` 的 `XliteOpHcAct`,关键字 `hcBase.numel == hcMult`)。上游调用链为 `rmsnorm → matmul → hc_act`(见 `tests/kernels/hc_pre.py`、`tests/kernels/hc_head.py`)。
+另有 head 模式(`headOnly`,对应 `hc_head`,模型最后的 Hyper-Connection 头,**仅 `preSum=1` 时出现**):`mixes` 只有 `[m, K]`、`hcScale` 只有 1 个标量、`hcBase` 只有 `[K]`,仅计算 `pre` 并做 pre sum,不算 post/comb/Sinkhorn;host 侧由 `hcBase.numel() == hcMult` 自动识别(`csrc/op.cpp` 的 `XliteOpHcAct`,关键字 `hcBase.numel == hcMult`)。上游调用链为 `rmsnorm → matmul → hc_act`(见 `tests/kernels/test_hc_pre.py`、`tests/kernels/test_hc_head.py`)。
 
 ## 输入输出参数
 
@@ -56,7 +56,7 @@ hc_act_float(GM_ADDR mixes, GM_ADDR hcBase, GM_ADDR post, GM_ADDR comb, GM_ADDR 
 | headOnly | 标量 | - | uint32 | 1 = head 模式(仅 pre + pre sum;仅 `preSum=1`) |
 | hidden | 标量 | - | uint32 | 每流特征维 D(`yOut.shape[1]`);`preSum=0` 时传 0 |
 
-测试 shape 约定:`tests/kernels/hc_act.py` 中 `mixes` 由 `[b, s, MIX_HC]` 展平为 `[n=b*s, 24]`,`x_resid` 为 `[n, 4, hidden]` bf16;head 模式 `mixes` 为 `[n, 4]`、`hc_scale` 为 `[1]`、`hc_base` 为 `[4]`。`tests/kernels/hc_split_sinkhorn.py` 覆盖 `preSum=0` 路径(`CASES = [(2,8,20,1e-6), (1,1,20,1e-6), (8,4096,20,1e-6)]`)。
+测试 shape 约定:`tests/kernels/test_hc_act.py` 中 `mixes` 由 `[b, s, MIX_HC]` 展平为 `[n=b*s, 24]`,`x_resid` 为 `[n, 4, hidden]` bf16;head 模式 `mixes` 为 `[n, 4]`、`hc_scale` 为 `[1]`、`hc_base` 为 `[4]`。`tests/kernels/test_hc_split_sinkhorn.py` 覆盖 `preSum=0` 路径(`CASES = [(2,8,20,1e-6), (1,1,20,1e-6), (8,4096,20,1e-6)]`)。
 
 ## 支持的数据类型
 
@@ -106,7 +106,7 @@ head 模式跳过整段。普通模式下(`csrc/kernels/hc_act.h` 的 `hc_act`,�
 - `hc_col_normalize`(`csrc/kernels/hc_act.h` 的 `hc_col_normalize`):列归一——跨行同列 `Add`(Level-0 位掩码形态)累加出 `colSum`,`Adds +eps` 作分母,`Div`(Level-0,src1BlkStride=0/src1RepStride=0 广播分母)逐列除;先执行一次;
 - `hc_row_normalize`(`csrc/kernels/hc_act.h` 的 `hc_row_normalize`):行归一——`ReduceRepeat<ReduceType::SUM>` 行求和、`Adds +eps`、`Brcb` 广播、`Div` 逐行除。
 
-迭代结构为:softmax → 1 次列归一 → `(行归一, 列归一) × (sinkhornIters-1)`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `hc_col_normalize(combAlign, colBuf` 与 `for (uint32_t it = 0; it + 1 < sinkhornIters`),与参考实现 `tests/kernels/hc_split_sinkhorn.py` 的 `hc_split_sinkhorn_ref` 逐步一致,使 comb 收敛到近似双随机矩阵。结果从 `combAlign` 经 `combOut[curr]` 双缓冲逐行写回 GM 的 `comb[process*K*K]`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `DataCopy(combOut[curr], combAlign` 与 `CopyUbufToGmAligned(combGm[process * combElems`)。
+迭代结构为:softmax → 1 次列归一 → `(行归一, 列归一) × (sinkhornIters-1)`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `hc_col_normalize(combAlign, colBuf` 与 `for (uint32_t it = 0; it + 1 < sinkhornIters`),与参考实现 `tests/kernels/test_hc_split_sinkhorn.py` 的 `hc_split_sinkhorn_ref` 逐步一致,使 comb 收敛到近似双随机矩阵。结果从 `combAlign` 经 `combOut[curr]` 双缓冲逐行写回 GM 的 `comb[process*K*K]`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `DataCopy(combOut[curr], combAlign` 与 `CopyUbufToGmAligned(combGm[process * combElems`)。
 
 ### 流水线同步
 
@@ -202,9 +202,9 @@ hc_act 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 
 ### 验证结果(NPU 实测,910B3,2026-11-26)
 
-- `tests/kernels/hc_act.py`(直接 launch,preSum=1 × headOnly{0,1},gate/merge/head/head-merge 共 11 场景 23 项检查):**全部通过**,与迁移前基线逐场景一致;
-- `tests/kernels/hc_pre.py`(`ForwardHcPre` 宿主链路,rmsnorm→matmul→hc_act 融合,4 场景 × 5 项):**20/20 全部通过**,与迁移前基线一致;
-- `tests/kernels/hc_split_sinkhorn.py`(直接 launch,preSum=0 拆分路径,gate-only 3 场景):**全部通过**,与迁移前基线一致(迁移前后均各重跑一次确认)。
+- `tests/kernels/test_hc_act.py`(直接 launch,preSum=1 × headOnly{0,1},gate/merge/head/head-merge 共 11 场景 23 项检查):**全部通过**,与迁移前基线逐场景一致;
+- `tests/kernels/test_hc_pre.py`(`ForwardHcPre` 宿主链路,rmsnorm→matmul→hc_act 融合,4 场景 × 5 项):**20/20 全部通过**,与迁移前基线一致;
+- `tests/kernels/test_hc_split_sinkhorn.py`(直接 launch,preSum=0 拆分路径,gate-only 3 场景):**全部通过**,与迁移前基线一致(迁移前后均各重跑一次确认)。
 
 ### 预存在缺陷与行为备注
 

@@ -15,14 +15,18 @@ hc_act computes, per token, for hc_mult = K:
 
 head mode (hc_head): mixes is [m, K], hc_scale is [1], hc_base is [K]. Only pre runs;
 auto-detected from hc_base.numel() == hc_mult.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_hc_act.py``.
 """
 
 import sys
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, hc_act
+from xlite._C import hc_act
 
 
 def hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, eps=1e-6):
@@ -64,9 +68,6 @@ def hc_head_ref(mixes, hc_scale, hc_base, hc_mult=4, eps=1e-6):
     return pre
 
 
-torch.npu.set_device(0)
-rt = Runtime(0, size=2048)
-
 HC_MULT = 4
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
 # bf16 pre-merge I/O dim. Small (256) for the gate cases: vecRep=4 > 1 exercises the
@@ -91,16 +92,15 @@ MERGE_CASES = [
 ]
 
 
-def run_case(b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL):
+def run_case(runtime, b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL):
     n = b * s
     torch.manual_seed(1234)
-    with torch.device("npu"):
-        # mixes [b, s, mix_hc] fp32; kernel takes flat [n, mix_hc].
-        mixes_3d = torch.randn(b, s, MIX_HC, dtype=torch.float32)
-        hc_scale = torch.randn(3, dtype=torch.float32)
-        hc_base = torch.randn(MIX_HC, dtype=torch.float32)
-        # x_resid [n, hc_mult, hidden] bf16 — the merge input (UN-normalized residual).
-        x_resid = torch.randn(n, HC_MULT, merge_hidden, dtype=torch.bfloat16)
+    # mixes [b, s, mix_hc] fp32; kernel takes flat [n, mix_hc].
+    mixes_3d = torch.randn(b, s, MIX_HC, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(MIX_HC, dtype=torch.float32)
+    # x_resid [n, hc_mult, hidden] bf16 — the merge input (UN-normalized residual).
+    x_resid = torch.randn(n, HC_MULT, merge_hidden, dtype=torch.bfloat16)
 
     mixes_flat = mixes_3d.view(n, MIX_HC).contiguous()
 
@@ -116,31 +116,33 @@ def run_case(b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL):
     y_ref = y_ref.to(torch.bfloat16)
 
     # ---- xlite kernel (2D input) ----
-    with torch.device("npu"):
-        post = torch.empty(n, HC_MULT, dtype=torch.float32)
-        comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
-        y_out = torch.empty(n, merge_hidden, dtype=torch.bfloat16)
+    post = torch.empty(n, HC_MULT, dtype=torch.float32)
+    comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    y_out = torch.empty(n, merge_hidden, dtype=torch.bfloat16)
     torch.npu.synchronize()
-    hc_act(rt, mixes_flat, hc_scale, hc_base, post, comb, HC_MULT, eps, sinkhorn_iters, x_resid=x_resid, output=y_out)
+    hc_act(
+        runtime, mixes_flat, hc_scale, hc_base, post, comb, HC_MULT, eps, sinkhorn_iters, x_resid=x_resid, output=y_out
+    )
     torch.npu.synchronize()
 
     # ---- compare ----
     tag = f"b={b} s={s} iters={sinkhorn_iters} eps={eps} hidden={merge_hidden}"
-
     tol = {"post": (1e-5, 1e-3), "comb": (1e-5, 1e-3), "y": (1e-5, 1e-3)}
-    ok = True
-    got_pairs = [("post", post, ref_post), ("comb", comb, ref_comb), ("y", y_out, y_ref)]
-    for name, got, want in got_pairs:
+    for name, got, want in [("post", post, ref_post), ("comb", comb, ref_comb), ("y", y_out, y_ref)]:
         atol, rtol = tol[name]
-        try:
-            torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol)
-            print(f"hc_act {tag} {name} passed!")
-        except AssertionError as e:
-            ok = False
-            print(f"{e}")
-            print(f"torch_npu {name}: {want.cpu().flatten()[:8]}")
-            print(f"xlite {name}: {got.cpu().flatten()[:8]}")
-    return ok
+        torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_act {tag} {name}")
+
+
+@pytest.mark.parametrize("b,s,sinkhorn_iters,eps", CASES, ids=[f"b{b}-s{s}-it{iters}" for b, s, iters, eps in CASES])
+def test_hc_act(runtime_large, b, s, sinkhorn_iters, eps):
+    run_case(runtime_large, b, s, sinkhorn_iters, eps)
+
+
+@pytest.mark.parametrize(
+    "b,s,sinkhorn_iters,eps", MERGE_CASES, ids=[f"b{b}-s{s}-it{iters}" for b, s, iters, eps in MERGE_CASES]
+)
+def test_hc_act_merge(runtime_large, b, s, sinkhorn_iters, eps):
+    run_case(runtime_large, b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN)
 
 
 # head-mode cases (hc_head: pre-only, mixes is [n, hc_mult]). sinkhorn_iters is
@@ -158,15 +160,14 @@ HEAD_MERGE_CASES = [
 ]
 
 
-def run_head_case(b, s, eps, merge_hidden=MERGE_HIDDEN_SMALL):
+def run_head_case(runtime, b, s, eps, merge_hidden=MERGE_HIDDEN_SMALL):
     n = b * s
     torch.manual_seed(4321)
-    with torch.device("npu"):
-        # mixes [b, s, hc_mult] fp32 (head: pre segment only); kernel takes flat [n, hc_mult].
-        mixes_3d = torch.randn(b, s, HC_MULT, dtype=torch.float32)
-        hc_scale = torch.randn(1, dtype=torch.float32)  # [1] scalar for pre
-        hc_base = torch.randn(HC_MULT, dtype=torch.float32)  # [hc_mult] pre bias
-        x_resid = torch.randn(n, HC_MULT, merge_hidden, dtype=torch.bfloat16)
+    # mixes [b, s, hc_mult] fp32 (head: pre segment only); kernel takes flat [n, hc_mult].
+    mixes_3d = torch.randn(b, s, HC_MULT, dtype=torch.float32)
+    hc_scale = torch.randn(1, dtype=torch.float32)  # [1] scalar for pre
+    hc_base = torch.randn(HC_MULT, dtype=torch.float32)  # [hc_mult] pre bias
+    x_resid = torch.randn(n, HC_MULT, merge_hidden, dtype=torch.bfloat16)
 
     mixes_flat = mixes_3d.view(n, HC_MULT).contiguous()
 
@@ -178,44 +179,27 @@ def run_head_case(b, s, eps, merge_hidden=MERGE_HIDDEN_SMALL):
 
     # ---- xlite kernel (head mode, auto-detected from hc_base.numel()==hc_mult) ----
     # post/comb unused; scratch so the pybind signature is satisfied (kernel skips them).
-    with torch.device("npu"):
-        post = torch.empty(n, HC_MULT, dtype=torch.float32)
-        comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
-        y_out = torch.empty(n, merge_hidden, dtype=torch.bfloat16)
+    post = torch.empty(n, HC_MULT, dtype=torch.float32)
+    comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    y_out = torch.empty(n, merge_hidden, dtype=torch.bfloat16)
     torch.npu.synchronize()
-    hc_act(rt, mixes_flat, hc_scale, hc_base, post, comb, HC_MULT, eps, 20, x_resid=x_resid, output=y_out)
+    hc_act(runtime, mixes_flat, hc_scale, hc_base, post, comb, HC_MULT, eps, 20, x_resid=x_resid, output=y_out)
     torch.npu.synchronize()
 
     # ---- compare ----
     tag = f"[head] b={b} s={s} eps={eps} hidden={merge_hidden}"
-    tol = {"y": (1e-5, 1e-3)}
-    ok = True
-    got_pairs = [("y", y_out, y_ref)]
-    for name, got, want in got_pairs:
-        atol, rtol = tol[name]
-        try:
-            torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol)
-            print(f"hc_act {tag} {name} passed!")
-        except AssertionError as e:
-            ok = False
-            print(f"{e}")
-            print(f"torch_npu {name}: {want.cpu().flatten()[:8]}")
-            print(f"xlite {name}: {got.cpu().flatten()[:8]}")
-    return ok
+    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-5, rtol=1e-3, msg=f"hc_act {tag} y")
+
+
+@pytest.mark.parametrize("b,s,eps", HEAD_CASES, ids=[f"b{b}-s{s}" for b, s, eps in HEAD_CASES])
+def test_hc_act_head(runtime_large, b, s, eps):
+    run_head_case(runtime_large, b, s, eps)
+
+
+@pytest.mark.parametrize("b,s,eps", HEAD_MERGE_CASES, ids=[f"b{b}-s{s}" for b, s, eps in HEAD_MERGE_CASES])
+def test_hc_act_head_merge(runtime_large, b, s, eps):
+    run_head_case(runtime_large, b, s, eps, merge_hidden=MERGE_HIDDEN)
 
 
 if __name__ == "__main__":
-    all_ok = True
-    for b, s, iters, eps in CASES:
-        all_ok &= run_case(b, s, iters, eps)
-    for b, s, iters, eps in MERGE_CASES:
-        all_ok &= run_case(b, s, iters, eps, merge_hidden=MERGE_HIDDEN)
-    for b, s, eps in HEAD_CASES:
-        all_ok &= run_head_case(b, s, eps)
-    for b, s, eps in HEAD_MERGE_CASES:
-        all_ok &= run_head_case(b, s, eps, merge_hidden=MERGE_HIDDEN)
-    if all_ok:
-        print("==== all hc_act cases passed ====")
-    else:
-        print("==== some hc_act cases FAILED ====")
-        sys.exit(1)
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

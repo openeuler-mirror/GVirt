@@ -17,17 +17,18 @@ hc_pre collapses the hc copies into one, weighted by pre:
 
 This mirrors inference/model.py:hc_pre exactly:
   y = torch.sum(pre.unsqueeze(-1) * x.float(), dim=2)
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_hc_pre_sum.py``.
 """
 
 import sys
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, hc_pre, hc_split_sinkhorn
-
-torch.npu.set_device(0)
-rt = Runtime(0, size=2048)
+from xlite._C import hc_pre, hc_split_sinkhorn
 
 HC_MULT = 4
 # Small (256), V4 real (4096, near the UB boundary), V4.1 real (5120). 5120 overflowed UB
@@ -68,15 +69,14 @@ def hc_split_sinkhorn_ref(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20
     return pre, post, comb
 
 
-def run_case(b, s, hidden):
+def run_case(runtime, b, s, hidden):
     n = b * s
     torch.manual_seed(4321)
-    with torch.device("npu"):
-        # x [b, s, hcMult, hidden] bf16 (UN-normalized residual). pre [n, hcMult] fp32.
-        x_3d = torch.randn(b, s, HC_MULT, hidden, dtype=torch.bfloat16)
-        # pre in a plausible range (sigmoid+eps ∈ (0,1]); keep magnitudes modest so the
-        # fp32 accumulate stays accurate against the fp32 reference.
-        pre = torch.sigmoid(torch.randn(b, s, HC_MULT, dtype=torch.float32)) + 1e-6
+    # x [b, s, hcMult, hidden] bf16 (UN-normalized residual). pre [n, hcMult] fp32.
+    x_3d = torch.randn(b, s, HC_MULT, hidden, dtype=torch.bfloat16)
+    # pre in a plausible range (sigmoid+eps ∈ (0,1]); keep magnitudes modest so the
+    # fp32 accumulate stays accurate against the fp32 reference.
+    pre = torch.sigmoid(torch.randn(b, s, HC_MULT, dtype=torch.float32)) + 1e-6
 
     # ---- PyTorch reference — verbatim inference/model.py:hc_pre ----
     # y = torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=2)
@@ -86,26 +86,22 @@ def run_case(b, s, hidden):
     # ---- xlite kernel (2D flat inputs) ----
     x_flat = x_3d.reshape(n, HC_MULT, hidden).contiguous()  # bf16 [n, hcMult, hidden]
     pre_flat = pre.reshape(n, HC_MULT).contiguous()  # fp32 [n, hcMult]
-    with torch.device("npu"):
-        y_out = torch.empty(n, hidden, dtype=torch.bfloat16)
+    y_out = torch.empty(n, hidden, dtype=torch.bfloat16)
     torch.npu.synchronize()
-    hc_pre(rt, x_flat, pre_flat, y_out, n, HC_MULT, hidden)
+    hc_pre(runtime, x_flat, pre_flat, y_out, n, HC_MULT, hidden)
     torch.npu.synchronize()
 
     # ---- compare ----
     tag = f"b={b} s={s} hidden={hidden}"
-    try:
-        torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-5, rtol=1e-3)
-        print(f"hc_pre {tag} y passed!")
-        return True
-    except AssertionError as e:
-        print(f"{e}")
-        print(f"torch_npu y: {y_ref.cpu().flatten()[:8]}")
-        print(f"xlite y: {y_out.cpu().flatten()[:8]}")
-        return False
+    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-5, rtol=1e-3, msg=f"hc_pre {tag} y")
 
 
-def run_premix_path_case(b, s, hidden):
+@pytest.mark.parametrize("b,s,hidden", CASES, ids=[f"b{b}-s{s}-h{hidden}" for b, s, hidden in CASES])
+def test_hc_pre(runtime_large, b, s, hidden):
+    run_case(runtime_large, b, s, hidden)
+
+
+def run_premix_path_case(runtime, b, s, hidden):
     """Verify the ForwardHcPre preMix branch (hc_split_sinkhorn + hc_pre) against a
     pure-PyTorch reference.
 
@@ -119,11 +115,10 @@ def run_premix_path_case(b, s, hidden):
     n = b * s
     mix_hc = (2 + HC_MULT) * HC_MULT
     torch.manual_seed(99)
-    with torch.device("npu"):
-        x_3d = torch.randn(b, s, HC_MULT, hidden, dtype=torch.bfloat16)
-        mixes = torch.randn(b, s, mix_hc, dtype=torch.float32)
-        hc_scale = torch.randn(3, dtype=torch.float32)
-        hc_base = torch.randn((2 + HC_MULT) * HC_MULT, dtype=torch.float32)
+    x_3d = torch.randn(b, s, HC_MULT, hidden, dtype=torch.bfloat16)
+    mixes = torch.randn(b, s, mix_hc, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn((2 + HC_MULT) * HC_MULT, dtype=torch.float32)
 
     # ---- PyTorch reference: hc_split_sinkhorn + hc_collapse (merge with internal pre). ----
     ref_pre, ref_post, ref_comb = hc_split_sinkhorn_ref(
@@ -137,46 +132,26 @@ def run_premix_path_case(b, s, hidden):
 
     # ---- xlite preMix path: hc_split_sinkhorn (post/comb + pre) + hc_pre (merge). ----
     mixes_flat = mixes.reshape(n, mix_hc).contiguous()
-    with torch.device("npu"):
-        pre_scratch = torch.empty(n, HC_MULT, dtype=torch.float32)
-        post_split = torch.empty(n, HC_MULT, dtype=torch.float32)
-        comb_split = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
-        out_premix = torch.empty(n, hidden, dtype=torch.bfloat16)
+    pre_scratch = torch.empty(n, HC_MULT, dtype=torch.float32)
+    post_split = torch.empty(n, HC_MULT, dtype=torch.float32)
+    comb_split = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    out_premix = torch.empty(n, hidden, dtype=torch.bfloat16)
     torch.npu.synchronize()
-    hc_split_sinkhorn(rt, mixes_flat, hc_scale, hc_base, pre_scratch, post_split, comb_split, HC_MULT, 1e-6, 20)
+    hc_split_sinkhorn(runtime, mixes_flat, hc_scale, hc_base, pre_scratch, post_split, comb_split, HC_MULT, 1e-6, 20)
     torch.npu.synchronize()
-    hc_pre(rt, x_flat, pre_scratch, out_premix, n, HC_MULT, hidden)
+    hc_pre(runtime, x_flat, pre_scratch, out_premix, n, HC_MULT, hidden)
     torch.npu.synchronize()
 
     tag = f"premix-path b={b} s={s} hidden={hidden}"
-    ok = True
-    try:
-        torch.testing.assert_close(out_premix.cpu(), y_ref.cpu(), atol=1e-5, rtol=1e-3)
-    except AssertionError as e:
-        ok = False
-        print(f"{tag} output FAILED\n{e}")
-    try:
-        torch.testing.assert_close(post_split.cpu(), ref_post.cpu(), atol=1e-5, rtol=1e-3)
-    except AssertionError as e:
-        ok = False
-        print(f"{tag} post FAILED\n{e}")
-    try:
-        torch.testing.assert_close(comb_split.cpu(), ref_comb.cpu(), atol=1e-5, rtol=1e-3)
-    except AssertionError as e:
-        ok = False
-        print(f"{tag} comb FAILED\n{e}")
-    if ok:
-        print(f"hc_pre {tag} passed! (output/post/comb match torch ref)")
-    return ok
+    torch.testing.assert_close(out_premix.cpu(), y_ref.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} output")
+    torch.testing.assert_close(post_split.cpu(), ref_post.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} post")
+    torch.testing.assert_close(comb_split.cpu(), ref_comb.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} comb")
+
+
+@pytest.mark.parametrize("b,s,hidden", CASES, ids=[f"b{b}-s{s}-h{hidden}" for b, s, hidden in CASES])
+def test_hc_pre_premix_path(runtime_large, b, s, hidden):
+    run_premix_path_case(runtime_large, b, s, hidden)
 
 
 if __name__ == "__main__":
-    all_ok = True
-    for b, s, hidden in CASES:
-        all_ok &= run_case(b, s, hidden)
-        all_ok &= run_premix_path_case(b, s, hidden)
-    if all_ok:
-        print("==== all hc_pre cases passed ====")
-    else:
-        print("==== some hc_pre cases FAILED ====")
-        sys.exit(1)
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

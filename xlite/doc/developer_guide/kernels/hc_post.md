@@ -2,17 +2,17 @@
 
 ## 功能概述
 
-DeepSeek-V4 Hyper-Connection 的后融合算子(post-attn/FFN merge):注意力或 FFN 子模块输出后,用 `hc_act` 算出的 `post`/`comb` 门控把被 hc_pre 压缩的 H 条残差流重新展开。数学定义(`tests/kernels/hc_post.py` 模块 docstring,关键字 `term1`/`term2`):
+DeepSeek-V4 Hyper-Connection 的后融合算子(post-attn/FFN merge):注意力或 FFN 子模块输出后,用 `hc_act` 算出的 `post`/`comb` 门控把被 hc_pre 压缩的 H 条残差流重新展开。数学定义(`tests/kernels/test_hc_post.py` 模块 docstring,关键字 `term1`/`term2`):
 
 ```text
 y[m, k, d] = post[m, k] * x[m, d] + Σ_h comb[m, h*K + k] * residual[m, h, d]
 ```
 
-即 `term1` 为 post 门控的子模块输出广播,`term2` 是一个 K=H 的小批量 GEMM(comb [H,H] × residual [H,D])。这种小 K GEMM 在 Cube 矩阵核上效率很低,因此整个算子用纯 Vector 指令(`Muls` + K 次 `Axpy`)一次 AIV pass 完成,同时融合 bf16↔fp32 类型转换,fp32 精度计算。模型中以 in-place 方式调用(residual == y,`csrc/model.cpp` 的 `XliteOpHcPost` 调用处,测试 `tests/kernels/hc_post.py` 的 `run_case` 同样,关键字 `residual_inplace`)。
+即 `term1` 为 post 门控的子模块输出广播,`term2` 是一个 K=H 的小批量 GEMM(comb [H,H] × residual [H,D])。这种小 K GEMM 在 Cube 矩阵核上效率很低,因此整个算子用纯 Vector 指令(`Muls` + K 次 `Axpy`)一次 AIV pass 完成,同时融合 bf16↔fp32 类型转换,fp32 精度计算。模型中以 in-place 方式调用(residual == y,`csrc/model.cpp` 的 `XliteOpHcPost` 调用处,测试 `tests/kernels/test_hc_post.py` 的 `run_case` 同样,关键字 `residual_inplace`)。
 
 ## 输入输出参数
 
-Python 侧调用:`hc_post(rt, x_n, post_n, comb_n, residual_inplace, residual_inplace, n, HC_MULT, hidden)`(`tests/kernels/hc_post.py` 的 `run_case`,关键字 `residual_inplace`),host 侧封装 `XliteOpHcPost`(`csrc/op.cpp` 的 `XliteOpHcPost`)。
+Python 侧调用:`hc_post(rt, x_n, post_n, comb_n, residual_inplace, residual_inplace, n, HC_MULT, hidden)`(`tests/kernels/test_hc_post.py` 的 `run_case`,关键字 `residual_inplace`),host 侧封装 `XliteOpHcPost`(`csrc/op.cpp` 的 `XliteOpHcPost`)。
 
 kernel 签名(`csrc/kernels/hc_post.h` 的 `hc_post` 模板函数 / `HC_POST_FUNC_DEFINE` 宏):
 
@@ -34,7 +34,7 @@ hc_post_<dtype>(GM_ADDR x, GM_ADDR post, GM_ADDR comb, GM_ADDR residual, GM_ADDR
 | hcMult | 标量 | - | uint32 | 流数 K |
 | hidden | 标量 | - | uint32 | 每流特征维 D(测试覆盖 256 ~ 4096) |
 
-host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`);launch 前另有 32B 行契约守卫:`hidden * sizeof(dtype) % 32 != 0`(BF16 即 hidden % 16 != 0)抛 RuntimeError,报错含 dtype 所需元素倍数、UB staging 对齐说明与 507035/issue #53 指引(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `multiple of`)。测试 shape 约定(`tests/kernels/hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
+host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`);launch 前另有 32B 行契约守卫:`hidden * sizeof(dtype) % 32 != 0`(BF16 即 hidden % 16 != 0)抛 RuntimeError,报错含 dtype 所需元素倍数、UB staging 对齐说明与 507035/issue #53 指引(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `multiple of`)。测试 shape 约定(`tests/kernels/test_hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
 
 ## 支持的数据类型
 
@@ -60,7 +60,7 @@ host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否
 
 GM↔UB 拷贝为 `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 张量化共享 helper 直调用(helper 内部按 32B 对齐性分派块计数 `DataCopy` 与字节粒度 `DataCopyPad`;2 字节 dtype 下 b8 分支不可达)。`Muls`/`Axpy`/`Cast` 的计数语义取精确 `dCur` 而非 helper 的 repeat 取整包络,故 dtype 转换保留内联单条 `Cast`、不走 `ConvertInput`/`ConvertOutput`:GM 写出恒为字节精确(整块或 `DataCopyPad` 精确字节),repeat 包络多算的 UB 尾 lane 从不出 UB,两种计数对 GM 结果逐位一致。
 
-term2 的总向量操作量为 `K*K` 次 `vaxpy`(每 dTile),K=4 时 16 次,远小于一次 Cube GEMM 的启动开销,这正是用纯 Vector 实现的动机(`tests/kernels/hc_post.py` 模块 docstring,关键字 `tiny-K=H batched GEMM`)。
+term2 的总向量操作量为 `K*K` 次 `vaxpy`(每 dTile),K=4 时 16 次,远小于一次 Cube GEMM 的启动开销,这正是用纯 Vector 实现的动机(`tests/kernels/test_hc_post.py` 模块 docstring,关键字 `tiny-K=H batched GEMM`)。
 
 ### 流水线同步
 
@@ -129,7 +129,7 @@ dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `h
 
 ### 验证(NPU 实测,Ascend910B3 / CANN 9.1.0)
 
-- `tests/kernels/hc_post.py` 官方 5 场景迁移前、后均全 PASS(基线二进制与迁移后二进制分别实测)。
+- `tests/kernels/test_hc_post.py` 官方 5 场景迁移前、后均全 PASS(基线二进制与迁移后二进制分别实测)。
 - 追加非对齐 shape 探针(`agent_log_scripts/ascendc_migration/hc_post/probe_unaligned.py`,不属于 tests/):`m=1 hidden=2052`(tile 尾块 dCur=4,dBytes=8 走 pad 路径)、`m=5 hidden=192` 迁移前后均 PASS;`m=3 hidden=300`、`m=2 hidden=1032` 迁移前后均以同样的 507035("MTE 指令地址未按数据类型位宽对齐")崩溃——行为逐位一致。
 
 ### 预存在缺陷(迁移前后行为一致,已由 host 守卫拦截)
