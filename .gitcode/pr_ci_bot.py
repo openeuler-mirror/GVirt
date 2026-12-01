@@ -285,8 +285,8 @@ class GitCodeClient:
         return None
 
     def post_pr_comment(self, pr_number: int, body: str) -> dict | None:
-        # The created comment's id feeds the command acks, so the anchor
-        # knows what this run delivered.
+        # The response's note_id is the created comment's numeric id (the
+        # acks' anchor); its id is the discussion hash it opened.
         try:
             return self.request(
                 "POST",
@@ -295,6 +295,23 @@ class GitCodeClient:
             ).json()
         except (requests.RequestException, ValueError) as e:
             log(f"Error posting comment to PR #{pr_number}: {e}")
+            return None
+
+    def reply_pr_comment(
+        self, pr_number: int, discussion_id: str, body: str
+    ) -> dict | None:
+        """Post a reply nested into a comment's discussion thread — the
+        same comments endpoint with the parent's discussion_id. Returns
+        the created reply or None on failure; the caller decides the
+        fallback."""
+        try:
+            return self.request(
+                "POST",
+                f"/repos/{REPO_OWNER}/{REPO_NAME}/pulls/{pr_number}/comments",
+                json_body={"body": body, "discussion_id": discussion_id},
+            ).json()
+        except (requests.RequestException, ValueError) as e:
+            log(f"Error replying on PR #{pr_number}: {e}")
             return None
 
     def patch_pr_comment(self, comment_id: int, body: str) -> bool:
@@ -493,14 +510,17 @@ def ack_commands(
     served when a results comment with a greater id exists, or when it
     is a /rerun at or below the greatest request any marker recorded
     (an overwritten verdict keeps its id but records the request it
-    consumed). Each ack is one short comment linking the verdict it
-    served — saying the results were updated in place when this run's
-    delivery overwrote the same-sha comment — and carrying an HTML
-    marker naming the served command's id. The link uses the platform's
-    comment URL form (atomgit pull page, ?did=<discussion>#tid-<id>;
-    the just-delivered comment's discussion comes from the posting
-    response, a back-fill anchor's from the fetched comment object).
-    Any account's ack counts, so
+    consumed). Each ack is one short reply nested into the command
+    comment's own discussion thread — right where the reader asked —
+    linking the verdict it served, saying the results were updated in
+    place when this run's delivery overwrote the same-sha comment, and
+    carrying an HTML marker naming the served command's id. The link
+    uses the platform's comment URL form (atomgit pull page,
+    ?did=<discussion>#tid-<id>; the just-delivered comment's discussion
+    comes from the posting response, a back-fill anchor's from the
+    fetched comment object). A missing thread id or a failed reply falls
+    back to a top-level comment — a plain ack beats a lost one. Any
+    account's ack counts, so
     two instances converge instead of duplicating — and a forged ack
     marker only suppresses an ack comment, never a check. Best-effort:
     a posting failure logs and moves on. Runs on every scan — fresh or
@@ -541,8 +561,15 @@ def ack_commands(
         )
         if dry_run:
             log(f"PR #{pr_number}: dry run, would ack `{label}` comment {cid}")
-        elif client.post_pr_comment(pr_number, body):
-            log(f"PR #{pr_number}: acked `{label}` comment {cid}")
+        elif not c.get("discussion_id") or not client.reply_pr_comment(
+            pr_number, c["discussion_id"], body
+        ):
+            # A thread id the API shape lacks, or a failed reply: a
+            # top-level ack beats a lost one.
+            if client.post_pr_comment(pr_number, body):
+                log(f"PR #{pr_number}: acked `{label}` comment {cid} (top level)")
+        else:
+            log(f"PR #{pr_number}: acked `{label}` comment {cid} in thread")
 
 
 def stale_reason(
@@ -671,7 +698,9 @@ def post_comment(
     created = client.post_pr_comment(pr_number, body)
     if not created:
         return None
-    cid = created.get("id") if isinstance(created, dict) else None
+    # The posting response names the discussion under "id" and the comment
+    # under "note_id" — the reverse of the listing's shapes.
+    cid = created.get("note_id") if isinstance(created, dict) else None
     if cid:
         log(f"PR #{pr_number}: posted CI comment {cid}")
     else:
@@ -679,7 +708,7 @@ def post_comment(
     return (
         cid,
         False,
-        created.get("discussion_id") if isinstance(created, dict) else None,
+        created.get("id") if isinstance(created, dict) else None,
     )
 
 
