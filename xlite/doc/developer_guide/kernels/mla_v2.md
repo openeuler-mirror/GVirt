@@ -147,7 +147,7 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 - **`block_idx`/`block_num`**（`Init` 的 qk workspace 寻址与 `RunAiv` 的任务切分）：本算子为 `KERNEL_TYPE_MIX_AIC_1_2`，dav_c220 的 `GetBlockIdxImpl()` 在 AIV 返回 subblock 展平索引（`get_block_idx()*get_subblockdim()+get_subblockid()`）、AIC 返回裸 block id（indexer_prepare_c8 实证死锁）。qk ping-pong workspace 的地址必须 AIC 写者与 AIV 读者一致、任务切分公式两侧同值，故保留裸内建；`RunAic` 既有的 `GetBlockIdx()/GetBlockNum()` 在 AIC 上即返回裸值，与 AIV 裸 `block_idx` 同值（预存在状态，保持不动）。
 - **跨核阶段同步原语 `wait_flag_dev` / `ffts_cross_core_sync`**：R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正),AIC↔AIV 三级流水握手（QK→softmax→SV）的 flag 编排不变。
 - **`set_padding(0)` / `set_nd_para(1)`**：CUBE 侧 matmul 配置原语，CANN 9.1.0 无 AscendC 等价。
-- **`RunAiv` 入口 `set_mask_norm()+set_vector_mask(-1,-1)`**：保守保留（判据）——被调 softmax 函数混用 Level-0 掩码调用与保留的 CCE 签名树归约 helper（`ReduceMaxV2`/`ReduceSumV2`），后者按当前掩码寄存器值运行。
+- **`RunAiv` 入口 `set_mask_norm()+set_vector_mask(-1,-1)`**：保守保留（判据）——被调 softmax 函数混用 Level-0 掩码调用与树归约 helper（`ReduceMaxV2`/`ReduceSumV2`），后者按当前掩码寄存器值运行。
 
 验证（固定 seed）：`tests/kernels/mla.py` 全量 28 work × 4 models——主路径 112 场景与 sparse-topk 260 场景走 flash_mla_v2（不受本轮影响、作对照），dense 184 场景与 `--dsa-cp` 12 场景走本算子（`XliteOpMLAV2` dense 分支 / `XliteOpDsaCpGatherMLA`）。迁移前后执行/跳过场景集合逐行一致（556 executed / 76 skipped / 0 FAIL，日志仅时间戳不同），`--dsa-cp` 亦 12/12 PASS。该测试存在预存在的 bf16 近平局 flakiness（随 seed 漂移、非回归，前轮已备案）；本轮固定 seed 下迁移前后 flaky 集合均为空。日志 `agent_log_scripts/ascendc_migration/mla_v2/`。
 

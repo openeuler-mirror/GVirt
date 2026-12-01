@@ -53,7 +53,7 @@ KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * GetB
 
 - **KV RMSNorm**（`slot >= 0 || attnNormKvc` 时）：行升 fp32（`Cast`，repeat 包络 = latentDim）→ 平方/均值/求和/加 eps/开方（`Mul`/`Muls` + norm.h 的 `reduce_sum` + `Adds`/`Sqrt` count=1 单 lane 链）→ `duplicate_item` 广播 → `Div` 除回 → 可选 `Mul`/`Add` 权重偏置 → `Cast` 落 BF16（bf16 用 `CAST_RINT`，与 norm.h 的 BF16 边界一致）。
 - **RoPE**（`slot >= 0` 时）：pe 段升 fp32（`Cast`，包络 = `ropeRepeat * 64`——`ropeDim` 可不为 64 的倍数，如 144/32，包络覆盖余数 lane）→ `vreducev2` 原语分离偶/奇分量与 cos/sin → count API 做 4 组乘法与减/加（count = `ropeDim/2`）→ `Cast` 落 BF16 写打包行 pe 槽（count = `ropeDim`，对应原 count 掩码写）。
-- **分组量化**：逐组升 fp32 → `mla_cache_c8_quant`（共享 helper，`__ubuf__` 裸指针签名）→ `vconv_f322f16o`/`vconv_f162s8r` 对应的 `Cast(ODD)`/`Cast(RINT)` 两段落量化，写入打包行 latent 槽。
+- **分组量化**：逐组升 fp32 → `mla_cache_c8_quant`（共享 helper，`LocalTensor` 签名）→ `vconv_f322f16o`/`vconv_f162s8r` 对应的 `Cast(ODD)`/`Cast(RINT)` 两段落量化，写入打包行 latent 槽。
 
 写回阶段：`attnNormKvc` 非空时 `DataCopy` 写 norm 行；`slot >= 0` 时 INT8 K（`DataCopy`，latentDim 恒 32B 整倍）、BF16 PE（`DataCopy`，host 保证 32B 整倍）、FP32 scale（`DataCopyPad` 字节粒度，`groupNum * 4` 可能不足 32B）按同一 slot 写出，随后置 MTE3→MTE2 旗标放行缓冲复用；循环尾部等待两套缓冲的写回旗标。
 
@@ -87,7 +87,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | `norm<Dtype>` 子函数调用与 `coreOffset` 接力 | 原样保留（norm.h 归后续轮次；其入口/出口自管 mask 与 atomic 状态，kernel 主体不重复初始化） |
 | `vreducev2`（偶/奇分离原语） | R16 已换 AscendC **GatherMask 非弃用立即数形态**（`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`）——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2，末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值，寄存器残留 (0, mask)，本组 4 条调用后统一恢复全掩码；deprecated 1:1 形态虽零掩码副作用，但 dav_3510 无 `GatherMaskImpl` 实现（A5 编译不过），不用；其前后 mask 状态与迁移前一致（Level-2 调用后恒为全位掩码） |
 | norm.h 的 `reduce_sum` / `duplicate_item` | 原样保留裸指针调用（共享 helper 归 norm 轮次；两者在全位掩码下工作，`ReduceSum` 树归约自管掩码） |
-| 共享 helper `mla_cache_c8_quant` | 裸指针续用（R6 已 AscendC 化但保留 `__ubuf__` 签名，内部自管 mask） |
+| 共享 helper `mla_cache_c8_quant` | `LocalTensor` 形参（R6 AscendC 化、现已张量化签名，内部自管 mask） |
 | `ConvertInput`（升精度 vconv） | `Cast(..., RoundMode::CAST_NONE, 包络)`；KV 行与权重用 `repeat*64`（host 强制 `latentDim%128==0`，包络=精确），RoPE 行用 `ropeRepeat*64`（`ropeDim` 可非 64 倍数，如 144/32，包络覆盖余数 lane——块取整写回依赖包络刷新的原则） |
 | `ConvertOutput`（降精度 vconv） | `Cast` 保留 `if constexpr` 分派：f16 用 `CAST_NONE`（dav_c220 的 f32→fp16 即 `vconv_f322f16`，可用）、bf16 用 `CAST_RINT`（`vconv_f322bf16r`）；分派非数值差异——`CAST_NONE`≡`CAST_RINT` 语义（有精度损失按 RINT，见 CANN RoundMode 文档），而是 dav_c220 无 f32→bf16 `CAST_NONE` 实现的实现缺口（设备实测：统一 CAST_NONE 失败、恢复分派通过）；norm 输出用包络计数，PE 输出用 count=`ropeDim` |
 | `SetMask(1)` + repeat-1 `vadds`/`vsqrt` + 末尾掩码恢复 | `Adds`/`Sqrt` 各传 count=1（单 lane 标量链折叠），恢复行删除 |
@@ -95,7 +95,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | `vmul`/`vdiv`/`vadds`/`vsqrt`/`vconv_f322f16o`/`vconv_f162s8r` | `Mul`/`Div`/`Adds`/`Sqrt`/`Cast(ODD)`/`Cast(RINT)`，count 全部取原 repeat 包络（f162s8 用 `groupSize`，包络=精确） |
 | `CopyGmToUbufAligned` / `CopyUbufToGmAligned` | count 形态 `DataCopy`（latentDim/ropeDim*2/trig 恒 32B 整倍，原分派恒走块计数路径）；scale 写回字节粒度 → `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`（blockLen 字节语义，同 mla_cache_c8） |
 | GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | `slotsGm.GetValue(i)` / `positionGm.GetValue(i)`（`GlobalTensor` 入口绑定一次；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
-| UB 裸指针与 AscendC 视图双绑定 | `packed`/`trig`/`x`/`tmp` 保留裸指针（供 GatherMask 的 KmUbView 同址绑定/共享 helper/打包行内部槽位寻址）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
+| UB 裸指针与 AscendC 视图双绑定 | `trig`/`x`/`tmp` 保留裸指针（供 GatherMask 的 KmUbView 同址绑定与 norm.h 裸指针 helper）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`（MTE2_V/V_MTE2/MTE3_MTE2/V_MTE3/V_S，设置侧-等待侧与 CCE 参数序一致）/ `PipeBarrier<PIPE_V>()`，编排逐条平移 |
 

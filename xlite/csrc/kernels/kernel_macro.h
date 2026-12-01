@@ -339,10 +339,9 @@ inline __aicore__ void DataCacheCleanAndInvalid(__gm__ void *__restrict__ gm)
 
 #ifdef __DAV_C220_VEC__
 // Bridge a raw __ubuf__ pointer (its uint64 cast is the UB byte offset) to a
-// same-address LocalTensor: the entry point for the retained raw-pointer
-// CCE-surface helpers (tree reductions, MrgSort) and for call sites that still
-// hold raw pointers. elemNum only feeds debug-side tensor checks on device
-// release builds.
+// same-address LocalTensor: the entry point for call sites that still hold raw
+// pointers. elemNum only feeds debug-side tensor checks on device release
+// builds.
 template <typename T>
 __aicore__ inline LocalTensor<T> KmUbView(__ubuf__ T *ptr, uint32_t elemNum)
 {
@@ -404,8 +403,8 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
     SetVectorMask<uint8_t>(0, mask);
 }
 
-// The tree-reduction helpers below keep their raw-pointer CCE signatures
-// (callers still pass __ubuf__ pointers) but issue AscendC calls internally:
+// The tree-reduction helpers below take LocalTensor windows (element offsets
+// go through tensor slicing) and issue AscendC calls internally:
 // single vcmax/vcadd -> WholeReduceMax/WholeReduceSum, per-level vmax/vadd -> Level-0 Max/Add,
 // tail padding vector_dup -> Level-0 Duplicate, tail copy_ubuf_to_ubuf ->
 // DataCopy. Every call passes isSetMask=false so the bare instruction runs
@@ -414,7 +413,8 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
 // public SetMaskNorm()/ResetMask(). The tree structure (levels, chunking,
 // iteration order) and all stride/mask arguments are unchanged.
 template <typename Dtype>
-__inline__ __aicore__ void ReduceMaxV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceMaxV3(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
     constexpr int instPad = VECTOR_MAX_REPEAT * pad;
@@ -424,16 +424,18 @@ __inline__ __aicore__ void ReduceMaxV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     uint32_t repeat = DIV_ROUND_UP(dim, pad);
     if (repeat == 1) {
         SetMask(dim);
-        WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8,
-                                     ReduceOrder::ORDER_ONLY_VALUE);
+        WholeReduceMax<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
         ResetMask();
         return;
     }
 
     repeat = dim / pad;
-    __ubuf__ Dtype *orgSrc = src;
-    __ubuf__ Dtype *tail = src + repeat * pad;
-    __ubuf__ Dtype *last;
+    // cur ping-pongs between the caller's src and dst windows (tree levels
+    // alternate the working buffer); last holds the odd trailing chunk.
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
     int lastValid = 0;
     int remain;
     uint32_t total = repeat;
@@ -450,52 +452,48 @@ __inline__ __aicore__ void ReduceMaxV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
                 if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
                     currRepeat = repeat - i * VECTOR_MAX_REPEAT;
                 }
-                Max<Dtype, false>(KmUbView(dst + i * instPad, dim),
-                                  KmUbView(src + i * instPad, dim),
-                                  KmUbView(src + repeat * pad + i * instPad, dim), fullMask,
-                                  (uint8_t)currRepeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Max<Dtype, false>(dst[i * instPad], cur[i * instPad],
+                                  cur[repeat * pad + i * instPad], fullMask, (uint8_t)currRepeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
         } else {
-            Max<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim),
-                              KmUbView(src + repeat * pad, dim), fullMask, (uint8_t)repeat,
+            Max<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
 
         if ((lastValid ^ remain) != 0) {
             if (lastValid != 0) {
-                Max<Dtype, false>(KmUbView(dst + repeat * pad, dim),
-                                  KmUbView(src + repeat * 2 * pad, dim), KmUbView(last, pad),
-                                  fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Max<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 repeat = repeat + 1;
                 lastValid = 0;
             } else {
-                last = src + ROUND_DOWN(total, 2) * pad;
+                last = cur[ROUND_DOWN(total, 2) * pad];
                 lastValid = 1;
             }
         }
         PipeBarrier<PIPE_V>();
         total = repeat + remain;
-        src = dst;
+        cur = dst;
     }
     remain = dim % pad;
     if (remain != 0) {
-        if (src == orgSrc) {
-            DataCopy(KmUbView(dst, pad), KmUbView(src, pad), DataCopyParams(1, 8, 1, 1));
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
             PipeBarrier<PIPE_V>();
-            src = dst;
+            cur = dst;
         }
         SetMask(remain);
-        Max<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(tail, dim), fullMask, 1,
-                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Max<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         ResetMask();
     }
-    WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 8, 1, 8,
-                                 ReduceOrder::ORDER_ONLY_VALUE);
+    WholeReduceMax<Dtype, false>(dst, cur, fullMask, 1, 8, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
 }
 
 template <typename Dtype>
-__inline__ __aicore__ void ReduceSumV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceSumV3(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
     constexpr int instPad = VECTOR_MAX_REPEAT * pad;
@@ -505,15 +503,16 @@ __inline__ __aicore__ void ReduceSumV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     uint32_t repeat = DIV_ROUND_UP(dim, pad);
     if (repeat == 1) {
         SetMask(dim);
-        WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8);
+        WholeReduceSum<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8);
         ResetMask();
         return;
     }
 
     repeat = dim / pad;
-    __ubuf__ Dtype *orgSrc = src;
-    __ubuf__ Dtype *tail = src + repeat * pad;
-    __ubuf__ Dtype *last;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
     int lastValid = 0;
     int remain;
     uint32_t total = repeat;
@@ -530,52 +529,49 @@ __inline__ __aicore__ void ReduceSumV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
                 if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
                     currRepeat = repeat - i * VECTOR_MAX_REPEAT;
                 }
-                Add<Dtype, false>(KmUbView(dst + i * instPad, dim),
-                                  KmUbView(src + i * instPad, dim),
-                                  KmUbView(src + repeat * pad + i * instPad, dim), fullMask,
-                                  (uint8_t)currRepeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Add<Dtype, false>(dst[i * instPad], cur[i * instPad],
+                                  cur[repeat * pad + i * instPad], fullMask, (uint8_t)currRepeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
         } else {
-            Add<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim),
-                              KmUbView(src + repeat * pad, dim), fullMask, (uint8_t)repeat,
+            Add<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
 
         if ((lastValid ^ remain) != 0) {
             if (lastValid != 0) {
-                Add<Dtype, false>(KmUbView(dst + repeat * pad, dim),
-                                  KmUbView(src + repeat * 2 * pad, dim), KmUbView(last, pad),
-                                  fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Add<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 repeat = repeat + 1;
                 lastValid = 0;
             } else {
-                last = src + ROUND_DOWN(total, 2) * pad;
+                last = cur[ROUND_DOWN(total, 2) * pad];
                 lastValid = 1;
             }
         }
         PipeBarrier<PIPE_V>();
         total = repeat + remain;
-        src = dst;
+        cur = dst;
     }
     remain = dim % pad;
     if (remain != 0) {
-        if (src == orgSrc) {
-            DataCopy(KmUbView(dst, pad), KmUbView(src, pad), DataCopyParams(1, 8, 1, 1));
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
             PipeBarrier<PIPE_V>();
-            src = dst;
+            cur = dst;
         }
         SetMask(remain);
-        Add<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(tail, dim), fullMask, 1,
-                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Add<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         ResetMask();
     }
-    WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8);
+    WholeReduceSum<Dtype, false>(dst, cur, fullMask, 1, 1, 1, 8);
 }
 
 // float16_t: dim <= 32640 (255 * 128), float: dim <= 16320 (255 * 64)
 template <typename Dtype>
-__inline__ __aicore__ void ReduceMaxV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceMaxV2(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -584,16 +580,16 @@ __inline__ __aicore__ void ReduceMaxV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     uint32_t repeat = DIV_ROUND_UP(dim, pad);
     if (repeat == 1) {
         SetMask(dim);
-        WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8,
-                                     ReduceOrder::ORDER_ONLY_VALUE);
+        WholeReduceMax<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
         ResetMask();
         return;
     }
 
     repeat = dim / pad;
-    __ubuf__ Dtype *orgSrc = src;
-    __ubuf__ Dtype *tail = src + repeat * pad;
-    __ubuf__ Dtype *last;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
     int lastValid = 0;
     int remain;
     uint32_t total = repeat;
@@ -603,45 +599,43 @@ __inline__ __aicore__ void ReduceMaxV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
         if (lastValid != 0 && remain == 0) {
             repeat = repeat - 1;
         }
-        Max<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(src + repeat * pad, dim),
-                          fullMask, (uint8_t)repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Max<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
 
         if ((lastValid ^ remain) != 0) {
             if (lastValid != 0) {
-                Max<Dtype, false>(KmUbView(dst + repeat * pad, dim),
-                                  KmUbView(src + repeat * 2 * pad, dim), KmUbView(last, pad),
-                                  fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Max<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 repeat = repeat + 1;
                 lastValid = 0;
             } else {
-                last = src + ROUND_DOWN(total, 2) * pad;
+                last = cur[ROUND_DOWN(total, 2) * pad];
                 lastValid = 1;
             }
         }
         PipeBarrier<PIPE_V>();
         total = repeat + remain;
-        src = dst;
+        cur = dst;
     }
     remain = dim % pad;
     if (remain != 0) {
-        if (src == orgSrc) {
-            DataCopy(KmUbView(dst, pad), KmUbView(src, pad), DataCopyParams(1, 8, 1, 1));
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
             PipeBarrier<PIPE_V>();
-            src = dst;
+            cur = dst;
         }
         SetMask(remain);
-        Max<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(tail, dim), fullMask, 1,
-                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Max<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         ResetMask();
     }
-    WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 8, 1, 8,
-                                 ReduceOrder::ORDER_ONLY_VALUE);
+    WholeReduceMax<Dtype, false>(dst, cur, fullMask, 1, 8, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
 }
 
 // float16_t: dim <= 32640 (255 * 128), float: dim <= 16320 (255 * 64)
 template <typename Dtype>
-__inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceSumV2(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -650,15 +644,16 @@ __inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     uint32_t repeat = DIV_ROUND_UP(dim, pad);
     if (repeat == 1) {
         SetMask(dim);
-        WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8);
+        WholeReduceSum<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8);
         ResetMask();
         return;
     }
 
     repeat = dim / pad;
-    __ubuf__ Dtype *orgSrc = src;
-    __ubuf__ Dtype *tail = src + repeat * pad;
-    __ubuf__ Dtype *last;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
     int lastValid = 0;
     int remain;
     uint32_t total = repeat;
@@ -668,47 +663,46 @@ __inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
         if (lastValid != 0 && remain == 0) {
             repeat = repeat - 1;
         }
-        Add<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(src + repeat * pad, dim),
-                          fullMask, (uint8_t)repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Add<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
 
         if ((lastValid ^ remain) != 0) {
             if (lastValid != 0) {
-                Add<Dtype, false>(KmUbView(dst + repeat * pad, dim),
-                                  KmUbView(src + repeat * 2 * pad, dim), KmUbView(last, pad),
-                                  fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Add<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 repeat = repeat + 1;
                 lastValid = 0;
             } else {
-                last = src + ROUND_DOWN(total, 2) * pad;
+                last = cur[ROUND_DOWN(total, 2) * pad];
                 lastValid = 1;
             }
         }
         PipeBarrier<PIPE_V>();
         total = repeat + remain;
-        src = dst;
+        cur = dst;
     }
     remain = dim % pad;
     if (remain != 0) {
-        if (src == orgSrc) {
-            DataCopy(KmUbView(dst, pad), KmUbView(src, pad), DataCopyParams(1, 8, 1, 1));
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
             PipeBarrier<PIPE_V>();
-            src = dst;
+            cur = dst;
         }
         SetMask(remain);
-        Add<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), KmUbView(tail, dim), fullMask, 1,
-                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Add<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         ResetMask();
     }
-    WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(src, dim), fullMask, 1, 1, 1, 8);
+    WholeReduceSum<Dtype, false>(dst, cur, fullMask, 1, 1, 1, 8);
 }
 
 template <typename Dtype>
-__inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceMax(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                     uint32_t dim)
 {
     Dtype min;
     uint32_t remain = dim;
-    __ubuf__ Dtype *calc = src;
+    LocalTensor<Dtype> calc = src;
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
@@ -723,8 +717,8 @@ __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
     SetMaskNorm();
     if (remain == 1) {
         SetMask(remain);
-        WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(calc, dim), fullMask,
-                                     (int32_t)repeat, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+        WholeReduceMax<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8,
+                                     ReduceOrder::ORDER_ONLY_VALUE);
         PipeBarrier<PIPE_V>();
     }
 
@@ -734,8 +728,7 @@ __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
         } else {
             if (remain % pad != 0) {
                 SetMaskFromHighBit(pad, pad - remain % pad);
-                Duplicate<Dtype, false>(KmUbView(calc + ROUND_DOWN(remain, pad), pad), min,
-                                        fullMask, 1, 1, 8);
+                Duplicate<Dtype, false>(calc[ROUND_DOWN(remain, pad)], min, fullMask, 1, 1, 8);
                 PipeBarrier<PIPE_V>();
             }
             ResetMask();
@@ -748,13 +741,13 @@ __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
                 if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
                     currRepeat = repeat - i * VECTOR_MAX_REPEAT;
                 }
-                WholeReduceMax<Dtype, false>(KmUbView(dst + i * VECTOR_MAX_REPEAT, dim),
-                                             KmUbView(calc + i * instPad, dim), fullMask,
-                                             currRepeat, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+                WholeReduceMax<Dtype, false>(dst[i * VECTOR_MAX_REPEAT], calc[i * instPad],
+                                             fullMask, currRepeat, 1, 1, 8,
+                                             ReduceOrder::ORDER_ONLY_VALUE);
             }
         } else {
-            WholeReduceMax<Dtype, false>(KmUbView(dst, dim), KmUbView(calc, dim), fullMask,
-                                         (int32_t)repeat, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+            WholeReduceMax<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8,
+                                         ReduceOrder::ORDER_ONLY_VALUE);
         }
         calc = dst;
         PipeBarrier<PIPE_V>();
@@ -765,10 +758,11 @@ __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
 }
 
 template <typename Dtype>
-__inline__ __aicore__ void ReduceSum(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
+__inline__ __aicore__ void ReduceSum(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                     uint32_t dim)
 {
     uint32_t remain = dim;
-    __ubuf__ Dtype *calc = src;
+    LocalTensor<Dtype> calc = src;
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
     int instPad = VECTOR_MAX_REPEAT * pad;
@@ -777,8 +771,7 @@ __inline__ __aicore__ void ReduceSum(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
     SetMaskNorm();
     if (remain == 1) {
         SetMask(remain);
-        WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(calc, dim), fullMask,
-                                     (int32_t)repeat, 1, 1, 8);
+        WholeReduceSum<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -788,8 +781,7 @@ __inline__ __aicore__ void ReduceSum(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
         } else {
             if (remain % pad != 0) {
                 SetMaskFromHighBit(pad, pad - remain % pad);
-                Duplicate<Dtype, false>(KmUbView(calc + ROUND_DOWN(remain, pad), pad), Dtype(0),
-                                        fullMask, 1, 1, 8);
+                Duplicate<Dtype, false>(calc[ROUND_DOWN(remain, pad)], Dtype(0), fullMask, 1, 1, 8);
                 PipeBarrier<PIPE_V>();
             }
             ResetMask();
@@ -802,13 +794,11 @@ __inline__ __aicore__ void ReduceSum(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
                 if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
                     currRepeat = repeat - i * VECTOR_MAX_REPEAT;
                 }
-                WholeReduceSum<Dtype, false>(KmUbView(dst + i * VECTOR_MAX_REPEAT, dim),
-                                             KmUbView(calc + i * instPad, dim), fullMask,
-                                             currRepeat, 1, 1, 8);
+                WholeReduceSum<Dtype, false>(dst[i * VECTOR_MAX_REPEAT], calc[i * instPad],
+                                             fullMask, currRepeat, 1, 1, 8);
             }
         } else {
-            WholeReduceSum<Dtype, false>(KmUbView(dst, dim), KmUbView(calc, dim), fullMask,
-                                         (int32_t)repeat, 1, 1, 8);
+            WholeReduceSum<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8);
         }
         calc = dst;
         PipeBarrier<PIPE_V>();
@@ -824,35 +814,35 @@ __inline__ __aicore__ void ReduceSum(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
  * @param sort0: immediate results from `vbitsort` - with `vbitsortRepeat` blocks of 32 elements
  * @param sort1: buffer for intermediate/final; same size as `sort0`
  * @param vbitsortRepeat: number of blocks of 32 elements from `vbitsort` (regional proposal)
- * @param dst: pointer to the buffer address holding the final results (topK elements)
+ * @param dst: out-param receiving the tensor window holding the final results (topK elements);
+ * assigned on every exit (the base sort buffer, a slice into it, or preferredDst)
  * @param topK: number of top K elements to sort out (0 means all elements)
- * @param preferredDst: preferred buffer address for the final results; if provided, should differ
+ * @param preferredDst: preferred tensor window for the final results; if provided, should differ
  * from both `sort0` and `sort1` to avoid VEC instruction crash at runtime (**use with caution**)
  */
-__inline__ __aicore__ void MrgSort(__ubuf__ float *sort0, __ubuf__ float *sort1,
-                                   uint32_t vbitsortRepeat, __ubuf__ float **dst, uint32_t topK = 0,
-                                   __ubuf__ float *preferredDst = nullptr)
+__inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalTensor<float> &sort1,
+                                   uint32_t vbitsortRepeat, LocalTensor<float> &dst,
+                                   uint32_t topK = 0,
+                                   const LocalTensor<float> *preferredDst = nullptr)
 {
     if (vbitsortRepeat <= 1) {
-        *dst = sort0;
+        dst = sort0;
         return;
     }
-    __ubuf__ float *mrgSortBuf[2] = {sort0, sort1};
+    LocalTensor<float> mrgSortBuf[2] = {sort0, sort1};
     uint64_t sortRepeat = vbitsortRepeat;     // number of regional proposals to sort
     uint64_t lenPerRepeat = SORT_BLOCK_SIZE;  // number of elements per regional proposal (RP)
     uint64_t sortLen = vbitsortRepeat * SORT_BLOCK_SIZE;  // total number of elements to sort
     topK = (topK == 0 || topK > sortLen) ? sortLen : ROUND_UP(topK, BLOCK_SIZE);  /// top k to find
     uint32_t bufIdx = 0;
     uint64_t lenPerRepeatNext = 0;  // lenPerRepeat for the next iteration
-    // Envelope of one sort buffer in floats (feeds the KmUbView dataLen only).
-    uint32_t sortEnv = vbitsortRepeat * (uint32_t)SORT_BLOCK_SIZE;
     while (1) {
         uint64_t fullRepeat = sortLen / (lenPerRepeat * 4);  // full RPs for the next iteration
         uint64_t remainedLen = sortLen - fullRepeat * lenPerRepeat * 4;
         sortRepeat = fullRepeat + (remainedLen > 0 ? 1 : 0);  // sortRepeat for the next iteration
-        __ubuf__ float *srcAddr = mrgSortBuf[bufIdx];
-        __ubuf__ float *dstAddr =
-            sortRepeat <= 1 && preferredDst ? preferredDst : mrgSortBuf[1 - bufIdx];
+        LocalTensor<float> srcAddr = mrgSortBuf[bufIdx];
+        LocalTensor<float> dstAddr =
+            sortRepeat <= 1 && preferredDst ? *preferredDst : mrgSortBuf[1 - bufIdx];
 
         uint64_t topLen = MIN(lenPerRepeat, topK);
         if (fullRepeat > 0) {
@@ -863,15 +853,14 @@ __inline__ __aicore__ void MrgSort(__ubuf__ float *sort0, __ubuf__ float *sort1,
             // vmrgsort4 reads four consecutive srcs from addrs[0]; keep all four
             // lens equal (trim to topLen only when fullRepeat==1).
             uint64_t firstLen = fullRepeat > 1 ? lenPerRepeat : topLen;
-            MrgSortSrcList<float> srcList(
-                KmUbView(srcAddr, sortEnv), KmUbView(srcAddr + stride, sortEnv),
-                KmUbView(srcAddr + 2 * stride, sortEnv), KmUbView(srcAddr + 3 * stride, sortEnv));
+            MrgSortSrcList<float> srcList(srcAddr, srcAddr[(uint32_t)stride],
+                                          srcAddr[(uint32_t)(2 * stride)],
+                                          srcAddr[(uint32_t)(3 * stride)]);
             const uint16_t elementLengths[4] = {
                 static_cast<uint16_t>(firstLen), static_cast<uint16_t>(firstLen),
                 static_cast<uint16_t>(firstLen), static_cast<uint16_t>(firstLen)};
             uint32_t sortedNum[4];
-            MrgSort(KmUbView(dstAddr, sortEnv), srcList, elementLengths, sortedNum, 0xF,
-                    (int32_t)fullRepeat);
+            MrgSort(dstAddr, srcList, elementLengths, sortedNum, 0xF, (int32_t)fullRepeat);
             lenPerRepeatNext = firstLen * 4;  // lenPerRepeat for the next iter
         }
 
@@ -883,43 +872,42 @@ __inline__ __aicore__ void MrgSort(__ubuf__ float *sort0, __ubuf__ float *sort1,
             sortLen += remainedFullRepeat * topLen + lastLen;  // for the next iteration
             lastLen = (lastLen == 0) ? topLen : lastLen;       // for the last RP (partial or full)
 
-            srcAddr +=
-                fullRepeat * lenPerRepeat * 8;  // 8 = 4 * 2 (4 RPs to 1 RP, 2 floats per element)
-            dstAddr += fullRepeat * lenPerRepeatNext * 2;
+            srcAddr = srcAddr[(uint32_t)(fullRepeat * lenPerRepeat *
+                                         8)];  // 8 = 4 * 2 (4 RPs to 1 RP, 2 floats per element)
+            dstAddr = dstAddr[(uint32_t)(fullRepeat * lenPerRepeatNext * 2)];
             if (remainedRepeat == 1) {  // `fullRepeat > 0` is guaranteed here
                 DataCopy(
-                    KmUbView(dstAddr, sortEnv), KmUbView(srcAddr, sortEnv),
+                    dstAddr, srcAddr,
                     DataCopyParams(1, DIV_ROUND_UP(lastLen * 2 * sizeof(float), BLOCK_SIZE), 0, 0));
             } else if (remainedRepeat == 2) {
                 // Unused source slots bind src0/src1 same-address views: the
                 // validBit mask keeps the hardware from reading them (topk.h
                 // Merge2 precedent), matching the old 2-entry addrArray.
-                LocalTensor<float> s0 = KmUbView(srcAddr, sortEnv);
-                LocalTensor<float> s1 = KmUbView(srcAddr + lenPerRepeat * 2, sortEnv);
+                LocalTensor<float> s0 = srcAddr;
+                LocalTensor<float> s1 = srcAddr[(uint32_t)(lenPerRepeat * 2)];
                 MrgSortSrcList<float> srcList(s0, s1, s0, s1);
                 const uint16_t elementLengths[4] = {static_cast<uint16_t>(topLen),
                                                     static_cast<uint16_t>(lastLen), 0, 0};
                 uint32_t sortedNum[4];
-                MrgSort(KmUbView(dstAddr, sortEnv), srcList, elementLengths, sortedNum, 0b11, 1);
+                MrgSort(dstAddr, srcList, elementLengths, sortedNum, 0b11, 1);
             } else if (remainedRepeat == 3) {
-                LocalTensor<float> s0 = KmUbView(srcAddr, sortEnv);
-                MrgSortSrcList<float> srcList(s0, KmUbView(srcAddr + lenPerRepeat * 2, sortEnv),
-                                              KmUbView(srcAddr + lenPerRepeat * 4, sortEnv), s0);
+                LocalTensor<float> s0 = srcAddr;
+                MrgSortSrcList<float> srcList(s0, srcAddr[(uint32_t)(lenPerRepeat * 2)],
+                                              srcAddr[(uint32_t)(lenPerRepeat * 4)], s0);
                 const uint16_t elementLengths[4] = {static_cast<uint16_t>(topLen),
                                                     static_cast<uint16_t>(topLen),
                                                     static_cast<uint16_t>(lastLen), 0};
                 uint32_t sortedNum[4];
-                MrgSort(KmUbView(dstAddr, sortEnv), srcList, elementLengths, sortedNum, 0b111, 1);
+                MrgSort(dstAddr, srcList, elementLengths, sortedNum, 0b111, 1);
             } else {
-                MrgSortSrcList<float> srcList(KmUbView(srcAddr, sortEnv),
-                                              KmUbView(srcAddr + lenPerRepeat * 2, sortEnv),
-                                              KmUbView(srcAddr + lenPerRepeat * 4, sortEnv),
-                                              KmUbView(srcAddr + lenPerRepeat * 6, sortEnv));
+                MrgSortSrcList<float> srcList(srcAddr, srcAddr[(uint32_t)(lenPerRepeat * 2)],
+                                              srcAddr[(uint32_t)(lenPerRepeat * 4)],
+                                              srcAddr[(uint32_t)(lenPerRepeat * 6)]);
                 const uint16_t elementLengths[4] = {
                     static_cast<uint16_t>(topLen), static_cast<uint16_t>(topLen),
                     static_cast<uint16_t>(topLen), static_cast<uint16_t>(lastLen)};
                 uint32_t sortedNum[4];
-                MrgSort(KmUbView(dstAddr, sortEnv), srcList, elementLengths, sortedNum, 0xF, 1);
+                MrgSort(dstAddr, srcList, elementLengths, sortedNum, 0xF, 1);
             }
         }
         lenPerRepeat = lenPerRepeatNext;  // lenPerRepeat for the next iteration
@@ -927,7 +915,7 @@ __inline__ __aicore__ void MrgSort(__ubuf__ float *sort0, __ubuf__ float *sort1,
         PipeBarrier<PIPE_V>();
 
         if (sortRepeat <= 1) {
-            *dst = dstAddr;
+            dst = dstAddr;
             return;
         }
     }

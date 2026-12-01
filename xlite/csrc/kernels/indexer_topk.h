@@ -223,7 +223,6 @@ public:
         this->sortIndicesRepeats = DIV_ROUND_UP(this->sortIndicesBytes, VECTOR_MAX_BYTESIZE);
         // totalSort use
         uint64_t off = 0;
-        this->totalSort = reinterpret_cast<__ubuf__ float *>(off);
         this->totalSortUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 4);
         // u32 view of the score+index pairs (same-dtype DataCopyPad toward lastTopk GM).
         this->totalSortU32 =
@@ -674,6 +673,7 @@ public:
         LocalTensor<int32_t> onesSUb = KmUbView(onesS, groupsPerChunk);
         LocalTensor<int32_t> isPadSUb = KmUbView(isPadS, groupsPerChunk);
         LocalTensor<float> localPairsUb = KmUbView(localPairs, groupsPerChunk * 2);
+        LocalTensor<float> mrgScratchUb = KmUbView(mrgScratch, groupsPerChunk * 2);
         LocalTensor<float> mergeOutUb = KmUbView(mergeOut, (candTopkBlocks + groupsPerChunk) * 2);
 
         if (*candMte3Hold) {
@@ -765,9 +765,10 @@ public:
         // Sort32; src1 uses idxVec's u32 view.
         Sort32(localPairsUb, groupMaxUb, idxVecU32, (int32_t)pairRepeat);
         PipeBarrier<PIPE_V>();
-        __ubuf__ float *candLocal;
-        // kernel_macro.h's tree-merge MrgSort helper (retained CCE raw-pointer form).
-        MrgSort(localPairs, mrgScratch, pairRepeat, &candLocal, candTopkBlocks);
+        // kernel_macro.h's tree-merge MrgSort helper: candLocalUb receives
+        // whichever buffer (localPairs or mrgScratch) holds the merged run.
+        LocalTensor<float> candLocalUb;
+        MrgSort(localPairsUb, mrgScratchUb, pairRepeat, candLocalUb, candTopkBlocks);
         PipeBarrier<PIPE_V>();
         uint32_t localLen = MIN(candTopkBlocks, (uint32_t)pairLen);
 
@@ -778,12 +779,7 @@ public:
             // Raw byte copy, not a float add: pad id -1 (0xFFFFFFFF) is a NaN, and NaN
             // + 0.0f canonicalizes to 0x7FFFFFFF, re-writing every pad id (real ids are
             // small integers = denormals, preserved bit-exact). localLen is 32B-aligned.
-            // The helper hands back a runtime raw pointer: build its same-address
-            // view once, next to the producer; the Local->Local DataCopy takes the
-            // same fields (lenBurst in 32B blocks).
-            LocalTensor<float> candLocalUb(TPosition::VECCALC,
-                                           (uint32_t)reinterpret_cast<uint64_t>(candLocal),
-                                           2 * candTopkBlocks);
+            // The Local->Local DataCopy takes the same fields (lenBurst in 32B blocks).
             DataCopy(
                 mergeOutUb, candLocalUb,
                 DataCopyParams(1, (uint16_t)DIV_ROUND_UP(localLen * 2 * sizeof(float), BLOCK_SIZE),
@@ -812,9 +808,6 @@ public:
             // views (the validBit mask keeps the hardware from reading them), the
             // high two lengths stay 0, and sortedNum is not written out (no S-pipe
             // side effect).
-            LocalTensor<float> candLocalUb(TPosition::VECCALC,
-                                           (uint32_t)reinterpret_cast<uint64_t>(candLocal),
-                                           2 * candTopkBlocks);
             MrgSortSrcList<float> srcList(candLocalUb, lastSortUb[1 - curr], candLocalUb,
                                           lastSortUb[1 - curr]);
             const uint16_t elementLengths[4] = {static_cast<uint16_t>(localLen),
@@ -880,15 +873,13 @@ public:
         int wRep = DIV_ROUND_UP(candTopkBlocks, calcPad);
         int wRepX2 = wRep * 2;
         int wSortRep = DIV_ROUND_UP(candTopkBlocks, SORT_BLOCK_SIZE);
-        // Same-address views over the retained raw sort buffers (MrgSort keeps its
-        // CCE __ubuf__* signature), built once per call: index0S32 feeds the s32->f32
+        // Same-address views over the sort buffers, built once per call:
+        // index0S32 feeds the s32->f32
         // Cast of the gathered ids, rowU32/rowS32 address the totalSort tail
         // [3W, 4W) (the sorted row out window).
         LocalTensor<int32_t> index0S32 = KmUbView((__ubuf__ int32_t *)mrgSortBuf0, wRep * 64);
-        LocalTensor<uint32_t> rowU32 =
-            KmUbView((__ubuf__ uint32_t *)(totalSort + 3 * candTopkBlocks), wRepX2 * 64);
-        LocalTensor<int32_t> rowS32 =
-            KmUbView((__ubuf__ int32_t *)(totalSort + 3 * candTopkBlocks), candTopkBlocks);
+        LocalTensor<uint32_t> rowU32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<uint32_t>();
+        LocalTensor<int32_t> rowS32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<int32_t>();
         uint64_t rsvdCnt = 0;
         if (*candMte3Hold) {
             // the previous emit deferred its trailing read of totalSort[3W, 4W); this
@@ -927,18 +918,17 @@ public:
         Sort32(mrgSortBuf1Ub, totalSortUb[(uint32_t)(2 * candTopkBlocks)], mrgSortBuf0U32,
                (int32_t)wSortRep);
         PipeBarrier<PIPE_V>();
-        __ubuf__ float *indexSorted;
-        // kernel_macro.h's MrgSort helper (retained CCE raw-pointer form).
-        MrgSort(mrgSortBuf1, mrgSortBuf0, wSortRep, &indexSorted, candTopkBlocks);
+        // kernel_macro.h's MrgSort helper: indexSortedUb receives whichever
+        // buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
+        LocalTensor<float> indexSortedUb;
+        MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, wSortRep, indexSortedUb, candTopkBlocks);
         PipeBarrier<PIPE_V>();
-        // Same pattern-form GatherMask; indexSorted comes back from MrgSort as a
-        // runtime raw pointer, so its view is built once here, next to the producer.
-        // indexSorted may land in mrgSortBuf0 (the top-down region below the guard
-        // band): the dummy src1 (src0 + 4096B, see kernel_macro.h) stays inside the
-        // UB window (UB_GATHERMASK_GUARD).
-        GatherMask(rowU32, KmUbView((__ubuf__ uint32_t *)indexSorted, wRepX2 * 64), (uint8_t)2,
-                   true, VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0),
-                   rsvdCnt);
+        // Same pattern-form GatherMask. indexSortedUb may land in mrgSortBuf0
+        // (the top-down region below the guard band): the dummy src1
+        // (src0 + 4096B, see kernel_macro.h) stays inside the UB window
+        // (UB_GATHERMASK_GUARD).
+        GatherMask(rowU32, indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
+                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
@@ -1224,22 +1214,18 @@ public:
 
             // sort local & last
             uint64_t totalSortLen = MIN(topK, validKvLen);
-            __ubuf__ float *localSort;
+            // kernel_macro.h's tree-merge MrgSort helper: localSortUb receives
+            // whichever buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
+            LocalTensor<float> localSortUb;
             if (isFirst) {
                 if (totalSortOnHold) {
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);  // acquire `totalSort`
                     totalSortOnHold = false;
                 }
-                // kernel_macro.h's tree-merge MrgSort helper (retained CCE raw-pointer form).
-                MrgSort(mrgSortBuf1, mrgSortBuf0, sortRepeat, &localSort, topK, totalSort);
+                MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK, &totalSortUb);
                 // MrgSort can still return sort0 for a single repeat; downstream
                 // unconditionally reads totalSort, so keep the fallback for that path.
-                if (localSort != totalSort) {
-                    // The helper hands back a runtime raw pointer: build its
-                    // same-address view once, next to the producer.
-                    LocalTensor<float> localSortUb(TPosition::VECCALC,
-                                                   (uint32_t)reinterpret_cast<uint64_t>(localSort),
-                                                   2 * topK);
+                if (localSortUb.GetPhyAddr() != totalSortUb.GetPhyAddr()) {
                     DataCopy(
                         totalSortUb, localSortUb,
                         DataCopyParams(
@@ -1247,7 +1233,7 @@ public:
                     PipeBarrier<PIPE_V>();
                 }
             } else {
-                MrgSort(mrgSortBuf1, mrgSortBuf0, sortRepeat, &localSort, topK);
+                MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK);
                 PipeBarrier<PIPE_V>();
                 if (!lastChunkFenceWaited) {
                     if (kvSplit) {
@@ -1278,8 +1264,6 @@ public:
                 // reading them — equivalent to the old null addrs[2]/[3] slots),
                 // the high two lengths stay 0, and sortedNum is not written out
                 // (no S-pipe side effect).
-                LocalTensor<float> localSortUb(
-                    TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(localSort), 2 * topK);
                 MrgSortSrcList<float> srcList(localSortUb, lastSortUb[curr], localSortUb,
                                               lastSortUb[curr]);
                 const uint16_t elementLengths[4] = {static_cast<uint16_t>(totalSortLen),
@@ -1373,19 +1357,17 @@ public:
                     // Sort32; src1 uses mrgSortBuf0's u32 view.
                     Sort32(mrgSortBuf1Ub, totalSortUb, mrgSortBuf0U32, (int32_t)topKSortRepeat);
                     PipeBarrier<PIPE_V>();
-                    __ubuf__ float *indexSorted;
-                    // kernel_macro.h's MrgSort helper (retained CCE raw-pointer form).
-                    MrgSort(mrgSortBuf1, mrgSortBuf0, topKSortRepeat, &indexSorted, topK);
+                    // kernel_macro.h's MrgSort helper: indexSortedUb receives
+                    // whichever buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
+                    LocalTensor<float> indexSortedUb;
+                    MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, topKSortRepeat, indexSortedUb, topK);
                     PipeBarrier<PIPE_V>();
                     // Same pattern-form GatherMask: the index payload lands dense in
-                    // out[curr] (member view); indexSorted comes back from MrgSort as a
-                    // runtime raw pointer, so its view is built once here, next to the
-                    // producer. Restore the full mask right after (the residue does not
-                    // self-recover).
+                    // out[curr] (member view). Restore the full mask right after (the
+                    // residue does not self-recover).
                     uint64_t rsvdCnt = 0;
-                    GatherMask(outUb[curr],
-                               KmUbView((__ubuf__ uint32_t *)indexSorted, topKCalcRepeatX2 * 64),
-                               (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
+                    GatherMask(outUb[curr], indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                               true, VECTOR_MAX_NUM_OF_FP32,
                                GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0), rsvdCnt);
                     set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 }
@@ -1833,13 +1815,11 @@ private:
     LocalTensor<MatDtype> qkl0cBuf[PINGPONG_BUF_NUM];     // event 0/1
     LocalTensor<float> l0cBuf[PINGPONG_BUF_NUM];          // event 2/3
 #elif __DAV_C220_VEC__
-    // Raw __ubuf__ sort slots, retained only for the raw-signature surfaces:
-    // kernel_macro.h's MrgSort helper (__ubuf__ formals), the runtime raw pointers it
-    // hands back (localSort/indexSorted), the candidate functions' mrgSortBuf1
-    // sub-buffer families, and the 4B cross-core relay scratch window.
+    // Raw __ubuf__ sort slots, retained only for the raw-signature surfaces: the
+    // candidate functions' mrgSortBuf1 sub-buffer families and the 4B
+    // cross-core relay scratch window.
     __ubuf__ float *mrgSortBuf0;
     __ubuf__ float *mrgSortBuf1;
-    __ubuf__ float *totalSort;
 
     // Same-address LocalTensor views (the AscendC call surface); mrgSortBuf0 and
     // sortIndices carry dual-width views (float+uint32 / uint32+int32), and the

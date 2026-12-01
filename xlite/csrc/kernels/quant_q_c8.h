@@ -40,9 +40,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     float descale = rotateScale / float(127);
 
     // UB layout: byte offsets from 0, each segment advanced by its
-    // VECTOR_MAX_BYTESIZE-rounded size. absValues keeps a same-address raw
-    // __ubuf__ view for the ReduceMax shared helper (CCE signature); every
-    // other segment is consumed only through its LocalTensor.
+    // VECTOR_MAX_BYTESIZE-rounded size; every segment is consumed only
+    // through its LocalTensor.
     uintptr_t off = 0;
     uintptr_t qRowOff[2];
     qRowOff[0] = off;
@@ -79,8 +78,6 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     scaledWeightsF16Off[1] = off;
     off += VECTOR_MAX_BYTESIZE;
     assert(off <= UB_SIZE);
-
-    __ubuf__ float *absValues = reinterpret_cast<__ubuf__ float *>(absValuesOff);
 
     // Segment capacities = slot bytes / sizeof(T) (dim-sized slots count the
     // ROUND_UP-ed bytes).
@@ -148,7 +145,7 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         // absmax of the un-rotated row
         Abs(absValuesUb, qRowF32Ub, (int32_t)dim);
         PipeBarrier<PIPE_V>();
-        ReduceMax(absValues, absValues, dim);
+        ReduceMax(absValuesUb, absValuesUb, dim);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         float absmax = absValuesUb.GetValue(0);

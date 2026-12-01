@@ -40,7 +40,7 @@ host 仅接受 `q.dtype == BF16`,kernel 入口符号为 `quant_q_c8_bfloat16_t`(
 
 ## 实现原理
 
-实现位于 [csrc/kernels/quant_q_c8.h](../../../csrc/kernels/quant_q_c8.h),函数 `quant_q_c8<dtype>`(模板;BF16 实例化由 `QUANT_Q_C8_FUNC_DEFINE` 宏展开为入口符号 `quant_q_c8_bfloat16_t`)。向量计算与搬运已从 CCE 内联接口迁移到 AscendC 官方 API(路线 A:保结构换 API,数值与迁移前逐位一致),`ConvertInput`/`ConvertOutput`/`CopyGmToUbufAligned`/`CopyUbufToGmAligned` 走 kernel_macro.h 共享 helper 张量化直调,`ReduceMax` 仍按 CCE 签名调用(裸 `__ubuf__` 指针与 AscendC `LocalTensor` 同址双绑定,仅 absValues 一段)。
+实现位于 [csrc/kernels/quant_q_c8.h](../../../csrc/kernels/quant_q_c8.h),函数 `quant_q_c8<dtype>`(模板;BF16 实例化由 `QUANT_Q_C8_FUNC_DEFINE` 宏展开为入口符号 `quant_q_c8_bfloat16_t`)。向量计算与搬运已从 CCE 内联接口迁移到 AscendC 官方 API(路线 A:保结构换 API,数值与迁移前逐位一致),`ConvertInput`/`ConvertOutput`/`CopyGmToUbufAligned`/`CopyUbufToGmAligned` 走 kernel_macro.h 共享 helper 张量化直调,`ReduceMax` 亦走 kernel_macro.h 共享 helper 的 `LocalTensor` 签名直调。
 
 ### 分块策略
 
@@ -50,7 +50,7 @@ host 仅接受 `q.dtype == BF16`,kernel 入口符号为 `quant_q_c8_bfloat16_t`(
 
 ### UB 内存布局(`csrc/kernels/quant_q_c8.h` 的 `quant_q_c8`)
 
-跨管线缓冲双缓冲(MTE2 写的 qRow/headWeightHalf、MTE3 读的 quant/scaledWeightsF16 各两份),V 内部缓冲单份(V 管线自身串行化行),总容量以 `QUANT_Q_C8_MAX_DIM` 为上限(20B/元素 + 7 个 256B 暂存,运行时 `assert(off <= UB_SIZE)` 守护)。各段以 `LocalTensor(TPosition, addr, size)` 三参构造供 AscendC 调用;仅 absValues 另持同址 `__ubuf__` 裸指针视图供共享头 `ReduceMax`(CCE 签名)调用:
+跨管线缓冲双缓冲(MTE2 写的 qRow/headWeightHalf、MTE3 读的 quant/scaledWeightsF16 各两份),V 内部缓冲单份(V 管线自身串行化行),总容量以 `QUANT_Q_C8_MAX_DIM` 为上限(20B/元素 + 7 个 256B 暂存,运行时 `assert(off <= UB_SIZE)` 守护)。各段以 `LocalTensor(TPosition, addr, size)` 三参构造供 AscendC 调用:
 
 | 缓冲 | dtype | 用途 |
 |---|---|---|

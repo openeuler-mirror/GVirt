@@ -100,7 +100,6 @@ public:
         groupIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
                                                VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
         off += VECTOR_MAX_BYTESIZE;
-        reduceTmp = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         reduceTmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
         reduceTmpU32 =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
@@ -117,7 +116,6 @@ public:
         sortMrgTmpS32 =
             LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(int32_t));
         off += 2 * idxPad;
-        weightsTopK = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         weightsTopKUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
                                            VECTOR_MAX_BYTESIZE / sizeof(float));
         weightsTopKU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
@@ -454,8 +452,8 @@ public:
                1, 0);
         PipeBarrier<PIPE_V>();
 
-        // kernel_macro.h ReduceSum: retained CCE-signature raw-pointer tree-reduction helper.
-        ReduceSum(reduceTmp, weightsTopK, topK);
+        // kernel_macro.h ReduceSum tree-reduction helper.
+        ReduceSum(reduceTmpUb, weightsTopKUb, topK);
         Brcb(reduceTmpU32, reduceTmpU32, 1, BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         if (normTopKProb) {
@@ -534,15 +532,13 @@ private:
     GlobalTensor<uint32_t> routingMapGm;
 
     // Raw __ubuf__ address-book slots kept for the retained raw-pointer surfaces:
-    // DumpBuffer debugging, the kernel_macro.h ReduceSum/bitmapSet helpers, and
-    // the pattern-form GatherMask src reinterpret below.
+    // DumpBuffer debugging, the kernel_macro.h bitmapSet helper, and the
+    // pattern-form GatherMask src reinterpret below.
     __ubuf__ uint32_t *routingMapOut;
     __ubuf__ float *calc_unbiased;
     __ubuf__ float *scores;
-    __ubuf__ float *reduceTmp;
     __ubuf__ float *sortTmp;
     __ubuf__ float *sortMrgTmp;
-    __ubuf__ float *weightsTopK;
     __ubuf__ uint32_t *indicesTopK;
 
     // Same-address LocalTensor views (AscendC call surface).

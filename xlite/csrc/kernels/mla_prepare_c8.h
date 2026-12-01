@@ -60,8 +60,8 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
 
     // Ping-pong UB windows (byte offsets from the window start). The raw __ubuf__
     // pointers feed the retained raw-signature helpers (KmUbView for GatherMask,
-    // norm.h reduce_sum/duplicate_item, mla_cache_c8_quant); the LocalTensor views
-    // serve the count APIs. packed holds [latent int8 | pe Dtype | scale float];
+    // norm.h reduce_sum/duplicate_item); the LocalTensor views serve the count
+    // APIs. packed holds [latent int8 | pe Dtype | scale float];
     // peUb/scaleUb bind its interior slots.
     uint32_t inputBytes = ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t normalizedBytes = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
@@ -73,7 +73,6 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     LocalTensor<Dtype> peUb[PINGPONG_BUF_NUM];
     LocalTensor<float> scaleUb[PINGPONG_BUF_NUM];
     LocalTensor<float> trigUb[PINGPONG_BUF_NUM];
-    __ubuf__ int8_t *packed[PINGPONG_BUF_NUM];
     __ubuf__ float *trig[PINGPONG_BUF_NUM];
     uint64_t off = 0;
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
@@ -83,7 +82,6 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
         normalizedUb[curr] =
             LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, normalizedBytes / sizeof(Dtype));
         off += normalizedBytes;
-        packed[curr] = reinterpret_cast<__ubuf__ int8_t *>(off);
         packedUb[curr] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, packedBytes);
         peUb[curr] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off + latentDim, ropeDim);
         scaleUb[curr] =
@@ -118,9 +116,11 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, trigBytes / sizeof(float));
         off += trigBytes;
     }
-    auto amaxBuf = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> amaxUb(TPosition::VECCALC, (uint32_t)off,
+                              VECTOR_REPEAT_BYTESIZE / sizeof(float));
     off += VECTOR_REPEAT_BYTESIZE;
-    auto factorBuf = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> factorUb(TPosition::VECCALC, (uint32_t)off,
+                                VECTOR_REPEAT_BYTESIZE / sizeof(float));
     off += VECTOR_REPEAT_BYTESIZE;
     LocalTensor<half> halfUb(TPosition::VECCALC, (uint32_t)off, groupSize);
     off += groupSize * sizeof(half);
@@ -285,9 +285,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             for (uint32_t group = 0; group < groupNum; ++group) {
                 Cast(xUb, normalizedUb[curr][group * groupSize], RoundMode::CAST_NONE, groupSize);
                 PipeBarrier<PIPE_V>();
-                mla_cache_c8_quant(x, tmp, amaxBuf, factorBuf,
-                                   (__ubuf__ float *)(packed[curr] + scaleOffset) + group,
-                                   groupSize);
+                mla_cache_c8_quant(xUb, tmpUb, amaxUb, factorUb, scaleUb[curr][group], groupSize);
                 Cast(halfUb, xUb, RoundMode::CAST_ODD, groupSize);
                 PipeBarrier<PIPE_V>();
                 Cast(packedUb[curr][group * groupSize], halfUb, RoundMode::CAST_RINT, groupSize);

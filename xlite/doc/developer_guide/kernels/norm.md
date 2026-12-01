@@ -89,7 +89,7 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 6. **输出**:useNorm 时降精度 `Cast` 转 Dtype 写 GM(outFp32 时 fp32 直写);variance-only(useNorm=false)时只把每段方差(fp32)写出(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中输出写出段)。
 7. **(可选)写 KV cache**:kcache/slot_mapping/block_size 非空时,归一化结果按 `slot_mapping` 的平坦 `slot_idx` 以 `block_size` 分解为块号/块内偏移,按 `block * MAX(kcacheStride, block_size*total_dim) + block_offset * total_dim` 定位,额外写一份到 paged cache(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 need_cache 写 KV cache 段);`kcacheStride` 为 kcache 的 dim-0 跨度(元素数),连续 cache 时等于 `block_size * total_dim`,非连续时由宿主传入(mla_prepare 传 `MAX(kCache.stride[0], blockSize*kvLoraRank)`,kernel 内层再做一次 `MAX(kcacheStride, block_size*total_dim)` 钳制)。该路径目前由 mla_prepare 等调用方使用,`norm_*` 导出符号固定传 nullptr(`csrc/kernels/norm.h` 的 `NORM_FUNC_DEFINE` 宏,关键字 `nullptr, nullptr, 0, 0, 0, nullptr`)。
 
-`reduce_sum`(`csrc/kernels/norm.h` 的 `reduce_sum`)对 `norm_dim == 128` 走快速路径:先一条 Level-0 `Add` 折半,再逐段 `ReduceRepeat<ReduceType::SUM>`(底层即单条 `vcadd`,结果落在段首);其他维度调用通用 `ReduceSum`(`csrc/kernels/kernel_macro.h` 的 `ReduceSum`,二分折叠;单条层自 R15 起 `ReduceRepeat`、两两层 Level-0,CCE 裸指针签名壳保留)。`duplicate_item`(`csrc/kernels/norm.h` 的 `duplicate_item`)经 S 管线读段首标量后 `Duplicate` 广播整段。
+`reduce_sum`(`csrc/kernels/norm.h` 的 `reduce_sum`)对 `norm_dim == 128` 走快速路径:先一条 Level-0 `Add` 折半,再逐段 `ReduceRepeat<ReduceType::SUM>`(底层即单条 `vcadd`,结果落在段首);其他维度调用通用 `ReduceSum`(`csrc/kernels/kernel_macro.h` 的 `ReduceSum`,二分折叠;单条层自 R15 起 `ReduceRepeat`、两两层 Level-0,LocalTensor 签名)。`duplicate_item`(`csrc/kernels/norm.h` 的 `duplicate_item`)经 S 管线读段首标量后 `Duplicate` 广播整段。
 
 ### 边界处理
 

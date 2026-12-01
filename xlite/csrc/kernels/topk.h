@@ -90,12 +90,10 @@ public:
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 4 * pad / sizeof(uint32_t));
         dbg_printf("topk1: %lx\n", off);
         off += 4 * pad;
-        this->scratch[0] = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         scratchUb[0] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * pad / sizeof(float));
         dbg_printf("scratch0: %lx\n", off);
         off += 2 * pad;
-        this->scratch[1] = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         scratchUb[1] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * pad / sizeof(float));
         dbg_printf("scratch1: %lx\n", off);
@@ -314,22 +312,14 @@ public:
 
     __aicore__ inline void Sort(uint32_t len, int current)
     {
-        __ubuf__ float *scratch0 = scratch[current];
-        __ubuf__ float *scratch1 = scratch[1 - current];
-
         auto repeat = len / SORT_BLOCK_SIZE;
         Sort32(scratchUb[current], scoresInF32, indicesInUb, (int32_t)repeat);
         PipeBarrier<PIPE_V>();
 
-        // kernel_macro.h MrgSort: retained CCE-signature raw-pointer tree-merge helper.
-        __ubuf__ float *localSort;
-        MrgSort(scratch0, scratch1, repeat, &localSort);
-
-        // localSort is the raw UB pointer returned by the helper (scratch0 or
-        // scratch1); bind it to a same-address LocalTensor for the AscendC
-        // MrgSort merge below.
-        LocalTensor<float> localSortUb(TPosition::VECCALC,
-                                       (uint32_t)reinterpret_cast<uint64_t>(localSort), 2 * topK);
+        // kernel_macro.h MrgSort tree-merge helper: localSortUb receives
+        // whichever scratch buffer (scratch0 or scratch1) holds the merged run.
+        LocalTensor<float> localSortUb;
+        MrgSort(scratchUb[current], scratchUb[1 - current], repeat, localSortUb);
         Merge2(topkBufF32[1 - current], topkBufF32[current], localSortUb, 1, 2048);
     }
 
@@ -392,11 +382,10 @@ private:
     GlobalTensor<uint32_t> queryLensGm;
     GlobalTensor<uint32_t> cachedLensGm;
 
-    // Raw __ubuf__ address-book slots kept for the retained raw-pointer surfaces:
-    // DumpBuffer debugging and the kernel_macro.h MrgSort helper.
+    // Raw __ubuf__ address-book slots kept for the retained raw-pointer
+    // surfaces: DumpBuffer debugging.
     __ubuf__ uint32_t *indicesIn;
     __ubuf__ float *topkBuf[2];
-    __ubuf__ float *scratch[2];
     __ubuf__ Dtype *scoresInTmp;
 
     // Same-address LocalTensor views (AscendC call surface). scoresInF32 is the

@@ -141,7 +141,7 @@ hh=Σh²  kk=Σkey²  hk=Σ(h·(qw·kw)·key)  rstdH rstdK rstd dot mag gate
 | 迁移点 | AscendC 处理 | 说明 |
 |---|---|---|
 | `__ubuf__` 裸指针 + `reinterpret_cast`(12 个 bf16 行槽 + 3 个 fp32 scratch + 4 个标量槽) | `LocalTensor(TPosition::VECCALC, addr, numel)` 三参构造,addr 即原裸指针的整型窗口偏移,`off` 累积布局逐字节一致 | h/key/val/res/out 五组 ping-pong 数组聚合初始化(embed 先例);标量槽容量取 32B 对齐字 |
-| `ReduceSum` helper(kernel_macro.h) | 保留原样,经同址 `__ubuf__ float *` 裸指针视图(`calcHRaw`/`calcKeyRaw`)调用 | 共享头 CCE 签名 helper 与 LocalTensor 同址双绑定(unpermutation/quant_cache_c8 先例);helper 入口自调 `set_mask_norm()`、出口恢复 `set_vector_mask(-1,-1)`,与 r11 恢复的入口 mask 初始化并存无冲突 |
+| `ReduceSum` helper(kernel_macro.h) | 保留原样,`LocalTensor` 签名,直接吃 `calcH`/`calcKey` 张量 | helper 入口自调 `set_mask_norm()`、出口恢复 `set_vector_mask(-1,-1)`,与 r11 恢复的入口 mask 初始化并存无冲突 |
 | `convert_input<dtype>`(共享 helper,现名 `ConvertInput`;6 处) | 单条 `Cast(CAST_NONE, vecCount)` | f16/bf16 两分支同为无舍入升精度,分支收敛;count 取 repeat 包络(host 校验 dim%64==0,包络==dim 精确,无尾部垃圾 lane 语义差) |
 | `convert_output`(共享 helper,现名 `ConvertOutput`;1 处) | 单条 `Cast` + `constexpr kRound` 按 dtype 选模式:f16 `CAST_NONE`、bf16 `CAST_RINT` | 两模式数值同义(均 round-to-nearest-even,CANN RoundMode 文档);按 dtype 分派的原因是 dav_c220 无 f32→bf16 的 `CAST_NONE` 指令实现(实现缺口,非数值分叉;见 kernel_macro.h `ConvertOutput` 注释),不可无条件合并 |
 | `vmul` / `vadd` / `vmuls` | `Mul` / `Add` / `Muls`(Level-2,count=vecCount 包络) | 原地 `Mul(x, x, y)` 合法;`Muls` 声明在 binary_scalar_intf |

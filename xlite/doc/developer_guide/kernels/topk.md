@@ -54,7 +54,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
    - `ConvertInput`(共享 helper,`csrc/kernels/kernel_macro.h`):bf16 时升精度 `Cast`(`CAST_NONE`)统一转 fp32(全掩码 repeat 包络 == 原 count 包络,len 恒为 CHUNK_SIZE,fp32 路径为 no-op);
    - `Sort(CHUNK_SIZE, current)`(`XliteTopK::Sort`):
      - `Sort32(scratch, scoresIn, indicesIn, 2048/32)`(AscendC proposal API):64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素),2201 上落同一条 `vbitsort` 原语;
-     - `MrgSort(scratch0, scratch1, repeat, &localSort)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,保留的 CCE 签名壳 helper):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,最终结果缓冲指针经出参 `&localSort` 直接写回(新 API 以 `dst` 指针出参取代旧 `dstBufIdx` 三元选择,默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
+     - `MrgSort(scratchUb[current], scratchUb[1 - current], repeat, localSortUb)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,`LocalTensor` 签名):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,结果缓冲窗口经 `LocalTensor` 引用出参 `localSortUb` 直接写回(默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
      - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 AscendC `MrgSort`(proposal API,只开 2 个有效队列 `validBit=0b11`,两队列长度均为 2048;2201 上落同一条 `vmrgsort4`)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对;
 3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBuf[current]`,`GatherMask`(非弃用立即数形态,pattern 2 = 奇 lane 隔 2 取 1;dst/src 直接传 `topkBufU32` 张量视图)抽出索引载荷,`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
 
@@ -72,12 +72,12 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 | `vbitsort` | `Sort32`(proposal API) | 2201 上经 `VbitsortCal` 落同一条 `vbitsort` 原语(AIV 路径) |
 | `vmrgsort4`(`Merge2`/`Merge4`) | `MrgSort`(proposal API 6 参公共形态:`MrgSortSrcList` + `elementCountList` + `validBit` + `repeatTime`) | config(`repeat[7:0]` \| `validBit[11:8]` \| `suspension[12]`)与 lengths(每 16bit 一路)打包与原手工位拼逐位一致;未用路绑 src 同址视图(validBit 硬件屏蔽,与原 nullptr 槽位等价)。注意 3 参 `MrgSort4(MrgSort4Info)` 形态在 2201 上是 unsupported 空转,勿用 |
 | `set_flag`/`wait_flag`、`pipe_barrier`、`set_atomic_none`、`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`、`PipeBarrier`、`SetAtomicNone`、`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变 |
-| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;仅 DumpBuffer 调试与 kernel_macro.h `MrgSort` helper 触达的槽位(`indicesIn`/`scoresInTmp`/`topkBuf`/`scratch`)保留 raw 指针地址簿,其余槽位只绑 LocalTensor 视图 |
+| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;仅 DumpBuffer 调试触达的槽位(`indicesIn`/`scoresInTmp`/`topkBuf`)保留 raw 指针地址簿,其余槽位只绑 LocalTensor 视图 |
 
 **有意保留的 CCE 表面**(与树归约 helper 同类;`ffts_cross_core_sync` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 
 - `vreducev2`:R16 已换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),各调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
-- `kernel_macro.h` 的 `MrgSort` helper:共享头,按 `__ubuf__` 裸指针交互,返回的 `localSort` 指针经 `reinterpret_cast<uint64_t>` 取偏移后绑成 `LocalTensor` 再喂 `Merge2`;
+- `kernel_macro.h` 的 `MrgSort` helper:共享头,`LocalTensor` 签名,出参 `localSortUb` 引用直接写回结果张量窗口,喂 `Merge2`;
 - `set_mask_norm`/`set_vector_mask` 全局与恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)与 Level-0 `Duplicate` 不自管掩码状态(判据:存在不自管掩码的指令时不可删)。
 
 **迁移陷阱(设备实证)**:PadInputs 的尾部填充不能折叠成 `Duplicate(buf[len], …)` 的 count 形态——元素粒度基址非 32B 对齐直接 507035(len=1 的 bf16 用例复现);掩码写法必须把基址对齐在 vbatch(64/128 元素,256B)边界,越界尾 lanes 用 `mask[]` gate,即保持原两条指令的结构(尾段 Level-0 mask + 整段 count)。

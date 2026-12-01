@@ -10,18 +10,18 @@
 
 // reduce_sum / duplicate_item keep their raw __ubuf__* signatures:
 // indexer_prepare*, mla_prepare_c8 call them with raw pointers. The
-// cross-repeat tree reduction stays on kernel_macro.h's raw-pointer ReduceSum
-// helper (the AscendC high-level reduce is not 1:1 with its divide-and-conquer
+// cross-repeat tree reduction stays on kernel_macro.h's ReduceSum helper (the
+// AscendC high-level reduce is not 1:1 with its divide-and-conquer
 // lane order).
 
 __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, uint32_t norm_dim)
 {
+    // Re-bind the raw window offset through the 3-arg ctor (cast to
+    // uint64 first, then narrowed: a direct uint32 reinterpret does not
+    // compile).
+    LocalTensor<float> bufL(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(buf),
+                            cnt_per_token * norm_dim);
     if (norm_dim == 128) {
-        // Re-bind the raw window offset through the 3-arg ctor (cast to
-        // uint64 first, then narrowed: a direct uint32 reinterpret does not
-        // compile).
-        LocalTensor<float> bufL(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(buf),
-                                cnt_per_token * norm_dim);
         uint64_t fullMask[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
         // half[i] += half[i+1] per 128-float segment (rep stride 16 = 512B).
         Add(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
@@ -34,7 +34,7 @@ __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, u
         }
     } else {
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
-            auto buf_norm = buf + norm_idx * norm_dim;
+            LocalTensor<float> buf_norm = bufL[norm_idx * norm_dim];
             ReduceSum(buf_norm, buf_norm, norm_dim);
         }
     }
@@ -84,8 +84,7 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
     const uint64_t dtypeLen = ROUND_UP(tileDim * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
     const uint64_t fp32Len = ROUND_UP(tileDim * sizeof(float), UB_BUF_ALIGN_SIZE);
 
-    // Each UB section binds a LocalTensor at its integer window offset; calc
-    // also keeps a raw __ubuf__ view for the raw-pointer ReduceSum helper.
+    // Each UB section binds a LocalTensor at its integer window offset.
     uint64_t off = 0;
     LocalTensor<Dtype> inArr[2] = {
         LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, (uint32_t)(dtypeLen / sizeof(Dtype))),
@@ -93,7 +92,6 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
                            (uint32_t)(dtypeLen / sizeof(Dtype)))};
     off += 2 * dtypeLen;
     LocalTensor<float> calc(TPosition::VECCALC, (uint32_t)off, (uint32_t)(fp32Len / sizeof(float)));
-    __ubuf__ float *calcRaw = reinterpret_cast<__ubuf__ float *>(off);
     off += fp32Len;
     // out buffer: fp32-sized when outFp32 (result staged as fp32 before GM
     // store), else Dtype-sized (cast path). Always ping-pong (ID2/ID3) so the
@@ -169,7 +167,7 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
             // CALC: x^2 -> in-place reduce to calc[0] -> S-pipe gather.
             Mul(calc, calc, calc, (int32_t)calcCount);
             PipeBarrier<PIPE_V>();
-            ReduceSum(calcRaw, calcRaw, dCur);
+            ReduceSum(calc, calc, dCur);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);

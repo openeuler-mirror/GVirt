@@ -95,10 +95,10 @@ hash 模式的 `input_ids` 采用**窗口预取**:`PrefetchInputIds`(`Sqrtsoftpl
 | `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | bias 空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员;`calc_unbiased`/`sortMrgTmp`/`reduceTmp`/`weightsTopK`/`indicesTopK` 因 `Gather`/`Brcb`/`Muls` 的 int32/uint32 语义各绑一个同址宽度视图(raw 槽位仅保留 helper 仍消费的 `reduceTmp`/`weightsTopK`/`routingMap`);乒乓数组用三参构造临时拷贝赋值 |
 | UB 标量读写 `*(p + i)` / `p[i]` | `LocalTensor::SetValue/GetValue` | S 管线同一条解引用 |
 
-**迁移面注记**(`vreducev2` 已于 R16 换出;树归约 helper 仍属共享头 CCE 签名保留面):
+**迁移面注记**(`vreducev2` 已于 R16 换出;`bitmapSet` 仍属共享头裸指针保留面,树归约 helper 已张量化):
 
 - `vreducev2` ×1(`SelectTopK` 抽 topK 索引):R16 换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
-- kernel_macro.h 的 `ReduceSum`/`bitmapSet` helper:共享头,按 `__ubuf__` 裸指针交互(`reduceTmp`/`weightsTopK`/`routingMap` 槽位为此保留 raw 指针地址簿;`indicesTopK`/`sortMrgTmp` 已由 `indicesTopKUb`/`sortMrgTmpU32` 等张量视图替代,不再保留 raw 槽位);
+- kernel_macro.h 的 `ReduceSum`:`LocalTensor` 签名(直接吃 `reduceTmpUb`/`weightsTopKUb` 张量视图,不再要求 raw 槽位);`bitmapSet` 仍按 `__ubuf__` 裸指针交互(`routingMap` 槽位为此保留 raw 指针地址簿;`indicesTopK`/`sortMrgTmp` 已由 `indicesTopKUb`/`sortMrgTmpU32` 等张量视图替代,不再保留 raw 槽位);
 - `set_mask_norm`/`set_vector_mask` 全局初始化:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(调用点恢复行为其善后)、`ReduceSum` 内 `SetMask`/`SetMaskFromHighBit` 及 Level-0 `Muls`/`Div` 依赖全掩码状态(判据),不可删。
 
 ### UB 内存布局
