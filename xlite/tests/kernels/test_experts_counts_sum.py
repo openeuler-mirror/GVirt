@@ -39,7 +39,7 @@ from xlite._C import bench_empty, experts_counts_sum
 # Cross-block shapes (ep_size below the block count): the production
 # single-node regime carried over from the legacy loop script, plus the
 # reviewer's 384-expert ep16 scenario.
-CROSS_BLOCK_SHAPES = [(160, 8), (256, 16), (384, 16)]
+CROSS_BLOCK_SHAPES = [(160, 8), (160, 16), (256, 8), (256, 16), (384, 16)]
 
 STRESS_ITERS = 200
 

@@ -19,12 +19,38 @@ For each (token, hc-branch) pair the kernel computes, over DIM:
 
 The torch reference mirrors engram_gate.py exactly (un-fused FP32 order), and
 serves as the oracle since the triton kernel itself is not available on NPU.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_engram_gate.py``.
 """
 
-import torch
-import torch_npu
+import sys
 
-from xlite._C import Runtime, engram_gate
+import pytest
+import torch
+import torch_npu  # noqa: F401
+
+from xlite._C import engram_gate
+
+MASKS = ["all", "partial", "none"]
+
+# V4.1 topology: HC = 4, DIM = 5120 (hidden_size, from the Flash-1017-w8a8
+# checkpoint config). The kernel loads the row whole (no tiling). Cover
+# decode (T = 1), prefill (T = 8, 41), and a small DIM = 128 for reduce sanity.
+# bf16 only -- V4.1 is a w8a8 bf16 model (no fp16 variant).
+UNROTATED_CASES = [
+    pytest.param(1, 4, 128, id="T1-HC4-D128"),
+    pytest.param(8, 4, 128, id="T8-HC4-D128"),
+    pytest.param(1, 4, 5120, id="T1-HC4-D5120"),
+    pytest.param(8, 4, 5120, id="T8-HC4-D5120"),
+    pytest.param(41, 4, 5120, id="T41-HC4-D5120"),
+]
+ROTATED_CASES = [
+    pytest.param(1, 4, 128, id="T1-HC4-D128"),
+    pytest.param(8, 4, 128, id="T8-HC4-D128"),
+    pytest.param(1, 4, 5120, id="T1-HC4-D5120"),
+    pytest.param(8, 4, 5120, id="T8-HC4-D5120"),
+]
 
 
 def torch_engram_gate(hidden, kv, q_weight, k_weight, token_mask, eps):
@@ -101,14 +127,7 @@ def run_test(rt, num_tokens, hc_mult, dim, dtype, msg, mask_mode="all"):
         hidden_residual=hidden,
     )
     torch.npu.synchronize()
-
-    try:
-        torch.testing.assert_close(standard, out, rtol=1e-2, atol=1e-3)
-        print(f"{msg}: PASS")
-    except AssertionError as e:
-        print(f"{msg}: FAILED")
-        print(f"{e}")
-        raise
+    torch.testing.assert_close(standard, out, rtol=1e-2, atol=1e-3, msg=f"{msg}: output mismatch")
 
     # Default path: omit hidden_residual (nullopt) -> host aliases hidden. Must
     # match the explicit-pass result above (same unrotated semantics).
@@ -127,14 +146,7 @@ def run_test(rt, num_tokens, hc_mult, dim, dtype, msg, mask_mode="all"):
         eps=1e-6,
     )
     torch.npu.synchronize()
-
-    try:
-        torch.testing.assert_close(standard, out2, rtol=1e-2, atol=1e-3)
-        print(f"{msg}/nullopt: PASS")
-    except AssertionError as e:
-        print(f"{msg}/nullopt: FAILED")
-        print(f"{e}")
-        raise
+    torch.testing.assert_close(standard, out2, rtol=1e-2, atol=1e-3, msg=f"{msg}/nullopt: output mismatch")
 
 
 def torch_engram_gate_rotated(hidden, kv, q_weight, k_weight, token_mask, eps, rotation):
@@ -218,88 +230,71 @@ def run_test_rotated(rt, num_tokens, hc_mult, dim, dtype, msg, mask_mode="all"):
         hidden_residual=hidden_rot,
     )
     torch.npu.synchronize()
+    torch.testing.assert_close(standard, out, rtol=1e-2, atol=1e-3, msg=f"{msg}: output mismatch")
 
-    try:
-        torch.testing.assert_close(standard, out, rtol=1e-2, atol=1e-3)
-        print(f"{msg}: PASS")
-    except AssertionError as e:
-        print(f"{msg}: FAILED")
-        print(f"{e}")
-        raise
+
+@pytest.mark.parametrize("mask_mode", MASKS)
+@pytest.mark.parametrize("num_tokens,hc_mult,dim", UNROTATED_CASES)
+def test_unrotated(runtime, num_tokens, hc_mult, dim, mask_mode):
+    msg = f"[unrotated/bf16/T={num_tokens}/HC={hc_mult}/D={dim}/mask={mask_mode}]"
+    run_test(runtime, num_tokens, hc_mult, dim, torch.bfloat16, msg, mask_mode=mask_mode)
+
+
+@pytest.mark.parametrize("mask_mode", MASKS)
+@pytest.mark.parametrize("num_tokens,hc_mult,dim", ROTATED_CASES)
+def test_rotated(runtime, num_tokens, hc_mult, dim, mask_mode):
+    msg = f"[rotated/bf16/T={num_tokens}/HC={hc_mult}/D={dim}/mask={mask_mode}]"
+    run_test_rotated(runtime, num_tokens, hc_mult, dim, torch.bfloat16, msg, mask_mode=mask_mode)
+
+
+# Negative cases: pin the host-side guards (dim % 64, UB budget,
+# hiddenResidual shape/dtype). Removing any guard without a matching
+# expect-throw here would silently re-open the kernel to UB corruption /
+# OOB reads on bad input.
+NEGATIVE_CASES = [
+    # dim not a multiple of 64.
+    pytest.param("dim must be a multiple of 64", 100, None, id="dim-not-multiple-64"),
+    # dim over the UB budget (EngramGateUbNeed(5504, 2) + 512 > UB_SIZE).
+    pytest.param("exceeds kernel UB budget", 5504, None, id="ub-budget"),
+    # hidden_residual shape mismatch.
+    pytest.param(
+        "hiddenResidual must match hidden shape/dtype",
+        128,
+        ((2, 4, 64), torch.bfloat16),
+        id="hres-shape",
+    ),
+    # hidden_residual dtype mismatch (fp16 vs bf16) -> same shape/dtype guard.
+    pytest.param(
+        "hiddenResidual must match hidden shape/dtype",
+        128,
+        ((2, 4, 128), torch.float16),
+        id="hres-dtype",
+    ),
+]
+
+
+@pytest.mark.parametrize("msg,dim,hres_spec", NEGATIVE_CASES)
+def test_invalid_inputs(runtime, msg, dim, hres_spec):
+    # Build a shape-consistent arg set so the target guard (not an earlier
+    # shape check) fires: hidden/kv/qw/kw/out all match (T, HC, dim).
+    T, HC = 2, 4
+    hidden = torch.randn(T, HC, dim, dtype=torch.bfloat16)
+    kv = torch.randn(T, (HC + 1) * dim, dtype=torch.bfloat16) * 0.1
+    qw = torch.randn(HC, dim, dtype=torch.bfloat16) * 0.1
+    kw = torch.randn(HC, dim, dtype=torch.bfloat16) * 0.1
+    mask = torch.ones(T, dtype=torch.int32)
+    out = torch.empty(T, HC, dim, dtype=torch.bfloat16)
+    args = dict(
+        rt=runtime, hidden=hidden, kv=kv, q_weight=qw, k_weight=kw, mask=mask, out=out, hc_mult=HC, dim=dim, eps=1e-6
+    )
+    if hres_spec is not None:
+        shape, dtype = hres_spec
+        args["hidden_residual"] = torch.randn(shape, dtype=dtype)
+    with pytest.raises(RuntimeError) as exc:
+        engram_gate(**args)
+        torch.npu.synchronize()
+    assert msg in str(exc.value), f"{msg}: threw, but wrong message: {exc.value}"
 
 
 if __name__ == "__main__":
-    rt = Runtime(0, size=500)
-    torch.npu.set_device(0)
-    torch.set_default_device("npu:0")
-
-    # V4.1 topology: HC = 4, DIM = 5120 (hidden_size, from the Flash-1017-w8a8
-    # checkpoint config). The kernel loads the row whole (no tiling). Cover
-    # decode (T = 1), prefill (T = 8, 41), and a small DIM = 128 for reduce sanity.
-    # bf16 only — V4.1 is a w8a8 bf16 model (no fp16 variant).
-    cases = [
-        (1, 4, 128),
-        (8, 4, 128),
-        (1, 4, 5120),
-        (8, 4, 5120),
-        (41, 4, 5120),
-    ]
-    # Unrotated path (hidden_residual aliases hidden's storage, explicit pass).
-    # The nullopt default path (hidden_residual omitted) is also covered inside run_test.
-    for num_tokens, hc, dim in cases:
-        for mask_mode in ["all", "partial", "none"]:
-            msg = f"[unrotated/bf16/T={num_tokens}/HC={hc}/D={dim}/mask={mask_mode}]"
-            run_test(rt, num_tokens, hc, dim, torch.bfloat16, msg, mask_mode=mask_mode)
-    # Rotated path (distinct hidden vs hidden_residual, mirrors value_projection_rotated).
-    for num_tokens, hc, dim in [(1, 4, 128), (8, 4, 128), (1, 4, 5120), (8, 4, 5120)]:
-        for mask_mode in ["all", "partial", "none"]:
-            msg = f"[rotated/bf16/T={num_tokens}/HC={hc}/D={dim}/mask={mask_mode}]"
-            run_test_rotated(rt, num_tokens, hc, dim, torch.bfloat16, msg, mask_mode=mask_mode)
-
-    # Negative cases: pin the host-side guards (dim % 64, UB budget,
-    # hiddenResidual shape/dtype). Removing any guard without a matching
-    # expect-throw here would silently re-open the kernel to UB corruption /
-    # OOB reads on bad input.
-    def expect_throw(rt, msg, dim, hidden_residual=None, hidden_dtype=torch.bfloat16):
-        # Build a shape-consistent arg set so the target guard (not an earlier
-        # shape check) fires: hidden/kv/qw/kw/out all match (T, HC, dim).
-        T, HC = 2, 4
-        hidden = torch.randn(T, HC, dim, dtype=hidden_dtype)
-        kv = torch.randn(T, (HC + 1) * dim, dtype=hidden_dtype) * 0.1
-        qw = torch.randn(HC, dim, dtype=hidden_dtype) * 0.1
-        kw = torch.randn(HC, dim, dtype=hidden_dtype) * 0.1
-        mask = torch.ones(T, dtype=torch.int32)
-        out = torch.empty(T, HC, dim, dtype=hidden_dtype)
-        args = dict(
-            rt=rt, hidden=hidden, kv=kv, q_weight=qw, k_weight=kw, mask=mask, out=out, hc_mult=HC, dim=dim, eps=1e-6
-        )
-        if hidden_residual is not None:
-            args["hidden_residual"] = hidden_residual
-        try:
-            engram_gate(**args)
-            torch.npu.synchronize()
-            raise AssertionError(f"{msg}: expected RuntimeError, got success")
-        except RuntimeError as e:
-            s = str(e)
-            if msg not in s:
-                raise AssertionError(f"{msg}: threw, but wrong message: {s}") from e
-            print(f"[negative/{msg}]: PASS (threw)")
-
-    # dim not a multiple of 64 -> "dim must be a multiple of 64"
-    expect_throw(rt, "dim must be a multiple of 64", dim=100)
-    # dim over the UB budget (EngramGateUbNeed(5504, 2) + 512 > UB_SIZE) -> "exceeds kernel UB budget"
-    expect_throw(rt, "exceeds kernel UB budget", dim=5504)
-    # hidden_residual shape mismatch -> "hiddenResidual must match hidden shape/dtype"
-    expect_throw(
-        rt,
-        "hiddenResidual must match hidden shape/dtype",
-        dim=128,
-        hidden_residual=torch.randn(2, 4, 64, dtype=torch.bfloat16),
-    )
-    # hidden_residual dtype mismatch (fp16 vs bf16) -> same shape/dtype guard
-    expect_throw(
-        rt,
-        "hiddenResidual must match hidden shape/dtype",
-        dim=128,
-        hidden_residual=torch.randn(2, 4, 128, dtype=torch.float16),
-    )
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

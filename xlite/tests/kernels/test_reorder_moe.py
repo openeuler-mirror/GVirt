@@ -6,31 +6,33 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-# Test for the reorder_moe kernel, which permutes token rows between two layouts:
-#   - source-grouped: tokens are grouped by their source EP rank.
-#   - expert-grouped: tokens are grouped by their target expert index.
-#
-# The kernel supports two directions:
-#   forward  (True):  source-grouped -> expert-grouped (permute into expert layout)
-#   reverse  (False): expert-grouped -> source-grouped (restore original order)
-# ===============================================================================
+"""Test for the reorder_moe kernel, which permutes token rows between two layouts:
+  - source-grouped: tokens are grouped by their source EP rank.
+  - expert-grouped: tokens are grouped by their target expert index.
 
-import logging
+The kernel supports two directions:
+  forward  (True):  source-grouped -> expert-grouped (permute into expert layout)
+  reverse  (False): expert-grouped -> source-grouped (restore original order)
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_reorder_moe.py``.
+"""
+
+import sys
 
 import numpy as np
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, reorder_moe
-
-logging.getLogger().setLevel(logging.INFO)
-
-# Single-card test: device 0, 500 MB tensor pool.
-rt = Runtime(0, size=500)
-torch.npu.set_device(0)
+from xlite._C import reorder_moe
 
 HIDDEN_SIZE = 3072
 DTYPE_LIST = [torch.float, torch.float16, torch.bfloat16]
+
+
+def dtype_id(dtype):
+    return str(dtype).removeprefix("torch.")
 
 
 def reorder_forward_ref(inp_host, counts_host, local_start, local_end):
@@ -169,7 +171,7 @@ def generate_random_counts(rows, cols, total):
     return counts
 
 
-def run_config(moe_ep_size, n_routed_experts, m, n_act, dtype_list, tag, counts_host=None):
+def run_config(rt, moe_ep_size, n_routed_experts, m, n_act, test_dtype, tag, counts_host=None):
     """Run one (ep, experts, batch) configuration: forward + reverse round-trip,
     bit-exact against the CPU references.
 
@@ -186,6 +188,7 @@ def run_config(moe_ep_size, n_routed_experts, m, n_act, dtype_list, tag, counts_
     # Generate a random dispatch count matrix for all experts.
     # Shape: [moe_ep_size, n_routed_experts].
     if counts_host is None:
+        np.random.seed(0)  # count matrices must reproduce across test runs
         counts_host = generate_random_counts(moe_ep_size, n_routed_experts, total_assign)
     counts = torch.from_numpy(counts_host).to(torch.int32).to("npu:0")
 
@@ -197,87 +200,100 @@ def run_config(moe_ep_size, n_routed_experts, m, n_act, dtype_list, tag, counts_
         if total_tokens == 0:
             continue
 
-        for test_dtype in dtype_list:
-            # Create random input tokens on device.
-            inp = torch.randn(total_tokens, HIDDEN_SIZE, dtype=test_dtype, device="npu:0")
-            inp_host = inp.cpu().float().numpy()
+        # Create random input tokens on device.
+        inp = torch.randn(total_tokens, HIDDEN_SIZE, dtype=test_dtype)
+        inp_host = inp.cpu().float().numpy()
 
-            # Allocate output buffers for forward and reverse passes.
-            out_fwd = torch.zeros(total_tokens, HIDDEN_SIZE, dtype=test_dtype, device="npu:0")
-            out_rev = torch.zeros(total_tokens, HIDDEN_SIZE, dtype=test_dtype, device="npu:0")
+        # Allocate output buffers for forward and reverse passes.
+        out_fwd = torch.zeros(total_tokens, HIDDEN_SIZE, dtype=test_dtype)
+        out_rev = torch.zeros(total_tokens, HIDDEN_SIZE, dtype=test_dtype)
 
-            # ---- Forward: source-grouped -> expert-grouped ----
-            torch.npu.synchronize()
-            reorder_moe(rt, inp, out_fwd, counts, HIDDEN_SIZE, local_start, local_end, True)
-            torch.npu.synchronize()
-            fwd_got = out_fwd.cpu().float().numpy()
-            fwd_ref = reorder_forward_ref(inp_host, counts_host, local_start, local_end)
+        # ---- Forward: source-grouped -> expert-grouped ----
+        torch.npu.synchronize()
+        reorder_moe(rt, inp, out_fwd, counts, HIDDEN_SIZE, local_start, local_end, True)
+        torch.npu.synchronize()
+        fwd_got = out_fwd.cpu().float().numpy()
+        fwd_ref = reorder_forward_ref(inp_host, counts_host, local_start, local_end)
 
-            # ---- Reverse: expert-grouped -> source-grouped ----
-            # Use forward output as input to verify round-trip consistency.
-            torch.npu.synchronize()
-            reorder_moe(rt, out_fwd, out_rev, counts, HIDDEN_SIZE, local_start, local_end, False)
-            torch.npu.synchronize()
-            rev_got = out_rev.cpu().float().numpy()
-            rev_ref = reorder_reverse_ref(fwd_ref, counts_host, local_start, local_end)
+        # ---- Reverse: expert-grouped -> source-grouped ----
+        # Use forward output as input to verify round-trip consistency.
+        torch.npu.synchronize()
+        reorder_moe(rt, out_fwd, out_rev, counts, HIDDEN_SIZE, local_start, local_end, False)
+        torch.npu.synchronize()
+        rev_got = out_rev.cpu().float().numpy()
+        rev_ref = reorder_reverse_ref(fwd_ref, counts_host, local_start, local_end)
 
-            # Validate forward pass.
-            fwd_got_t = torch.from_numpy(fwd_got)
-            fwd_ref_t = torch.from_numpy(fwd_ref)
-            try:
-                torch.testing.assert_close(fwd_got_t, fwd_ref_t, atol=0, rtol=0)
-            except AssertionError as e:
-                logging.error(
-                    f"\n[FORWARD] ep={moe_ep_size} dtype={test_dtype} local=[{local_start},{local_end}) FAILED:"
+        ctx = f"{tag}: ep={moe_ep_size} experts={n_routed_experts} dtype={test_dtype} local=[{local_start},{local_end})"
+        # Validate forward pass.
+        torch.testing.assert_close(
+            torch.from_numpy(fwd_got), torch.from_numpy(fwd_ref), atol=0, rtol=0, msg=f"[FORWARD] {ctx}"
+        )
+        # Validate reverse pass.
+        torch.testing.assert_close(
+            torch.from_numpy(rev_got), torch.from_numpy(rev_ref), atol=0, rtol=0, msg=f"[REVERSE] {ctx}"
+        )
+
+
+def _cases():
+    # moe_ep_size: number of expert-parallel ranks (simulated on a single card).
+    # n_routed_experts: total number of routed experts.
+
+    # Small-batch sweep: mostly 0/1-row pairs, single sub-chunk per pair (serial
+    # degenerate path of the ping-pong engine).
+    for moe_ep_size in (8, 16):
+        for n_routed_experts in (160, 256):
+            for test_dtype in DTYPE_LIST:
+                yield pytest.param(
+                    moe_ep_size,
+                    n_routed_experts,
+                    8,
+                    8,
+                    test_dtype,
+                    "small",
+                    None,
+                    id=f"small-ep{moe_ep_size}-e{n_routed_experts}-{dtype_id(test_dtype)}",
                 )
-                logging.error(e)
-                logging.error(f"  [FORWARD] inp ({inp.shape}):\n{inp}")
-                logging.error(f"  [FORWARD] ref ({fwd_ref_t.shape}):\n{fwd_ref_t}")
-                logging.error(f"  [FORWARD] got ({fwd_got_t.shape}):\n{fwd_got_t}")
-                raise
 
-            # Validate reverse pass.
-            rev_got_t = torch.from_numpy(rev_got)
-            rev_ref_t = torch.from_numpy(rev_ref)
-            try:
-                torch.testing.assert_close(rev_got_t, rev_ref_t, atol=0, rtol=0)
-            except AssertionError as e:
-                logging.error(
-                    f"\n[REVERSE] ep={moe_ep_size} dtype={test_dtype} local=[{local_start},{local_end}) FAILED:"
-                )
-                logging.error(e)
-                logging.error(f"  [REVERSE] inp ({out_fwd.shape}):\n{out_fwd}")
-                logging.error(f"  [REVERSE] ref ({rev_ref_t.shape}):\n{rev_ref_t}")
-                logging.error(f"  [REVERSE] got ({rev_got_t.shape}):\n{rev_got_t}")
-                raise
+    # Large-batch sweep: pairs hold hundreds of rows and span multiple UB staging
+    # halves; adjacent pairs chain through the deferred store (pipelined path).
+    for n_routed_experts in (160, 256):
+        for test_dtype in (torch.float16, torch.bfloat16):
+            yield pytest.param(
+                8,
+                n_routed_experts,
+                512,
+                8,
+                test_dtype,
+                "large",
+                None,
+                id=f"large-ep8-e{n_routed_experts}-{dtype_id(test_dtype)}",
+            )
 
-    logging.info(
-        f"[{tag}] ep={moe_ep_size} experts={n_routed_experts} m={m} n_act={n_act} "
-        f"dtypes={[str(d) for d in dtype_list]}  executed!"
-    )
+    # Deterministic single-huge-pair case: all assignments land in one (source,
+    # expert) cell, so one pair carries m * n_act rows (>>> UB staging halves) and
+    # the kernel must loop dozens of ping-pong sub-chunks with exact tail handling.
+    dense_counts = np.zeros((8, 160), dtype=np.int32)
+    dense_counts[0, 0] = 512 * 8
+    for test_dtype in (torch.float16, torch.bfloat16):
+        yield pytest.param(
+            8,
+            160,
+            512,
+            8,
+            test_dtype,
+            "dense-pair",
+            dense_counts,
+            id=f"dense-pair-{dtype_id(test_dtype)}",
+        )
 
 
-# Loop over MoE configurations to test.
-# moe_ep_size: number of expert-parallel ranks (simulated on a single card).
-# n_routed_experts: total number of routed experts.
+CASES = list(_cases())
 
-np.set_printoptions(threshold=np.inf, linewidth=np.inf)
 
-# Small-batch sweep: mostly 0/1-row pairs, single sub-chunk per pair (serial
-# degenerate path of the ping-pong engine).
-for moe_ep_size in [8, 16]:
-    for n_routed_experts in [160, 256]:
-        run_config(moe_ep_size, n_routed_experts, 8, 8, DTYPE_LIST, "small")
+@pytest.mark.parametrize("moe_ep_size,n_routed_experts,m,n_act,test_dtype,tag,counts_host", CASES)
+def test_reorder_moe(runtime, moe_ep_size, n_routed_experts, m, n_act, test_dtype, tag, counts_host):
+    run_config(runtime, moe_ep_size, n_routed_experts, m, n_act, test_dtype, tag, counts_host=counts_host)
 
-# Large-batch sweep: pairs hold hundreds of rows and span multiple UB staging
-# halves; adjacent pairs chain through the deferred store (pipelined path).
-for moe_ep_size in [8]:
-    for n_routed_experts in [160, 256]:
-        run_config(moe_ep_size, n_routed_experts, 512, 8, [torch.float16, torch.bfloat16], "large")
 
-# Deterministic single-huge-pair case: all assignments land in one (source,
-# expert) cell, so one pair carries m * n_act rows (>>> UB staging halves) and
-# the kernel must loop dozens of ping-pong sub-chunks with exact tail handling.
-dense_counts = np.zeros((8, 160), dtype=np.int32)
-dense_counts[0, 0] = 512 * 8
-run_config(8, 160, 512, 8, [torch.float16, torch.bfloat16], "dense-pair", counts_host=dense_counts)
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

@@ -11,10 +11,10 @@ MoE AllToAll 通信前的计数归约：对"每个 DP rank × 每个专家"的 t
 | experts_counts_input | 输入 | [ep_size, n_routed_experts] | int32 | 每行对应一个 DP rank，每列一个专家的 token 计数 |
 | tokens_per_epgroup | 输出 | [ep_size, ep_size] | int32 | `tokens_per_epgroup[dp_idx, ep_id]` = DP rank dp_idx 发往 EP 组 ep_id 的 token 总和；ep_id = expert // (n_routed_experts/ep_size)。host 侧取 `tokensPerEpgroup.shape[0]` 作 ep_size（`csrc/op.cpp` 的 `XliteOpExpertsCountsSum`，关键字 `tokensPerEpgroup.shape[0]`） |
 | experts_counts_output | 输出 | [n_routed_experts] | int32 | `output[e] = Σ_dp counts[dp, e]`，每个专家跨全部 DP rank 的总计数 |
-| n_routed_experts | 标量 | - | uint32_t | 专家总数，须被 ep_size 整除（kernel 合同：不整除时 `experts_ep_group` 向下取整致 ep_id 越界写 UB；测试约束，`tests/kernels/experts_counts_sum.py` 测试约束段，关键字 `if n_routed_experts % ep_size != 0`，pytest 用例 `_same_block_shapes` 同守） |
+| n_routed_experts | 标量 | - | uint32_t | 专家总数，须被 ep_size 整除（kernel 合同：不整除时 `experts_ep_group` 向下取整致 ep_id 越界写 UB；测试约束，`tests/kernels/test_experts_counts_sum.py` 的 `_same_block_shapes` docstring，关键字 `n_routed_experts % ep_size == 0`） |
 | ep_size | 标量 | - | uint32_t | DP/EP rank 数（隐含等于输入行数） |
 
-Python 调用方式（`tests/kernels/experts_counts_sum.py` 中 `experts_counts_sum(rt, experts_counts_input, tokens_per_epgroup, experts_counts_output, n_routed_experts)` 调用）。
+Python 调用方式（`tests/kernels/test_experts_counts_sum.py` 中 `experts_counts_sum(rt, experts_counts_input, tokens_per_epgroup, experts_counts_output, n_routed_experts)` 调用）。
 
 ## 支持的数据类型
 
@@ -59,7 +59,7 @@ Python 调用方式（`tests/kernels/experts_counts_sum.py` 中 `experts_counts_
 
 ### 约束
 
-形状包络（r2 检视后终版，与 kernel UB 布局解耦）：`n_routed_experts ≤ EXPERTS_COUNTS_SUM_MAX_EXPERTS(384)` 且 `ep_size ≤ EXPERTS_COUNTS_SUM_MAX_EP_SIZE(120)`（`csrc/kernels/kernel_param.h`，关键字 `EXPERTS_COUNTS_SUM_MAX_EXPERTS`）。正确性论证：隔离布局的 UB 需求 `need(n, e) = 2*ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en)`（B，256B 取整）对 n、e 分别单调，故包络内任意形状 ≤ corner(384, 120) = 187904 B ≤ UB_SIZE(192KB)——该推导只在 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 一处编译期验证（softmax_attn_aiv.h 同款模式）；host 侧 `XliteOpExpertsCountsSum` 只做分量界检查抛 RuntimeError（`csrc/op.cpp`，关键字 `exceeds the supported envelope`），不镜像算子布局。矩形包络对不平衡形状**保守拒绝**（如 512×16、256×128 实际都能放下 UB 但会被拒）——这是解耦的代价；超界形状在旧实现是静默 UB 越界。kernel 内 `assert(off <= UB_SIZE)` 作设备侧兜底（reorder_moe 先例）。legacy 脚本覆盖 ep_size ∈ {8,16}、n_routed_experts ∈ {160,256}（`tests/kernels/experts_counts_sum.py` 测试参数段，关键字 `for n_routed_experts in [160, 256]`、`for ep_size in [8, 16]`）；pytest 用例 `tests/kernels/test_experts_counts_sum.py` 另探针 `bench_empty(rt, "aiv")` 取块数 N，覆盖跨块（8/16 与 384×16 检视者场景）、同块边界（ep_size=N）、同块（ep_size≥max(64, N+8)，即 issue #45 形状，另加贴包络 corner 的 (360,120) 高占用形状）与包络外 host 拒绝（n 超界/e 超界各一）四个 regime，并做 200 次高频循环压力跑。
+形状包络（r2 检视后终版，与 kernel UB 布局解耦）：`n_routed_experts ≤ EXPERTS_COUNTS_SUM_MAX_EXPERTS(384)` 且 `ep_size ≤ EXPERTS_COUNTS_SUM_MAX_EP_SIZE(120)`（`csrc/kernels/kernel_param.h`，关键字 `EXPERTS_COUNTS_SUM_MAX_EXPERTS`）。正确性论证：隔离布局的 UB 需求 `need(n, e) = 2*ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en)`（B，256B 取整）对 n、e 分别单调，故包络内任意形状 ≤ corner(384, 120) = 187904 B ≤ UB_SIZE(192KB)——该推导只在 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 一处编译期验证（softmax_attn_aiv.h 同款模式）；host 侧 `XliteOpExpertsCountsSum` 只做分量界检查抛 RuntimeError（`csrc/op.cpp`，关键字 `exceeds the supported envelope`），不镜像算子布局。矩形包络对不平衡形状**保守拒绝**（如 512×16、256×128 实际都能放下 UB 但会被拒）——这是解耦的代价；超界形状在旧实现是静默 UB 越界。kernel 内 `assert(off <= UB_SIZE)` 作设备侧兜底（reorder_moe 先例）。pytest 用例 `tests/kernels/test_experts_counts_sum.py` 探针 `bench_empty(rt, "aiv")` 取块数 N，覆盖跨块（(160,8)/(256,16)/(384,16)，`CROSS_BLOCK_SHAPES`）、同块边界（ep_size=N）、同块（ep_size≥max(64, N+8)，即 issue #45 形状，另加贴包络 corner 的 (360,120) 高占用形状）与包络外 host 拒绝（n 超界/e 超界各一）四个 regime，并做 200 次高频循环压力跑。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -121,7 +121,7 @@ Phase 2 布局(单 block(phase2Block)独占执行,基址 phase1Bytes=1024):
 - 标量累加游标 `c_row`/`ep_counts_row`/`c`/`experts_counts` 保留 `__ubuf__` 裸指针做 S 管道标量读写；MTE 与 `Duplicate` 触达的缓冲按同地址另绑 `LocalTensor<uint32_t>`（`(TPosition::VECCALC, addr, size)` 三参构造）——同址双绑定（与 reorder_moe/unpermutation 同款），addr 即原 0 基字节偏移。
 - `Duplicate` 的 count 取 legacy 重复包络（文件内 `dupZeroElems(bytes)` = `DIV_ROUND_UP(bytes, VECTOR_MAX_BYTESIZE) * 64`），不取精确字节数：legacy full-mask 重复写覆盖到 256B 取整边界，改精确值会静默缩小清零区；本内核被清零区仅由后继标量累加在 `[0, len)` 内改写、写出只拷精确字节，包络内外数值均无外泄路径，两种计数在现网 shape 行为一致，仍按包络写以保持指令级一致。
 
-验证（NPU，`tests/kernels/experts_counts_sum.py`，atol=0/rtol=0 对 CPU 参考逐位一致）：n_routed_experts ∈ {160,256} × ep_size ∈ {8,16} 共 4 场景，迁移前基线 4/4 PASS，迁移后 4/4 PASS（另加跑一轮随机数据复测稳定）；基线与迁移后均无 error 输出（注意该测试以 logging.error 记录失配、不置非零退出码，判据须查日志）。
+验证（NPU，`tests/kernels/test_experts_counts_sum.py`，atol=0/rtol=0 对 CPU 参考逐位一致）：`CROSS_BLOCK_SHAPES` 覆盖跨 block 场景，另有动态同块形状、输入包络拒绝与 200 轮压力测试；pytest 断言失败会以非零退出码结束。早期 legacy 脚本在 n_routed_experts ∈ {160,256} × ep_size ∈ {8,16} 共 4 场景的迁移对照为 4/4 PASS。
 
 迁移不修、维持一致的预存在行为（备案）：
 

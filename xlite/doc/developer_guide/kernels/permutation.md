@@ -9,7 +9,7 @@ MoE token 重排（permutation）：按路由位图 `routing_map` 将每个 toke
 | 参数 | 方向 | Shape | Dtype | 说明 |
 | ------ | ------ | ------- | ------- | ------ |
 | input (in) | 输入 | [num_tokens, dim] | bfloat16 / int8 | 原始 token hidden。元素大小由 dtype 推断（`elem_bytes = XDtypeBit(in.dtype)/8`）：bfloat16=2B（legacy），int8=1B（w8a8 dispatch 量化前置路径，行已预先量化）。int8 时 `dim` 须为 32 的倍数（32B MTE 行对齐） |
-| routing_map (routing) | 输入 | [num_tokens, n_routed_experts] 位图（BIT1，每行 n_routed_experts/8 字节） | uint8 位图 | token→专家路由结果，bit(t*n_routed_experts+e)=1 表示 token t 路由到专家 e（测试中由 int32 张量按位拼出，`tests/kernels/permutation.py` 位图构造段，关键字 `routing_xlite[batch, m] \|= mask`） |
+| routing_map (routing) | 输入 | [num_tokens, n_routed_experts] 位图（BIT1，每行 n_routed_experts/8 字节） | uint8 位图 | token→专家路由结果，bit(t*n_routed_experts+e)=1 表示 token t 路由到专家 e（测试中由 int32 张量按位拼出，`tests/kernels/test_permutation.py` 的 `_routing_bitmap` helper，关键字 `routing[batch, k // 32] \|= torch.tensor`） |
 | output (out) | 输出 | [max_expert_sorted, dim] | 同 input | 按专家分组排序后的 token；第 e 个专家的段起始偏移由 unp_idx 的 starts 列给出 |
 | unp_idx | 输出 | [n_routed_experts, num_tokens+1] | int32 | 布局见下文：`[e, t]` = token t 在专家 e 段内的行号；最后一列为各专家段起始偏移；`[0,0]` 被复用存放总 token 数 |
 | counts | 输出 | [n_routed_experts, 1] | int32 | 每个专家收到的 token 数（host 侧取 `counts.shape[0]` 作 n_routed_experts，`csrc/op.cpp` 的 `XliteOpPermutation`，关键字 `counts.shape[0]`） |
@@ -19,7 +19,7 @@ MoE token 重排（permutation）：按路由位图 `routing_map` 将每个 toke
 | max_expert_sorted | 标量 | - | uint32_t | `out.shape[0]`，即排序缓冲区容量，kernel 内 assert 总数不超过它（`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `assert(sum <= max_expert_sorted)`） |
 | experts_start_idx / experts_end_idx | 标量 | - | uint32_t | 本卡（EP rank）负责的专家区间 [start, end)，区间外专家不计数、不搬数 |
 
-Python 调用方式（`tests/kernels/permutation.py` 中 `permutation(rt, x, routing_xlite, START, END, experts_sorted, unp_idx, experts_counts)` 调用）。
+Python 调用方式（`tests/kernels/test_permutation.py` 中 `permutation(rt, x, routing_xlite, START, END, experts_sorted, unp_idx, experts_counts)` 调用）。
 
 ## 支持的数据类型
 
@@ -131,4 +131,4 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 - **空 scale 指针**：`scaleInGm`/`scaleOutGm` 以空基址无条件绑定（SetGlobalBuffer 只写地址成员），拷贝仍由 `scale_in != nullptr` 守卫，从不解引用。
 - **保留的预存在行为**（迁移前后一致，不修）：① permutation1 末 tile 的 routing 位图 GM 读按 32B 块取整（越读 ≤31B，multi-tile 场景实际触达且通过）；② n_routed_experts 非 64 整倍数（如 160）时 `Duplicate` 包络计数把 `c` 越写进 routing 区（routing 随后被 GM 搬入覆盖，无外泄）；③ 位图行宽 `n_routed_experts/8` 非 32 整倍数时（如 160 → 20B）GM 源/目的地址非 32B 对齐（MTE 对 GM 侧宽容）。
 
-验证（NPU，`tests/kernels/permutation.py`）：160/256/384 × fp32/bf16/int8（int8 含 scale 搭带，`experts_sorted`/`scales_out` 对拍 atol=0）+ 8192 token 三 tile 尾块场景，迁移前后 13/13 全 PASS、输出逐行一致；bf16 场景同时复验已迁移的 unpermutation 组合路径。
+验证（NPU，`tests/kernels/test_permutation.py`）：160/256/384 × fp32/bf16/int8（int8 含 scale 搭带，`experts_sorted`/`scales_out` 对拍 atol=0）+ 8192 token 三 tile 尾块场景，迁移前后 13/13 全 PASS、输出逐行一致；bf16 场景同时复验已迁移的 unpermutation 组合路径。

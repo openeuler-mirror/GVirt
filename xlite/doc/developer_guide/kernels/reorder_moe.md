@@ -8,7 +8,7 @@ MoE EP（专家并行）场景下的 token 行重排：在"按来源 EP rank 分
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |------|------|-------|-------|------|
-| input (in) | 输入 | [total_tokens, hidden_size] | float / float16 / bfloat16 | forward=1 时为 source-grouped 布局；forward=0 时为 expert-grouped 布局（`tests/kernels/reorder_moe.py` 的 `reorder_forward_ref`/`reorder_reverse_ref`，source-grouped 与 expert-grouped 两种布局的参考实现） |
+| input (in) | 输入 | [total_tokens, hidden_size] | float / float16 / bfloat16 | forward=1 时为 source-grouped 布局；forward=0 时为 expert-grouped 布局（`tests/kernels/test_reorder_moe.py` 的 `reorder_forward_ref`/`reorder_reverse_ref`，source-grouped 与 expert-grouped 两种布局的参考实现） |
 | output (out) | 输出 | [total_tokens, hidden_size] | 同 input | 与 input 相反布局的输出；total_tokens = counts[:, localStart:localEnd].sum() |
 | counts | 输入 | [moe_ep_size, n_routed_experts] | int32 | 每个来源（EP rank/DP rank）发给每个专家的 token 数；host 侧取 `counts.shape[0]`=moeEpSize、`counts.shape[1]`=nRoutedExperts（`csrc/op.cpp` 的 `XliteOpReorderMoE`，关键字 `counts.shape[0]`、`counts.shape[1]`） |
 | hiddenSize | 标量 | - | uint32_t | 每行元素数（不含 dtype 字节数） |
@@ -16,7 +16,7 @@ MoE EP（专家并行）场景下的 token 行重排：在"按来源 EP rank 分
 | forward | 标量 | - | uint32_t | 1=source→expert（scatter），0=expert→source（gather）；host 侧由 bool 转换（`csrc/op.cpp` 的 `XliteOpReorderMoE`，关键字 `forward ? 1 : 0`） |
 | elemBytes | 标量 | - | uint32_t | 元素字节数，host 侧按 in.dtype 计算（`csrc/op.cpp` 的 `XliteOpReorderMoE`，关键字 `XDtypeBit(in.dtype) / 8`） |
 
-Python 调用方式（`tests/kernels/reorder_moe.py` 中 `reorder_moe(rt, inp, out_fwd, counts, HIDDEN_SIZE, local_start, local_end, True)` 调用）。
+Python 调用方式（`tests/kernels/test_reorder_moe.py` 中 `reorder_moe(rt, inp, out_fwd, counts, HIDDEN_SIZE, local_start, local_end, True)` 调用）。
 
 ## 支持的数据类型
 
@@ -24,7 +24,7 @@ Python 调用方式（`tests/kernels/reorder_moe.py` 中 `reorder_moe(rt, inp, o
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（按 elemBytes 字节搬运） | `csrc/kernels/reorder_moe.cpp` | `reorder_moe` |
 
-host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 float / float16 / bfloat16（`tests/kernels/reorder_moe.py` 的 `DTYPE_LIST`，关键字 `torch.float, torch.float16, torch.bfloat16`）。仅支持 `__DAV_C220_VEC__`。
+host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 float / float16 / bfloat16（`tests/kernels/test_reorder_moe.py` 的 `DTYPE_LIST`，关键字 `torch.float, torch.float16, torch.bfloat16`）。仅支持 `__DAV_C220_VEC__`。
 
 ## 实现原理
 
@@ -46,7 +46,7 @@ host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 flo
 - forward=1：源偏移 = `chunkOffsets[i]`（chunkRun），目标偏移 = `expertOffsets[e]`；
 - forward=0：两者互换（`csrc/kernels/reorder_moe.cpp` 的 `reorder_moe_kernel`，关键字 `srcOff = expertOffsets[e - localStart]`、`dstOff = chunkRun`）；
 - 每个行段总字节 `cnt * tileBytes`，按 `chunkBufSize`（UB 剩余空间对半、32B 对齐）分子块：GM→UB 与 UB→GM 交替走 ping-pong 双半区（kernel_macro.h 的 `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 字节粒度共享 helper，张量签名直调，见下文 AscendC 迁移节），循环直至搬完；
-- 搬完一个 pair 后 `expertOffsets[e] += cnt; chunkRun += cnt` 推进两张游标（`csrc/kernels/reorder_moe.cpp` 的 `reorder_moe_kernel`，关键字 `expertOffsets[e - localStart] += cnt`、`chunkRun += cnt`），语义与测试参考实现一致（`tests/kernels/reorder_moe.py` 的 `reorder_forward_ref`，关键字 `expert_offsets[e] += cnt`、`chunk_run += cnt`）。
+- 搬完一个 pair 后 `expertOffsets[e] += cnt; chunkRun += cnt` 推进两张游标（`csrc/kernels/reorder_moe.cpp` 的 `reorder_moe_kernel`，关键字 `expertOffsets[e - localStart] += cnt`、`chunkRun += cnt`），语义与测试参考实现一致（`tests/kernels/test_reorder_moe.py` 的 `reorder_forward_ref`，关键字 `expert_offsets[e] += cnt`、`chunk_run += cnt`）。
 
 ### 流水线同步
 
@@ -109,4 +109,4 @@ host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 flo
 
 字节粒度搬运（共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned`，张量签名）：32B 整倍数尺寸走元素计数 `DataCopy`（int8 计数 = 字节数，内部即 `copy_gm_to_ubuf`/`copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余尺寸走 `DataCopyPad` + `DataCopyExtParams`（`blockLen` 为 uint32 字节数，与原 CCE align 原语的 uint32 `lenBurst` 位宽一致——`DataCopyParams.blockLen` 是 uint16，>64KB 的非对齐子块会被截断，故 pad 路径必须用 ext 形态），uint8_t 下 Pad 落 `copy_*_align_b8`，与原 helper 偶数字节所选 b16 原语搬同样字节。GM→UB 方向第 4 参 `DataCopyPadExtParams<uint8_t>()` 须显式传（本 arch 无默认值），全 0 NSDMI 等价原 helper 的全 0 padding 实参。GM 侧地址 2B 对齐即可、UB 侧地址恒 32B 对齐（两个暂存半区基址均为 32B 倍数）。
 
-验证（NPU，`tests/kernels/reorder_moe.py`）：small（ep 8/16 × experts 160/256，fp32/fp16/bf16）、large（512×8 行段跨多个暂存半区）、dense-pair（单 pair 4096 行、264 个子块循环）迁移前后全部 PASS（forward/reverse 对 CPU 参考逐位一致）；另以 hiddenSize=7（tileBytes=14，字节粒度路径，含单 pair 70000B > 64KB 非对齐子块）探针在迁移前后均逐位一致。
+验证（NPU，`tests/kernels/test_reorder_moe.py`）：small（ep 8/16 × experts 160/256，fp32/fp16/bf16）、large（512×8 行段跨多个暂存半区）、dense-pair（单 pair 4096 行、264 个子块循环）迁移前后全部 PASS（forward/reverse 对 CPU 参考逐位一致）；另以 hiddenSize=7（tileBytes=14，字节粒度路径，含单 pair 70000B > 64KB 非对齐子块）探针在迁移前后均逐位一致。

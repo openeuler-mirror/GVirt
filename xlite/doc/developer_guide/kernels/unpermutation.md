@@ -17,7 +17,7 @@ MoE token 逆重排（unpermutation）：把按专家分组排序的计算结果
 | unp_idx | 输入 | [n_routed_experts, num_tokens+1] | int32 | permutation 写出的索引：`[e, t]` 为 token t 在专家 e 段内的行号 j，最后一列 starts[e] 为专家 e 段起始行号（`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，`startsGm` 绑定 `unp_idx + n_routed_experts * n_tokens * sizeof(uint32_t)` 处） |
 | experts_start_idx / experts_end_idx | 标量 | - | uint32 | 本卡负责的专家区间 [start, end) |
 
-Python 调用方式（`tests/kernels/permutation.py` 中 `unpermutation(rt, experts_sorted, routing_xlite, weights, START, END, token_sorted, unp_idx)` 调用）。
+Python 调用方式（`tests/kernels/test_permutation.py` 中 `unpermutation(rt, experts_sorted, routing_xlite, weights, START, END, token_sorted, unp_idx)` 调用）。
 
 ## 支持的数据类型
 
@@ -28,7 +28,7 @@ Python 调用方式（`tests/kernels/permutation.py` 中 `unpermutation(rt, expe
 
 模板定义在 `csrc/kernels/unpermutation.h`；两个变体中 input/output 数据通路均按 bfloat16 搬运（`sizeof(bfloat16_t)` 硬编码，`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `dim * sizeof(bfloat16_t)`），差异仅在权重的读取与换精度路径（`if constexpr (std::is_same<Dtype, bfloat16_t>::value)` 分支）。仅支持 `__DAV_C220_VEC__`（否则宏导出空实现，`csrc/kernels/unpermutation.h` 的 `UNPERMUTATION_FUNC_DEFINE` 宏 `#else` 分支）。
 
-注意：`tests/kernels/permutation.py` 只触达 bfloat16_t 变体（weights 为 BF16 的 3 个场景：160/256/384 experts）；float 变体（weights 为 FP32）没有仓库内测试覆盖，验证依赖 `agent_log_scripts/ascendc_migration/unpermutation/probe_float_variant.py` 探针（in/out BF16 + weights FP32，同样 3 个场景，对拍参考实现）。
+`tests/kernels/test_permutation.py` 对 160/256/384 experts 分别覆盖 bfloat16_t（weights 为 BF16）与 float（weights 为 FP32）变体，均与同一参考实现比较。
 
 ## 实现原理
 
@@ -41,7 +41,7 @@ token 维多 block 并行：`for (curr_token = GetBlockIdx(); curr_token < n_tok
 3. 累加器初始化：`Duplicate` 清零 FP32 累加缓冲 `row2Ub` 和 BF16 结果缓冲 `row3Ub`（`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `Duplicate(row2Ub`、`Duplicate(row3Ub`）；
 4. 对 [start, end) 内每个位图命中的专家 i（位图测试用共享头 helper `bitmapTest`，按 `__ubuf__ uint64_t *` 裸指针读 `routingBits`，与 `routingUb` 同一 UB 地址）：
    - 读 `starts[i]`（专家段起始，GM 标量读 `startsGm.GetValue(i)`）与 `unp_idx[i, curr_token]`（组内行号 j，`off_T == 0` 特判为 0，规避被 permutation2 覆盖的 `[0,0]`，`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `off_T == 0 ? 0`）；
-   - 搬入 `input[start[i]+j, :]`（`rowUb`，dim 个 bf16）→ `Cast(rowF32Ub, rowUb, RoundMode::CAST_NONE, ...)` 升到 FP32 → `Muls(row1Ub, rowF32Ub, w, ...)` 乘权重 w → `Add(row2Ub, row1Ub, row2Ub, ...)` 累加进 `row2Ub`（dst==src1 原地）→ `Cast(row3Ub, row2Ub, RoundMode::CAST_RINT, ...)` round-to-nearest-even 转回 BF16 存 `row3Ub`（`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `RoundMode::CAST_RINT`）。每个专家迭代都刷新一次 BF16 结果，保证数值路径与测试参考一致（参考实现用 FP32 累加 + 单次最终转换，`tests/kernels/permutation.py` 参考实现段，关键字 `standard_token_sorted`、`.float() * weights[idx, i].unsqueeze(-1).float()`）；
+   - 搬入 `input[start[i]+j, :]`（`rowUb`，dim 个 bf16）→ `Cast(rowF32Ub, rowUb, RoundMode::CAST_NONE, ...)` 升到 FP32 → `Muls(row1Ub, rowF32Ub, w, ...)` 乘权重 w → `Add(row2Ub, row1Ub, row2Ub, ...)` 累加进 `row2Ub`（dst==src1 原地）→ `Cast(row3Ub, row2Ub, RoundMode::CAST_RINT, ...)` round-to-nearest-even 转回 BF16 存 `row3Ub`（`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `RoundMode::CAST_RINT`）。每个专家迭代都刷新一次 BF16 结果，保证数值路径与测试参考一致（参考实现用 FP32 累加 + 单次最终转换，`tests/kernels/test_permutation.py` 参考实现段，关键字 `standard_token_sorted`、`.float() * weights[idx, i].unsqueeze(-1).float()`）；
    - 向量算子的 count 均取包络计数（原 repeat × 每 repeat lane 数：`rowCalcCount` = repeats32×64、`row3DupCount` = repeats×128、`wCastCount` = ROUND_UP(n_routed_experts,64)），块取整行搬运/GM 写回依赖的尾部 lane UB 覆写行为与迁移前一致；
 5. 把 `row3Ub`（dim 个 bf16）写回 `output[curr_token, :]`（`DataCopy(outputGm[curr_token * dim], row3Ub, rowParams)`）。
 
