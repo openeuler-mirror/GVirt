@@ -56,7 +56,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 每个 token 依次经过 6 个阶段(`SoftmaxTopK::Run` 内阶段调用序列):
 
 1. **`InitOutBuf`**(`SoftmaxTopK::InitOutBuf`):`Duplicate`(Level-2 count 形态,包络 = 原全掩码 repeat 覆盖的 lane 数)清零 `routingMapOut` 与 `weightsOut`,经 MTE3→V 事件确保上一轮 DMA 搬出已完成;
-2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(`DataCopyPad` 字节粒度搬运;bf16 走 `socresInTmp` 中转、按 sizeof(Dtype)==2 落 b16 原语——与迁移前直调 b32 同字节不同原语,设备逐位一致;topk.h 同款备案;fp32 直入 `socresIn`、落 b32 原语不变);
+2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(`DataCopyPad` 字节粒度搬运;bf16 走 `socresInTmpUb` 中转、按 sizeof(Dtype)==2 落 b16 原语——与迁移前直调 b32 同字节不同原语,设备逐位一致;topk.h 同款备案;fp32 直入 `socresInUb`、落 b32 原语不变);
 3. **`CalcSoftmax`**(`SoftmaxTopK::CalcSoftmax`):bf16 先经共享 `ConvertInput`(升精度 `CAST_NONE`)升 fp32;`ReduceMax` + `Brcb`(标量广播到整 block,2201 上落同一条 vbrcb 原语)求 max;`Sub` 减 max(Level-0 形态保真原 `vsub` 的 `src1BlkStride=0` 块内广播)后 `Exp`;`ReduceSum` + `Brcb` 求和;`Div` 归一(同 Level-0 广播形态)—— 标准的数值稳定 softmax,全程 fp32;
 4. **`SelectTopK`**(`SoftmaxTopK::SelectTopK`)—— **排序式 topk**(小专家数整行一次排完):
    - 排序宽度 `nSortScores = max(numRoutedExperts, 4*SORT_BLOCK_SIZE)`(`SORT_BLOCK_SIZE=32`,定义于 `csrc/kernels/kernel_macro.h`,即下限 128)。`vmrgsort4` 是无条件 4 路归并,候选不足 4 块时归并会消费未初始化 lane、静默污染 topK,故宽度补齐;
@@ -78,8 +78,8 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 
 内核已从 CCE 内联接口迁移到 AscendC 官方 API(路线 A:保结构换 API,UB 布局/事件编排/入口宏不变,数值逐位一致):
 
-- **双视图地址簿**:仅被保留 raw 面(树归约/归并 helper、`bitmapSet`、S 管线标量读写、pattern-form GatherMask 重解释)触达的槽位保留 raw `__ubuf__` 指针,全部槽位在同址用 `LocalTensor(TPosition, addr, numel)` 三参构造绑张量视图——`DataCopyPad`/`Cast`/`Duplicate`/`Brcb`/`Sort32`/Level-0 `Sub`/`Div` 按 LocalTensor 交互;`reduceTmp` 的 float/uint32 双视图对应原 `vbrcb` 的 `(__ubuf__ uint32_t *)` 重解释;
-- **保留面(继续裸调)**:kernel_macro.h 的树归约/归并 helper(`ReduceMax`/`ReduceSum`/`MrgSort`,`LocalTensor` 签名、不自管掩码)、`vreducev2`(R16 起经 GatherMask 非弃用立即数形态发射,同一条指令,掩码残留 (0, mask) 由调用点既有恢复行复位)、`bitmapSet` 与 S 管线标量读写;因此 `Run` 的全局 `set_mask_norm`/`set_vector_mask(-1,-1)` 初始化按判据保留;
+- **单一视图地址簿**:每个 UB 槽位只绑一个同址 `LocalTensor(TPosition, addr, numel)` 三参构造的张量成员(12 个,与迁移前 raw 成员数一致,迁移不净增成员)——`DataCopyPad`/`Cast`/`Duplicate`/`Brcb`/`Sort32`/Level-0 `Sub`/`Div` 按 LocalTensor 交互;原 `vbrcb` 对 `reduceTmp` 的 `(__ubuf__ uint32_t *)` 重解释改在调用点 `ReinterpretCast<uint32_t>()` 派生(pattern-form GatherMask 的 `weightsTopK` u32 载荷同款),不再常驻派生视图成员;
+- **保留面(调用点桥接)**:kernel_macro.h 的树归约/归并 helper(`ReduceMax`/`ReduceSum`/`MrgSort`)已是 `LocalTensor` 签名(不自管掩码),直接传张量成员;`bitmapSet` 仍是 raw 指针签名,调用点以 `(__ubuf__ T *)view.GetPhyAddr()` 桥接(CANN 内部同款);`vreducev2`(R16 起经 GatherMask 非弃用立即数形态发射,同一条指令,掩码残留 (0, mask) 由调用点既有恢复行复位)的 src0 `topSort` 是 `MrgSort` 出参的局部张量窗口,经 `ReinterpretCast<uint32_t>()` 入参;S 管线标量读写改走 `SetValue`/`GetValue`(同一 S 管线原语);因此 `Run` 的全局 `set_mask_norm`/`set_vector_mask(-1,-1)` 初始化按判据保留;
 - **Level-0 广播保真**:`Sub`/`Div` 的原 `vsub`/`vdiv` 携带 `src1BlkStride=0`(每 32B 块读 `reduceTmp` 块 0)块内广播,Level-2 的连续 stride 会读出 `Brcb` 广播窗之外,故这两处用 Level-0 `BinaryRepeatParams{1,1,0,8,8,0}` 逐实参保真;
 - **count 包络**:`Duplicate`/`Exp` 的 Level-2 count 取原全掩码 repeat 覆盖的 lane 包络(repeat×64),不做精确截断,保证尾部 lane 覆盖与迁移前一致;dtype 转换经共享 `ConvertInput`/`ConvertOutput`(Level-0 全掩码 repeat 形态,包络同上);
 - **`Brcb`(新映射)**:`vbrcb(dst, src, dstBlkStride, dstRepStride, repeat)` → `Brcb(dst, src, repeat, BrcbRepeatParams(dstBlkStride, dstRepStride))`,2201 上经 `BrcbImpl` 落同一条 vbrcb 原语,参数序一致。
@@ -92,18 +92,18 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | fp32 占用(B) | bf16 占用(B) |
 |---|---|---|---|---|---|---|
-| `socresIn` | 64 float | float | 1 | `pad` | 256 | 256 |
-| `indicesIn` | 128 uint32(补齐到 nSortScores) | uint32 | 1 | `idxPad` | 512 | 512 |
-| `routingMapOut` | 2 uint32 | uint32 | 1 | `pad` | 256 | 256 |
-| `weightsOut` | 64 float | float | 1 | `pad` | 256 | 256 |
-| `calc` | 128 float(补齐到 nSortScores) | float | 1 | `idxPad` | 512 | 512 |
-| `reduceTmp` | 64 float 槽位 | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
-| `sortTmp` | 256 float(128 值+索引交错对) | float | 1 | `2*idxPad` | 1024 | 1024 |
-| `sortMrgTmp` | 256 float(128 值+索引交错对) | float | 1 | `2*idxPad` | 1024 | 1024 |
-| `weightsTopK` | 64 float 槽位(topK=8 载荷) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
-| `indicesTopK` | 64 uint32 槽位(topK=8 载荷) | uint32 | 1 | `pad`(fp32 路径为末尾槽) | 256 | 256 |
-| `socresInTmp` | 64 Dtype(仅 bf16) | Dtype | 1 | `padDtype` | — | 256 |
-| `weightsOutTmp` | 64 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype` | — | 256 |
+| `socresInUb` | 64 float | float | 1 | `pad` | 256 | 256 |
+| `indicesInUb` | 128 uint32(补齐到 nSortScores) | uint32 | 1 | `idxPad` | 512 | 512 |
+| `routingMapOutUb` | 2 uint32 | uint32 | 1 | `pad` | 256 | 256 |
+| `weightsOutUb` | 64 float | float | 1 | `pad` | 256 | 256 |
+| `calcUb` | 128 float(补齐到 nSortScores) | float | 1 | `idxPad` | 512 | 512 |
+| `reduceTmpUb` | 64 float 槽位 | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
+| `sortTmpUb` | 256 float(128 值+索引交错对) | float | 1 | `2*idxPad` | 1024 | 1024 |
+| `sortMrgTmpUb` | 256 float(128 值+索引交错对) | float | 1 | `2*idxPad` | 1024 | 1024 |
+| `weightsTopKUb` | 64 float 槽位(topK=8 载荷) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
+| `indicesTopKUb` | 64 uint32 槽位(topK=8 载荷) | uint32 | 1 | `pad`(fp32 路径为末尾槽) | 256 | 256 |
+| `socresInTmpUb` | 64 Dtype(仅 bf16) | Dtype | 1 | `padDtype` | — | 256 |
+| `weightsOutTmpUb` | 64 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype` | — | 256 |
 | **合计** | | | | | **4608** | **5120** |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
