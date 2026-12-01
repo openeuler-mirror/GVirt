@@ -70,7 +70,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
    - `Sort32(sortTmp, scores, ...)` 对全部候选按 32 一组位排序;
    - `MrgSort` 先归并前 4 块(`validBit=0xF`),结果经 `DataCopy` 拷回 `sortTmp`;
    - `for i in 4..4+tailLen`:`MrgSort` 二路归并("累计结果" + "下一块",`validBit=0b11`,长度编码 `32*i | 32<<16`)逐块并入(`SigmoidTopK::SelectTopK` 内 `for (i = 4; ...)` 归并循环)——tailLen = `nSortScores/32 - 4`,实现为 `nSortBlocks > 4 ? nSortBlocks - 4 : 0`,避免 `nScores < 128` 时 uint64 下溢;
-   - `vreducev2`(经 GatherMask 非弃用立即数形态发射)抽 topK 索引 `indicesTopK`;`Muls`(int32 视图, Level-0)把索引 ×4 转字节偏移,`Gather` 从 `calc_unbiased`(pre-bias sigmoid)按索引收集权重 `weightsTopK`(`SigmoidTopK::SelectTopK` 内 `Gather(calcUnbiasedU32)` 段);
+   - `vreducev2`(经 GatherMask 非弃用立即数形态发射)抽 topK 索引 `indicesTopK`;`Muls`(int32 视图, Level-0)把索引 ×4 转字节偏移,`Gather` 从 `calc_unbiased`(pre-bias sigmoid)按索引收集权重 `weightsTopK`(`SigmoidTopK::SelectTopK` 内 `Gather`(src 取 `calcUnbiasedUb.ReinterpretCast<uint32_t>()`) 段);
    - `normTopKProb` 时 `ReduceSum`(helper)+`Brcb`+`Div`(Level-0) 归一;`Muls` 乘 `scale`;
 6. **`FillOutMap` / `CopyOutMap`**(`SigmoidTopK::FillOutMap` 与 `CopyOutMap`):S 管线标量循环 `bitmapSet` + 稀疏权重 scatter,bf16 转换后位图与权重行搬出到 GM。
 
@@ -93,16 +93,16 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 | `vdiv`(src1 步长 `0,0` 广播读归一和) | `Div`(Level-0:`mask[]` + `BinaryRepeatParams`) | 同上理由;与 `Brcb` 输出的数据流按原指令组合逐位保持 |
 | `vmuls`(规范 stride) | `Muls`(Level-2,count=64) | 常规替换 |
 | `set_flag`/`wait_flag`/`pipe_barrier`/`set_atomic_none`/`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`/`PipeBarrier`/`SetAtomicNone`/`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变(含 `S_MTE3`、`S_V`/`V_S` 双向) |
-| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | bias 的空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员;排序/归约缓冲按 int32/uint32 语义各绑一个同址视图(`Gather`/`Brcb`/`Muls` 调用面) |
+| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | bias 的空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员;排序/归约缓冲的 int32/uint32 语义视图在调用点经 `ReinterpretCast` 即时派生(`Gather`/`Brcb`/`Muls` 调用面),不再各绑一个同址视图成员 |
 | UB 标量读写 `*(p + i)` / `p[i]` | `LocalTensor::SetValue/GetValue` | S 管线同一条解引用 |
 
 **迁移面注记**(`vreducev2` 已于 R16 换出;`bitmapSet` 仍属共享头裸指针保留面,树归约 helper 已张量化):
 
 - `vreducev2` ×2(组选路抽组号、`SelectTopK` 抽 topK 索引):R16 换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),两处调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
-- `kernel_macro.h` 的 `ReduceSum`/`SetMask`:共享头,`ReduceSum` 为 `LocalTensor` 签名(直接吃 `reduceTmpUb`/`weightsTopKUb` 等张量视图,不再要求 raw 槽位);`SetMask`/`bitmapSet` 仍按 `__ubuf__` 裸指针交互(`routingMapOut` 等槽位为此保留 raw 指针地址簿);
+- `kernel_macro.h` 的 `ReduceSum`/`SetMask`/`bitmapSet` helper:共享头,`ReduceSum` 为 `LocalTensor` 签名(直接吃 `reduceTmpUb`/`weightsTopKUb` 等张量视图);`SetMask`/`bitmapSet` 仍按 `__ubuf__` 裸指针交互,调用点以 `(__ubuf__ T *)view.GetPhyAddr()` 桥接,不保留 raw 指针地址簿成员;
 - `set_mask_norm`/`set_vector_mask` 全局初始化与恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)、`SetMask` 及 Level-0 `Muls`/`Div` 不自管掩码状态(判据),不可删。
 
-**迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。
+**迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如已删除的 raw 成员 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。
 
 `Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配:`scoresIn`/`biasIn`/`routingMapOut`/`weightsOut`/`calc_unbiased`/`calc`/`reduceTmp` 各一份 pad;**被排序触碰的** `indicesIn`/`scores`/`indices` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmp`/`sortMrgTmp` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScores`/`groupIndices`/`weightsTopK`/`indicesTopK` 各一个 256B 向量块;bf16 额外 `scoresInTmp`/`weightsOutTmp`。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
 
