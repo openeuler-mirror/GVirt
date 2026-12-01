@@ -1686,17 +1686,17 @@ class Model:
             int: Current tensor pool size metric returned by native code.
         """
 
-    def get_collective_msg_bytes(self) -> list[int]:
-        """Payload size of the largest message each collective can issue.
+    def init_tensor_pool_for(self, rt: Runtime) -> int:
+        """Initialize ``rt``'s tensor pool and HCCL buffers from this model's own dimensions.
 
-        Derived arithmetically from the model description (token budget, hidden size,
-        expert count and topK, parallelism, activation dtype), so it needs neither a
-        device nor a tensor pool. Callers use it to size the per-communicator HCCL
-        buffer, which is otherwise a process-wide guess.
+        Runs the same dummy forward as ``get_tensor_pool_size()``, so do not call both.
+        Logs the pool size on rank 0.
+
+        Args:
+            rt (Runtime): Runtime whose tensor pool and communicators are initialized.
 
         Returns:
-            list[int]: ``[tp, dp, ep]`` in bytes. An entry of ``0`` means that collective
-            is not in use, which lets the runtime fall back to the TP payload size.
+            int: `0` on success, `-1` if the model or the runtime is not ready.
         """
 
 class CoreAssigner:
@@ -5285,7 +5285,7 @@ def compute_collective_msg_bytes(
 ) -> tuple[int, int, int]:
     """Payload bytes of the largest message each collective can issue, as ``[tp, dp, ep]``.
 
-    This is the arithmetic behind :meth:`Model.get_collective_msg_bytes`, split out so the
+    This is the arithmetic behind :meth:`Model.init_tensor_pool_for`, split out so the
     formulas can be checked without loading a model. Every argument is a plain scalar:
 
     - ``tp``: ``tokens * hidden_size * elem_bytes`` — collectives move hidden states.
