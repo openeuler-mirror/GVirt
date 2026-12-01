@@ -136,4 +136,4 @@ log2phy | wInRow | wOutRow | rInRow | rOutRow
 - 原 `vector_dup` 的 repeat 形参是 `uint8_t`,行字节数 > 65280(fp32 物理专家数 > 16320)时会截断、清零不足;AscendC `Duplicate` 的 count 按 uint32 算术展开,不截断。可达规模(现实专家数 ≤ 千级,行字节数 ≤ 数 KB)下两者逐位一致;超过 65280 字节的 shape 现实中不可达(log2phy 表本身即需 64KB UB),不构成行为差异。
 - GM 侧行地址按 `t × rInRowBytes` 定址,奇数行字节数(如 ceil(33/8)=5)会给出奇数 GM 地址——`DataCopyPad` 的 b8 路径(原 helper `_align_b8` 同款)支持任意字节对齐,与迁移前一致。
 
-验证(NPU):直接驱动 `xlite._C.remap_gate_outputs` 的 6 场景探针(GLM 典型 160/192 bf16、非对齐 157/191 fp32、奇数字节行 33/47 fp16、最小 1/1、多 repeat 256/288、大 M identity 64/64 fp32)对 torch 参考全部逐位一致,且与迁移前基线输出位级相同;`tests/kernels/gdn_prefill_paged.py` 全 21+13 场景 PASS(注意:该测试走 GDN prefill 管线,不触达本内核,仅作构建健康检查——本内核当前无入库的 kernel 级测试)。
+验证(NPU):直接驱动 `xlite._C.remap_gate_outputs` 的 6 场景探针(GLM 典型 160/192 bf16、非对齐 157/191 fp32、奇数字节行 33/47 fp16、最小 1/1、多 repeat 256/288、大 M identity 64/64 fp32)对 torch 参考全部逐位一致,且与迁移前基线输出位级相同;`tests/kernels/test_gdn_prefill_paged.py` 全 21+13 场景 PASS(注意:该测试走 GDN prefill 管线,不触达本内核,仅作构建健康检查——本内核当前无入库的 kernel 级测试)。

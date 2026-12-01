@@ -132,11 +132,11 @@ errata）。MTE2→V 标志数据就绪，MTE3→MTE2/V
 
 ## 验证
 
-`tests/kernels/gdn_native_pages.py` 覆盖 decode 的页重排、raw tables、padding、offset
-和 guard 保护；`gdn_prefill_paged.py` 覆盖 fresh/continuation、空段、混合长度和
+`tests/kernels/test_gdn_native_pages.py` 覆盖 decode 的页重排、raw tables、padding、offset
+和 guard 保护；`test_gdn_prefill_paged.py` 覆盖 fresh/continuation、空段、混合长度和
 Prefill → Decode 的同页交接，并以 `check_case_layout2` 覆盖 stateLayout=2 的
 q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同一页面），
-非法 `state_layout`/`chan_offset` 组合在 `check_rejections` 中验证被拒绝。
+非法 `state_layout`/`chan_offset` 组合在 `test_descriptor_rejections` 中验证被拒绝。
 旧 W>4、W=1 等配置不在新接口支持范围内。
 
 ## AscendC 迁移备注（路线 A，2026-11-26）
@@ -174,9 +174,9 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 
 **验证结果（NPU 910B3，2026-11-26，迁移前后基线逐场景一致）**：
 
-- `tests/kernels/gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
+- `tests/kernels/test_gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
   13 项拒绝校验，23 条 PASS）：全部通过，PASS 行与迁移前基线逐字节一致；
-- `tests/kernels/gdn_native_pages.py`（decode 入口 × legacy/none/align 三种 raw
+- `tests/kernels/test_gdn_native_pages.py`（decode 入口 × legacy/none/align 三种 raw
   block table 元数据模式 × 3 dtype，12 条 PASS）：全部通过，与基线一致；
 - 迁移后再各复跑两轮（含 clang-format 后重建产物），结果稳定不变。
 

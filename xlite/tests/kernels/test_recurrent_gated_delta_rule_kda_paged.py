@@ -1,17 +1,58 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
 """GLM-5.3-Flash KDA paged recurrent: in-kernel sigmoid gate/beta, per-k decay,
-q/k L2-norm, native [P, Hv, V, K] pages, nulls and guards."""
+q/k L2-norm, native [P, Hv, V, K] pages, nulls and guards.
 
-import argparse
+Collected by pytest; also directly executable:
+``python tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py``.
+"""
+
 import math
+import sys
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, recurrent_gated_delta_rule_kda_paged, recurrent_gated_delta_rule_kda_prefill_paged
+from xlite._C import recurrent_gated_delta_rule_kda_paged, recurrent_gated_delta_rule_kda_prefill_paged
 
 NORM_EPS = 1e-6
+
+
+def _dtype_id(dtype):
+    return str(dtype).removeprefix("torch.")
+
+
+DTYPE_PAIRS = [
+    pytest.param(dtype, state_dtype, id=f"{_dtype_id(dtype)}-{_dtype_id(state_dtype)}")
+    for dtype in (torch.bfloat16, torch.float16, torch.float32)
+    for state_dtype in dict.fromkeys((dtype, torch.float32))
+]
+# GLM-5.3-Flash KDA: kh == vh (same head count), kd == vd == head_dim.
+# Grouped vHeads > kHeads: kernel maps kh = h / (vHeads / kHeads).
+CASES = [
+    pytest.param(batch, kh, vh, kd, vd, id=f"b{batch}-h{kh}/{vh}-k{kd}v{vd}")
+    for batch, kh, vh, kd, vd in [(3, 2, 2, kd, 64 if kd % 32 else 128) for kd in range(16, 129, 16)]
+    + [(1, 16, 16, 128, 128), (4, 16, 16, 128, 128)]
+    + [(3, 2, 4, 64, 64), (2, 4, 8, 64, 128)]
+]
+# The 1/sqrt(128) entries deliberately override the scale with a value that
+# differs from 1/sqrt(kd) of the geometry under test (decode sweeps kd down to
+# 16, prefill uses kd=64), proving the kernel honors the caller-passed scale.
+DECODE_BOUNDS = [
+    pytest.param(-5.0, 1.0, id="lb-5-scale1"),
+    pytest.param(0.5, 1.0 / math.sqrt(128), id="lb0.5-scale-inv-sqrt128"),
+]
+PREFILL_BOUNDS = [
+    pytest.param(-5.0, 1.0 / math.sqrt(64), id="lb-5-scale-inv-sqrt64"),
+    pytest.param(0.5, 1.0 / math.sqrt(128), id="lb0.5-scale-inv-sqrt128"),
+]
+# The lb=0.5 special cases below sweep the kd=64 default scale and the
+# overridden one.
+PREFILL_SCALES = [
+    pytest.param(1.0 / math.sqrt(64), id="scale-inv-sqrt64"),
+    pytest.param(1.0 / math.sqrt(128), id="scale-inv-sqrt128"),
+]
 
 
 def l2norm(x):
@@ -39,11 +80,11 @@ def torch_ref_refactored(
     return (updated * qq[:, None, :]).sum(-1), updated
 
 
-def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale):
+def check_case(runtime, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale):
     pages, offset = batch + 4, 32
     logical = vh * vd * kd
     stride = logical + 128
-    raw = (torch.randn(offset + pages * stride + 32) * 0.05).to("npu", state_dtype)
+    raw = (torch.randn(offset + pages * stride + 32, device="cpu") * 0.05).to("npu", state_dtype)
     state = raw.as_strided((pages, vh, vd, kd), (stride, vd * kd, kd, 1), offset)
     reference = raw.cpu().clone()
     ref_state = reference.as_strided(state.shape, state.stride(), offset)
@@ -64,13 +105,13 @@ def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale
         if batch >= 3:
             order[-1] = 0 if step % 2 == 0 else -1
         indices = torch.tensor(order, dtype=torch.int32, device="npu")
-        q_cpu = torch.randn(batch, kh, kd)
-        k_cpu = torch.randn(batch, kh, kd)
-        v_cpu = torch.randn(batch, vh, vd) * 0.1
-        beta_cpu = torch.randn(batch, vh) * 2  # raw, sigmoid in-kernel
-        g1_cpu = torch.randn(batch, kh, kd) * 2  # raw gate, [T, Hk*K]
-        a_log_cpu = torch.randn(kh) * 0.5  # fp32 parameter
-        dt_bias_cpu = torch.randn(kh, kd) * 0.5  # fp32 parameter
+        q_cpu = torch.randn(batch, kh, kd, device="cpu")
+        k_cpu = torch.randn(batch, kh, kd, device="cpu")
+        v_cpu = torch.randn(batch, vh, vd, device="cpu") * 0.1
+        beta_cpu = torch.randn(batch, vh, device="cpu") * 2  # raw, sigmoid in-kernel
+        g1_cpu = torch.randn(batch, kh, kd, device="cpu") * 2  # raw gate, [T, Hk*K]
+        a_log_cpu = torch.randn(kh, device="cpu") * 0.5  # fp32 parameter
+        dt_bias_cpu = torch.randn(kh, kd, device="cpu") * 0.5  # fp32 parameter
         q = q_cpu.to(dtype).flatten(1).to("npu")  # raw; kernel L2-norms in fp32
         k = k_cpu.to(dtype).flatten(1).to("npu")  # raw; kernel L2-norms in fp32
         v = v_cpu.to(dtype).flatten(1).to("npu")
@@ -79,7 +120,7 @@ def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale
         a_log = a_log_cpu.to("npu", torch.float32)
         dt_bias = dt_bias_cpu.reshape(-1).to("npu", torch.float32)  # [Hk*K] contiguous
         out = torch.full_like(v, float("nan"))
-        expected = torch.zeros(v_cpu.shape, dtype=dtype)  # container matches kernel out dtype
+        expected = torch.zeros(v_cpu.shape, dtype=dtype, device="cpu")  # container matches kernel out dtype
         for b, page in enumerate(order):
             if page <= 0:
                 continue
@@ -108,7 +149,7 @@ def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale
         before = raw.cpu().clone()
         torch.npu.synchronize()
         recurrent_gated_delta_rule_kda_paged(
-            rt,
+            runtime,
             q,
             k,
             v,
@@ -128,16 +169,6 @@ def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale
             NORM_EPS,
         )
         actual = raw.cpu()
-        err_page = (actual.float() - reference.float()).abs()
-        for b in range(batch):
-            page = order[b]
-            if page > 0:
-                seg = err_page[offset + page * stride : offset + page * stride + logical]
-                print(
-                    f"  diag b={b} page={page} state err={seg.max().item():.3e} "
-                    f"out err={(out.cpu().float()[b] - expected.float()[b].flatten()).abs().max().item():.3e}",
-                    flush=True,
-                )
         torch.testing.assert_close(out.cpu(), expected.flatten(1), rtol=tolerance[0], atol=tolerance[1])
         torch.testing.assert_close(actual, reference, rtol=state_tolerance[0], atol=state_tolerance[1])
         modified = torch.zeros_like(before, dtype=torch.bool)
@@ -148,10 +179,6 @@ def check_case(rt, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale
         for b, page in enumerate(order):
             if page <= 0:
                 assert torch.count_nonzero(out[b]).item() == 0, "null output must be exactly zero"
-    print(
-        f"PASS {dtype}/{state_dtype}: B={batch} Hk/Hv={kh}/{vh} K/V={kd}/{vd} lb={lower_bound}",
-        flush=True,
-    )
 
 
 def _kda_token_step(cur, k_cpu, q_cpu, v_cpu, beta_b, g1_b, a_log_cpu, dt_bias_cpu, lower_bound, scale, dtype):
@@ -175,13 +202,13 @@ def _kda_token_step(cur, k_cpu, q_cpu, v_cpu, beta_b, g1_b, a_log_cpu, dt_bias_c
 
 
 def check_prefill_case(
-    rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False, widened=False
+    runtime, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False, widened=False
 ):
     tokens = sum(seg_lens)
     pages, offset = len(seg_lens) + 4, 32
     logical = vh * vd * kd
     stride = logical + 128
-    raw = (torch.randn(offset + pages * stride + 32) * 0.05).to("npu", state_dtype)
+    raw = (torch.randn(offset + pages * stride + 32, device="cpu") * 0.05).to("npu", state_dtype)
     state = raw.as_strided((pages, vh, vd, kd), (stride, vd * kd, kd, 1), offset)
     reference = raw.cpu().clone()
     ref_state = reference.as_strided(state.shape, state.stride(), offset)
@@ -205,17 +232,19 @@ def check_prefill_case(
         indices = torch.zeros(1, 6, dtype=torch.int32, device="npu")
         indices[0, [0, 1, 3]] = order[0]
         indices[0, 5] = 3
-    starts = torch.tensor([0] + list(torch.cumsum(torch.tensor(seg_lens), 0)), dtype=torch.int32, device="npu")
+    starts = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(seg_lens, device="cpu"), 0)), dtype=torch.int32, device="npu"
+    )
     # Alternate fresh (initial=0: zero start, page overwritten at commit) and
     # continue (initial=1: keep and update the page's existing content).
     initial = torch.tensor([i % 2 for i in range(len(seg_lens))], dtype=torch.int32, device="npu")
-    q_cpu = torch.randn(tokens, kh, kd)
-    k_cpu = torch.randn(tokens, kh, kd)
-    v_cpu = torch.randn(tokens, vh, vd) * 0.1
-    beta_cpu = torch.randn(tokens, vh) * 2  # raw, sigmoid in-kernel
-    g1_cpu = torch.randn(tokens, kh, kd) * 2  # raw gate, [T, Hk*K]
-    a_log_cpu = torch.randn(kh) * 0.5
-    dt_bias_cpu = torch.randn(kh, kd) * 0.5
+    q_cpu = torch.randn(tokens, kh, kd, device="cpu")
+    k_cpu = torch.randn(tokens, kh, kd, device="cpu")
+    v_cpu = torch.randn(tokens, vh, vd, device="cpu") * 0.1
+    beta_cpu = torch.randn(tokens, vh, device="cpu") * 2  # raw, sigmoid in-kernel
+    g1_cpu = torch.randn(tokens, kh, kd, device="cpu") * 2  # raw gate, [T, Hk*K]
+    a_log_cpu = torch.randn(kh, device="cpu") * 0.5
+    dt_bias_cpu = torch.randn(kh, kd, device="cpu") * 0.5
     q = q_cpu.to(dtype).flatten(1).to("npu")
     k = k_cpu.to(dtype).flatten(1).to("npu")
     v = v_cpu.to(dtype).flatten(1).to("npu")
@@ -224,7 +253,7 @@ def check_prefill_case(
     a_log = a_log_cpu.to("npu", torch.float32)
     dt_bias = dt_bias_cpu.reshape(-1).to("npu", torch.float32)
     out = torch.full((tokens, vh * vd), float("nan"), dtype=dtype, device="npu")
-    expected = torch.zeros(tokens, vh, vd, dtype=dtype)
+    expected = torch.zeros(tokens, vh, vd, dtype=dtype, device="cpu")
     t = 0
     for r, seg in enumerate(seg_lens):
         page = order[r]
@@ -233,7 +262,7 @@ def check_prefill_case(
         if page <= 0:
             t += seg  # null page: output stays zero and state is untouched
             continue
-        cur = torch.zeros(vh, vd, kd) if initial[r] == 0 else ref_state[page].float().clone()
+        cur = torch.zeros(vh, vd, kd, device="cpu") if initial[r] == 0 else ref_state[page].float().clone()
         for _ in range(seg):
             out_ref, cur = _kda_token_step(
                 cur,
@@ -253,7 +282,7 @@ def check_prefill_case(
         ref_state[page].copy_(cur.to(state_dtype))
     torch.npu.synchronize()
     recurrent_gated_delta_rule_kda_prefill_paged(
-        rt,
+        runtime,
         q,
         k,
         v,
@@ -280,11 +309,11 @@ def check_prefill_case(
         # Continue through the same C=6 table without cached_lens. The SSM
         # decode must select col 0, so it starts from the rounded live state.
         page = order[0]
-        q_d = torch.randn(1, kh, kd)
-        k_d = torch.randn(1, kh, kd)
-        v_d = torch.randn(1, vh, vd) * 0.1
-        beta_d = torch.randn(1, vh) * 2
-        g1_d = torch.randn(1, kh, kd) * 2
+        q_d = torch.randn(1, kh, kd, device="cpu")
+        k_d = torch.randn(1, kh, kd, device="cpu")
+        v_d = torch.randn(1, vh, vd, device="cpu") * 0.1
+        beta_d = torch.randn(1, vh, device="cpu") * 2
+        g1_d = torch.randn(1, kh, kd, device="cpu") * 2
         expected_d, next_state = _kda_token_step(
             ref_state[page].float().clone(),
             k_d[0],
@@ -301,7 +330,7 @@ def check_prefill_case(
         out_d = torch.full((1, vh * vd), float("nan"), dtype=dtype, device="npu")
         torch.npu.synchronize()
         recurrent_gated_delta_rule_kda_paged(
-            rt,
+            runtime,
             q_d.to(dtype).flatten(1).to("npu"),
             k_d.to(dtype).flatten(1).to("npu"),
             v_d.to(dtype).flatten(1).to("npu"),
@@ -325,87 +354,64 @@ def check_prefill_case(
         )
         ref_state[page].copy_(next_state.to(state_dtype))
         torch.testing.assert_close(raw.cpu(), reference, rtol=state_tolerance[0], atol=state_tolerance[1])
-    print(
-        f"PASS prefill{' + widened decode' if widened else ''} {dtype}/{state_dtype}: "
-        f"segs={seg_lens} Hk/Hv={kh}/{vh} K/V={kd}/{vd}",
-        flush=True,
-    )
 
 
-def check_gate_dtype_reject(rt):
-    dev = "npu"
+@pytest.mark.parametrize("lower_bound,scale", DECODE_BOUNDS)
+@pytest.mark.parametrize("dtype,state_dtype", DTYPE_PAIRS)
+@pytest.mark.parametrize("batch,kh,vh,kd,vd", CASES)
+def test_kda_paged(runtime, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale):
+    check_case(runtime, dtype, state_dtype, batch, kh, vh, kd, vd, lower_bound, scale)
+
+
+# Prefill: packed ragged segments (incl. an empty one) at one geometry,
+# across the dtype/state matrix; kh == vh == 2, kd == vd == 64.
+@pytest.mark.parametrize("lower_bound,scale", PREFILL_BOUNDS)
+@pytest.mark.parametrize("dtype,state_dtype", DTYPE_PAIRS)
+def test_kda_prefill(runtime, dtype, state_dtype, lower_bound, scale):
+    check_prefill_case(runtime, dtype, state_dtype, [3, 1, 5, 2], 2, 2, 64, 64, lower_bound, scale)
+
+
+@pytest.mark.parametrize("scale", PREFILL_SCALES)
+def test_kda_prefill_empty_segment(runtime, scale):
+    check_prefill_case(runtime, torch.bfloat16, torch.float32, [4, 0, 2], 2, 2, 64, 64, 0.5, scale)
+
+
+@pytest.mark.parametrize("scale", PREFILL_SCALES)
+def test_kda_prefill_grouped_heads(runtime, scale):
+    check_prefill_case(runtime, torch.bfloat16, torch.float32, [3, 1, 5, 2], 2, 4, 64, 128, 0.5, scale)
+
+
+@pytest.mark.parametrize("scale", PREFILL_SCALES)
+def test_kda_prefill_null_page(runtime, scale):
+    check_prefill_case(runtime, torch.bfloat16, torch.float32, [2, 3], 2, 2, 64, 64, 0.5, scale, null_page=True)
+
+
+# C=6 non-spec spans 1/2/3: span 2 targets null col2, span 3 exceeds
+# snapshot capacity, and span 1 keeps the live-page alias. Each then
+# decodes through the same widened table without cached_lens.
+@pytest.mark.parametrize("scale", PREFILL_SCALES)
+@pytest.mark.parametrize("span", [1, 2, 3], ids=lambda s: f"span{s}")
+def test_kda_prefill_widened(runtime, span, scale):
+    check_prefill_case(runtime, torch.bfloat16, torch.float32, [span], 2, 2, 64, 64, 0.5, scale, widened=True)
+
+
+def test_kda_widened_cached_lens_reject(runtime):
     batch, kh, vh, kd, vd = 1, 2, 2, 64, 64
-    q = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
-    k = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
-    v = torch.randn(batch, vh * vd, dtype=torch.bfloat16, device=dev)
-    beta = torch.randn(batch, vh, dtype=torch.bfloat16, device=dev)
-    gate = torch.randn(batch, kh * kd, dtype=torch.float16, device=dev)
-    a_log = torch.zeros(kh, dtype=torch.float32, device=dev)
-    dt_bias = torch.zeros(kh * kd, dtype=torch.float32, device=dev)
-    state = torch.zeros(4, vh, vd, kd, dtype=torch.float32, device=dev)
-    out = torch.empty(batch, vh * vd, dtype=torch.bfloat16, device=dev)
-    indices = torch.tensor([2], dtype=torch.int32, device=dev)
-    starts = torch.tensor([0, 1], dtype=torch.int32, device=dev)
-    initial = torch.tensor([1], dtype=torch.int32, device=dev)
-    scale = 1.0 / math.sqrt(kd)
-    for fn, args in (
-        (
-            recurrent_gated_delta_rule_kda_paged,
-            (rt, q, k, v, beta, gate, a_log, dt_bias, state, out, indices, kh, vh, kd, vd, scale, 0.5, NORM_EPS),
-        ),
-        (
-            recurrent_gated_delta_rule_kda_prefill_paged,
-            (
-                rt,
-                q,
-                k,
-                v,
-                beta,
-                gate,
-                a_log,
-                dt_bias,
-                state,
-                out,
-                indices,
-                starts,
-                initial,
-                kh,
-                vh,
-                kd,
-                vd,
-                scale,
-                0.5,
-                NORM_EPS,
-            ),
-        ),
-    ):
-        try:
-            fn(*args)
-        except RuntimeError as exc:
-            assert "gate dtype" in str(exc), str(exc)
-        else:
-            raise AssertionError(f"{fn.__name__}: gate dtype mismatch was not rejected")
-    print("PASS KDA gate dtype rejection", flush=True)
-
-
-def check_widened_cached_lens_reject(rt):
-    dev = "npu"
-    batch, kh, vh, kd, vd = 1, 2, 2, 64, 64
-    q = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
-    k = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
-    v = torch.randn(batch, vh * vd, dtype=torch.bfloat16, device=dev)
-    beta = torch.randn(batch, vh, dtype=torch.bfloat16, device=dev)
-    gate = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
-    a_log = torch.zeros(kh, dtype=torch.float32, device=dev)
-    dt_bias = torch.zeros(kh * kd, dtype=torch.float32, device=dev)
-    state = torch.zeros(4, vh, vd, kd, dtype=torch.float32, device=dev)
-    out = torch.empty(batch, vh * vd, dtype=torch.bfloat16, device=dev)
-    indices = torch.ones(batch, 5, dtype=torch.int32, device=dev)
-    cached = torch.full((batch,), 64, dtype=torch.int32, device=dev)
+    q = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device="npu")
+    k = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device="npu")
+    v = torch.randn(batch, vh * vd, dtype=torch.bfloat16, device="npu")
+    beta = torch.randn(batch, vh, dtype=torch.bfloat16, device="npu")
+    gate = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device="npu")
+    a_log = torch.zeros(kh, dtype=torch.float32, device="npu")
+    dt_bias = torch.zeros(kh * kd, dtype=torch.float32, device="npu")
+    state = torch.zeros(4, vh, vd, kd, dtype=torch.float32, device="npu")
+    out = torch.empty(batch, vh * vd, dtype=torch.bfloat16, device="npu")
+    indices = torch.ones(batch, 5, dtype=torch.int32, device="npu")
+    cached = torch.full((batch,), 64, dtype=torch.int32, device="npu")
     before = state.clone()
-    try:
+    with pytest.raises(RuntimeError, match="unsupported for widened MTP tables"):
         recurrent_gated_delta_rule_kda_paged(
-            rt,
+            runtime,
             q,
             k,
             v,
@@ -426,52 +432,37 @@ def check_widened_cached_lens_reject(rt):
             cached_lens=cached,
             state_block_size=64,
         )
-    except RuntimeError as error:
-        assert "unsupported for widened MTP tables" in str(error), str(error)
-    else:
-        raise AssertionError("KDA widened MTP cached_lens was accepted")
     assert torch.equal(state, before), "rejected KDA call changed state"
-    print("PASS KDA widened MTP cached_lens rejection", flush=True)
 
 
-def run(device):
-    torch.npu.set_device(device)
-    torch.manual_seed(73)
-    rt = Runtime(device, size=64)
-    # GLM-5.3-Flash KDA: kh == vh (same head count), kd == vd == head_dim.
-    cases = [(3, 2, 2, kd, 64 if kd % 32 else 128) for kd in range(16, 129, 16)]
-    cases += [(1, 16, 16, 128, 128), (4, 16, 16, 128, 128)]
-    # Grouped vHeads > kHeads: kernel maps kh = h / (vHeads / kHeads).
-    cases += [(3, 2, 4, 64, 64), (2, 4, 8, 64, 128)]
-    bounds = [(-5.0, None), (0.5, 1.0 / math.sqrt(128))]
-    for lower_bound, scale in bounds:
-        eff_scale = scale if scale is not None else 1.0
-        for dtype in (torch.bfloat16, torch.float16, torch.float32):
-            for state_dtype in dict.fromkeys((dtype, torch.float32)):
-                for case in cases:
-                    check_case(rt, dtype, state_dtype, *case, lower_bound, eff_scale)
-    # Prefill: packed ragged segments (incl. an empty one) at one geometry,
-    # across the dtype/state matrix; kh == vh == 2, kd == vd == 64.
-    for lower_bound, scale in bounds:
-        eff_scale = scale if scale is not None else 1.0 / math.sqrt(64)
-        for dtype in (torch.bfloat16, torch.float16, torch.float32):
-            for state_dtype in dict.fromkeys((dtype, torch.float32)):
-                check_prefill_case(rt, dtype, state_dtype, [3, 1, 5, 2], 2, 2, 64, 64, lower_bound, eff_scale)
-        check_prefill_case(rt, torch.bfloat16, torch.float32, [4, 0, 2], 2, 2, 64, 64, 0.5, eff_scale)
-        check_prefill_case(rt, torch.bfloat16, torch.float32, [3, 1, 5, 2], 2, 4, 64, 128, 0.5, eff_scale)
-        check_prefill_case(rt, torch.bfloat16, torch.float32, [2, 3], 2, 2, 64, 64, 0.5, eff_scale, null_page=True)
-        # C=6 non-spec spans 1/2/3: span 2 targets null col2, span 3 exceeds
-        # snapshot capacity, and span 1 keeps the live-page alias. Each then
-        # decodes through the same widened table without cached_lens.
-        for span in (1, 2, 3):
-            check_prefill_case(rt, torch.bfloat16, torch.float32, [span], 2, 2, 64, 64, 0.5, eff_scale, widened=True)
-    check_gate_dtype_reject(rt)
-    check_widened_cached_lens_reject(rt)
-    print("PASS KDA safe-gate paged recurrent: all cases", flush=True)
+@pytest.mark.parametrize(
+    "fn",
+    [recurrent_gated_delta_rule_kda_paged, recurrent_gated_delta_rule_kda_prefill_paged],
+    ids=["decode", "prefill"],
+)
+def test_gate_dtype_reject(runtime, fn):
+    batch, kh, vh, kd, vd = 1, 2, 2, 64, 64
+    q = torch.randn(batch, kh * kd, dtype=torch.bfloat16)
+    k = torch.randn(batch, kh * kd, dtype=torch.bfloat16)
+    v = torch.randn(batch, vh * vd, dtype=torch.bfloat16)
+    beta = torch.randn(batch, vh, dtype=torch.bfloat16)
+    gate = torch.randn(batch, kh * kd, dtype=torch.float16)
+    a_log = torch.zeros(kh, dtype=torch.float32)
+    dt_bias = torch.zeros(kh * kd, dtype=torch.float32)
+    state = torch.zeros(4, vh, vd, kd, dtype=torch.float32)
+    out = torch.empty(batch, vh * vd, dtype=torch.bfloat16)
+    indices = torch.tensor([2], dtype=torch.int32)
+    starts = torch.tensor([0, 1], dtype=torch.int32)
+    initial = torch.tensor([1], dtype=torch.int32)
+    scale = 1.0 / math.sqrt(kd)
+    args = [runtime, q, k, v, beta, gate, a_log, dt_bias, state, out, indices]
+    if fn is recurrent_gated_delta_rule_kda_prefill_paged:
+        args += [starts, initial]
+    args += [kh, vh, kd, vd, scale, 0.5, NORM_EPS]
+    with pytest.raises(RuntimeError) as error:
+        fn(*args)
+    assert "gate dtype" in str(error.value), str(error.value)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", type=int, default=0)
-    args = parser.parse_args()
-    run(args.device)
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
