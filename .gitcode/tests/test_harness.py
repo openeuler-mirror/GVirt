@@ -43,9 +43,10 @@ def sample_checks():
 class FakeClient:
     login = "bot"
 
-    def __init__(self, patch_ok=True):
-        self.patched, self.posted = [], []
+    def __init__(self, patch_ok=True, reply_ok=True):
+        self.patched, self.posted, self.replies = [], [], []
         self.patch_ok = patch_ok
+        self.reply_ok = reply_ok
         self.next_id = 900
 
     def patch_pr_comment(self, comment_id, body):
@@ -55,7 +56,16 @@ class FakeClient:
     def post_pr_comment(self, pr_number, body):
         self.posted.append((pr_number, body))
         self.next_id += 1
-        return {"id": self.next_id}
+        # The real response names the discussion under "id" and the
+        # comment under "note_id".
+        return {"id": f"d{self.next_id}", "note_id": self.next_id}
+
+    def reply_pr_comment(self, pr_number, discussion_id, body):
+        if not self.reply_ok:
+            return None
+        self.replies.append((pr_number, discussion_id, body))
+        self.next_id += 1
+        return {"id": discussion_id, "note_id": self.next_id}
 
 
 class FakeResponse:
@@ -1274,7 +1284,7 @@ def test_post_comment_returns_delivered_id():
     assert pr_ci_bot.post_comment(client, 653, [], "RESULTS", "post", "a" * 40) == (
         901,
         False,
-        None,
+        "d901",
     )
     own = bot_comment(11, "bot", "<!-- gvirt-ci-bot:v:sha -->")
     assert pr_ci_bot.post_comment(client, 653, [own], "NEW", "replace", "a" * 40) == (
@@ -1419,7 +1429,7 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
     results_body, ack_body = [body for _, body in client.posted]
     assert "Re-check requested by @lulina1 (comment 20)." in results_body
     assert (
-        "✅ `/rerun` (comment 20) consumed — CI results in [comment 901](https://atomgit.com/openeuler/GVirt/pull/712#tid-901)."
+        "✅ `/rerun` (comment 20) consumed — CI results in [comment 901](https://atomgit.com/openeuler/GVirt/pull/712?did=d901#tid-901)."
         in ack_body
     )
     assert "<!-- gvirt-ci-ack:20 -->" in ack_body
@@ -1454,7 +1464,7 @@ def test_advance_posts_when_no_same_sha_comment():
     assert pr_ci_bot.post_comment(client, 653, [other], "NEW", "advance", "a" * 40) == (
         901,
         False,
-        None,
+        "d901",
     )
     assert client.posted == [(653, "NEW")] and not client.patched
 
@@ -1467,7 +1477,7 @@ def test_advance_cannot_edit_another_accounts_same_sha_comment():
     assert pr_ci_bot.post_comment(client, 653, [alien], "NEW", "advance", "a" * 40) == (
         901,
         False,
-        None,
+        "d901",
     )
     assert client.posted == [(653, "NEW")] and not client.patched
 
@@ -1478,7 +1488,7 @@ def test_advance_falls_back_to_posting_when_edit_fails():
     assert pr_ci_bot.post_comment(client, 653, [same], "NEW", "advance", "a" * 40) == (
         901,
         False,
-        None,
+        "d901",
     )
     assert client.posted == [(653, "NEW")]
 
@@ -1943,3 +1953,131 @@ def test_back_fill_acks_rerun_served_by_in_place_update():
         "✅ `/rerun` (comment 40) consumed — CI results in "
         "[comment 30](https://atomgit.com/openeuler/GVirt/pull/700#tid-30)." in body
     )
+
+
+# --- threaded acks -------------------------------------------------------------
+
+
+def test_ack_replies_into_the_command_thread():
+    """The ack lands nested under the command comment itself — right where
+    the reader asked — via the reply endpoint (same comments POST with the
+    parent's discussion_id)."""
+    client = FakeClient()
+    comments = [
+        {
+            "id": 2,
+            "user": {"login": "lulina1"},
+            "body": "/rerun",
+            "discussion_id": "d2",
+        },
+        sha_marker_comment(3, "c" * 40),
+    ]
+    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    expected = (
+        "✅ `/rerun` (comment 2) consumed — CI results in "
+        "[comment 3](https://atomgit.com/openeuler/GVirt/pull/700#tid-3)."
+        "\n<!-- gvirt-ci-ack:2 -->"
+    )
+    assert client.replies == [(700, "d2", expected)]
+    assert not client.posted
+
+
+def test_ack_falls_back_when_the_reply_fails():
+    client = FakeClient(reply_ok=False)
+    comments = [
+        {
+            "id": 2,
+            "user": {"login": "lulina1"},
+            "body": "/rerun",
+            "discussion_id": "d2",
+        },
+        sha_marker_comment(3, "c" * 40),
+    ]
+    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    assert len(client.posted) == 1 and not client.replies
+    _, body = client.posted[0]
+    assert "<!-- gvirt-ci-ack:2 -->" in body
+
+
+def test_process_pr_acks_rerun_as_a_threaded_reply(tmp_path, monkeypatch):
+    """End to end: the /rerun re-check of an unchanged head patches the
+    verdict in place and acks the command with a nested reply, linking the
+    updated comment."""
+    rerun = {
+        "id": 40,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d40",
+    }
+    verdict = sha_marker_comment(30, "b" * 40, request=5)
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: [verdict, rerun]
+    client.get_pr_files = lambda n: []
+    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
+    monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
+    monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+    )
+    monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
+    monkeypatch.setattr(pr_ci_bot, "ref_contains", lambda *a, **k: True)
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        comment_mode="advance",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "lulina1"},
+        "head": {"repo": {"full_name": "fork/repo"}, "ref": "branch"},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    ((target_id, _),) = client.patched
+    assert target_id == 30 and not client.posted
+    ((pr_no, discussion, ack_body),) = client.replies
+    assert (pr_no, discussion) == (712, "d40")
+    assert "updated in place in [comment 30]" in ack_body
+    assert "<!-- gvirt-ci-ack:40 -->" in ack_body
+
+
+def test_ack_marker_in_a_reply_stops_re_acking():
+    """The ack marker rides a threaded reply, and the acked set reads the
+    flat listing — the live probe showed replies DO appear there, with
+    their own discussion ids (not the parent's): the marker's body is
+    what must count, whatever thread shape the listing reports."""
+    client = FakeClient()
+    comments = [
+        {
+            "id": 2,
+            "user": {"login": "lulina1"},
+            "body": "/rerun",
+            "discussion_id": "d2",
+        },
+        sha_marker_comment(3, "c" * 40),
+        {
+            "id": 4,
+            "user": {"login": "bot"},
+            "discussion_id": "d4",
+            "body": "✅ `/rerun` (comment 2) consumed — CI results in "
+            "[comment 3](https://atomgit.com/openeuler/GVirt/pull/700#tid-3)."
+            "\n<!-- gvirt-ci-ack:2 -->",
+        },
+    ]
+    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    assert not client.replies and not client.posted
