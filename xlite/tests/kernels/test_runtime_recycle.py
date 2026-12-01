@@ -17,8 +17,18 @@ aclrtGetOverflowStatus and does not involve this slot). This test exercises
 the sensitive path: destroy a runtime (device reset) and build a new one in
 the SAME process, then launch kernels again and check numerics -- the stubs
 must keep working with no per-runtime state of any kind.
+
+This test creates its own Runtime instead of the session-wide ``runtime``
+fixture: the XRuntime destructor calls aclrtResetDevice, which would
+invalidate a fixture shared by the rest of the pytest suite.
+
+Collected by pytest; also directly executable:
+``python tests/kernels/test_runtime_recycle.py``.
 """
 
+import sys
+
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
@@ -28,7 +38,8 @@ DEVICE = 0
 POOL_MB = 500
 
 
-def run_round(tag):
+@pytest.mark.parametrize("round_num", [1, 2, 3], ids=lambda x: f"round{x}")
+def test_runtime_recycle(round_num):
     rt = Runtime(DEVICE, size=POOL_MB)
     x = torch.randn(8, 2048, dtype=torch.float16, device="npu:0")
     y = torch.randn(8, 2048, dtype=torch.float16, device="npu:0")
@@ -38,19 +49,11 @@ def run_round(tag):
     add(rt, x, y, z)
     torch.npu.synchronize()
     torch.testing.assert_close(standard, z, atol=1e-5, rtol=1e-3)
+
     # `del rt` runs the XRuntime destructor: aclrtResetDevice (and
     # aclFinalize when this process owned aclInit).
     del rt
-    print(f"{tag}: add executed and matched after runtime teardown")
-
-
-def main():
-    torch.npu.set_device(0)
-    run_round("round1")
-    run_round("round2")
-    run_round("round3")
-    print("PASS: 3 runtime create/destroy cycles, kernels correct each time")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

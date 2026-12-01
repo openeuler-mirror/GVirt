@@ -22,7 +22,7 @@ weightedSum[block] = sum_k softmax(score[k] + ape[k]) * kv[k]      # k ∈ [0, m
 
 ## 输入输出参数
 
-Python 侧调用(`xlite/_C.pyi`,测试 `tests/kernels/compressor.py` 的 `compressor(...)` 调用(关键字 `compressor(rt, kv, score`)):
+Python 侧调用(`xlite/_C.pyi`,测试 `tests/kernels/test_compressor.py` 的 `compressor(...)` 调用(关键字 `compressor(rt, kv, score`)):
 
 ```python
 compressor(rt, kv, score, ape=None, norm=None, freqs=None, weighted_sum, query_start_loc,

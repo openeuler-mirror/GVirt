@@ -69,7 +69,7 @@ def default_device(npu_session):
 def runtime(npu_session):
     """Session-wide xlite Runtime for single-NPU kernel tests.
 
-    Tests exercising Runtime lifecycle itself (runtime_recycle.py) create
+    Tests exercising Runtime lifecycle itself (test_runtime_recycle.py) create
     their own Runtime instead of using this fixture. Raise the pool size for
     a whole run via XLITE_TEST_RUNTIME_MB if a migrated test needs more
     device memory.

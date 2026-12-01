@@ -6,22 +6,25 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
+"""Test unpack_activation: split INT8 activations into packed INT4 nibbles.
+
+Each token's low/high 4-bit halves are written to adjacent output rows
+([2m, n/2]). Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_unpack_activation.py``.
+"""
+
+import sys
+
+import pytest
 import torch
-import torch_npu
+import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, unpack_activation
+from xlite._C import unpack_activation
 
-npu_devid = 0
-rt = Runtime(npu_devid, size=500)
-torch.npu.set_device(npu_devid)
-torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": True})
-
-supported_dtype_list = [torch.int8]
-
-test_cases = [
-    [20, 64],
-    [100, 6144],
-    [20000, 2048],
+CASES = [
+    pytest.param(20, 64, id="m20-n64"),
+    pytest.param(100, 6144, id="m100-n6144"),
+    pytest.param(20000, 2048, id="m20000-n2048"),
 ]
 
 
@@ -62,12 +65,11 @@ def msd_split_activation_int8(activation_int8):
     return merged
 
 
-for m, n in test_cases:
-    in_type = torch.int8
-    out_type = torch.int8
-    x = torch.randint(low=-128, high=128, size=(m, n), dtype=torch.int8, device="npu")
+@pytest.mark.parametrize("m,n", CASES)
+def test_unpack_activation(runtime, m, n):
+    x = torch.randint(low=-128, high=128, size=(m, n), dtype=torch.int8)
     # 输出为 [2m, n/2]: 同一 token 的低/高 4bit 写入相邻行 (row 2r / 2r+1)
-    z = torch.empty(2 * m, n // 2, dtype=torch.int8, device=f"npu:{npu_devid}")
+    z = torch.empty(2 * m, n // 2, dtype=torch.int8)
 
     # Compute the reference on CPU: the int32 arithmetic right shift dispatches
     # torch_npu into GraphEngine compilation, whose initialization fails here,
@@ -75,14 +77,11 @@ for m, n in test_cases:
     expected_z = msd_split_activation_int8(x.cpu())
 
     torch.npu.synchronize()
-    unpack_activation(rt, x, z)
+    unpack_activation(runtime, x, z)
     torch.npu.synchronize()
 
-    try:
-        torch.testing.assert_close(expected_z, z.cpu(), atol=1, rtol=1 / 128)
-        print(f"unpack_activation [{m}, {n}] output check passed")
-    except AssertionError as e:
-        print(f"{e}")
-        print(f"x: {x}, shape: {x.shape}")
-        print(f"expected_z: {expected_z}, shape: {expected_z.shape}")
-        print(f"xlite z: {z}, shape: {z.shape}")
+    torch.testing.assert_close(expected_z, z.cpu(), atol=1, rtol=1 / 128, msg=f"unpack_activation [{m}, {n}]")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

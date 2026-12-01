@@ -33,7 +33,7 @@ Python 入口 `quant_cache_c8(rt, x, slot_mapping, k_cache, k_scale_cache, block
 
 host 侧检查(`csrc/op.cpp` 的 `XliteOpQuantCacheC8`):x 必须 BF16 二维、dim 为非零 64 倍数且 ≤ `QUANT_CACHE_C8_MAX_DIM`、slot_mapping 与行数一致、`k_cache.numel == capacity * dim`、`blockSize != 0` 且整除 capacity;跨距按 shape 维度分派——rank > 2 的 paged 池取 `stride[0]` 并校验 `k_cache.stride[1] == dim`、`k_scale_cache.stride[1] == 1`(block 内行连续),2-D/1-D flat 池校验连续后按 blockSize 推导(`blockSize * dim` / `blockSize`,整池合成单块)。`rows == 0` 直接返回。launch 用 `PickMinBlockNum(rt.aivNum, rows)`。
 
-测试参考:[tests/kernels/test_quant_cache_c8.py](../../../tests/kernels/test_quant_cache_c8.py)(dim 64/128/192 × 行数 0/1/17/129/257,零行/常量行/outlier、越界 slot 跳过、非对齐 cache view 双端 guard,以及 `packed-vllm-pool`:as_strided 把 K/scale 按页交错打包进一个分配的 DSV4 布局);[tests/kernels/compressor.py](../../../tests/kernels/compressor.py) 的 `c8_quant` 项验证 compressor C8 模式 + 本算子的端到端等价性(原地 rope 行与 paged 行 bit-exact,量化 cache 对齐参考)。
+测试参考:[tests/kernels/test_quant_cache_c8.py](../../../tests/kernels/test_quant_cache_c8.py)(dim 64/128/192 × 行数 0/1/17/129/257,零行/常量行/outlier、越界 slot 跳过、非对齐 cache view 双端 guard,以及 `packed-vllm-pool`:as_strided 把 K/scale 按页交错打包进一个分配的 DSV4 布局);[tests/kernels/test_compressor.py](../../../tests/kernels/test_compressor.py) 的 `c8_quant` 项验证 compressor C8 模式 + 本算子的端到端等价性(原地 rope 行与 paged 行 bit-exact,量化 cache 对齐参考)。
 
 ## 支持的数据类型
 
@@ -144,4 +144,4 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 | `set_atomic_none` + `set_mask_norm` + `set_vector_mask` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复** | ConvertInput/ConvertOutput 为 isSetMask=false 的裸 vconv,依赖入口全 1 mask;Level-2 count API 自管掩码 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | 行间 grid-stride 轮转不变 |
 
-验证:`tests/kernels/test_quant_cache_c8.py` 迁移前后全部场景(15 组 random + edge-rows + slot-out-of-range + offset-cache-views + packed-vllm-pool)日志逐行一致;`tests/kernels/compressor.py`(`c8_quant` 端到端)前后均 exit 0、0 FAIL,全量日志逐行一致。GM 可见行为(每行 quant dim 字节 + scale 2 字节)逐位不变。
+验证:`tests/kernels/test_quant_cache_c8.py` 迁移前后全部场景(15 组 random + edge-rows + slot-out-of-range + offset-cache-views + packed-vllm-pool)日志逐行一致;`tests/kernels/test_compressor.py`(`c8_quant` 端到端)前后均 exit 0、0 FAIL,全量日志逐行一致。GM 可见行为(每行 quant dim 字节 + scale 2 字节)逐位不变。
