@@ -340,7 +340,12 @@ private:
                           (uint16_t)(DIV_ROUND_UP((nActualBlockPad * sizeof(uint64_t)),
                                                   FIXPIPE_DATABLOCK)),
                           0, 0});
-                PipeBarrier<PIPE_FIX>();
+                // Drain the FIX pipe so the deqScale copy L1->fbuf has landed
+                // before any later fixpipe instruction reads fbuf (the L0C->GM
+                // dequant copy) and before the flag chain lets MTE2 refill
+                // l1DeqScaleBuf. A5: FIX pipe exists only on the cube core, so
+                // the barrier is AIC-only (see AicPipeBarrier).
+                AicPipeBarrier<PIPE_FIX>();
                 SetFlag<HardEvent::FIX_MTE1>(EVENT_ID5);
                 WaitFlag<HardEvent::FIX_MTE1>(EVENT_ID5);
                 SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
@@ -458,10 +463,12 @@ private:
             // tiles. For large tiles the Cube scheduler pipelines the Mmads and
             // resolves the L0C write-read hazard itself, so the barrier would
             // only stall. Threshold: (m/16)*(n/16) < 10 in cube-block units.
+            // A5: the M pipe exists only on the cube core, so the barrier is
+            // AIC-only (see AicPipeBarrier).
             // See:
             // https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/API/ascendcopapi/docs/zh/api/SIMD-API/basic_api/cube_compute_ISASI/mmad_compute/Mmad.md
             if (mActualBlockNum * nActualBlockNum < 10) {
-                PipeBarrier<PIPE_M>();
+                AicPipeBarrier<PIPE_M>();
             }
             if (hasBias && kIdx == 0) {
                 if (loadBias) {
