@@ -32,7 +32,7 @@ Python 入口 `fused_quant_matmul_dequant(rt, x, quant_scale_rec, quant_offset, 
 | transpose | 标量 | - | bool | 权重是否转置存储 |
 | m0/n0/k0 | 标量 | - | uint64 | tiling（k0 为单次 Mmad 的 K 量程，见 `matmul.md`），默认走 `PickMatmulTiling`（与独立 matmul 一致） |
 
-测试参考：[tests/kernels/fused_quant_matmul_dequant.py](../../../tests/kernels/fused_quant_matmul_dequant.py)，golden 为串行三 kernel 链，覆盖 nz/transpose/dyn/static 交叉、quant 尾路径与长序列。perf 参考：[tests/performance/perf_fused_quant_matmul_dequant.py](../../../tests/performance/perf_fused_quant_matmul_dequant.py)。
+测试参考：[tests/kernels/test_fused_quant_matmul_dequant.py](../../../tests/kernels/test_fused_quant_matmul_dequant.py)，golden 为串行三 kernel 链，覆盖 nz/transpose/dyn/static 交叉、quant 尾路径与长序列。perf 参考：[tests/performance/perf_fused_quant_matmul_dequant.py](../../../tests/performance/perf_fused_quant_matmul_dequant.py)。
 
 ## 支持的数据类型
 

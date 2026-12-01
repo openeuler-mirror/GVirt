@@ -30,7 +30,7 @@ Python 入口 `msd_merge_dequant(rt, y_merged, scale_biases, counts, per_token_s
 | counts | 输入 | `[numExperts]` | uint32 | 每专家 token 数(未翻倍,与 out 行轴一致);按全局专家 id 索引,仅 `[startIdx, endIdx)` 有 token |
 | startIdx / endIdx | 标量 | - | uint32_t | 本次 pass 处理的专家范围(EP 分片);numExperts = endIdx - startIdx ≤ 8 |
 
-测试参考:[tests/kernels/msd_dequant.py](../../../tests/kernels/msd_dequant.py),单专家覆盖 `[8, 96]`、`[40, 512]`、`[200, 2048]`、`[1, 2048]`、`[8192, 6144]`、`[8, 8064]`(n=8064 钉住 host 上界 `MSD_MERGE_DEQUANT_MAX_N`:上限回退或 UB 布局回归时该用例失败);多专家覆盖 `(200, 4096, E=4 均分)`、`(200, 4096, E=8 倾斜 [80,40,20,18,15,12,10,5])`、`(8192, 4096, E=3 [4096,3072,1024])`(倾斜分片迫使每个 block 的跨步行序列内频繁切换专家);单/多专家用例均与纯 torch 参考对齐,另有 10 次重复 launch 的 bit 级确定性验证(运行间自比对,不与 torch 参考比较;压测 bias_buf 每行重载时 MTE2 覆写与 V 读的交错)。
+测试参考:[tests/kernels/test_msd_dequant.py](../../../tests/kernels/test_msd_dequant.py),单专家覆盖 `[8, 96]`、`[40, 512]`、`[200, 2048]`、`[1, 2048]`、`[8192, 6144]`、`[8, 8064]`(n=8064 钉住 host 上界 `MSD_MERGE_DEQUANT_MAX_N`:上限回退或 UB 布局回归时该用例失败);多专家覆盖 `(200, 4096, E=4 均分)`、`(200, 4096, E=8 倾斜 [80,40,20,18,15,12,10,5])`、`(8192, 4096, E=3 [4096,3072,1024])`(倾斜分片迫使每个 block 的跨步行序列内频繁切换专家);单/多专家用例均与纯 torch 参考对齐,另有 10 次重复 launch 的 bit 级确定性验证(运行间自比对,不与 torch 参考比较;压测 bias_buf 每行重载时 MTE2 覆写与 V 读的交错)。
 
 ## 支持的数据类型
 
@@ -88,7 +88,7 @@ per-token scale 不占 UB:S 管线直接从 GM 标量地址读(`scaleGm.GetValue
 
 `msd_merge_dequant`（`csrc/kernels/msd_merge_dequant.h` 的 `msd_merge_dequant`）为纯向量算子（`__DAV_C220_VEC__`，AIV 独立 kernel），全部片上缓冲在 UB 上以 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造从偏移 0 顺序累进绑址（与旧 `__ubuf__` 指针布局逐字节一致），`counts_buf` 起点额外向 32B 对齐；不使用 L1/L0（AIC 级不涉及）。UB 容量基准（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）：192KB（4KB×48 bank），每 AIV block 一份。dtype 固定：输入 half、计算 float、输出 bfloat16_t（实例 `msd_merge_dequant_int8_t`）。
 
-典型配置取 `tests/kernels/msd_dequant.py` 的多专家用例 m=8192、n=4096（kN，MoE 中间维）、本地专家数 numExperts=E=3（`n_pad = ROUND_UP(n, VECTOR_MAX_NUM_OF_FP16=128) = 4096`）；单专家最大用例 `[8192, 6144]` 同一布局。占用随 n 线性、与 m/E 几乎无关（E 只影响 32B 级 counts 槽位）。
+典型配置取 `tests/kernels/test_msd_dequant.py` 的多专家用例 m=8192、n=4096（kN，MoE 中间维）、本地专家数 numExperts=E=3（`n_pad = ROUND_UP(n, VECTOR_MAX_NUM_OF_FP16=128) = 4096`）；单专家最大用例 `[8192, 6144]` 同一布局。占用随 n 线性、与 m/E 几乎无关（E 只影响 32B 级 counts 槽位）。
 
 **AIV UB（每 block 一份，容量 192KB）**
 
@@ -143,4 +143,4 @@ per-token scale 不占 UB：S 管线直接从 GM 标量地址读（`tokenScale`�
 
 ### 验证（NPU 实测，Ascend910B3 / CANN 9.1.0）
 
-`tests/kernels/msd_dequant.py` 全部 16 项检查（6 单专家 + 3 多专家 + 8 组 10 次重复确定性，含 `[33760, 4096, E=8]` 大尺寸确定性用例与钉住 UB 上界的 `[8, 8064]`）迁移前、后均 PASS（基线二进制与迁移后二进制分别实测，确定性 max_diff 均 0.000000）。基线首跑曾因共享环境 OOM（vLLM 常驻占卡，测试侧 528MB fp32 diff 分配失败）中断于最后一个用例，重跑即全绿，非内核行为。
+`tests/kernels/test_msd_dequant.py` 全部 16 项检查（6 单专家 + 3 多专家 + 8 组 10 次重复确定性，含 `[33760, 4096, E=8]` 大尺寸确定性用例与钉住 UB 上界的 `[8, 8064]`）迁移前、后均 PASS（基线二进制与迁移后二进制分别实测，确定性 max_diff 均 0.000000）。基线首跑曾因共享环境 OOM（vLLM 常驻占卡，测试侧 528MB fp32 diff 分配失败）中断于最后一个用例，重跑即全绿，非内核行为。

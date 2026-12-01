@@ -30,7 +30,7 @@ Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, star
 
 与串行链路的已知差异：动态 token 数收缩（`num`）不作用于本算子（与两段融合 group 算子一致，全部 m 行参与）。对齐约束：`in_dim % 32` 由量化侧入口保证（QuantDyn / 前移条件本身要求 hiddenSize%32==0）；`out_dim` 须满足 dequant 2D DMA 的 32B 列块约束（与独立 dequant 相同，GLM 形状天然满足）。
 
-测试参考：[tests/kernels/fused_group_matmul_dequant.py](../../../tests/kernels/fused_group_matmul_dequant.py)，golden 为串行两 kernel 链（同一份 INT8 输入 + per-token scale），覆盖 nz/transpose/有/无 out_scale 交叉、零计数 expert、极小路由批（m=1/2/5/8，m<g 且 NZ 部署布局）、matmul k 分块路径（k 超单 tile k 预算触发 kLoop≥2）与长序列。perf 参考：[tests/performance/perf_fused_group_matmul_dequant.py](../../../tests/performance/perf_fused_group_matmul_dequant.py)。
+测试参考：[tests/kernels/test_fused_group_matmul_dequant.py](../../../tests/kernels/test_fused_group_matmul_dequant.py)，golden 为串行两 kernel 链（同一份 INT8 输入 + per-token scale），覆盖 nz/transpose/有/无 out_scale 交叉、零计数 expert、极小路由批（m=1/2/5/8，m<g 且 NZ 部署布局）、matmul k 分块路径（k 超单 tile k 预算触发 kLoop≥2）与长序列。perf 参考：[tests/performance/perf_fused_group_matmul_dequant.py](../../../tests/performance/perf_fused_group_matmul_dequant.py)。
 
 ## 支持的数据类型
 
