@@ -25,7 +25,7 @@ Python 入口 `quant_dynamic(rt, x, scale, out)`(`csrc/_C.cpp` 的 `QuantDyn`)�
 | m | 标量 | - | uint32_t | 行数上限,host 传 `x.shape[0]` |
 | k | 标量 | - | uint32_t | 列数,host 传 `x.shape[1]` |
 
-测试参考:[tests/kernels/quant_dyn.py](../../../tests/kernels/quant_dyn.py),覆盖单行/多行/分块(kLoop>1)/尾组不整/tile 边界共 23 个 shape + 3 个全零输入边界,z 与 scale 同时与 `torch_npu.npu_dynamic_quant` 对比;下游组合回归为 [tests/kernels/fused_quant_matmul_dequant.py](../../../tests/kernels/fused_quant_matmul_dequant.py)(其 `dyn_quant=True` 场景经 `fused_quant_matmul_dequant.h` 驱动本算子的 QuantDyn 动态路径)。
+测试参考:[tests/kernels/test_quant_dyn.py](../../../tests/kernels/test_quant_dyn.py),覆盖单行/多行/分块(kLoop>1)/尾组不整/tile 边界共 23 个 shape + 3 个全零输入边界,z 与 scale 同时与 `torch_npu.npu_dynamic_quant` 对比;下游组合回归为 [tests/kernels/test_fused_quant_matmul_dequant.py](../../../tests/kernels/test_fused_quant_matmul_dequant.py)(其 `dyn_quant=True` 场景经 `fused_quant_matmul_dequant.h` 驱动本算子的 QuantDyn 动态路径)。
 
 ## 支持的数据类型
 
@@ -166,4 +166,4 @@ cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RIN
 | `__ubuf__` 标量读写(`*(rowAbs+i*8)` 等) | `LocalTensor<T>::GetValue/SetValue` | S 管线同一条解引用/store |
 | `__ubuf__` 指针计划 | `LocalTensor(TPosition::VECCALC, off, size)` 三参构造 | 段字节偏移与 legacy 逐字节一致,UB 包络不变 |
 
-数值与行为验证(910B3、CANN 9.1.0):`tests/kernels/quant_dyn.py` 23 shape + 3 全零边界共 49 项 check 全部通过,输出与迁移前基线逐行一致;下游 `tests/kernels/fused_quant_matmul_dequant.py`(含 `dyn_quant=True` 动态路径场景)32 场景全部执行且与基线输出一致。UB 布局与占用不变(见上表);迁移中未发现需要新增到映射表的新映射。
+数值与行为验证(910B3、CANN 9.1.0):`tests/kernels/test_quant_dyn.py` 23 shape + 3 全零边界共 49 项 check 全部通过,输出与迁移前基线逐行一致;下游 `tests/kernels/test_fused_quant_matmul_dequant.py`(含 `dyn_quant=True` 动态路径场景)32 场景全部执行且与基线输出一致。UB 布局与占用不变(见上表);迁移中未发现需要新增到映射表的新映射。

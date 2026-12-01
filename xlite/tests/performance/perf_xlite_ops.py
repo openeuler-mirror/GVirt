@@ -9,7 +9,7 @@
 
 用法(环境须能 import xlite._C; 注意在 xlite 仓库根目录运行会 import 到源码树包,
 若未在源码树构建, 请从其他目录运行):
-    python tests/performance/prof_xlite_ops.py tests/kernels/dequant.py
+    python tests/performance/prof_xlite_ops.py tests/kernels/test_dequant.py
 
 以 tests/kernels 单算子测试为设计对象, 任意 python 测试脚本均可套用, 两层口径:
   1) wall-clock 逐调用: patch xlite._C 全部导出算子, 每次 python 调用计时
@@ -435,7 +435,7 @@ def write_csv():
 
 def main():
     parser = argparse.ArgumentParser(description="抓取现成测试用例中 xlite 算子的执行耗时(变量见脚本内配置区)")
-    parser.add_argument("script", help="被测测试脚本路径, 如 tests/kernels/dequant.py")
+    parser.add_argument("script", help="被测测试脚本路径, 如 tests/kernels/test_dequant.py")
     opts = parser.parse_args()
     script = os.path.abspath(opts.script)
     if not os.path.isfile(script):
