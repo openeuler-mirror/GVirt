@@ -96,7 +96,7 @@ C8(`int8_t`)入口 `INDEXER_TOPK_C8_FUNC_DEFINE`(`csrc/kernels/indexer_topk.h` �
 | candidates | 输出(mode 1)/ 输入(mode 2) | `[total_query_len, candidateTopkBlocks]` | int32 | candidate 两级 top-k 的候选组 id 行:mode 1 输出(升序 + `-1` 补尾;`p0 < topK` 的稠密行为 `[0, gTotal)` 升序 + `-1` 补尾,`gTotal = (p0+bs)/bs`,压缩路径 `p0=-1` 无有效 KV 时全 `-1`),mode 2 读入做非候选降级;`candidate_mode=0` 时忽略 |
 | candidateRelay | workspace | `[batchedTokens, 2*candidateTopkBlocks]` | int32(uint32 对) | mode 1 专用:KV chunk 间候选(组最大值+组 id 对)的接力缓冲,同核 GM ping(见下文专节);mode 1 下 `kvSplit` 恒被 op 级强制为 0 |
 | candidateMode | — | 标量 | int32 | `0`=关闭(默认);`1`=source(输出候选行);`2`=consumer(按候选行降级非候选得分) |
-| candidateTopkBlocks | — | 标量 | int32 | W:每行候选组预算(V4.1: 2048);mode 1 要求 `W <= MAX_TOPK_NUM=2048` **且为 8 的倍数**(emit 在 `mrgSortBuf1`/`totalSort` 内置的 VEC 暂存基址 `+W`/`+2W`/`+3W` 浮点偏移须保持 32B 对齐,等价于 `4W` 字节被 32 整除),host 校验 |
+| candidateTopkBlocks | — | 标量 | int32 | W:每行候选组预算(V4.1: 2048);mode 1 要求 `W <= MAX_TOPK_NUM=2048` **且为 8 的倍数**(emit 在 `mrgSortBuf1Ub`/`totalSortUb` 内置的 VEC 暂存基址 `+W`/`+2W`/`+3W` 浮点偏移须保持 32B 对齐,等价于 `4W` 字节被 32 整除),host 校验 |
 | candidateBlockSize | — | 标量 | int32 | bs:每组 KV 行数(V4.1: 8);两模式公共门要求 `bs == 8`——mode 2 的掩码广播 `vbrcb` 把位置 p 映到组 p/8(硬编码 8 行/组),mode 1 的组布局/D1 借用按 `G=512` 组/`bs=8` 排布,且组不跨 KV chunk 边界 |
 
 ## 支持的数据类型
@@ -156,20 +156,20 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 - `validKvLen <= 0`(该 token 的全部先验位置已在更早的 KV chunk 覆盖)同样直接 `continue`;
 - `isFirst = kvOffset <= 0`(tile 的首 KV tile,无需融合上一 tile 结果);`isFinal = kvOffset + validKvLen > p0`(该 tile 覆盖到 token 自身位置,是末 tile,负责写出最终 topk)。
 
-**UB 布局**(Init 中一次性排布为成员缓冲,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`(`__DAV_C220_VEC__` UB 布局段,关键字 `totalSort`/`mrgSortBuf1`/`sortIndicesUb`/`defaultTopkIndicesUb`/`inUb[2]`/`lastSortUb[2]`/`outUb[2]`/`mrgSortBuf0`),总大小受 `assert(off <= invoff)` 约束):
+**UB 布局**(Init 中一次性排布为成员缓冲,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`(`__DAV_C220_VEC__` UB 布局段,关键字 `totalSortUb`/`mrgSortBuf1Ub`/`sortIndicesUb`/`defaultTopkIndicesUb`/`inUb[2]`/`lastSortUb[2]`/`outUb[2]`/`mrgSortBuf0Ub`),总大小受 `assert(off <= invoff)` 约束):
 
 | 缓冲 | 大小 | 用途 |
 |---|---|---|
-| `totalSort` | `MAX_TOPK_NUM*4*float` | 融合后的全局 topK 候选(值+索引交错对,故 4 倍) |
-| `mrgSortBuf1` | `MAX_INDEXER_KV_TILE_LEN*2*float` | vbitsort 归并工作区(与 `mrgSortBuf0` 分置两端避免 bank conflict) |
+| `totalSortUb` | `MAX_TOPK_NUM*4*float` | 融合后的全局 topK 候选(值+索引交错对,故 4 倍) |
+| `mrgSortBuf1Ub` | `MAX_INDEXER_KV_TILE_LEN*2*float` | vbitsort 归并工作区(与 `mrgSortBuf0Ub` 分置两端避免 bank conflict) |
 | `sortIndicesUb` | `MAX_INDEXER_KV_TILE_LEN` 个 u32 | 全局索引表(单份,非乒乓;见下) |
 | `defaultTopkIndicesUb` | `outStride` 个 u32 | 稠密行默认模板,`outStride = ROUND_UP(topK*kpool + kpool - 1, 128)`(非 packTail 时等于 `topK`);packTail 行在模板末尾补 tail,padding 为 -1 |
 | `inUb[2]` | 各 `MAX_INDEXER_KV_TILE_LEN` 个 WeightDtype | 乒乓:浮点路径搬入得分,C8 搬入 K scale |
 | `lastSortUb[2]` | 各 `MAX_TOPK_NUM*2*float` | 乒乓:上一 KV tile 传来的 topK 候选 |
 | `outUb[2]` | 各 `max(outStride, MAX_TOPK_NUM)` 个 u32 | 乒乓:最终结果按完整 `outStride` 搬出(packTail 行宽扩展到 128 槽对齐) |
-| `mrgSortBuf0` | `MAX_INDEXER_KV_TILE_LEN*2*float` | 计算区,置于 `UB_SIZE` 向下(高地址) |
+| `mrgSortBuf0Ub` | `MAX_INDEXER_KV_TILE_LEN*2*float` | 计算区,置于 `UB_SIZE` 向下(高地址) |
 
-C8 的 fp32 scores 直接搬入 `mrgSortBuf0`,`in[0]/in[1]` 交替暂存 fp16 K scale。先搬入当前 query 可见的 K scale,再等待排序工作区并搬入 scores,通过 MTE2→V `EVENT_ID0 + curr` 等待搬运完成。缩放后重新填充排序尾部。
+C8 的 fp32 scores 直接搬入 `mrgSortBuf0Ub`,`inUb[0]/inUb[1]` 交替暂存 fp16 K scale。先搬入当前 query 可见的 K scale,再等待排序工作区并搬入 scores,通过 MTE2→V `EVENT_ID0 + curr` 等待搬运完成。缩放后重新填充排序尾部。
 
 `MAX_TOPK_NUM=2048`、`MAX_TOPK_RUN_NUM=2176` 与 `MAX_INDEXER_KV_TILE_LEN=4096`(均定义于 `csrc/kernels/kernel_param.h` 的 `MAX_INDEXER_KV_TILE_LEN` / `MAX_TOPK_NUM` / `MAX_TOPK_RUN_NUM`)正是这套 UB 布局的容量上限来源,因此 host 侧强制 `topK <= 2048`,并在 packTail 时额外强制 `outWidth <= MAX_TOPK_RUN_NUM`(`csrc/op.cpp` 的 `XliteOpIndexerTopK`,关键字 `if (topK > MAX_TOPK_NUM)` / `packTail output width must be <=` throw)。
 
@@ -178,12 +178,12 @@ C8 的 fp32 scores 直接搬入 `mrgSortBuf0`,`in[0]/in[1]` 交替暂存 fp16 K 
 **topk 算法**(基于硬件排序指令,非堆、非位图):
 
 1. **搬入 + 转 fp32**:tile 得分(`scores + idx*4096`,前 `validKvLen` 个)搬入并 `ConvertInput`(`csrc/kernels/kernel_macro.h` 的 `ConvertInput`)成 float;尾部 `[validKvLen, sortRepeat*SORT_BLOCK_SIZE)` 用 `Duplicate(FLOAT_MIN)` 补齐(整段 count 包络形态;C8 缩放后的尾残段用 Level-0 `mask[]` 形态精确写 `[remain, 64)` lanes,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `Duplicate(mrgSortBuf0Ub[(uint32_t)(fullRepeat * calcPad)]` 尾部补齐段)——无效位置以 `FLOAT_MIN` 参与排序,天然不会胜出;
-2. **块内排序**:`vbitsort(mrgSortBuf1, mrgSortBuf0, sortIndices, sortRepeat)` 按 `SORT_BLOCK_SIZE=32` 一组做位排序(值+原始索引成对输出,`sortRepeat = DIV_ROUND_UP(validKvLen, 32)`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `int sortRepeat = DIV_ROUND_UP(validKvLen, SORT_BLOCK_SIZE)`);
-3. **归并**:`MrgSort`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`)用 `vmrgsort4` 四路归并循环把所有 32 元素组归并成单个降序序列;多 repeat 层使用四队列等长全宽归并,仅在 `fullRepeat==1` 的末层与 remain 尾路径按 `topLen` 剪枝到 topK,避免中间层提前剪枝丢候选。首 tile 时以 `preferredDst = &totalSortUb` 直接把结果写进 `totalSort`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK, &totalSortUb)` 首 tile preferredDst=&totalSortUb),省去一次中间缓冲拷贝;
+2. **块内排序**:`vbitsort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortIndicesUb, sortRepeat)` 按 `SORT_BLOCK_SIZE=32` 一组做位排序(值+原始索引成对输出,`sortRepeat = DIV_ROUND_UP(validKvLen, 32)`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `int sortRepeat = DIV_ROUND_UP(validKvLen, SORT_BLOCK_SIZE)`);
+3. **归并**:`MrgSort`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`)用 `vmrgsort4` 四路归并循环把所有 32 元素组归并成单个降序序列;多 repeat 层使用四队列等长全宽归并,仅在 `fullRepeat==1` 的末层与 remain 尾路径按 `topLen` 剪枝到 topK,避免中间层提前剪枝丢候选。首 tile 时以 `preferredDst = &totalSortUb` 直接把结果写进 `totalSortUb`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK, &totalSortUb)` 首 tile preferredDst=&totalSortUb),省去一次中间缓冲拷贝;
 4. **与上一 KV tile 候选融合**(读序按模式二选一,每 chunk 调用一次,`lastChunkFenceWaited` 守护):
-   - 非 `isFirst` 且 `kvSplit=0`:首个非首位置读前 `WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 等待上一 chunk 调用(同核)里 `lastTopk` 的 MTE3 写完成;非 `isFirst` 且 `kvSplit=1`:首个非首位置前 `WaitPrevCore()` 自旋等待接办上一 chunk 的 block 完成并发布候选(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `if (kvSplit) { WaitPrevCore(); ... } else { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5); }`);随后搬入 `lastSort[curr]`(`lastSortLen = MIN(topK, kvOffset)` 对),`MrgSort(totalSort, {localSort, lastSort}, ...)` 二路归并(AscendC 6 参公共重载,`validBit=0b11`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `MrgSort(totalSortUb, srcList, elementLengths, sortedNum, 0b11, 1)` 二路归并段);
-   - `isFirst`:`totalSort` 已由步骤 3 直接得到;
-5. **中间结果传递**(`!isFinal`):把 `totalSort` 的前 `MIN(topK, totalSortLen)` 对(值,索引)写入 `lastTopk + idx*topK*2`,供下一个 KV tile 读回融合(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `DataCopyPad(lastTopkGm[(uint32_t)(idx * topK * 2)], totalSortU32`)。`kvSplit=0` 时本次调用处理到 tile 内最后一个 query 位置(`idx == queryLen - 1`)且该位置非 final 时,同分支内 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 完成与下一调用 wait 的配对(见下文 fence 小节);`kvSplit=1` 时最后一个 query(`idx == queryLen - 1`)处理完后 `SetNextCore()` 唤醒接办下一 chunk 的 block(内置 `PipeBarrier<PIPE_ALL>()` 保证写完成),kernel 尾部按 `resetPrevCore` 标志 `ResetPrevCore()` 清零上一 block 的 flag 供下次 launch 复用。MTE3 异步读 `totalSort` 的释放等待用 `totalSortOnHold` 标记**推迟到下次真正要写它之前**(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `totalSortOnHold` 标记多处 `WaitFlag<HardEvent::MTE3_V>(EVENT_ID2)` / `SetFlag<HardEvent::MTE3_V>(EVENT_ID2)`),避免空等;
+   - 非 `isFirst` 且 `kvSplit=0`:首个非首位置读前 `WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 等待上一 chunk 调用(同核)里 `lastTopk` 的 MTE3 写完成;非 `isFirst` 且 `kvSplit=1`:首个非首位置前 `WaitPrevCore()` 自旋等待接办上一 chunk 的 block 完成并发布候选(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `if (kvSplit) { WaitPrevCore(); ... } else { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5); }`);随后搬入 `lastSortUb[curr]`(`lastSortLen = MIN(topK, kvOffset)` 对),`MrgSort(totalSortUb, {localSort, lastSortUb}, ...)` 二路归并(AscendC 6 参公共重载,`validBit=0b11`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `MrgSort(totalSortUb, srcList, elementLengths, sortedNum, 0b11, 1)` 二路归并段);
+   - `isFirst`:`totalSortUb` 已由步骤 3 直接得到;
+5. **中间结果传递**(`!isFinal`):把 `totalSortUb` 的前 `MIN(topK, totalSortLen)` 对(值,索引)写入 `lastTopk + idx*topK*2`,供下一个 KV tile 读回融合(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `DataCopyPad(lastTopkGm[(uint32_t)(idx * topK * 2)], totalSortUb.ReinterpretCast<uint32_t>()`)。`kvSplit=0` 时本次调用处理到 tile 内最后一个 query 位置(`idx == queryLen - 1`)且该位置非 final 时,同分支内 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 完成与下一调用 wait 的配对(见下文 fence 小节);`kvSplit=1` 时最后一个 query(`idx == queryLen - 1`)处理完后 `SetNextCore()` 唤醒接办下一 chunk 的 block(内置 `PipeBarrier<PIPE_ALL>()` 保证写完成),kernel 尾部按 `resetPrevCore` 标志 `ResetPrevCore()` 清零上一 block 的 flag 供下次 launch 复用。MTE3 异步读 `totalSortUb` 的释放等待用 `totalSortOnHold` 标记**推迟到下次真正要写它之前**(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `totalSortOnHold` 标记多处 `WaitFlag<HardEvent::MTE3_V>(EVENT_ID2)` / `SetFlag<HardEvent::MTE3_V>(EVENT_ID2)`),避免空等;
 6. **末 tile 收尾**(`isFinal`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `isFinal` 末 tile 收尾段 `GatherMask(mrgSortBuf0U32` / `Muls(totalSortUb, mrgSortBuf0Ub, -1.0f` / `Sort32 + MrgSort` 按索引升序):`GatherMask` pattern 形式从 `totalSort` 抽出索引载荷;由于 `vbitsort`(`Sort32` 落同一原语)按 **float** 键比较(位 cast 的 int 仅在符号位为 0 时保序),而 topK id 可为任意 `[0, p0]` 值,这里将非负索引按位视作 float,乘 `-1` 作为排序键(其降序即 id 升序),对 topK 个候选走 `Sort32 + MrgSort` **按索引从小到大**排列,再 `GatherMask` 抽出原始索引,经 `outUb[curr]` 的 `DataCopyPad` 写到 `topkIndices + idx*topK`。最终输出为**按索引升序**的 topK 位置列表(测试按集合比较稀疏行、稠密行按模板精确比较,`tests/kernels/indexer_topk.py`;`gather_sparse_kv_cache` 顺序无关地消费稀疏行——升序/降序/乱序均可,运行时检测连续段组 burst——稠密行则依赖模板头部 `[0, p0]` 有效这一约定)。
 
 ### KV tile 间候选传递与定序(按模式)
@@ -196,7 +196,7 @@ C8 的 fp32 scores 直接搬入 `mrgSortBuf0`,`in[0]/in[1]` 交替暂存 fp16 K 
 - **wait**(读方,每 chunk 调用至多一次):下一 chunk 调用在首个非 `isFirst` 位置读 `lastTopk` 前 `WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)`,插入 MTE2 队列,阻塞后续读直到上一调用的 set;
 - **1:1 配对证明**:chunk `i` 存在非 final 位置 ⟺ 存在 `p0 >= kvOffset_i + tileSizeOfCachedKV` 的位置 ⟺ chunk `i+1` 存在活跃且非 isFirst 的位置,谓词严格对偶;set/wait 逐 chunk 消费;tile 首 chunk 无 wait、末 chunk 无 set,跨任务也不残留。又因 `tileSizeOfCachedKV=4096 > MAX_TOPK_NUM=2048`(编译期 `static_assert`),非 final 位置恒为稀疏行(`p0 ≥ 4096 > topK`),不会出现"set 了但下一 chunk 走稠密跳过不 wait"的失配。两个 AIV subblock 各自独立走这套 fence(各自枚举自己的位置半区,谓词在半区内同样对偶)。
 
-**`kvSplit=1`(跨核接力,software ring)**:KV tile 顺序分布在多个 block 上,用 **GM flag 数组 + generation 计数**实现单向环形链(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::SetNextCore` / `IndexerTopK::WaitPrevCore` / `IndexerTopK::ResetPrevCore`):`sync` 数组每核 `AIV_TO_AIC=2` 个 u32(`sync[blockIdx*AIV_TO_AIC + subBlockIdx]`),核 `i` 的 set 槽即核 `(i+1)%block_num` 的 wait 槽;`SetNextCore()` 把递增的 generation 写入下一核的 flag(内置 `PipeBarrier<PIPE_ALL>` 保证此前 `lastTopk` 的 MTE3 写全部完成);**调用点必须先 `SetFlag/WaitFlag<HardEvent::MTE3_S>(EVENT_ID0)` 等 MTE3 队列排空**——`SetNextCore` 的标量 `val.SetValue(0, ...)` 写在 UB 偏移 0,与 `totalSort` 起始地址别名,不等排空会污染尚未完成的 `lastTopk` 拷贝源;`WaitPrevCore()` 自旋 `DataCopyPad`+`GetValue` 轮询上一核 flag 直到 `val.GetValue(0) >= waitPrevGeneration`——轮询成功即链上全部前驱写完成,天然涵盖"同核前序 chunk"的可见性,因此不需要 EVENT_ID5 fence;`ResetPrevCore()` 在 kernel 尾部把上一核的 flag 清零供下次 launch 复用。由此 chunk 间的 AIC/AIV 流水摊到多个 block:block `i` 的 AIC 算 chunk `j+1` 时,block `i+1` 的 AIV 融合 chunk `j`,只在融合点同步。
+**`kvSplit=1`(跨核接力,software ring)**:KV tile 顺序分布在多个 block 上,用 **GM flag 数组 + generation 计数**实现单向环形链(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::SetNextCore` / `IndexerTopK::WaitPrevCore` / `IndexerTopK::ResetPrevCore`):`sync` 数组每核 `AIV_TO_AIC=2` 个 u32(`sync[blockIdx*AIV_TO_AIC + subBlockIdx]`),核 `i` 的 set 槽即核 `(i+1)%block_num` 的 wait 槽;`SetNextCore()` 把递增的 generation 写入下一核的 flag(内置 `PipeBarrier<PIPE_ALL>` 保证此前 `lastTopk` 的 MTE3 写全部完成);**调用点必须先 `SetFlag/WaitFlag<HardEvent::MTE3_S>(EVENT_ID0)` 等 MTE3 队列排空**——`SetNextCore` 的标量 `val.SetValue(0, ...)` 写在 UB 偏移 0,与 `totalSortUb` 起始地址别名,不等排空会污染尚未完成的 `lastTopk` 拷贝源;`WaitPrevCore()` 自旋 `DataCopyPad`+`GetValue` 轮询上一核 flag 直到 `val.GetValue(0) >= waitPrevGeneration`——轮询成功即链上全部前驱写完成,天然涵盖"同核前序 chunk"的可见性,因此不需要 EVENT_ID5 fence;`ResetPrevCore()` 在 kernel 尾部把上一核的 flag 清零供下次 launch 复用。由此 chunk 间的 AIC/AIV 流水摊到多个 block:block `i` 的 AIC 算 chunk `j+1` 时,block `i+1` 的 AIV 融合 chunk `j`,只在融合点同步。
 
 `kvSplit=0` 下各 block 完全并行、互不等待:AIC 算 chunk `i+1` 的 scores 时,本 block 的 AIV 经 scores 乒乓并行融合 chunk `i` 的 topk。
 
@@ -208,20 +208,20 @@ V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candida
 
 **mode 1(source,`IndexerTopK::RunCandidateSource` / `IndexerTopK::CandidateEmit` / `IndexerTopK::EmitDenseCandidates`)**:
 
-- 稀疏行(`RunCandidateSource`):把该 chunk 已暂存的 fp32 得分按 8 行一组 `vcgmax` 池化 → 因果边界组(`pinLocal = p0/bs - kvOffset/bs`)钉 `FLT_MAX` 保证入选 → 池外组 id 置 `-1`(`id' = id - (id+1)*isPad` 全向量算术,纯 UB 标量写不与 V 管读定序)→ 组内 top-W(`vbitsort` + `MrgSort`,`pairRepeat` 按 32 对块补齐池尾)→ 跨 chunk 接力:非首 chunk 与 `candidateRelay` 行(`lastSort[1-curr]` 暂存,镜像位置路径的 EVENT_ID2 协议)`vmrgsort4` 合并;每 chunk 都把合并对写回 GM relay 行(**GM 是唯一跨"位置路径复用"存活 的累加器**)。末 chunk 把 `[totalLen, W)` 补 `-1`,`CandidateEmit` 回读 relay 行、以 `-f32(id)` 为键重排序(pad 的 `+1.0` 排最前、real id 升序)输出 candidates 行。mode 1 下 op 级强制 `kvSplit=0`(同核串行接力,免跨核第二载荷的环形链);
+- 稀疏行(`RunCandidateSource`):把该 chunk 已暂存的 fp32 得分按 8 行一组 `vcgmax` 池化 → 因果边界组(`pinLocal = p0/bs - kvOffset/bs`)钉 `FLT_MAX` 保证入选 → 池外组 id 置 `-1`(`id' = id - (id+1)*isPad` 全向量算术,纯 UB 标量写不与 V 管读定序)→ 组内 top-W(`vbitsort` + `MrgSort`,`pairRepeat` 按 32 对块补齐池尾)→ 跨 chunk 接力:非首 chunk 与 `candidateRelay` 行(`lastSortUb[1-curr]` 暂存,镜像位置路径的 EVENT_ID2 协议)`vmrgsort4` 合并;每 chunk 都把合并对写回 GM relay 行(**GM 是唯一跨"位置路径复用"存活 的累加器**)。末 chunk 把 `[totalLen, W)` 补 `-1`,`CandidateEmit` 回读 relay 行、以 `-f32(id)` 为键重排序(pad 的 `+1.0` 排最前、real id 升序)输出 candidates 行。mode 1 下 op 级强制 `kvSplit=0`(同核串行接力,免跨核第二载荷的环形链);
 - 稠密行(`EmitDenseCandidates`,任务枚举侧):被稠密跳过的行不进 `RunAivTopk`,由 writer 侧直接构造 `[0, gTotal)` 升序 + `-1` 补尾的候选行(三步全宽对齐算术:`row[j] = max(j-(W-gTotal), -1)`,避免 `W-gTotal` 非 32 倍数时的 VEC 32B 非对齐);混合 tile 的稠密前缀同样由该循环一次性覆盖(`RunAivTopk` 对稠密行整体跳过,无逐 chunk 重发);
-- **UB 借用布局(无专用槽位,复用位置路径死区)**:mode 1 工作向量/本地排序对/合并输出全部落在 `mrgSortBuf1` 的"得分暂存之后、位置 vbitsort 之前"死区;接力暂存借用 `lastSort[1-curr]`(位置合并当行加载的是 `lastSort[curr]`);emit 回读/键/输出行借用 `totalSort` 槽(位置 final 自身读后已死,布局 pairs `[0,2W)` / keys `[2W,3W)` / row `[3W,4W)`,4W ≤ 4*MAX_TOPK_NUM)。op 级容量门:候选缓冲 int32 `[T, W]`(秩 2、行数 ≥ T、宽度 ≥ W)与 `bs == 8` 为两模式公共门(mode 2 的掩码广播 `vbrcb` 硬编码 8 行/组);mode 1 另有 relay int32 `[T, 2W]`(秩 2、行数 ≥ T)、`W <= MAX_TOPK_NUM` 且为 8 的倍数;整 cache 全稠密(`topK >= 容量`)时 mode 1 拒绝(host 模板路径不含 per-row gTotal 信息);
+- **UB 借用布局(无专用槽位,复用位置路径死区)**:mode 1 工作向量/本地排序对/合并输出全部落在 `mrgSortBuf1Ub` 的"得分暂存之后、位置 vbitsort 之前"死区;接力暂存借用 `lastSortUb[1-curr]`(位置合并当行加载的是 `lastSortUb[curr]`);emit 回读/键/输出行借用 `totalSortUb` 槽(位置 final 自身读后已死,布局 pairs `[0,2W)` / keys `[2W,3W)` / row `[3W,4W)`,4W ≤ 4*MAX_TOPK_NUM)。op 级容量门:候选缓冲 int32 `[T, W]`(秩 2、行数 ≥ T、宽度 ≥ W)与 `bs == 8` 为两模式公共门(mode 2 的掩码广播 `vbrcb` 硬编码 8 行/组);mode 1 另有 relay int32 `[T, 2W]`(秩 2、行数 ≥ T)、`W <= MAX_TOPK_NUM` 且为 8 的倍数;整 cache 全稠密(`topK >= 容量`)时 mode 1 拒绝(host 模板路径不含 per-row gTotal 信息);
 - **两条管线契约(NPU 调试实锤,违反即数据损坏)**:
-  1. **relay 的 GM 写必须立即 drain**(`SetFlag<HardEvent::MTE3_V>(EVENT_ID7)` + `WaitFlag` 后才算完成):同一行的位置路径在 source 返回后立刻以 `vbitsort(mrgSortBuf1, ...)` 复用该缓冲,挂起的 MTE3 读会与它竞态,DMA 快照读到新旧混合数据——表现为 relay 行混入位置排序中间态对、且逐次运行不同。emit 的尾读(totalSort 高段)只与下一个 emit 争议、其入口 drain 足够,故仍可用 hold 模式;
+  1. **relay 的 GM 写必须立即 drain**(`SetFlag<HardEvent::MTE3_V>(EVENT_ID7)` + `WaitFlag` 后才算完成):同一行的位置路径在 source 返回后立刻以 `Sort32(mrgSortBuf1Ub, ...)` 复用该缓冲,挂起的 MTE3 读会与它竞态,DMA 快照读到新旧混合数据——表现为 relay 行混入位置排序中间态对、且逐次运行不同。emit 的尾读(totalSortUb 高段)只与下一个 emit 争议、其入口 drain 足够,故仍可用 hold 模式;
   2. **sort 对(含 id 半区)只能原始字节搬运**(MrgSort 同款 `DataCopy(Local,Local, DataCopyParams)`):pad id 的位模式 `0xFFFFFFFF` 是 NaN,任何浮点算术(如 `Adds(+0.0f)` 拷贝)都会把它规范化为 canonical NaN `0x7FFFFFFF`,污染全部 pad id;real id 是小整数(denormal 位模式),`+0.0f` 下保位。`vbitsort`/`vmrgsort4`/`vreducev2` 均按原始 payload 透传 id,`vconv_s322f32` 是整数语义转换(同宽必须 (8,8) stride),都不受影响。
 
-**mode 2(consumer,`IndexerTopK::RunCandidateMask`)**:候选行直接从 GM 标量读(`CandLowerBound` 二分下界),对每个在区间内的候选做 min-距离累加(`vbrcb` 广播到位置)得 isOut 掩码,`score += (NEG_HUGE - score) * isOut` 原地降级 `mrgSortBuf0`;`gTotal <= W` 时(源层保下全部因果组)整体为 no-op 快速路径。降级发生在得分暂存之后、位置排序之前,chunk 内局部,两种 `kvSplit` 与 host tiling 下语义一致。
+**mode 2(consumer,`IndexerTopK::RunCandidateMask`)**:候选行直接从 GM 标量读(`CandLowerBound` 二分下界),对每个在区间内的候选做 min-距离累加(`vbrcb` 广播到位置)得 isOut 掩码,`score += (NEG_HUGE - score) * isOut` 原地降级 `mrgSortBuf0Ub`;`gTotal <= W` 时(源层保下全部因果组)整体为 no-op 快速路径。降级发生在得分暂存之后、位置排序之前,chunk 内局部,两种 `kvSplit` 与 host tiling 下语义一致。
 
 **mode 2 打分侧(cube)**:消费层走**未改的 score-all 路径**(cube 对 candidate 无感知,`RunAicIndexerScores` 全量 Q·K 打分):每个 `[0, kvLen)` 行都拿到真实得分,AIV 的 `RunCandidateMask` 再在排序前把非候选降级为 `NEG_HUGE`。无需 host `scores.Memset(0)`——score-all 覆盖 VEC 要读的每一行(`[0, validKvLen) ⊆ [0, kvLen)`),位置排序尾垫在 UB 内就地生成(`FLOAT_MIN`)。mode 0/1 路径不变。
 
 ### AIC/AIV 乒乓同步
 
-`Run` 主循环内(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 batch/task 主循环段 `for (int batchIdx = 0; batchIdx < batch; batchIdx++)`):AIC 消费 `v2aSyncFlag[curr]`(AIV 置位的"缓冲空闲"),写完 scores 后置 `a2vSyncFlag[curr]`;AIV 反之。两份 scores 乒乓使 AIC 算下一个 KV tile 的 scores 与 AIV 融合当前 KV tile 的 topk 重叠。AIV 侧事件:MTE2 搬入用 EVENT_ID0/1(in)、2/3(lastSort),MTE3 搬出用 EVENT_ID0/1(out)、EVENT_ID2(lastTopk 写出/`totalSort` 释放);跨 chunk `lastTopk` 读写序按模式走 MTE3→MTE2 的 EVENT_ID5 fence(`kvSplit=0`)或 `sync` 接力链(`kvSplit=1`,见上节);`sortIndices` 搬入用 EVENT_ID4、模板 writer 的 `defaultTopkIndices` 搬入用 EVENT_ID0(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 `DataCopyPad(defaultTopkIndicesUb, seqPositionsGm` / `DataCopyPad(sortIndicesUb, seqPositionsGm[this->sortIndicesStart]` 模板/索引表搬入段)。循环末尾清空所有挂起 flag(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `RunAivTopk` 末尾 `WaitFlag<HardEvent::V_MTE2>(EVENT_ID3)` 起的清算段)并 `PipeBarrier<PIPE_ALL>()`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 `Run` 末尾 `PipeBarrier<PIPE_ALL>()`)。
+`Run` 主循环内(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 batch/task 主循环段 `for (int batchIdx = 0; batchIdx < batch; batchIdx++)`):AIC 消费 `v2aSyncFlag[curr]`(AIV 置位的"缓冲空闲"),写完 scores 后置 `a2vSyncFlag[curr]`;AIV 反之。两份 scores 乒乓使 AIC 算下一个 KV tile 的 scores 与 AIV 融合当前 KV tile 的 topk 重叠。AIV 侧事件:MTE2 搬入用 EVENT_ID0/1(in)、2/3(lastSort),MTE3 搬出用 EVENT_ID0/1(out)、EVENT_ID2(lastTopk 写出/`totalSortUb` 释放);跨 chunk `lastTopk` 读写序按模式走 MTE3→MTE2 的 EVENT_ID5 fence(`kvSplit=0`)或 `sync` 接力链(`kvSplit=1`,见上节);`sortIndices` 搬入用 EVENT_ID4、模板 writer 的 `defaultTopkIndices` 搬入用 EVENT_ID0(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 `DataCopyPad(defaultTopkIndicesUb, seqPositionsGm` / `DataCopyPad(sortIndicesUb, seqPositionsGm[this->sortIndicesStart]` 模板/索引表搬入段)。循环末尾清空所有挂起 flag(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `RunAivTopk` 末尾 `WaitFlag<HardEvent::V_MTE2>(EVENT_ID3)` 起的清算段)并 `PipeBarrier<PIPE_ALL>()`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 `Run` 末尾 `PipeBarrier<PIPE_ALL>()`)。
 
 ### CCE→AscendC 迁移面与保留面
 
@@ -238,8 +238,8 @@ V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candida
 | `vmrgsort4(totalSort, addrs, len\|len<<16, 1\|0x3<<8)`(二路有效) | `MrgSort` 6 参公共重载(`MrgSortSrcList`+`elementCountList`+`validBit=0b11`+repeat=1) | 未用路绑 src0 同址视图(与原 addrs[2]/[3] 空指针等价);config 打包逐位一致 |
 | `vmuls(totalSort, index0_f32view, -1.0f, topKCalcRepeat, 1,1,8,8)` | `Muls` Level-2(包络) | src 即 mrgSortBuf0 的 float 同址视图 |
 | `copy_ubuf_to_ubuf`(两处:totalSort←localSort、out←index0) | `DataCopy(Local,Local, DataCopyParams)` | 同字段替换(nBurst/lenBurst[32B 块]/gap);out 处保留原调用的 `topK*4` 块 32× 过拷(预存在、分支内无害,见下) |
-| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(scores/in/lastSort/lastTopk/topkIndices/seqPositions/sortIndices/defaultTopkIndices/val) | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | helper 允许 float*↔uint32_t* 跨类型,DataCopyPad 要求 dst/src 同 dtype——`lastSort`/`totalSort` 补 u32 同址视图承载与 `lastTopk` 的搬运;原 int32/float 走 b16 的窗口现按 sizeof 落 b32(同字节不同原语) |
-| `copy_{gm,ubuf}_*_align_b16`(跨核中继 4B sync 窗口) | `DataCopyPad`(b32 原语,同字节) | 4B scratch 仍钉在 UB 偏移 0(与 `totalSort[0]` 别名,靠调用点 MTE3→S fence 保护),行为不变 |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(scores/in/lastSort/lastTopk/topkIndices/seqPositions/sortIndices/defaultTopkIndices/val) | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | helper 允许 float*↔uint32_t* 跨类型,DataCopyPad 要求 dst/src 同 dtype——`lastSortUb`/`totalSortUb` 在调用点以 `ReinterpretCast<uint32_t>` 派生 u32 同址视图承载与 `lastTopk` 的搬运;原 int32/float 走 b16 的窗口现按 sizeof 落 b32(同字节不同原语) |
+| `copy_{gm,ubuf}_*_align_b16`(跨核中继 4B sync 窗口) | `DataCopyPad`(b32 原语,同字节) | 4B scratch 仍钉在 UB 偏移 0(与 `totalSortUb[0]` 别名,靠调用点 MTE3→S fence 保护),行为不变 |
 | `set_flag`/`wait_flag`(S/MTE3、MTE2/S、V/MTE2、MTE2/V、MTE3/V、V/MTE3、MTE3/MTE2、MTE2/MTE3、MTE3/S、V/S、S/V 全部方向) | `SetFlag`/`WaitFlag<HardEvent::…>` | 逐条平移,事件编排(含 EVENT_ID0+curr 动态 ID)不变 |
 | `pipe_barrier(PIPE_V)` | `PipeBarrier<PIPE_V>()` | 逐条平移 |
 | `set_atomic_none`(CUBE/VEC 两处) | `SetAtomicNone()` | 逐条平移 |
@@ -253,10 +253,10 @@ V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candida
 | `vreducev2` ×2(CandidateEmit 抽 id/输出行,!731 增量) | `GatherMask` A5 立即数形态(pattern 2) | 同末 tile 收尾两处的判据与形态,调用后恢复全掩码 |
 | `SetMask(N)` + `vector_dup(…, 1,1,1,8,0)` + 恢复(candidate gap 垫/尾段,!731 增量) | `Duplicate` Level-0 `mask[]` 形态 + 保留 `set_vector_mask(-1,-1)` 恢复行 | mask[0]=低 N 位(`SetMask` 语义)、mask[1]=0;元素粒度基址非 32B 对齐,不能折叠 count |
 | `SetMask(remain)` + 尾段 `vsub/vmul/vadd(…, 1, 1,1,1,8,8,8)`(mode 2 尾段,!731 增量) | `Sub/Mul/Add` Level-0 `mask[]` + `BinaryRepeatParams(1,1,1,8,8,8)` | mask 折叠进各调用实参,恢复行原样保留 |
-| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(candidateRelay/candidates 行,!731 增量) | `DataCopyPad`(b32 原语,同字节) | `candidatesGm` 为 int32(有符号 -1 pad 比较)、`candidateRelayGm` 为 u32(匹配 `lastSortU32`/`totalSortU32` 同 dtype 面) |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(candidateRelay/candidates 行,!731 增量) | `DataCopyPad`(b32 原语,同字节) | `candidatesGm` 为 int32(有符号 -1 pad 比较)、`candidateRelayGm` 为 u32(匹配 `lastSortUb`/`totalSortUb` 调用点派生的 u32 同址视图同 dtype 面) |
 | `copy_ubuf_to_ubuf(mergeOut, candLocal, …)`(candidate 首 chunk 摆位,!731 增量) | `DataCopy(Local,Local, DataCopyParams)` | 同字段平移;保留原始字节搬运语义(NaN pad 位模式,见管线契约 2) |
 
-UB 侧为"地址簿 + 同址视图"模式:raw `__ubuf__` 槽位只保留 `mrgSortBuf0`/`mrgSortBuf1` 两个排序缓冲(candidate 子缓冲族由 `mrgSortBuf1` 派生;`mrgSortBuf0` 另作 `index0S32` 视图的 KmUbView 锚点),其余槽位(in/lastSort/out/sortIndices/defaultTopkIndices/totalSort)仅保留 `(TPosition, addr, size)` 三参构造的 `LocalTensor` 视图;`mrgSortBuf0` 带 float+uint32 双视图、`sortIndicesUb` 带 uint32+int32 双视图、`lastSortUb`/`totalSortUb` 各带 float+uint32 双视图(后者专用于 lastTopk GM 方向的同 dtype DataCopyPad)。GM 侧地址簿(queryStartLoc/queryLens/cachedLens/blockTables/lastTopk/seqPositions/topkIndices/candidates/candidateRelay/sync/kScaleCache)全部只保留 `GlobalTensor` 成员,Init 一次绑定。
+UB 侧为"单一视图"模式:全部槽位(in/lastSort/out/sortIndices/defaultTopkIndices/mrgSortBuf0/mrgSortBuf1/totalSort)仅保留 `(TPosition, addr, size)` 三参构造的 `LocalTensor` 视图,不再持 raw `__ubuf__` 槽位;`mrgSortBuf0Ub` 的 float+uint32 双 dtype 面、`sortIndicesUb` 的 uint32+int32 双 dtype 面、`lastSortUb`/`totalSortUb` 的 float+uint32 面(后者专用于 lastTopk GM 方向的同 dtype DataCopyPad)都在调用点经 `ReinterpretCast` 按需派生;candidate 子缓冲族由 `mrgSortBuf1Ub` 的 `(__ubuf__ float *)view.GetPhyAddr()` 桥接基址派生。GM 侧地址簿(queryStartLoc/queryLens/cachedLens/blockTables/lastTopk/seqPositions/topkIndices/candidates/candidateRelay/sync/kScaleCache)全部只保留 `GlobalTensor` 成员,Init 一次绑定。
 
 **有意保留的 CCE 表面**(与树归约同类;`ffts` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 
@@ -270,11 +270,11 @@ UB 侧为"地址簿 + 同址视图"模式:raw `__ubuf__` 槽位只保留 `mrgSor
 **迁移注意事项(备案)**:
 
 - 末 tile `topKSortRepeat<=1` 分支的 `copy_ubuf_to_ubuf(out[curr], index0, 0, 1, topK*4, 0, 0)` 以 **32B 块**计的 lenBurst=`topK*4` 是预存在的 32× 过拷(topK≤32 分支内,topK*128B ≤ 4KB,`out` 缓冲 ≥2048 槽 = 8KB,越界垃圾仍落在缓冲内、写出 GM 的部分只取 `outStride` 窗口,无害);迁移按 `DataCopyParams{1, topK*4, 0, 0}` 原字段平移,该行为逐位保留,不修;
-- 跨核中继的 4B sync scratch 与 `totalSort[0]`(UB 偏移 0)别名是原设计:`SetNextCore` 调用点先 `SetFlag/WaitFlag<HardEvent::MTE3_S>` 排空 MTE3 队列再写,下一任务使用 totalSort 前必被重写;迁移保持同址同宽,不重排。
+- 跨核中继的 4B sync scratch 与 `totalSortUb[0]`(UB 偏移 0)别名是原设计:`SetNextCore` 调用点先 `SetFlag/WaitFlag<HardEvent::MTE3_S>` 排空 MTE3 队列再写,下一任务使用 totalSortUb 前必被重写;迁移保持同址同宽,不重排。
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-`Init`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`)手动排布全部片上缓冲:AIC 侧(`__DAV_C220_CUBE__`)依次在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上累进 `bufferAddr` 偏移,L1 四个缓冲连续排布,L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排;AIV 侧(`__DAV_C220_VEC__`)在 UB 上排布,低地址区自 0 顺序累进、`mrgSortBuf0` 钉在顶端,`assert(off <= invoff)` 保证低区不越界。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
+`Init`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`)手动排布全部片上缓冲:AIC 侧(`__DAV_C220_CUBE__`)依次在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上累进 `bufferAddr` 偏移,L1 四个缓冲连续排布,L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排;AIV 侧(`__DAV_C220_VEC__`)在 UB 上排布,低地址区自 0 顺序累进、`mrgSortBuf0Ub` 钉在顶端,`assert(off <= invoff)` 保证低区不越界。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参,见 `INDEXER_TOPK_FUNC_DEFINE` / `INDEXER_TOPK_C8_FUNC_DEFINE`):`Dtype` 为 q/KCache 元素类型,`WeightDtype` 为 weight 与 per-head QK 得分类型,`MatDtype` 为 mmad 累加器类型——浮点路径为 `<fp16|bf16, float, fp16|bf16, fp16|bf16>`(2B/2B/4B),C8 路径为 `<int8_t, int32_t, half, float>`(1B/2B/4B);`WeightDtype` 在所有路径恒为 2B,故 UB 布局与 dtype 无关。下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布),单份大小列为与代码一致的字节数公式;占用列为典型模型配置下该变量的实际字节数(含乒乓份数)——两条路径同取 nHeads=64、headDim=128、blockSize=128,占用差异仅来自 dtype。
 
@@ -314,18 +314,18 @@ dtype 记法(模板实参,见 `INDEXER_TOPK_FUNC_DEFINE` / `INDEXER_TOPK_C8_FUNC
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 
-低地址区各槽位按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐推进;`totalSort` 槽位额外加 `UB_BANK_CONFLICT_OFFSET=256B` 垫片,使其后缓冲相对 512B bank group 行错开半行,与钉在 UB 顶端的 `mrgSortBuf0`(512B 对齐)错开以避免 bank conflict;`mrgSortBuf0` 起点 `invoff = UB_SIZE - ROUND_UP(MAX_INDEXER_KV_TILE_LEN*2*sizeof(float), UB_BANKGROUP_ROW_SIZE=512)` = 163840。占用与 dtype 无关(`WeightDtype` 恒 2B);非 packTail 列按 `topK=2048`,packTail 列按 GLM-5.3 模型路径 `poolTopK=512, kpool=4, outWidth=2051, outStride=2176` 计。
+低地址区各槽位按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐推进;`totalSortUb` 槽位额外加 `UB_BANK_CONFLICT_OFFSET=256B` 垫片,使其后缓冲相对 512B bank group 行错开半行,与钉在 UB 顶端的 `mrgSortBuf0Ub`(512B 对齐)错开以避免 bank conflict;`mrgSortBuf0Ub` 起点 `invoff = UB_SIZE - ROUND_UP(MAX_INDEXER_KV_TILE_LEN*2*sizeof(float), UB_BANKGROUP_ROW_SIZE=512)` = 163840。占用与 dtype 无关(`WeightDtype` 恒 2B);非 packTail 列按 `topK=2048`,packTail 列按 GLM-5.3 模型路径 `poolTopK=512, kpool=4, outWidth=2051, outStride=2176` 计。
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 大小(每份) | 非 packTail 占用(B, topK=2048) | packTail 占用(B, outStride=2176) |
 |---|---|---|---|---|---|---|
-| `totalSort` | 8192 float(`MAX_TOPK_NUM*4`,值+索引交错对) | float | 1 | 32768 B | 33024(槽位,含垫片) | 33024 |
-| `mrgSortBuf1` | 8192 float(`MAX_INDEXER_KV_TILE_LEN*2`) | float | 1 | 32768 B | 32768 | 32768 |
+| `totalSortUb` | 8192 float(`MAX_TOPK_NUM*4`,值+索引交错对) | float | 1 | 32768 B | 33024(槽位,含垫片) | 33024 |
+| `mrgSortBuf1Ub` | 8192 float(`MAX_INDEXER_KV_TILE_LEN*2`) | float | 1 | 32768 B | 32768 | 32768 |
 | `sortIndices` | 4096 uint32(`MAX_INDEXER_KV_TILE_LEN`) | uint32 | 1 | 16384 B | 16384 | 16384 |
 | `defaultTopkIndices` | `outStride` uint32 | uint32 | 1 | `ROUND_UP(outStride*4,256)` B | 8192 | 8704 |
 | `in` | 4096 WeightDtype(`MAX_INDEXER_KV_TILE_LEN`) | WeightDtype | 2(事件0/1) | 8192 B | 16384 | 16384 |
 | `lastSort` | 4096 float(`MAX_TOPK_NUM*2`,值+索引对) | float | 2(事件2/3) | 16384 B | 32768 | 32768 |
 | `out` | `max(outStride, MAX_TOPK_NUM)` uint32 | uint32 | 2(事件0/1) | `ROUND_UP(max(outStride,MAX_TOPK_NUM)*4,256)` B | 16384 | 17408 |
-| `mrgSortBuf0` | 8192 float(`MAX_INDEXER_KV_TILE_LEN*2`) | float | 1 | 32768 B | 32768 | 32768 |
+| `mrgSortBuf0Ub` | 8192 float(`MAX_INDEXER_KV_TILE_LEN*2`) | float | 1 | 32768 B | 32768 | 32768 |
 | **合计** | | | | | **188672** | **190208** |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
@@ -343,5 +343,5 @@ dtype 记法(模板实参,见 `INDEXER_TOPK_FUNC_DEFINE` / `INDEXER_TOPK_C8_FUNC
 
 - **L0B 与 L1 是上限配置的实际卡点**:浮点路径 nHeads=64、blockSize=128 时 L0B 恰好占满 64KB(100%)、L1 达 94.5%、CO1 达 62.5%——断言注释 `Consider L0C capacity` 按 CO1=128KB 成立(blockSize 翻倍到 256 时 `qkl0cBuf+l0cBuf` 共 163840 B 溢出 CO1),但最先被卡住的仍是 L0B;
 - `ql1Buf`(query tile 全量 q)按 `MAX_INDEXER_Q_TILE_LEN=24` 编译期上限分配(浮点 393216 B),独占 L1 的 79.3%,是绝对大头;运行期 tile 由 host 按负载经 `qTileOverride` launch 参数传入(kernel 钳到 ≤24),L1 分配不随运行期 tile 缩小;C8 路径 q/K 为 1B,L1/L0A/L0B 占用更低,L0C 两路径相同(`MatDtype` 均 4B);
-- UB 布局与 dtype 无关(`WeightDtype` 恒 2B):非 packTail 低地址区 155904 B(topK=2048)+ 顶端 `mrgSortBuf0` 32768 B = 188672 B;packTail 低地址区 157440 B(outStride=2176)+ 32768 B = 190208 B,`[off, invoff)` 仍余 6400 B。`defaultTopkIndices` 随 `outStride = ROUND_UP(topK*kpool + kpool - 1, 128)` 缩放,两份 `out` 按 `max(outStride, MAX_TOPK_NUM)` 保留旧输出缓冲契约;host 除 `topK <= MAX_TOPK_NUM=2048` 外还校验 packTail 的 `outWidth <= MAX_TOPK_RUN_NUM=2176`,二者共同构成该表的容量来源;
-- 跨核接力(`kvSplit=1`)的标量 `val`(`SetNextCore`/`WaitPrevCore`/`ResetPrevCore`)固定借用 UB 偏移 0 的 4 字节,与 `totalSort` 首元素别名(见上文 `kvSplit=1` 段),不占独立槽位。
+- UB 布局与 dtype 无关(`WeightDtype` 恒 2B):非 packTail 低地址区 155904 B(topK=2048)+ 顶端 `mrgSortBuf0Ub` 32768 B = 188672 B;packTail 低地址区 157440 B(outStride=2176)+ 32768 B = 190208 B,`[off, invoff)` 仍余 6400 B。`defaultTopkIndices` 随 `outStride = ROUND_UP(topK*kpool + kpool - 1, 128)` 缩放,两份 `out` 按 `max(outStride, MAX_TOPK_NUM)` 保留旧输出缓冲契约;host 除 `topK <= MAX_TOPK_NUM=2048` 外还校验 packTail 的 `outWidth <= MAX_TOPK_RUN_NUM=2176`,二者共同构成该表的容量来源;
+- 跨核接力(`kvSplit=1`)的标量 `val`(`SetNextCore`/`WaitPrevCore`/`ResetPrevCore`)固定借用 UB 偏移 0 的 4 字节,与 `totalSortUb` 首元素别名(见上文 `kvSplit=1` 段),不占独立槽位。

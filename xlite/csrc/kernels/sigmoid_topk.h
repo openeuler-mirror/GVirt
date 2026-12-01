@@ -51,8 +51,8 @@ public:
         // SelectTopK() unconditionally 4-way merges (vmrgsort4), so the bitonic sort needs at
         // least 4 * SORT_BLOCK_SIZE candidates. Models with few routed experts -- GLM-4.7-Flash
         // has 64 with nGroup=1, so nScores=64 -- would otherwise underflow `tailLen` and make
-        // vmrgsort4 read and write past sortTmp/sortMrgTmp. Pad the sort width up and size every
-        // buffer the sort touches for the padded width. For all previously supported shapes
+        // vmrgsort4 read and write past sortTmpUb/sortMrgTmpUb. Pad the sort width up and size
+        // every buffer the sort touches for the padded width. For all previously supported shapes
         // sortPad <= pad, so the layout is unchanged (DeepSeek-V3: nScores=128 -> no regression).
         this->nSortScores = MAX(nScores, (uint32_t)(4 * SORT_BLOCK_SIZE));
         this->topK = topK;
@@ -75,20 +75,15 @@ public:
         indicesInUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, idxPad / sizeof(uint32_t));
         off += idxPad;
-        routingMapOut = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         routingMapOutUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
         off += pad;
         weightsOutUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
         off += pad;
-        calc_unbiased = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         calcUnbiasedUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
-        calcUnbiasedU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
         off += pad;
         calcUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
         off += pad;
-        this->scores = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         scoresUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, idxPad / sizeof(float));
         off += idxPad;
         indicesUb =
@@ -101,31 +96,18 @@ public:
                                                VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
         off += VECTOR_MAX_BYTESIZE;
         reduceTmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
-        reduceTmpU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
         off += pad;
-        sortTmp = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         sortTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(float));
         off += 2 * idxPad;
-        sortMrgTmp = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         sortMrgTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(float));
-        sortMrgTmpU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(uint32_t));
-        sortMrgTmpS32 =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(int32_t));
         off += 2 * idxPad;
         weightsTopKUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
                                            VECTOR_MAX_BYTESIZE / sizeof(float));
-        weightsTopKU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
-                                               VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
         off += VECTOR_MAX_BYTESIZE;
-        indicesTopK = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         indicesTopKUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
-        indicesTopKS32 =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(int32_t));
         off += pad;
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             scoresInTmpUb =
@@ -134,7 +116,7 @@ public:
             weightsOutTmpUb =
                 LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, padDtype / sizeof(Dtype));
         }
-        // GatherMask pattern-form src0 (sortTmp/sortMrgTmp) invariant: keep the
+        // GatherMask pattern-form src0 (sortTmpUb/sortMrgTmpUb) invariant: keep the
         // whole layout below the guard line (UB_GATHERMASK_GUARD).
         assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
     }
@@ -244,7 +226,8 @@ public:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         Duplicate(routingMapOutUb, uint32_t(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
         PipeBarrier<PIPE_V>();
-        DumpBuffer(routingMapOut, "routingMapOut [clean]", 5, 1, 0, true);
+        DumpBuffer((__ubuf__ uint32_t *)routingMapOutUb.GetPhyAddr(), "routingMapOut [clean]", 5, 1,
+                   0, true);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
         Duplicate(weightsOutUb, float(0), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
@@ -298,11 +281,12 @@ public:
         Add(calcUb, reduceTmpUb, calcUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
 
-        // 1 / (1 + exp(-x)) — reduceTmp still holds 1, no need to refill it.
+        // 1 / (1 + exp(-x)) — reduceTmpUb still holds 1, no need to refill it.
         Div(calcUnbiasedUb, reduceTmpUb, calcUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
 
-        DumpBuffer(calc_unbiased, "calc_unbiased", 160, 1, 0, false);
+        DumpBuffer((__ubuf__ float *)calcUnbiasedUb.GetPhyAddr(), "calc_unbiased", 160, 1, 0,
+                   false);
     }
 
     __aicore__ inline void CalcGroupScores()
@@ -311,7 +295,7 @@ public:
             // Add bias
             Add(scoresUb, calcUnbiasedUb, biasInUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
             PipeBarrier<PIPE_V>();
-            DumpBuffer(scores, "scores", 160, 1, 0, false);
+            DumpBuffer((__ubuf__ float *)scoresUb.GetPhyAddr(), "scores", 160, 1, 0, false);
             return;
         }
         float min = -3.4028235e+38;
@@ -349,10 +333,10 @@ public:
         // residue in the register (SetMaskNorm only switches back to normal
         // mode), so the full-mask restore below is mandatory.
         uint64_t rsvdCnt = 0;
-        // Pattern-form src0 (sortTmp) sits in the capped low-region layout; the
+        // Pattern-form src0 (sortTmpUb) sits in the capped low-region layout; the
         // dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(groupIndicesUb, KmUbView((__ubuf__ uint32_t *)sortTmp, 64), (uint8_t)2, true,
-                   nTopkGroup * 2, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        GatherMask(groupIndicesUb, KmUbView((__ubuf__ uint32_t *)sortTmpUb.GetPhyAddr(), 64),
+                   (uint8_t)2, true, nTopkGroup * 2, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
 
@@ -394,7 +378,7 @@ public:
         uint64_t nSortBlocks = nSortScores / SORT_BLOCK_SIZE;
         uint64_t tailLen = nSortBlocks > 4 ? nSortBlocks - 4 : 0;
 
-        DumpBuffer(sortTmp, "sortTmp 0", 160, 2);
+        DumpBuffer((__ubuf__ float *)sortTmpUb.GetPhyAddr(), "sortTmp 0", 160, 2);
 
         DataCopy(sortTmpUb, sortMrgTmpUb,
                  DataCopyParams(1,
@@ -402,7 +386,7 @@ public:
                                     4 * SORT_RESULT_BLOCK_SIZE * sizeof(uint32_t), BLOCK_SIZE),
                                 0, 0));
         PipeBarrier<PIPE_V>();
-        DumpBuffer(sortMrgTmp, "sortMrgTmp 1", 160, 2);
+        DumpBuffer((__ubuf__ float *)sortMrgTmpUb.GetPhyAddr(), "sortMrgTmp 1", 160, 2);
 
         for (int i = 4; i < 4 + tailLen; i++) {
             // Running result (i blocks) merged with the next block, two ways
@@ -422,8 +406,9 @@ public:
                                    (i + 1) * SORT_RESULT_BLOCK_SIZE * sizeof(uint32_t), BLOCK_SIZE),
                                0, 0));
             PipeBarrier<PIPE_V>();
-            DumpBuffer(sortMrgTmp, "sortMrgTmp 3", 160, 2);
-            DumpBuffer(sortMrgTmp, "sortMrgTmp 3", 160, 2, 1, true);
+            DumpBuffer((__ubuf__ float *)sortMrgTmpUb.GetPhyAddr(), "sortMrgTmp 3", 160, 2);
+            DumpBuffer((__ubuf__ float *)sortMrgTmpUb.GetPhyAddr(), "sortMrgTmp 3", 160, 2, 1,
+                       true);
         }
 
         // GatherMask pattern 2 (odd lanes) extracts the topK index payload from
@@ -432,32 +417,36 @@ public:
         // Mask-residue handling as in CalcGroupScores: the full-mask restore
         // below is mandatory.
         uint64_t rsvdCnt = 0;
-        GatherMask(indicesTopKUb, sortMrgTmpU32, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        GatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
+                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
-        DumpBuffer(indicesTopK, "indicesTopK 4", 160, 1, 0, true);
+        DumpBuffer((__ubuf__ uint32_t *)indicesTopKUb.GetPhyAddr(), "indicesTopK 4", 160, 1, 0,
+                   true);
 
         // srcBlkStride=0 keeps the non-canonical stride: the 8 source blocks of
         // the repeat re-read the same 32B block (indices repeat every 8 lanes);
         // Level-2 would normalize the stride and change behavior, so pass
         // Level-0 with the original strides.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Muls(sortMrgTmpS32, indicesTopKS32, (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
+        Muls(sortMrgTmpUb.ReinterpretCast<int32_t>(), indicesTopKUb.ReinterpretCast<int32_t>(),
+             (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
         PipeBarrier<PIPE_V>();
-        // Gather Level-0: src binds the u32 view of calc_unbiased at the same
-        // address; the mask counts elements (64 = full-mask repeat=1);
-        // dstRepStride=0 is inert at repeat=1.
-        Gather(weightsTopKU32, calcUnbiasedU32, sortMrgTmpU32, 0, (uint64_t)VECTOR_MAX_NUM_OF_FP32,
-               1, 0);
+        // Gather Level-0: src binds the ReinterpretCast u32 view of calcUnbiasedUb
+        // at the same address; the mask counts elements (64 = full-mask
+        // repeat=1); dstRepStride=0 is inert at repeat=1.
+        Gather(weightsTopKUb.ReinterpretCast<uint32_t>(),
+               calcUnbiasedUb.ReinterpretCast<uint32_t>(), sortMrgTmpUb.ReinterpretCast<uint32_t>(),
+               0, (uint64_t)VECTOR_MAX_NUM_OF_FP32, 1, 0);
         PipeBarrier<PIPE_V>();
 
         // kernel_macro.h ReduceSum tree-reduction helper.
         ReduceSum(reduceTmpUb, weightsTopKUb, topK);
-        Brcb(reduceTmpU32, reduceTmpU32, 1, BrcbRepeatParams(0, 0));
+        Brcb(reduceTmpUb.ReinterpretCast<uint32_t>(), reduceTmpUb.ReinterpretCast<uint32_t>(), 1,
+             BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         if (normTopKProb) {
-            // src1 stride (0, 0) broadcasts reduceTmp[0..7] per 32B block;
+            // src1 stride (0, 0) broadcasts reduceTmpUb[0..7] per 32B block;
             // Level-0 keeps the non-canonical stride (same rationale as the
             // vmuls above).
             Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
@@ -474,7 +463,7 @@ public:
         for (int i = 0; i < topK; ++i) {
             uint32_t idx = indicesTopKUb.GetValue(i);
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set).
-            bitmapSet((__ubuf__ uint64_t *)routingMapOut, idx);
+            bitmapSet((__ubuf__ uint64_t *)routingMapOutUb.GetPhyAddr(), idx);
             weightsOutUb.SetValue(idx, weightsTopKUb.GetValue(i));
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
@@ -496,7 +485,8 @@ public:
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         }
 
-        DumpBuffer(routingMapOut, "routingMapOut [final]", 5, 1, 0, true);
+        DumpBuffer((__ubuf__ uint32_t *)routingMapOutUb.GetPhyAddr(), "routingMapOut [final]", 5, 1,
+                   0, true);
         DataCopyPad(
             routingMapGm[tokenIdx * nRoutedExperts / BIT_SIZE_OF_U32], routingMapOutUb,
             DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(uint32_t) / BIT_SIZE_OF_U32), 0,
@@ -531,19 +521,12 @@ private:
     GlobalTensor<uint32_t> indicesGm;
     GlobalTensor<uint32_t> routingMapGm;
 
-    // Raw __ubuf__ address-book slots kept for the retained raw-pointer surfaces:
-    // DumpBuffer debugging, the kernel_macro.h bitmapSet helper, and the
-    // pattern-form GatherMask src reinterpret below.
-    __ubuf__ uint32_t *routingMapOut;
-    __ubuf__ float *calc_unbiased;
-    __ubuf__ float *scores;
-    __ubuf__ float *sortTmp;
-    __ubuf__ float *sortMrgTmp;
-    __ubuf__ uint32_t *indicesTopK;
-
-    // Same-address LocalTensor views (AscendC call surface).
-    // calc_unbiased/sortMrgTmp/reduceTmp/weightsTopK/indicesTopK carry extra
-    // width-specific views for the int32/uint32 semantics of Gather/Brcb/Muls.
+    // UB slots as LocalTensor views (the AscendC call surface). The retained
+    // raw-pointer surfaces -- DumpBuffer debugging and the kernel_macro.h
+    // bitmapSet helper -- bridge through (__ubuf__ T *)view.GetPhyAddr() at
+    // the call sites; the int32/uint32 semantics of Gather/Brcb/Muls and the
+    // pattern-form GatherMask src reinterpret derive same-address views on
+    // the spot via ReinterpretCast.
     LocalTensor<float> scoresInUb;
     LocalTensor<Dtype> scoresInTmpUb;
     LocalTensor<float> biasInUb;
@@ -552,22 +535,16 @@ private:
     LocalTensor<float> weightsOutUb;
     LocalTensor<Dtype> weightsOutTmpUb;
     LocalTensor<float> calcUnbiasedUb;
-    LocalTensor<uint32_t> calcUnbiasedU32;
     LocalTensor<float> calcUb;
     LocalTensor<float> scoresUb;
     LocalTensor<uint32_t> indicesUb;
     LocalTensor<float> groupScoresUb;
     LocalTensor<uint32_t> groupIndicesUb;
     LocalTensor<float> reduceTmpUb;
-    LocalTensor<uint32_t> reduceTmpU32;
     LocalTensor<float> sortTmpUb;
     LocalTensor<float> sortMrgTmpUb;
-    LocalTensor<uint32_t> sortMrgTmpU32;
-    LocalTensor<int32_t> sortMrgTmpS32;
     LocalTensor<float> weightsTopKUb;
-    LocalTensor<uint32_t> weightsTopKU32;
     LocalTensor<uint32_t> indicesTopKUb;
-    LocalTensor<int32_t> indicesTopKS32;
 };
 
 #define SIGMOID_TOPK_FUNC_DEFINE(dtype)                                                            \

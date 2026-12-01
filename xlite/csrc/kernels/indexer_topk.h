@@ -127,9 +127,9 @@ public:
         this->candGroupsPerChunk =
             candidateBlockSize > 0 ? MAX_INDEXER_KV_TILE_LEN / candidateBlockSize : 0;
         // candidates keeps int32 (CandLowerBound's signed -1 pad compares);
-        // candidateRelay uses a u32 view to match lastSortU32/totalSortU32 for the
-        // score+index pair DataCopyPad (same dtype on both faces). Null pointers
-        // follow the kScaleCacheGm precedent (never read in mode 0).
+        // candidateRelay uses a u32 view to match lastSortUb/totalSortUb's u32 faces
+        // for the score+index pair DataCopyPad (same dtype on both faces). Null
+        // pointers follow the kScaleCacheGm precedent (never read in mode 0).
         this->candidatesGm.SetGlobalBuffer((__gm__ int32_t *)candidates);
         this->candidateRelayGm.SetGlobalBuffer((__gm__ uint32_t *)candidateRelay);
 
@@ -224,22 +224,15 @@ public:
         // totalSort use
         uint64_t off = 0;
         this->totalSortUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 4);
-        // u32 view of the score+index pairs (same-dtype DataCopyPad toward lastTopk GM).
-        this->totalSortU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 4);
         // MrgSort's dst alternates mrgSortBuf0/1; totalSort only receives
         // isFirst copies, chunk merges and the final vmuls (4*MAX_TOPK_NUM floats).
         off += ROUND_UP(MAX_TOPK_NUM * 4 * sizeof(float) + UB_BANK_CONFLICT_OFFSET,
                         UB_BANKGROUP_ROW_SIZE) -
                UB_BANK_CONFLICT_OFFSET;
         // see `mrgSortBuf0`; separating the two mrgSort buffers to avoid bank conflict in A2/A3
-        this->mrgSortBuf1 = reinterpret_cast<__ubuf__ float *>(off);
         this->mrgSortBuf1Ub =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, MAX_INDEXER_KV_TILE_LEN * 2);
         off += ROUND_UP(MAX_INDEXER_KV_TILE_LEN * 2 * sizeof(float), VECTOR_MAX_BYTESIZE);
-        // int32 view feeds the Level-2 `Adds` of the running sortIndices offset.
-        this->sortIndicesS32 =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, MAX_INDEXER_KV_TILE_LEN);
         this->sortIndicesUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, MAX_INDEXER_KV_TILE_LEN);
         off += ROUND_UP(MAX_INDEXER_KV_TILE_LEN * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
@@ -259,15 +252,9 @@ public:
         off += ROUND_UP(MAX_INDEXER_KV_TILE_LEN * sizeof(WeightDtype), VECTOR_MAX_BYTESIZE);
         this->lastSortUb[0] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 2);
-        // u32 view of the score+index pairs: the lastTopk GM DataCopyPad needs
-        // dst/src of the same dtype (the old helper allowed float* <- uint32_t*).
-        this->lastSortU32[0] =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 2);
         off += ROUND_UP(MAX_TOPK_NUM * 2 * sizeof(float), VECTOR_MAX_BYTESIZE);
         this->lastSortUb[1] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 2);
-        this->lastSortU32[1] =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, MAX_TOPK_NUM * 2);
         off += ROUND_UP(MAX_TOPK_NUM * 2 * sizeof(float), VECTOR_MAX_BYTESIZE);
 
         // out
@@ -288,21 +275,19 @@ public:
         uint64_t invoff =
             UB_SIZE - UB_GATHERMASK_GUARD -
             ROUND_UP(MAX_INDEXER_KV_TILE_LEN * 2 * sizeof(float), UB_BANKGROUP_ROW_SIZE);
-        this->mrgSortBuf0 = reinterpret_cast<__ubuf__ float *>(invoff);
-        // float view (scores / vmuls src) + uint32 view (vbitsort index payload /
-        // insertion-sort scalar accesses) of the same buffer.
+        // float view (scores / vmuls src) of the same buffer; the uint32 view
+        // (vbitsort index payload / insertion-sort scalar accesses) is derived at
+        // the call sites via ReinterpretCast.
         this->mrgSortBuf0Ub =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)invoff, MAX_INDEXER_KV_TILE_LEN * 2);
-        this->mrgSortBuf0U32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)invoff,
-                                                     MAX_INDEXER_KV_TILE_LEN * 2);
         assert(off <= invoff);
 #endif
     }
 
     // ---- cross-core relay (kvSplit=1 only): software ring over the `sync` GM flags ----
-    // The 4B sync scratch deliberately reuses the dead totalSort[0] window at UB
-    // address 0: callers drain totalSort to GM (and fence MTE3->S) before
-    // SetNextCore/ResetPrevCore, and the next task rewrites totalSort before
+    // The 4B sync scratch deliberately reuses the dead totalSortUb[0] window at UB
+    // address 0: callers drain totalSortUb to GM (and fence MTE3->S) before
+    // SetNextCore/ResetPrevCore, and the next task rewrites totalSortUb before
     // reading it. Same address, same 4B access width as the legacy pointer.
     __aicore__ inline void SetNextCore()
     {
@@ -578,17 +563,15 @@ public:
         uint32_t candTopkBlocks = this->candidateTopkBlocks;
         int candBlockSize = (int)this->candidateBlockSize;
         uint32_t gTotal =
-            (uint32_t)(p0 + candBlockSize) / candBlockSize;       // ceil((p0+1)/candBlockSize)
-        __ubuf__ int32_t *row = (__ubuf__ int32_t *)mrgSortBuf1;  // [0, candTopkBlocks)
-        __ubuf__ int32_t *ramp =
-            (__ubuf__ int32_t *)(mrgSortBuf1 + candTopkBlocks);  // [0, candTopkBlocks)
-        __ubuf__ int32_t *negOne = (__ubuf__ int32_t *)(mrgSortBuf1 + 2 * candTopkBlocks);
-        // Same-address s32 views; the emit DataCopyPad matches candidatesGm's dtype.
-        LocalTensor<int32_t> rowUb = KmUbView(row, candTopkBlocks);
-        LocalTensor<int32_t> rampUb = KmUbView(ramp, candTopkBlocks);
-        LocalTensor<int32_t> negOneUb = KmUbView(negOne, candTopkBlocks);
+            (uint32_t)(p0 + candBlockSize) / candBlockSize;  // ceil((p0+1)/candBlockSize)
+        // Same-address s32 views over the mrgSortBuf1 sub-windows [0, W) / [W, 2W) /
+        // [2W, 3W); the emit DataCopyPad matches candidatesGm's dtype.
+        LocalTensor<int32_t> rowUb = mrgSortBuf1Ub.ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> rampUb = mrgSortBuf1Ub[candTopkBlocks].ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> negOneUb =
+            mrgSortBuf1Ub[2 * candTopkBlocks].ReinterpretCast<int32_t>();
         uint32_t wRep = DIV_ROUND_UP(candTopkBlocks, calcPad);
-        Adds(rampUb, sortIndicesS32, -(int32_t)sortIndicesStart,
+        Adds(rampUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
              (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
         Duplicate(negOneUb, -1, (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
@@ -642,6 +625,9 @@ public:
         // scratch at 10*groupsPerChunk; the merge output overwrites the head once the work
         // vectors die ((candTopkBlocks+groupsPerChunk)*2 = 10*groupsPerChunk at candBlockSize
         // 8 / candTopkBlocks 2048 — the op-level gates pin this layout).
+        // Raw base of the mrgSortBuf1Ub member view: the sub-buffer family below and the
+        // raw-signature MrgSort stay on __ubuf__ pointer arithmetic.
+        __ubuf__ float *mrgSortBuf1 = (__ubuf__ float *)mrgSortBuf1Ub.GetPhyAddr();
         __ubuf__ float *groupMax = mrgSortBuf1;  // pooled group maxima
         __ubuf__ int32_t *idxVec = (__ubuf__ int32_t *)(mrgSortBuf1 + groupsPerChunk);  // group ids
         __ubuf__ int32_t *rampI =
@@ -685,7 +671,7 @@ public:
 
         // 0) per-row constants: local group ramp [0..groupsPerChunk) and its f32 form, rebuilt from
         //    the identity sortIndices head (relocated to this chunk's kvOffset).
-        Adds(rampIUb, sortIndicesS32, -(int32_t)sortIndicesStart,
+        Adds(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
              (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
         Cast(rampFUb, rampIUb, RoundMode::CAST_NONE, (uint32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
@@ -798,7 +784,7 @@ public:
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + (1 - curr));  // acquire `lastSort[1-curr]`
             // b32 primitive (same bytes); dst uses lastSort[1-curr]'s u32 view to
             // match candidateRelayGm's dtype.
-            DataCopyPad(lastSortU32[1 - curr],
+            DataCopyPad(lastSortUb[1 - curr].ReinterpretCast<uint32_t>(),
                         candidateRelayGm[(uint64_t)(tokenRowBase + idx) * 2 * candTopkBlocks],
                         DataCopyExtParams(1, (uint32_t)(lastLen * 2 * sizeof(uint32_t)), 0, 0, 0),
                         DataCopyPadExtParams<uint32_t>());
@@ -873,11 +859,11 @@ public:
         int wRep = DIV_ROUND_UP(candTopkBlocks, calcPad);
         int wRepX2 = wRep * 2;
         int wSortRep = DIV_ROUND_UP(candTopkBlocks, SORT_BLOCK_SIZE);
-        // Same-address views over the sort buffers, built once per call:
-        // index0S32 feeds the s32->f32
-        // Cast of the gathered ids, rowU32/rowS32 address the totalSort tail
-        // [3W, 4W) (the sorted row out window).
-        LocalTensor<int32_t> index0S32 = KmUbView((__ubuf__ int32_t *)mrgSortBuf0, wRep * 64);
+        // Same-address dtype views over the member sort views, built once per call:
+        // index0S32 (mrgSortBuf0's s32 face) feeds the s32->f32 Cast of the gathered
+        // ids, rowU32/rowS32 address the totalSort tail [3W, 4W) (the sorted row out
+        // window).
+        LocalTensor<int32_t> index0S32 = mrgSortBuf0Ub.ReinterpretCast<int32_t>();
         LocalTensor<uint32_t> rowU32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<uint32_t>();
         LocalTensor<int32_t> rowS32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<int32_t>();
         uint64_t rsvdCnt = 0;
@@ -893,7 +879,8 @@ public:
         // b32 primitive (same bytes); totalSort's u32 view matches candidateRelayGm's
         // dtype.
         DataCopyPad(
-            totalSortU32, candidateRelayGm[(uint64_t)(tokenRowBase + idx) * 2 * candTopkBlocks],
+            totalSortUb.ReinterpretCast<uint32_t>(),
+            candidateRelayGm[(uint64_t)(tokenRowBase + idx) * 2 * candTopkBlocks],
             DataCopyExtParams(1, (uint32_t)(candTopkBlocks * 2 * sizeof(uint32_t)), 0, 0, 0),
             DataCopyPadExtParams<uint32_t>());
         SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
@@ -903,8 +890,9 @@ public:
         // pairs' index payload into mrgSortBuf0; full-window 64-lane budget per repeat,
         // dense dst. The impl leaves the (0, mask) residue — restore the full mask
         // right after (same criterion as the Run entry pinning).
-        GatherMask(mrgSortBuf0U32, totalSortU32, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)wRepX2, 8, 0), rsvdCnt);
+        GatherMask(mrgSortBuf0Ub.ReinterpretCast<uint32_t>(),
+                   totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
+                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
         Cast(totalSortUb[(uint32_t)(2 * candTopkBlocks)], index0S32, RoundMode::CAST_NONE,
@@ -915,8 +903,8 @@ public:
              (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
         // Sort32; src1 uses mrgSortBuf0's u32 view.
-        Sort32(mrgSortBuf1Ub, totalSortUb[(uint32_t)(2 * candTopkBlocks)], mrgSortBuf0U32,
-               (int32_t)wSortRep);
+        Sort32(mrgSortBuf1Ub, totalSortUb[(uint32_t)(2 * candTopkBlocks)],
+               mrgSortBuf0Ub.ReinterpretCast<uint32_t>(), (int32_t)wSortRep);
         PipeBarrier<PIPE_V>();
         // kernel_macro.h's MrgSort helper: indexSortedUb receives whichever
         // buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
@@ -990,6 +978,9 @@ public:
             }
             return;
         }
+        // Raw base of the mrgSortBuf1Ub member view; the sub-buffer family below
+        // stays on raw-pointer arithmetic.
+        __ubuf__ float *mrgSortBuf1 = (__ubuf__ float *)mrgSortBuf1Ub.GetPhyAddr();
         __ubuf__ int32_t *rampI = (__ubuf__ int32_t *)mrgSortBuf1;  // groupsPerChunk local ramp
         __ubuf__ float *rampF = mrgSortBuf1 + groupsPerChunk;
         __ubuf__ float *dist = mrgSortBuf1 + 2 * groupsPerChunk;
@@ -1005,7 +996,7 @@ public:
         LocalTensor<float> onesFUb = KmUbView(onesF, groupsPerChunk);
         LocalTensor<float> isOutUb = KmUbView(isOut, 4096);
         LocalTensor<float> dUb = KmUbView(d, 4096);
-        Adds(rampIUb, sortIndicesS32, -(int32_t)sortIndicesStart,
+        Adds(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
              (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
         PipeBarrier<PIPE_V>();
         Cast(rampFUb, rampIUb, RoundMode::CAST_NONE, (uint32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
@@ -1123,6 +1114,8 @@ public:
             int32_t idxDiff = kvOffset - sortIndicesStart;
             if (idxDiff != 0) {
                 sortIndicesStart = kvOffset;
+                // s32 view (same address, same width) feeds the running-offset Adds.
+                LocalTensor<int32_t> sortIndicesS32 = sortIndicesUb.ReinterpretCast<int32_t>();
                 Adds(sortIndicesS32, sortIndicesS32, idxDiff,
                      (int32_t)(sortIndicesRepeats * VECTOR_MAX_NUM_OF_FP32));
             }
@@ -1250,7 +1243,8 @@ public:
                 // Mixed-dtype window (float* <- uint32_t*): lastSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    lastSortU32[curr], lastTopkGm[(uint32_t)(idx * 2 * topK)],
+                    lastSortUb[curr].ReinterpretCast<uint32_t>(),
+                    lastTopkGm[(uint32_t)(idx * 2 * topK)],
                     DataCopyExtParams(1, (uint32_t)(lastSortLen * 2 * sizeof(uint32_t)), 0, 0, 0),
                     DataCopyPadExtParams<uint32_t>());
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
@@ -1285,7 +1279,7 @@ public:
                 // Mixed-dtype window (uint32_t* <- float*): totalSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    lastTopkGm[(uint32_t)(idx * topK * 2)], totalSortU32,
+                    lastTopkGm[(uint32_t)(idx * topK * 2)], totalSortUb.ReinterpretCast<uint32_t>(),
                     DataCopyExtParams(1, (uint32_t)(MIN(topK, totalSortLen) * 2 * sizeof(uint32_t)),
                                       0, 0, 0));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2);  // release `totalSort`
@@ -1301,13 +1295,15 @@ public:
             } else {
                 // aggregate topK indices from totalSort, sort them from smallest to
                 // largest. Pattern-form GatherMask (pattern 2 = odd lanes) extracts the
-                // (score, index) pairs' index payload into mrgSortBuf0 (member u32 view;
-                // the scalar insertion sort below reads the same view); full-window
-                // 64-lane budget per repeat, dense dst. The impl leaves the (0, mask)
-                // residue — restore the full mask right after (the Level-0 calls below
-                // read the mask register).
+                // (score, index) pairs' index payload into mrgSortBuf0 (u32 view derived
+                // here; the scalar insertion sort below reads the same view);
+                // full-window 64-lane budget per repeat, dense dst. The impl leaves the
+                // (0, mask) residue — restore the full mask right after (the Level-0
+                // calls below read the mask register).
                 uint64_t rsvdCnt = 0;
-                GatherMask(mrgSortBuf0U32, totalSortU32, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
+                LocalTensor<uint32_t> mrgSortBuf0U32 = mrgSortBuf0Ub.ReinterpretCast<uint32_t>();
+                GatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                           true, VECTOR_MAX_NUM_OF_FP32,
                            GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0), rsvdCnt);
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 PipeBarrier<PIPE_V>();
@@ -1767,7 +1763,8 @@ private:
     GlobalTensor<uint32_t> seqPositionsGm;
     GlobalTensor<uint32_t> topkIndicesGm;
     // candidates keeps int32 (CandLowerBound's signed -1 pad compares); candidateRelay
-    // uses a u32 view to match lastSortU32/totalSortU32 for the same-dtype DataCopyPad.
+    // uses a u32 view to match lastSortUb/totalSortUb's u32 faces for the same-dtype
+    // DataCopyPad.
     GlobalTensor<int32_t> candidatesGm;
     GlobalTensor<uint32_t> candidateRelayGm;
     uint32_t nHeads;
@@ -1815,27 +1812,19 @@ private:
     LocalTensor<MatDtype> qkl0cBuf[PINGPONG_BUF_NUM];     // event 0/1
     LocalTensor<float> l0cBuf[PINGPONG_BUF_NUM];          // event 2/3
 #elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-    // Raw __ubuf__ sort slots, retained only for the raw-signature surfaces: the
-    // candidate functions' mrgSortBuf1 sub-buffer families and the 4B
-    // cross-core relay scratch window.
-    __ubuf__ float *mrgSortBuf0;
-    __ubuf__ float *mrgSortBuf1;
-
-    // Same-address LocalTensor views (the AscendC call surface); mrgSortBuf0 and
-    // sortIndices carry dual-width views (float+uint32 / uint32+int32), and the
-    // lastSort/totalSort u32 views serve the same-dtype DataCopyPad against the
-    // lastTopk GM rows.
+    // Sort/scoring UB slots as LocalTensor views (the AscendC call surface): the
+    // dual-dtype faces — mrgSortBuf0 float+uint32, sortIndices uint32+int32, and the
+    // lastSort/totalSort u32 faces for the same-dtype DataCopyPad against the lastTopk
+    // GM rows — are derived at the call sites via ReinterpretCast. The raw-signature
+    // surfaces (the candidate functions' mrgSortBuf1 sub-buffer families and the 4B
+    // cross-core relay scratch window) bridge through GetPhyAddr on the same views.
     LocalTensor<WeightDtype> inUb[PINGPONG_BUF_NUM];
     LocalTensor<float> lastSortUb[PINGPONG_BUF_NUM];
-    LocalTensor<uint32_t> lastSortU32[PINGPONG_BUF_NUM];
     LocalTensor<uint32_t> outUb[PINGPONG_BUF_NUM];
     LocalTensor<float> mrgSortBuf0Ub;
-    LocalTensor<uint32_t> mrgSortBuf0U32;
     LocalTensor<float> mrgSortBuf1Ub;
     LocalTensor<float> totalSortUb;
-    LocalTensor<uint32_t> totalSortU32;
     LocalTensor<uint32_t> sortIndicesUb;
-    LocalTensor<int32_t> sortIndicesS32;
     LocalTensor<uint32_t> defaultTopkIndicesUb;
     // template lanes clobbered by BuildTail, restored by RestorePrevTail
     int32_t lastTailCol = -1;

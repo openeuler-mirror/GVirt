@@ -70,24 +70,17 @@ public:
         off += pad;
         indicesInUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
-        indicesIn = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         dbg_printf("indicesIn: %lx\n", off);
         off += pad;
         dbg_printf("indices: %lx\n", off);
         off += pad;
 
-        this->topkBuf[0] = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         topkBufF32[0] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 4 * pad / sizeof(float));
-        topkBufU32[0] =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 4 * pad / sizeof(uint32_t));
         dbg_printf("topk0: %lx\n", off);
         off += 4 * pad;
-        this->topkBuf[1] = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         topkBufF32[1] =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 4 * pad / sizeof(float));
-        topkBufU32[1] =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 4 * pad / sizeof(uint32_t));
         dbg_printf("topk1: %lx\n", off);
         off += 4 * pad;
         scratchUb[0] =
@@ -100,7 +93,6 @@ public:
         off += 2 * pad;
 
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            scoresInTmp = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
             scoresDtypeUb =
                 LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, pad / 2 / sizeof(Dtype));
             dbg_printf("scoresInTmp: %lx\n", off);
@@ -212,7 +204,7 @@ public:
                         // conversion — its dtype staging view aliases scoresIn.
                         ConvertInput(scoresInF32, scoresDtypeUb,
                                      (uint16_t)DIV_ROUND_UP(CHUNK_SIZE, VECTOR_MAX_NUM_OF_FP32));
-                        DumpBuffer(scoresInTmp, "scoresInTmp", 10);
+                        DumpBuffer((__ubuf__ Dtype *)scoresDtypeUb.GetPhyAddr(), "scoresInTmp", 10);
                         PipeBarrier<PIPE_V>();
                     }
 
@@ -238,7 +230,7 @@ public:
         DataCopyPad(indicesInUb, indicesGm[offset],
                     DataCopyExtParams(1, (uint32_t)(len * sizeof(uint32_t)), 0, 0, 0),
                     DataCopyPadExtParams<uint32_t>());
-        DumpBuffer(indicesIn, "indicesIn", 10, 1, 0, true);
+        DumpBuffer((__ubuf__ uint32_t *)indicesInUb.GetPhyAddr(), "indicesIn", 10, 1, 0, true);
     }
 
     __aicore__ inline void CopyInScores(int offset, uint32_t len)
@@ -343,13 +335,13 @@ public:
         // rationale as Run's global init).
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-        DumpBuffer(topkBuf[0], "topkBuf[0]", 2048, 2, 0, false);
-        DumpBuffer(topkBuf[0], "topkBuf[0]", 2048, 2, 1, true);
+        DumpBuffer((__ubuf__ float *)topkBufF32[0].GetPhyAddr(), "topkBuf[0]", 2048, 2, 0, false);
+        DumpBuffer((__ubuf__ float *)topkBufF32[0].GetPhyAddr(), "topkBuf[0]", 2048, 2, 1, true);
     }
 
     __aicore__ inline void FillOutScores(int offset, int current)
     {
-        DumpBuffer((__ubuf__ uint32_t *)topkBuf[current], "Result", 10, 2, 1, true);
+        DumpBuffer((__ubuf__ uint32_t *)topkBufF32[current].GetPhyAddr(), "Result", 10, 2, 1, true);
 
         // GatherMask pattern 2 (odd lanes) extracts the index payload from the
         // interleaved (value, index) pairs. The mask is the per-repeat element
@@ -361,13 +353,15 @@ public:
         uint64_t rsvdCnt = 0;
         // src0 (topkBuf) lives in the low region of the capped layout — the
         // pattern-form dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(topkBufU32[1 - current], topkBufU32[current], (uint8_t)2, true,
+        GatherMask(topkBufF32[1 - current].ReinterpretCast<uint32_t>(),
+                   topkBufF32[current].ReinterpretCast<uint32_t>(), (uint8_t)2, true,
                    VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)(topK / 32), 8, 0),
                    rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopyPad(outIndicesGm[offset * topK], topkBufU32[1 - current],
+        DataCopyPad(outIndicesGm[offset * topK],
+                    topkBufF32[1 - current].ReinterpretCast<uint32_t>(),
                     DataCopyExtParams(1, (uint32_t)(topK * sizeof(uint32_t)), 0, 0, 0));
     }
 
@@ -382,23 +376,20 @@ private:
     GlobalTensor<uint32_t> queryLensGm;
     GlobalTensor<uint32_t> cachedLensGm;
 
-    // Raw __ubuf__ address-book slots kept for the retained raw-pointer
-    // surfaces: DumpBuffer debugging.
-    __ubuf__ uint32_t *indicesIn;
-    __ubuf__ float *topkBuf[2];
-    __ubuf__ Dtype *scoresInTmp;
-
     // Same-address LocalTensor views (AscendC call surface). scoresInF32 is the
     // fp32 view (Sort32 src); scoresDtypeUb is the dtype staging view (fp32:
-    // aliases scoresIn; bf16: the scoresInTmp slot); topkBufF32/topkBufU32 are
-    // the float/uint32 dual views of the interleaved value+index buffers.
+    // aliases scoresIn; bf16: the scoresInTmp slot); topkBufF32 is the float
+    // view of the interleaved value+index buffers (the uint32 index-payload
+    // view is derived at the call sites via ReinterpretCast); scratchUb is the
+    // sort workspace. The retained raw-pointer surface (DumpBuffer debugging)
+    // bridges these views to raw UB pointers on demand via GetPhyAddr instead
+    // of raw member duplicates.
     LocalTensor<float> scoresInF32;
     LocalTensor<Dtype> scoresDtypeUb;
     LocalTensor<uint32_t> indicesInUb;
     LocalTensor<uint32_t> queryLensInUb;
     LocalTensor<uint32_t> cachedLensInUb;
     LocalTensor<float> topkBufF32[2];
-    LocalTensor<uint32_t> topkBufU32[2];
     LocalTensor<float> scratchUb[2];
 };
 

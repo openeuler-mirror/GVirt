@@ -100,39 +100,25 @@ public:
         off += padSortN;
         calcUnbiasedUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, padN / sizeof(float));
-        calcUnbiasedU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, padN / sizeof(uint32_t));
         off += padN;
         reduceTmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
-        reduceTmpU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
         sortTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * padSortN / sizeof(float));
         off += 2 * padSortN;
         sortMrgTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * padSortN / sizeof(float));
-        sortMrgTmpU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
-                                              2 * padSortN / sizeof(uint32_t));
-        sortMrgTmpS32 =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, 2 * padSortN / sizeof(int32_t));
         off += 2 * padSortN;
         // COMPUTE (single, V/S-private; slot-reuse hazard handled at OUTPUT DMA stage).
         weightsTopKUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
-        weightsTopKU32 =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
         indicesTopKUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
-        indicesTopKS32 =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
         weightsSparseUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, padN / sizeof(float));
         off += padN;
-        // this-> — Init param `routingMap` (GM_ADDR) shadows this UB member.
-        this->routingMap = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         routingMapUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, padN / sizeof(uint32_t));
         off += padN;
@@ -441,8 +427,8 @@ public:
         uint64_t rsvdCnt = 0;
         // Pattern-form src0 (sortMrgTmp) sits in the capped low-region layout;
         // the dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(indicesTopKUb, sortMrgTmpU32, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        GatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
+                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
         GatherWeights();
@@ -459,13 +445,15 @@ public:
         // Level-2 would normalize the stride and change behavior, so pass
         // Level-0 with the original strides.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Muls(sortMrgTmpS32, indicesTopKS32, (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
+        Muls(sortMrgTmpUb.ReinterpretCast<int32_t>(), indicesTopKUb.ReinterpretCast<int32_t>(),
+             (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
         PipeBarrier<PIPE_V>();
         // Gather Level-0: src binds the u32 view of calc_unbiased at the same
         // address; the mask counts elements (64 = full-mask repeat=1);
         // dstRepStride=0 is inert at repeat=1.
-        Gather(weightsTopKU32, calcUnbiasedU32, sortMrgTmpU32, 0, (uint64_t)VECTOR_MAX_NUM_OF_FP32,
-               1, 0);
+        Gather(weightsTopKUb.ReinterpretCast<uint32_t>(),
+               calcUnbiasedUb.ReinterpretCast<uint32_t>(), sortMrgTmpUb.ReinterpretCast<uint32_t>(),
+               0, (uint64_t)VECTOR_MAX_NUM_OF_FP32, 1, 0);
         PipeBarrier<PIPE_V>();
     }
 
@@ -475,7 +463,8 @@ public:
     {
         // kernel_macro.h ReduceSum tree-reduction helper.
         ReduceSum(reduceTmpUb, weightsTopKUb, topK);
-        Brcb(reduceTmpU32, reduceTmpU32, 1, BrcbRepeatParams(0, 0));
+        Brcb(reduceTmpUb.ReinterpretCast<uint32_t>(), reduceTmpUb.ReinterpretCast<uint32_t>(), 1,
+             BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // src1 stride (0, 0) broadcasts reduceTmp[0..7] per 32B block; Level-0
         // keeps the non-canonical stride (same rationale as the vmuls above).
@@ -501,8 +490,9 @@ public:
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < (int)topK; ++i) {
             uint32_t idx = indicesTopKUb.GetValue(i);
-            // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set).
-            bitmapSet((__ubuf__ uint64_t *)routingMap, idx);
+            // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set);
+            // GetPhyAddr bridges the LocalTensor slot back to a raw UB pointer.
+            bitmapSet((__ubuf__ uint64_t *)routingMapUb.GetPhyAddr(), idx);
             weightsSparseUb.SetValue(idx, weightsTopKUb.GetValue(i));
         }
         SetFlag<HardEvent::S_V>(EVENT_ID0);
@@ -566,13 +556,10 @@ private:
     GlobalTensor<Dtype> outWeightsGm;
     GlobalTensor<uint32_t> routingMapGm;
 
-    // Raw __ubuf__ address-book slots kept for the retained raw-pointer surfaces:
-    // the kernel_macro.h bitmapSet helper.
-    __ubuf__ uint32_t *routingMap;  // compute, single ([N/32] bitmap -> r)
-
-    // Same-address LocalTensor views (AscendC call surface).
-    // calc_unbiased/sortMrgTmp/reduceTmp/weightsTopK/indicesTopK carry extra
-    // width-specific views for the int32/uint32 semantics of Gather/Brcb/Muls.
+    // LocalTensor UB slots (AscendC call surface). The int32/uint32 semantics of
+    // Gather/Brcb/Muls are served by inline ReinterpretCast views at the call
+    // sites; the retained raw kernel_macro.h helper (bitmapSet) consumes a
+    // GetPhyAddr()-bridged raw UB pointer.
     LocalTensor<Dtype> scoresInTmpUb[2];  // MTE2 DMA-in, ping-pong (Dtype, matches GM)
     LocalTensor<float> scoresInUb;        // V's fp32 compute buf, single (CopyIn relays into it)
     LocalTensor<float> biasInUb;
@@ -581,19 +568,13 @@ private:
     LocalTensor<uint32_t> inputIdsArrUb;    // hash: prefetched input_ids window
     LocalTensor<float> calcUb;
     LocalTensor<float> calcUnbiasedUb;
-    LocalTensor<uint32_t> calcUnbiasedU32;
     LocalTensor<float> reduceTmpUb;
-    LocalTensor<uint32_t> reduceTmpU32;
     LocalTensor<float> sortTmpUb;
     LocalTensor<float> sortMrgTmpUb;
-    LocalTensor<uint32_t> sortMrgTmpU32;
-    LocalTensor<int32_t> sortMrgTmpS32;
-    LocalTensor<float> weightsTopKUb;
-    LocalTensor<uint32_t> weightsTopKU32;
+    LocalTensor<float> weightsTopKUb;  // compute, single ([topK] fp32, normalized+scaled)
     LocalTensor<uint32_t> indicesTopKUb;
-    LocalTensor<int32_t> indicesTopKS32;
-    LocalTensor<float> weightsSparseUb;  // compute, single (sparse [N] -> w)
-    LocalTensor<uint32_t> routingMapUb;
+    LocalTensor<float> weightsSparseUb;        // compute, single (sparse [N] -> w)
+    LocalTensor<uint32_t> routingMapUb;        // compute, single ([N/32] bitmap -> r)
     LocalTensor<Dtype> weightsOutUb[2];        // MTE3 DMA-out, ping-pong ([N] Dtype)
     LocalTensor<uint32_t> routingMapOutUb[2];  // MTE3 DMA-out, ping-pong ([N/32] bitmap)
 };

@@ -56,7 +56,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
      - `Sort32(scratch, scoresIn, indicesIn, 2048/32)`(AscendC proposal API):64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素),2201 上落同一条 `vbitsort` 原语;
      - `MrgSort(scratchUb[current], scratchUb[1 - current], repeat, localSortUb)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,`LocalTensor` 签名):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,结果缓冲窗口经 `LocalTensor` 引用出参 `localSortUb` 直接写回(默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
      - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 AscendC `MrgSort`(proposal API,只开 2 个有效队列 `validBit=0b11`,两队列长度均为 2048;2201 上落同一条 `vmrgsort4`)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对;
-3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBuf[current]`,`GatherMask`(非弃用立即数形态,pattern 2 = 奇 lane 隔 2 取 1;dst/src 直接传 `topkBufU32` 张量视图)抽出索引载荷,`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
+3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBuf[current]`,`GatherMask`(非弃用立即数形态,pattern 2 = 奇 lane 隔 2 取 1;dst/src 用 `topkBufF32[…].ReinterpretCast<uint32_t>()` 现场派生的 u32 视图)抽出索引载荷,`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
 
 因此本算法本质是 **k 路归并式流式 topk**:维护一个始终有序的 topK 候选集,每个 2048 chunk 完整排序后与候选集做一次二路归并,复杂度 O(len/2048 × 归并代价),无需堆或位图,完全由 `vbitsort`/`vmrgsort4` 硬件排序指令承担(经 AscendC `Sort32`/`MrgSort` proposal API 下发)。
 
@@ -72,7 +72,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 | `vbitsort` | `Sort32`(proposal API) | 2201 上经 `VbitsortCal` 落同一条 `vbitsort` 原语(AIV 路径) |
 | `vmrgsort4`(`Merge2`/`Merge4`) | `MrgSort`(proposal API 6 参公共形态:`MrgSortSrcList` + `elementCountList` + `validBit` + `repeatTime`) | config(`repeat[7:0]` \| `validBit[11:8]` \| `suspension[12]`)与 lengths(每 16bit 一路)打包与原手工位拼逐位一致;未用路绑 src 同址视图(validBit 硬件屏蔽,与原 nullptr 槽位等价)。注意 3 参 `MrgSort4(MrgSort4Info)` 形态在 2201 上是 unsupported 空转,勿用 |
 | `set_flag`/`wait_flag`、`pipe_barrier`、`set_atomic_none`、`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`、`PipeBarrier`、`SetAtomicNone`、`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变 |
-| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;仅 DumpBuffer 调试触达的槽位(`indicesIn`/`scoresInTmp`/`topkBuf`)保留 raw 指针地址簿,其余槽位只绑 LocalTensor 视图 |
+| `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;全部槽位只绑 LocalTensor 视图,DumpBuffer 调试的裸指针触点经 `(__ubuf__ T *)view.GetPhyAddr()` 现场桥接,无 raw 成员地址簿 |
 
 **有意保留的 CCE 表面**(与树归约 helper 同类;`ffts_cross_core_sync` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 

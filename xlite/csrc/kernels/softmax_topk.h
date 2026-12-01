@@ -54,21 +54,17 @@ public:
         indicesInUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, idxPad / sizeof(uint32_t));
         off += idxPad;
-        routingMapOut = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         routingMapOutUb =
             LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(uint32_t));
         off += pad;
         weightsOutUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, pad / sizeof(float));
         off += pad;
-        calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         calcUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, idxPad / sizeof(float));
         off += idxPad;
+        // Brcb reinterprets reduceTmp as uint32 in place: ReinterpretCast at the
+        // call sites, matching the old vbrcb (__ubuf__ uint32_t *) casts.
         reduceTmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
                                          VECTOR_MAX_BYTESIZE / sizeof(float));
-        // reduceTmp also has a same-address uint32 view (the Brcb broadcast
-        // reinterprets it).
-        reduceTmpU32Ub = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
-                                               VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
         off += VECTOR_MAX_BYTESIZE;
         sortTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(float));
@@ -76,11 +72,11 @@ public:
         sortMrgTmpUb =
             LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * idxPad / sizeof(float));
         off += 2 * idxPad;
-        weightsTopK = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         weightsTopKUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
                                            VECTOR_MAX_BYTESIZE / sizeof(float));
         off += VECTOR_MAX_BYTESIZE;
-        indicesTopK = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
+        indicesTopKUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
+                                              VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             off += pad;
             socresInTmpUb =
@@ -168,8 +164,12 @@ public:
         // overlap the padding lanes: without this barrier the S-pipe stores below can retire
         // before them and be overwritten with in-flight garbage, silently polluting topK.
         PipeBarrier<PIPE_ALL>();
+        // FLOAT_MIN is a double literal and aicore forbids double conversions:
+        // materialize it as a float local before SetValue (which instantiates
+        // on the argument type; same pattern as sigmoid_topk.h).
+        const float tailFill = FLOAT_MIN;
         for (uint32_t i = nRoutedExperts; i < nSortScores; i++) {
-            *(calc + i) = FLOAT_MIN;
+            calcUb.SetValue(i, tailFill);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -222,7 +222,8 @@ public:
         // max_socres
         ReduceMax(reduceTmpUb, socresInUb, nRoutedExperts);
         // Broadcast the max over a full block.
-        Brcb(reduceTmpU32Ub, reduceTmpU32Ub, 1, BrcbRepeatParams(0, 0));
+        Brcb(reduceTmpUb.ReinterpretCast<uint32_t>(), reduceTmpUb.ReinterpretCast<uint32_t>(), 1,
+             BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // socres_i - max_socres
         // src1BlkStride=0 keeps the per-32B-block broadcast (each block reads
@@ -239,7 +240,8 @@ public:
         // SUM = sum(exp(socres_i - max_socres))
         ReduceSum(reduceTmpUb, calcUb, nRoutedExperts);
         // Broadcast the sum over a full block.
-        Brcb(reduceTmpU32Ub, reduceTmpU32Ub, 1, BrcbRepeatParams(0, 0));
+        Brcb(reduceTmpUb.ReinterpretCast<uint32_t>(), reduceTmpUb.ReinterpretCast<uint32_t>(), 1,
+             BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // EXP/SUM
         Div(calcUb, calcUb, reduceTmpUb, fullMask, (uint8_t)repeat,
@@ -273,19 +275,19 @@ public:
         uint64_t rsvdCnt = 0;
         // Pattern-form src0 (topSort) sits in the capped low-region layout; the
         // dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(KmUbView(indicesTopK, 64), topSort.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
+        GatherMask(indicesTopKUb, topSort.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
                    VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
         PipeBarrier<PIPE_V>();
         // Extract the weights payload.
-        GatherMask(KmUbView((__ubuf__ uint32_t *)weightsTopK, 64),
-                   topSort.ReinterpretCast<uint32_t>(), (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        GatherMask(weightsTopKUb.ReinterpretCast<uint32_t>(), topSort.ReinterpretCast<uint32_t>(),
+                   (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
         // weights.sum(dim=-1, keepdim=True)
         ReduceSum(reduceTmpUb, weightsTopKUb, topK);
         // Broadcast the sum over a full block.
-        Brcb(reduceTmpU32Ub, reduceTmpU32Ub, 1, BrcbRepeatParams(0, 0));
+        Brcb(reduceTmpUb.ReinterpretCast<uint32_t>(), reduceTmpUb.ReinterpretCast<uint32_t>(), 1,
+             BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // weights /= weights.sum(dim=-1, keepdim=True)
         if (normTopKProb) {
@@ -303,9 +305,10 @@ public:
     {
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < topK; ++i) {
-            uint32_t idx = *(indicesTopK + i);
-            // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set).
-            bitmapSet((__ubuf__ uint64_t *)routingMapOut, idx);
+            uint32_t idx = indicesTopKUb.GetValue(i);
+            // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit
+            // set); the u64 view of routingMapOut bridges via GetPhyAddr().
+            bitmapSet((__ubuf__ uint64_t *)routingMapOutUb.GetPhyAddr(), idx);
             weightsOutUb.SetValue(idx, weightsTopKUb.GetValue(i));
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
@@ -357,29 +360,24 @@ private:
     GlobalTensor<uint32_t> indicesGm;
     GlobalTensor<uint32_t> routingMapGm;
 
-    // Raw __ubuf__ address-book slots kept for the retained raw-pointer surfaces:
-    // bitmapSet, the S-pipe scalar accesses, and the pattern-form GatherMask
-    // reinterprets.
-    __ubuf__ uint32_t *routingMapOut;
-    __ubuf__ float *calc;
-    __ubuf__ float *weightsTopK;
-    __ubuf__ uint32_t *indicesTopK;
-
-    // Same-address LocalTensor views (AscendC call surface): DataCopyPad/Cast/
-    // Duplicate/Brcb/Sort32, the Level-0 Sub/Div and the kernel_macro.h
-    // ReduceMax/ReduceSum/MrgSort helpers go through the tensors;
-    // reduceTmp's float/uint32 dual views match the Brcb reinterpret; the
-    // bf16-only views are bound and used only in the bf16 instantiation.
+    // One same-address LocalTensor view per UB slot (AscendC call surface):
+    // DataCopyPad/Cast/Duplicate/Brcb/Sort32, the Level-0 Sub/Div and the
+    // kernel_macro.h ReduceMax/ReduceSum/MrgSort helpers go through the
+    // tensors; the retained raw-pointer surface (bitmapSet) bridges back
+    // through GetPhyAddr(), the Brcb uint32 reinterpret and the pattern-form
+    // GatherMask payloads go through ReinterpretCast, and the S-pipe scalar
+    // accesses use SetValue/GetValue; the bf16-only views are bound and used
+    // only in the bf16 instantiation.
     LocalTensor<float> socresInUb;
     LocalTensor<uint32_t> indicesInUb;
     LocalTensor<uint32_t> routingMapOutUb;
     LocalTensor<float> weightsOutUb;
     LocalTensor<float> calcUb;
     LocalTensor<float> reduceTmpUb;
-    LocalTensor<uint32_t> reduceTmpU32Ub;
     LocalTensor<float> sortTmpUb;
     LocalTensor<float> sortMrgTmpUb;
     LocalTensor<float> weightsTopKUb;
+    LocalTensor<uint32_t> indicesTopKUb;
     LocalTensor<Dtype> socresInTmpUb;
     LocalTensor<Dtype> weightsOutTmpUb;
 };
