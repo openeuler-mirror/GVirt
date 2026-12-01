@@ -244,6 +244,43 @@ def check_case_layout2(rt, dtype, kh=2, vh=6, kd=128, vd=128):
     print(f"PASS layout2 {dtype}: Hk/Hv={kh}/{vh}, K/V={kd}/{vd}", flush=True)
 
 
+def check_compact_conv_prefill(rt, dtype):
+    """Compact C=4 descriptor: col 0 page, col 2 readRow, col 3 writeRows."""
+    width, channels, span, read_row, pages = 4, 128, 2, 1, 3
+    raw, state, reference, ref_state = page_tensor((pages, width, channels), dtype)
+    starts = torch.tensor([0, span], dtype=torch.int32, device="npu")
+    initial = torch.ones(1, dtype=torch.int32, device="npu")
+    indices = torch.tensor([[1, 0, read_row, width - 1]], dtype=torch.int32, device="npu")
+    x = (torch.randn(span, channels) * 0.2).to(dtype)
+    weight = torch.randn(channels, width).to(dtype)
+    history = ref_state[1, read_row : read_row + width - 1].float().clone()
+    staged = torch.cat((history, x.float()))
+    expected = torch.stack(
+        [
+            torch.nn.functional.silu((staged[t : t + width] * weight.float().T).sum(0).to(dtype).float()).to(dtype)
+            for t in range(span)
+        ]
+    )
+    # Non-spec strips writeRows=W-1 rows, so the final state is the last
+    # W-1 staged rows, not the shifted speculative tail.
+    ref_state[1, : width - 1] = staged[-(width - 1) :].to(dtype)
+    output = torch.empty_like(x, device="npu")
+    torch.npu.synchronize()
+    conv1d_and_silu_prefill_paged(
+        rt=rt,
+        input=x.to("npu"),
+        state=state,
+        weight=weight.to("npu"),
+        output=output,
+        indices=indices,
+        starts=starts,
+        initial=initial,
+    )
+    torch.testing.assert_close(output.cpu(), expected, rtol=0.025, atol=0.004)
+    torch.testing.assert_close(raw.cpu(), reference, rtol=0, atol=0)
+    print(f"PASS compact C=4 Conv prefill {dtype}", flush=True)
+
+
 def check_rejections(rt):
     x = torch.zeros(2, 192, dtype=torch.bfloat16, device="npu")
     conv = torch.ones(3, 3, 192, dtype=x.dtype, device="npu")
@@ -328,6 +365,14 @@ def check_rejections(rt):
             ssm_args,
             "indices",
             torch.ones(1, 4, dtype=torch.int32, device="npu").expand(2, 4),
+        ),
+        # C=6 width with a padded row stride. Keep two rows so the view is
+        # non-contiguous; prefill requires an exact {C,1} row stride.
+        (
+            recurrent_gated_delta_rule_prefill_paged,
+            ssm_args,
+            "indices",
+            torch.zeros(2, 7, dtype=torch.int32, device="npu").as_strided((2, 6), (7, 1)),
         ),
     ]
     for function, kwargs, name, bad_tensor in cases:
@@ -562,7 +607,9 @@ def main(device):
     check_verify_span(rt)
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         for columns in (6, 7):
-            for span in range(2, columns - 3):
+            # Span 1 writes the live-page alias; span C-3 exceeds snapshot
+            # capacity and exercises the final column-0 fallback.
+            for span in (1, *range(2, columns - 3), columns - 3):
                 check_non_spec_widened_ssm(rt, dtype, columns, span)
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         for state_dtype in dict.fromkeys((dtype, torch.float32)):
@@ -575,14 +622,15 @@ def main(device):
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         check_verify_layout2(rt, dtype, span=3, offset=2)
     check_verify_layout2(rt, torch.float32, span=67, offset=2)
+    check_compact_conv_prefill(rt, torch.bfloat16)
     for dtype in (torch.float32, torch.bfloat16):
         check_verify_layout2(rt, dtype, span=1, offset=2)
     check_case(rt, torch.bfloat16, torch.float32, [1, 0, 65, 3, 7], fp32_gates=True)
     check_rejections(rt)
     print(
         "PASS 21 packed prefill cases (2 interleaved), 38 continuation updates, 19 SSM + 19 Conv "
-        "decode handoffs, 9 non-spec widened SSM spans + 9 widened SSM decodes, C>=5 Conv decode, "
-        "verify-span snapshots and 5 layout2 verify cases",
+        "decode handoffs, 21 non-spec widened SSM spans + 21 widened SSM decodes, C>=5 Conv decode, "
+        "verify-span snapshots, 5 layout2 verify cases and compact C=4 Conv prefill",
         flush=True,
     )
 

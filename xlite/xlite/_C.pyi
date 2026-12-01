@@ -585,8 +585,11 @@ class AttnMetaV2:
     block_tables: Sequence[torch.Tensor] = ...
     """Persistent ``[rows >= batch, ceil(max_seq_len / block_size)]`` int32 buffers;
     entries beyond this step's lens are never read. Hybrid family slots: ``[0]``=main
-    KV, ``[1..]``=mamba state page ids (``[batch, 1]``) plus an optional KDA tail ring;
-    per-cache layouts: one table per blockSizes entry."""
+    KV, ``[1..]``=mamba state descriptors ``[batch, C]`` (``C == 1`` live page;
+    ``C >= 5`` MTP: col 0 read page, cols ``1..C-4`` snapshot write pages,
+    col ``C-3`` conv page, cols ``C-2/C-1`` conv readRow/writeRows — see
+    hybrid_mtp_state_contract.md) plus an optional KDA tail ring; per-cache
+    layouts: one table per blockSizes entry."""
     block_tables_seq_mapping: None = ...
     """Reserved sequence-to-row mapping for block tables; NOT supported yet,
     must stay ``None``."""
@@ -4576,9 +4579,13 @@ def linear_att_conv_and_silu_paged(
     - Raw 2D tables with contiguous columns, contiguous INT32 ``cached_lens``,
       and a positive ``state_block_size``. ``aligned=False`` selects column zero;
       otherwise column ``cached_lens // state_block_size`` is selected.
-    - Widened 2D tables without ``cached_lens``, as used by model decode. Column
-      zero of the supplied table view is selected; ``state_block_size`` and
-      ``aligned`` do not participate in page lookup.
+    - Widened 2D tables without ``cached_lens``, as used by model decode. For
+      ``C <= 4`` legacy/narrow tables, column zero is the live page and
+      ``readRow`` is zero. For ``C >= 5``, column ``C-3`` is the Conv live page
+      and column ``C-2`` is ``readRow``; the kernel prefetches
+      ``[readRow, readRow + K - 2]`` and writes the shifted ``K-1`` rows back to
+      the page head. ``state_block_size`` and ``aligned`` do not participate in
+      page lookup.
     All tensors must reside on the runtime's NPU. Null pages are never updated.
     Raw-table rows with nonpositive ``cached_lens`` are padding and never access state.
     """
@@ -5089,8 +5096,11 @@ def recurrent_gated_delta_rule_prefill_paged(
     (not FLA chunked WY). Indices is INT32 1D [B] (legacy) or 2D [B,C] with
     C == 1 or C >= 5: token t of span [start,end) writes col 1+(t-start)
     while within [1,C-4] (zero page = null); col C-3 is reserved for the
-    conv page; the span-final token beyond those columns commits to the
-    col-0 page (1D keeps the legacy final-state commit).
+    conv page; the span-final token commits to the col-0 page when its
+    snapshot target is null or beyond those columns (1D keeps the legacy
+    final-state commit). For non-spec rows, col 1 aliases the col-0 live
+    page and other snapshot columns are null, so every span length persists
+    the final live state.
     INT32 page IDs <= 0 produce zero output and never access/update state;
     empty segments leave the page untouched. Q/K must already be normalized.
     The binding synchronizes.
@@ -5191,8 +5201,9 @@ def recurrent_gated_delta_rule_kda_prefill_paged(
     value/out [T, Hv*V], beta [T, Hv], starts INT32[B+1], initial INT32[B]; indices follows
     the widened MTP table contract: 1D [B] legacy or 2D [B,C] with C == 1 or C >= 5, token t
     of span [start,end) snapshots to col 1+(t-start) while within [1,C-4] (col C-3 is the
-    conv page) and the span-final token beyond those columns commits to the col-0 page) with
-    the KDA per-K-head raw gate:
+    conv page) and the span-final token commits to the col-0 page when its snapshot target
+    is null or beyond those columns; non-spec rows alias col 1 to the live page, so every
+    span length persists the final state) with the KDA per-K-head raw gate:
     beta/decay derived in-kernel from FP32 ``a_log`` [Hk] / ``dt_bias`` [Hk*K] with
     ``lower_bound`` clamping and ``norm_eps`` L2 normalization. Token recurrence is
     sequential within each state tile (not FLA chunked WY). The binding synchronizes.

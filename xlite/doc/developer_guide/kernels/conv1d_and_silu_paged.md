@@ -14,7 +14,7 @@ state 支持两种布局形态，由 `state_layout` 选择：
 | input / output | 输入 / 输出 | `[T,C]`，FP32/FP16/BF16 | 连续且 dtype 一致；decode 的 T=B |
 | state | 输入输出 | layout1 `[P,W-1,C]`；layout2 `[P,W-1,3C]`，与 input 同 dtype | 内层连续，允许 dim-0 页间 padding 和 storage offset；layout2 时 dim-2 必须是 `3C` |
 | weight | 输入 | `[C,W]` 或 `[C,1,W]` | 连续；W=2..4，C 是 64 的正倍数 |
-| indices | 输入 | `int32[B]` | 连续；Conv 与 SSM 可使用不同页号 |
+| indices | 输入 | decode: `int32[B]` 或 2D 表;prefill: 2D `int32[B,C]` | 连续；prefill 行 stride 必须为 `{C,1}`：`C==1` 用 col 0 page、readRow 0、writeRows `W-1`；`C==3/4` 用 col 0 page、readRow `C-2`、writeRows `C-1`；`C>=5` 用 conv page `C-3`、readRow `C-2`、writeRows `C-1`。runtime hybrid family 表只接受 `C==1` 或 `C>=5`。decode 2D raw 表须配 `cached_lens` + `state_block_size` 且仅 `C<=4`；widened `C>=5` 省略 `cached_lens` |
 | starts | Prefill 输入 | `int32[B+1]` | 从 0 到 T 的单调累计 token 边界 |
 | initial | Prefill 输入 | `int32[B]` | 非零保留历史，零表示从零历史开始 |
 | state_layout | kw-only 标量 | uint32_t，Python 默认 1 | 仅允许 1（split page）或 2（SD merged page） |

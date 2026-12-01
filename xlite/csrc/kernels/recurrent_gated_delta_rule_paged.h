@@ -528,8 +528,9 @@ public:
     // One task owns a sequence/head/V tile throughout the query. FP32 scratch
     // remains in UB; each token's snapshot follows the widened page table:
     // token t of span [start, end) writes column 1+(t-start) while that lies
-    // within [1, C-4] (0 = skip); the span-final token beyond the snapshot
-    // columns commits to the col-0 page (legacy long-prefill behavior).
+    // within [1, C-4] (0 = skip). On the span-final token, a null target (0)
+    // or a target beyond the snapshot columns falls back to the col-0 live
+    // page; non-spec rows therefore always persist their final state.
     // Column C-3 is reserved for the conv page and is never a snapshot target.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {

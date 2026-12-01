@@ -448,10 +448,11 @@ public:
         for (uint32_t task = GetBlockIdx(); task < batch * tiles; task += GetBlockNum()) {
             uint32_t b = task / tiles;
             uint64_t c0 = (task % tiles) * kChanTile;
-            // Widened table: conv owns a dedicated page column at C-3 (the
-            // live page) so its rolling window never follows acceptance; cols
-            // C-2/C-1 carry readRow and writeRows. C <= 4 (legacy/narrow)
-            // keeps the col-0 page with readRow 0 and K-1 rows.
+            // Conv page/row selector: C == 1 uses the legacy col-0 page,
+            // readRow 0 and K-1 rows; compact C == 3/C == 4 keep the col-0
+            // page but read readRow/writeRows from cols C-2/C-1; C >= 5 owns
+            // a dedicated page column at C-3 so its rolling window never
+            // follows acceptance, with readRow/writeRows at C-2/C-1.
             uint64_t rowBase = (uint64_t)b * tableRowStride;
             const uint32_t convPageCol = tableColumns > 4 ? tableColumns - 3 : 0;
             int32_t start = boundsGm.GetValue(b);
