@@ -111,7 +111,6 @@ public:
         stateF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64 * 128);
         off += 64 * 128 * 4;
         product = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64 * 128);
-        productRaw = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 64 * 128 * 4;
         delta = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64);
         deltaU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 64);
@@ -124,7 +123,6 @@ public:
         deltaBlocksU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 64 * 32);
         off += 64 * 32;
         scalarF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64);
-        scalarFRaw = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 256;
         assert(off <= UB_SIZE);
         // Full-mask repeat envelope: DIV_ROUND_UP(kDim, 64) x 64 lanes.
@@ -285,9 +283,8 @@ public:
             Mul(product[col], buf[col], buf[col], (int32_t)MIN(64u, kDim - col));
             PipeBarrier<PIPE_V>();
         }
-        // Shared tree reduction keeps its CCE __ubuf__ signature; scalarFRaw /
-        // productRaw are the raw aliases of the LocalTensor-bound slots.
-        ReduceSum<float>(scalarFRaw, productRaw, kDim);
+        // Shared tree reduction.
+        ReduceSum<float>(scalarF, product, kDim);
         Adds(scalarF, scalarF, normEps, (int32_t)64);
         PipeBarrier<PIPE_V>();
         // vrsqrt is a fast approximate instruction (~5e-4 relative error); use the
@@ -549,11 +546,8 @@ private:
     LocalTensor<float> qF, kF, vF, gF, dtBiasF, onesF, stateF, product, delta, outF;
     LocalTensor<float> reduceTail, deltaBlocks, scalarF;
     // Same-address uint32 views of delta/deltaBlocks for the Brcb lane
-    // broadcast, plus raw aliases of scalarF/product for the shared
-    // kernel_macro.h ReduceSum helper (keeps its CCE __ubuf__ signature this
-    // round; tree-reduction helpers are not tensorized yet).
+    // broadcast.
     LocalTensor<uint32_t> deltaU32, deltaBlocksU32;
-    __ubuf__ float *scalarFRaw, *productRaw;
     uint32_t batch, kHeads, vHeads, kDim, vDim, numPages, stateFp32;
     uint64_t pageStride;
     float scale, lowerBound, normEps;

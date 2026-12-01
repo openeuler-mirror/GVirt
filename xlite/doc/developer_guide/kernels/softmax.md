@@ -107,7 +107,7 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 ### 迁移方式（`csrc/kernels/softmax_attn_aiv.h`）
 
 - **UB 绑定**：保留全部 `__ubuf__` 裸指针与指针算术，文件内新增 `UbView<T>(__ubuf__ T*, numel)`（`(TPosition::VECCALC, 地址, 段容量)` 三参构造）按需生成 LocalTensor 视图；ping-pong 对与多 dtype 同址视图（`temp` float/u32、`inTopK` Dtype/u16、`indices` int32/u32、`topkMask` u8/u16/u64）沿用 embed/quant_cache_c8 先例；
-- **保留面**：`ReduceMaxV2`/`ReduceSumV2`/`ReduceMax`/`ReduceSum`（kernel_macro.h 树归约，CCE 签名壳）按原样保留，喂裸指针；topK scatter 循环整体保留裸 `__ubuf__` 标量读写（其 16-bit 对读在奇 `swaSegWidth` 时位于 2 mod 4 字节偏移，无法表达为任何 dtype 的元素偏移视图；且整块为 S 管线标量代码非向量 API）；
+- **保留面**：`ReduceMaxV2`/`ReduceSumV2`/`ReduceMax`/`ReduceSum`（kernel_macro.h 树归约，LocalTensor 签名、不自管掩码）按原样保留；topK scatter 循环整体保留裸 `__ubuf__` 标量读写（其 16-bit 对读在奇 `swaSegWidth` 时位于 2 mod 4 字节偏移，无法表达为任何 dtype 的元素偏移视图；且整块为 S 管线标量代码非向量 API）；
 - **掩码处理**：三个 kernel 入口的 `set_mask_norm(); set_vector_mask(-1,-1);` 按判据保守保留（Level-0/Gather 只写掩码值不切模式，保留的 CEE 归约 helper 依赖全掩码态）；`SetMask`/`SetMaskFromHighBit`/`SetMaskRange` + `vector_dup` + 恢复行的 SWA 窗口掩码与尾零序列逐点内联为 Level-0 位掩码 `Duplicate`（dst 保持在 repeat 对齐基址、lane 由 `mask[2]` 位样选择——折叠成 count 形态会把 dst 移到非 32B 对齐地址，topk 实证会 507015），掩码后的 `set_vector_mask(-1,-1)` 恢复行全部保留；vgather 循环内 `set_vector_mask(mask1, mask0)` + `vgather` 整体替换为 `Gather` Level-0 `mask[]` 形态（元素序 `{lo, hi}` = `{mask0, mask1}`），循环后恢复行保留；
 - **count 包络**：全掩码 repeat 型指令（`vconv`/`vmuls`/`vexp`/`vadd`/`vector_dup` 等）换 Level-2 count 调用，count = repeat × 每 repeat 元素数（fp32/int32=64、fp16/bf16/int16=128），尾部 lane 的 UB 残留刷新行为与迁移前一致；
 - **广播操作数**：`src1BlkStride=0`/`src1RepStride=0` 的 `vsub`/`vadd`/`vmul`/`vdiv`（vbrcb 广播块做除数/被减数）逐参平移为 Level-0 `BinaryRepeatParams(1, 1, 0, 8, 8, 0)`，不可折叠 Level-2；

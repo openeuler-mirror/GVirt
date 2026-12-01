@@ -41,9 +41,7 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     // double (xRow/slotBuf are MTE2-written, quant/scaleF16 MTE3-read);
     // V-internal buffers stay single — the V pipe serializes rows. Each
     // section binds a LocalTensor via the (TPosition, addr, size) ctor (size =
-    // section capacity in elements). absValues also keeps a raw __ubuf__
-    // pointer view: the shared kernel_macro.h ReduceMax helper keeps its
-    // raw-pointer boundary (same address).
+    // section capacity in elements).
     uintptr_t off = 0;
     const uintptr_t xRow0 = off;
     off += ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE);
@@ -87,7 +85,6 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     LocalTensor<float> absValues(
         TPosition::VECCALC, (uint32_t)absValuesOff,
         ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE) / sizeof(float));
-    __ubuf__ float *absValuesRaw = reinterpret_cast<__ubuf__ float *>(absValuesOff);
     LocalTensor<int32_t> rounded(
         TPosition::VECCALC, (uint32_t)roundedOff,
         ROUND_UP(dim * sizeof(int32_t), VECTOR_MAX_BYTESIZE) / sizeof(int32_t));
@@ -145,7 +142,7 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
 
             Abs(absValues, xRowF32, (int32_t)calcCount);
             PipeBarrier<PIPE_V>();
-            ReduceMax(absValuesRaw, absValuesRaw, dim);
+            ReduceMax(absValues, absValues, dim);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
             float absmax = absValues.GetValue(0);

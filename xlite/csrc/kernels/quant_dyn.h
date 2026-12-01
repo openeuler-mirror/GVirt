@@ -141,10 +141,6 @@ private:
         this->z2 = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
         off += this->rows * this->kPad * sizeof(int8_t);
         this->xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
-        // Same-address raw view: the kernel_macro.h tree-reduction ReduceMax
-        // keeps its CCE __ubuf__ signature (retained surface); a
-        // __ubuf__ pointer's integer value IS its UB byte offset.
-        this->xAbsRaw = reinterpret_cast<__ubuf__ float *>(off);
         off += this->kPad * sizeof(float);
         this->xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
         off += this->rows * this->kPad * sizeof(half);
@@ -183,7 +179,6 @@ private:
         LocalTensor<int8_t> zBufs[2] = {this->z1, this->z2};
         auto &xf32 = this->xf32;
         auto &xAbs = this->xAbs;
-        __ubuf__ float *xAbsRaw = this->xAbsRaw;  // raw-pointer ReduceMax arg
         auto &xf16 = this->xf16;
         auto &rowAbs = this->rowAbs;
 
@@ -231,7 +226,7 @@ private:
                     // Envelope: kRepeats repeats x 64 fp32 lanes = kPad elements.
                     Abs(xAbs, xf32[i * kPad], (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
                     PipeBarrier<PIPE_V>();
-                    ReduceMax(xAbsRaw, xAbsRaw, kSize);
+                    ReduceMax(xAbs, xAbs, kSize);
                     // move the scalar result to rowAbs[i]: ReduceMax's dst needs a k-sized
                     // scratch, so reduce in place; chunk 0 copies lane 0 into the slot with
                     // a count-1 Max, later chunks merge into it
@@ -355,8 +350,6 @@ private:
         this->s_xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->kPad);
         off += this->kPad * sizeof(half);
         this->s_xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
-        // Same-address raw view for the raw-pointer ReduceMax helper.
-        this->s_xAbsRaw = reinterpret_cast<__ubuf__ float *>(off);
         off += this->kPad * sizeof(float);
         // 32B-aligned for the b32-granularity scale DMA (DataCopyPad below)
         off = ROUND_UP(off, 32);
@@ -402,7 +395,7 @@ private:
             // Envelope: kRepeats repeats x 64 lanes = kPad elements.
             Abs(this->s_xAbs, this->s_xf32, (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
             PipeBarrier<PIPE_V>();
-            ReduceMax(this->s_xAbsRaw, this->s_xAbsRaw, kSize);
+            ReduceMax(this->s_xAbs, this->s_xAbs, kSize);
             // count-1 Max: only lane 0 participates (scalar merge into the slot)
             if (loop == 0) {
                 Max(this->s_scaleUbuf, this->s_xAbs, this->s_xAbs, 1);
@@ -514,9 +507,6 @@ private:
     LocalTensor<half> xf16;
     LocalTensor<float> rowAbs;
     LocalTensor<float> scaleStage;
-    // Same-address raw view of xAbs for the kernel_macro.h ReduceMax helper
-    // (CCE __ubuf__ signature, deliberately retained).
-    __ubuf__ float *xAbsRaw = nullptr;
 
     // ---- single-row members ----
     LocalTensor<dtype> s_x;
@@ -524,9 +514,8 @@ private:
     LocalTensor<int8_t> s_z;
     LocalTensor<half> s_xf16;
     LocalTensor<float> s_xAbs;
-    LocalTensor<float> s_scaleUbuf;       // 32B-aligned, 1 float repack for MTE3 DMA
-    __ubuf__ float *s_xAbsRaw = nullptr;  // same address as s_xAbs, for ReduceMax
-    float s_scaleRec = 0.0f;              // S-pipe scalar, passed directly to Muls
+    LocalTensor<float> s_scaleUbuf;  // 32B-aligned, 1 float repack for MTE3 DMA
+    float s_scaleRec = 0.0f;         // S-pipe scalar, passed directly to Muls
 };
 
 #define QUANT_DYN_FUNC_DEFINE(dtype)                                                         \

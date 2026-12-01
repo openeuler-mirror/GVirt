@@ -60,7 +60,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 | xRow[2] | bfloat16 | 行输入(ping-pong) |
 | slotBuf[2] | int32(64) | slot 载入(ping-pong,lane 0 有效) |
 | xRowF32 | float | BF16→FP32(`ConvertInput` 共享 helper);复用为 round-trip 的 fp32 中转 |
-| absValues | float | `Abs` 中转,`ReduceMax`(kernel_macro.h 树归约 helper,经同址 `__ubuf__` 裸指针视图调用)结果落点(absmax 在 absValues[0]) |
+| absValues | float | `Abs` 中转,`ReduceMax`(kernel_macro.h 树归约 helper,`LocalTensor` 签名)结果落点(absmax 在 absValues[0]) |
 | rounded | int32 | `Cast(CAST_RINT)` 最近整数中转 |
 | halfValues | half | FP32→FP16(`ConvertOutput` 共享 helper)中转 |
 | quant[2] | int8 | `Cast(CAST_NONE)` f16→s8 结果(ping-pong) |
@@ -79,7 +79,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 ### 关键计算步骤(`csrc/kernels/quant_cache_c8.h` 的 `quant_cache_c8`)
 
 1. 行 BF16 经 `CopyGmToUbufAligned`(kernel_macro.h 共享 helper 直调,内置 32B 对齐/字节粒度分派)搬入,`ConvertInput`(fullRepeat = `dim/64`,共享 helper 直调)转 FP32;
-2. `Abs` + `ReduceMax(absValuesRaw, absValuesRaw, dim)` 归约整行 absmax 到 absValues[0](`ReduceMax` 为 kernel_macro.h 保留树归约 helper,经同址 `__ubuf__` 裸指针视图调用;关键字 `Abs(absValues`);
+2. `Abs` + `ReduceMax(absValues, absValues, dim)` 归约整行 absmax 到 absValues[0](`ReduceMax` 为 kernel_macro.h 树归约 helper,`LocalTensor` 签名;关键字 `Abs(absValues`);
 3. S 管线读 absmax 算 factor(零行 → 0);V 管线 `Muls(scaleF32, absValues, 1/127)` + `ConvertOutput`(f32→f16,fullRepeat=1)产出 fp16 scale(关键字 `float factor`);
 4. `Muls(xRowF32, xRowF32, factor)` 原地缩放,`Cast(CAST_RINT) → Cast(CAST_NONE) → ConvertOutput → Cast(CAST_NONE)` 四连转 INT8(关键字 `RoundMode::CAST_RINT`,与 indexer_prepare_c8 的 K 量化链语义逐条一致);
 5. int8 行写经字节粒度 `DataCopyPad`(b8 原语,容忍 paged cache 的非对齐视图)到 `kCache + block*kCacheStride + offset*dim`,2B scale 经 `CopyUbufToGmAligned`(half 绑定 b16 原语)写 `kScaleCache + block*kScaleCacheStride + offset`(关键字 `DataCopyPad`)。
@@ -134,7 +134,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 | 迁移点 | AscendC 处理 | 说明 |
 |---|---|---|
 | `__ubuf__` 裸指针 + `reinterpret_cast` | `LocalTensor(TPosition::VECCALC, addr, numel)` 三参构造,addr 即原裸指针的整型窗口偏移,布局逐字节一致 | ping-pong 数组(xRow/slotBuf/quant/scaleF16)聚合初始化 |
-| `ReduceMax` helper(kernel_macro.h) | 保留原样,经同址 `__ubuf__ float *` 裸指针视图(`absValuesRaw`)调用 | 共享头 CCE 签名 helper(内部自 R15 起 AscendC 化)与 LocalTensor 同址双绑定(unpermutation 先例);helper 入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为不变);kernel 全局 mask 初始化已恢复 |
+| `ReduceMax` helper(kernel_macro.h) | 保留原样,`LocalTensor` 签名直调 | 共享头 helper(内部自 R15 起 AscendC 化);helper 入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为不变);kernel 全局 mask 初始化已恢复 |
 | `convert_input<dtype>` | `ConvertInput(dst, src, calcRepeat)` 共享 helper 直调 | f16/bf16 分支内置于 helper;fullRepeat 取原 repeat 包络 |
 | `vabs` / `vmuls` | `Abs` / `Muls`(Level-2,count 取原 repeat 包络;scale 路径 repeat=1 → 64 lane 包络) | 原地 `Muls(xRowF32, xRowF32, factor)` 合法 |
 | `vconv_f322s32r / s322f32 / f322f16 / f162s8` | `Cast(CAST_RINT)` + `Cast(CAST_NONE)` + `ConvertOutput`(f322f16) + `Cast(CAST_NONE)` | 后缀 `r`=RINT、无后缀=NONE,与原指令一一对应(逐条核对 dav_c220 impl);f322f16 经 ConvertOutput 走共享 helper(fp16 分支 CAST_NONE 同值),int32 对与 f162s8 保留内联;count/fullRepeat 均取原 repeat 包络 |

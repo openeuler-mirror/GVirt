@@ -206,7 +206,7 @@ public:
     {
         SetAtomicNone();
         // Conservative mask-mode init: RunAivSoftmax/RunAivSoftmaxPingPong mix
-        // Level-0 masked calls with the retained raw-pointer ReduceMaxV2/ReduceSumV2
+        // Level-0 masked calls with the ReduceMaxV2/ReduceSumV2
         // helpers, which read the mask register with the mode pinned at norm /
         // full mask.
         set_mask_norm();

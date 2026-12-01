@@ -108,11 +108,10 @@ static_assert(
             ROUND_UP(MAX_TOPK_NUM / 8, VECTOR_MAX_BYTESIZE) * 2 <=
         UB_SIZE,
     "MAX_TOPK_NUM or MAX_SWA_SEG_WIDTH too large (calc in float16_t)");
-// The raw __ubuf__ windows below stay alive where the retained raw-pointer
-// tree-reduction helpers (ReduceMaxV2/ReduceSumV2/ReduceMax/ReduceSum in
-// kernel_macro.h) or the sub-32B-aligned scalar block in the topK scatter loop
-// still consume them; every other access goes through same-address LocalTensor
-// views built once via the shared KmUbView helper.
+// The raw __ubuf__ windows below stay alive where the sub-32B-aligned scalar
+// block in the topK scatter loop still consumes them; every other access goes
+// through same-address LocalTensor views built once via the shared KmUbView
+// helper.
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
     const GlobalTensor<Dtype> &buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0,
@@ -137,8 +136,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     SetAtomicNone();
     // Conservative mask-mode init: the Level-0
     // masked calls below (Gather/Duplicate/Sub/...) only write the mask value,
-    // and the retained raw-pointer ReduceMaxV2/ReduceSumV2 read the mask
-    // register with the mode pinned at norm.
+    // and the ReduceMaxV2/ReduceSumV2 tree reductions read the mask register
+    // with the mode pinned at norm.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -524,7 +523,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             // max
-            ReduceMaxV2(temp, cal, actualCalcLen);
+            ReduceMaxV2(tempLt, calLt, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             // Broadcast the max scalar into a full block via vbrcb instead of scalar ops.
@@ -563,7 +562,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             PipeBarrier<PIPE_V>();
 
             // s = Reduce_sum(EXP)
-            ReduceSumV2(temp, cal, actualCalcLen);
+            ReduceSumV2(tempLt, calLt, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             if (attnSink.GetPhyAddr() != nullptr) {
@@ -1122,9 +1121,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
     off += attnSink.GetPhyAddr() != nullptr ? VECTOR_MAX_BYTESIZE : 0;
 
-    // Same-address tensor views over the UB plan above; the raw
-    // in/out/calc/calcDst pointers stay for the retained raw-pointer reduce
-    // helpers. Per-block sub-windows are addressed as offsets of these views.
+    // Same-address tensor views over the UB plan above; per-block sub-windows
+    // are addressed as offsets of these views.
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
     LocalTensor<Dtype> inLt = KmUbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE);
     LocalTensor<Dtype> outLt = KmUbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE);
@@ -1276,10 +1274,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceMaxV2(calcDst, calc, curLen);
+                ReduceMaxV2(calcDstLt, calcLt, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceMax(calcDst, calc, curLen);
+                ReduceMax(calcDstLt, calcLt, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
@@ -1329,10 +1327,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceSumV2(calcDst, calc, curLen);
+                ReduceSumV2(calcDstLt, calcLt, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceSum(calcDst, calc, curLen);
+                ReduceSum(calcDstLt, calcLt, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));

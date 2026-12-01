@@ -120,14 +120,9 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     LocalTensor<float> qwF(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
     LocalTensor<float> calcH(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
-    // calcH/calcKey keep raw __ubuf__ views alongside the LocalTensors: the
-    // shared kernel_macro.h ReduceSum tree helper is retained verbatim and
-    // still takes CCE pointers (same UB address).
-    __ubuf__ float *calcHRaw = reinterpret_cast<__ubuf__ float *>(off);
     off += f32Len;
     LocalTensor<float> calcKey(TPosition::VECCALC, (uint32_t)off,
                                (uint32_t)(f32Len / sizeof(float)));
-    __ubuf__ float *calcKeyRaw = reinterpret_cast<__ubuf__ float *>(off);
     off += f32Len;
     // Scalar landing buffers: distinct UB words so V's write to one cannot race
     // S's pending read of another. Slot capacity is the 32B-aligned word.
@@ -247,9 +242,9 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         Mul(calcH, calcH, calcH, vecCount);
         Mul(calcKey, calcKey, calcKey, vecCount);
         PipeBarrier<PIPE_V>();
-        // Retained CCE tree-reduction helper operates on the raw views.
-        ReduceSum(calcHRaw, calcHRaw, dim);
-        ReduceSum(calcKeyRaw, calcKeyRaw, dim);
+        // CCE tree-reduction helper.
+        ReduceSum(calcH, calcH, dim);
+        ReduceSum(calcKey, calcKey, dim);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -269,7 +264,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         Mul(calcH, calcH, calcKey, vecCount);
         PipeBarrier<PIPE_V>();
-        ReduceSum(calcHRaw, calcHRaw, dim);
+        ReduceSum(calcH, calcH, dim);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);

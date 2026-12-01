@@ -90,8 +90,8 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 
 | 迁移点 | AscendC 处理 |
 |---|---|
-| 共享 helper `mla_cache_c8_quant` 形参签名 | 保持 `__ubuf__ float*` 裸指针不变(两处调用方仍持裸指针:GatherMask 的 KmUbView 绑定、norm.h 裸指针 helper 与打包行内部槽位寻址;内部 kernel_macro `ReduceMax` 亦为裸指针签名);函数体内以 `reinterpret_cast<uint64_t>(ptr)` 取该指针的 UB 字节偏移,`(TPosition::VECCALC, addr, size)` 三参构造同址 `LocalTensor<float>` 视图——"CCE 形参 helper 内部 AscendC 化"的首例绑定样本 |
-| kernel_macro.h 树归约 `ReduceMax` | 原样保留裸指针调用(跨 repeat 树归约与 AscendC 高层归约不等价;该 helper 自管 mask 且出口恢复全掩码) |
+| 共享 helper `mla_cache_c8_quant` 形参签名 | `LocalTensor<float>` 张量形参(内部 kernel_macro `ReduceMax` 亦为 `LocalTensor` 签名;调用方 mla_cache_c8/mla_prepare_c8 均以张量视图直调,scale 槽经 `scaleUb[curr][group]` 切片寻址) |
+| kernel_macro.h 树归约 `ReduceMax` | 原样保留,`LocalTensor` 签名(跨 repeat 树归约与 AscendC 高层归约不等价;该 helper 自管 mask 且出口恢复全掩码) |
 | 1-lane 标量链(`SetMask(1)` + repeat-1 + 末尾掩码恢复) | `Duplicate`/`Div`/`Muls` 各传 count=1:Level-2 API 每次调用自设自恢复 mask,仅 lane 0 参与,与原位掩码语义一致,掩码恢复行删除 |
 | `vabs` / `vmuls` fp32 全宽调用 | `Abs`/`Muls`,count = fp32Rep × 64 = groupSize 的 repeat 包络(groupSize=128 恒整除,包络=精确) |
 | UB 标量读/写 `*amaxBuf` / `*scale` / `*factorBuf` | `LocalTensor::GetValue/SetValue`(同为 `__inout_pipe__(S)` 标量访问,配合保留的 V↔S 事件编排) |

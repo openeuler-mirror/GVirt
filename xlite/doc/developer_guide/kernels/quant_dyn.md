@@ -85,7 +85,7 @@ UB 总占用 `12*rows*kPad + 4*kPad + 40*rows`,`rowMax` 保证 ≤ `UB_SIZE`(`as
 两路径共享 phase1(absmax)/phase2(缩放)框架,差异在归约范围与 x 是否常驻 UB([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::RunTileByIdxMultiRow`/`RunTileByIdxSingleRow`):
 
 1. **升精度**:`ConvertInput`(BF16→FP32,kernel_macro.h 共享 helper 直调,fullRepeat = 段包络);
-2. **absmax 归约**:`Abs`(Level-2)→ `ReduceMax`(kernel_macro.h 树归约,保留 CCE 签名)或 `Max(count=1)` 跨段合并到 `rowAbs`/`s_scaleUbuf`;
+2. **absmax 归约**:`Abs`(Level-2)→ `ReduceMax`(kernel_macro.h 树归约,`LocalTensor` 签名)或 `Max(count=1)` 跨段合并到 `rowAbs`/`s_scaleUbuf`;
 3. **scale 计算(S 管线)**:`scale = absmax/127`(写 GM)、`scaleRec = 127/absmax`(留作 `Muls` 标量);
 4. **rescale**:`Muls(xf32, xf32, scaleRec)`(原地,Level-2);
 5. **cast 链**:`Cast(FP32→FP16, CAST_ODD)` → `Cast(FP16→INT8, CAST_RINT)`(RINT 舍入 + 饱和)。
@@ -102,7 +102,7 @@ cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RIN
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`TaskTilesInit` 按运行期 `kPad`(`ROUND_UP(ceil(k/kLoop), 128)`)推导布局:多行路径(`csrc/kernels/quant_dyn.h` 的 `QuantDyn::TaskTilesInitMultiRow`)在 UB 偏移 0 处按 `x1 → x2 → xf32 → z1 → z2 → xAbs → xf16 → rowAbs → scaleStage` 顺序累进字节偏移排布,每段用 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造绑定(段起址与 legacy `__ubuf__` 指针计划逐字节一致,无 TPipe);`xAbs` 另绑同址裸指针 `xAbsRaw` 供保留 CCE 签名的 `ReduceMax` helper 调用;`rowAbs` 每 8 个 float(32B)一个标量槽供 `Max(count=1)` 合并、`scaleStage` 紧随其后。单行路径(`QuantDyn::TaskTilesInitSingleRow`)按 `s_x → s_xf32 → s_z → s_xf16 → s_xAbs → s_scaleUbuf` 单份排布,`s_scaleUbuf` 起点对齐 32B,`s_xAbs` 同样带 `s_xAbsRaw` 裸视图。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_macro.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B,见 [quant_dyn_bfloat16_t.cpp](../../../csrc/kernels/quant_dyn_bfloat16_t.cpp)),cast 链中转 half 2B、float 4B、int8 1B,单条 dtype 路径无需分列。
+本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`TaskTilesInit` 按运行期 `kPad`(`ROUND_UP(ceil(k/kLoop), 128)`)推导布局:多行路径(`csrc/kernels/quant_dyn.h` 的 `QuantDyn::TaskTilesInitMultiRow`)在 UB 偏移 0 处按 `x1 → x2 → xf32 → z1 → z2 → xAbs → xf16 → rowAbs → scaleStage` 顺序累进字节偏移排布,每段用 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造绑定(段起址与 legacy `__ubuf__` 指针计划逐字节一致,无 TPipe);`xAbs` 直供 `ReduceMax`(LocalTensor 签名)调用;`rowAbs` 每 8 个 float(32B)一个标量槽供 `Max(count=1)` 合并、`scaleStage` 紧随其后。单行路径(`QuantDyn::TaskTilesInitSingleRow`)按 `s_x → s_xf32 → s_z → s_xf16 → s_xAbs → s_scaleUbuf` 单份排布,`s_scaleUbuf` 起点对齐 32B,`s_xAbs` 亦为 `LocalTensor` 直调。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_macro.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B,见 [quant_dyn_bfloat16_t.cpp](../../../csrc/kernels/quant_dyn_bfloat16_t.cpp)),cast 链中转 half 2B、float 4B、int8 1B,单条 dtype 路径无需分列。
 
 典型配置取 k=4096(即测试注释的 `engine boundary k=4096, rows=3` 档):`kLoop=1`、`kPad=4096`;多行路径 `rowMax = (UB_SIZE - 4*kPad)/(12*kPad + 40) = 3`、`repeatMax = 255*64/kPad = 3`,行数足够时 `rows=3`;单行路径(tileRows == 1)同取 `kPad=4096`。两条路径互斥,占用差异仅来自乒乓份数与行组标量槽。
 
@@ -160,7 +160,7 @@ cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RIN
 | `SetMask(1)` + `vmax(..., 1, ...)` + `set_vector_mask(-1,-1)` | `Max(rowAbs[i*8], ..., xAbs, 1)` | 单 lane 标量链折叠为 count-1 Level-2,掩码恢复行删除 |
 | `vmuls(xf32+i*kPad, ..., scaleRec, kRepeats, ...)` | `Muls(xf32[i*kPad], xf32[i*kPad], scaleRec, kPad)` | 原地视图合法;包络计数 |
 | `vconv_f322f16o` / `vconv_f162s8r` | `Cast(..., CAST_ODD, r*kPad)` / `Cast(..., CAST_RINT, r*kPad)` | 舍入模式保真(CAST_ODD=截尾,CAST_RINT=round-to-nearest-even);包络计数 |
-| `ReduceMax(__ubuf__*, __ubuf__*, dim)` | **保留原样**(kernel_macro.h 树归约) | 共享 helper 保持 CCE 签名;调用侧用与 `xAbs`/`s_xAbs` 同址的裸指针 `xAbsRaw`/`s_xAbsRaw`(同址双绑定) |
+| `ReduceMax(LocalTensor, LocalTensor, dim)` | **保留原样**(kernel_macro.h 树归约) | 共享 helper 为 `LocalTensor` 签名;调用侧直接传 `xAbs`/`s_xAbs` 张量 |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::A_B>`/`PipeBarrier<PIPE_V>` | 逐条平移,V_S/S_V/S_MTE3/MTE3_S 方向与 CCE 参数序一致 |
 | `(__gm__ T*)` 裸指针 + 标量解引用 | `GlobalTensor<T>` + `GetValue` | pnumTokens 单次 GM 标量读 |
 | `__ubuf__` 标量读写(`*(rowAbs+i*8)` 等) | `LocalTensor<T>::GetValue/SetValue` | S 管线同一条解引用/store |

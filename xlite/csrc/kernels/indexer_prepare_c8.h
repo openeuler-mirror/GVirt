@@ -16,9 +16,9 @@ public:
     static constexpr uint32_t rope_dim = 64;
     static constexpr uint32_t rows = INDEXER_C8_TILE_ROWS / 2;
     static constexpr float quant_max = 127.0f;
-    // `tmp` keeps a raw __ubuf__ pointer: norm.h's reduce_sum and kernel_macro.h's
-    // ReduceMax retained their CCE __ubuf__* signatures and consume it directly.
-    // Every other window goes through the LocalTensor views below; the u32 views
+    // `tmp` keeps a raw __ubuf__ pointer: norm.h's reduce_sum retained its CCE
+    // __ubuf__* signature and consumes it directly. Every other window goes
+    // through the LocalTensor views below; the u32 views
     // feed the fp32-bit-pattern Gathers, the u8/u64 views alias `rounded` for the
     // CompareScalar bitmap and its scalar readback, and the u16 views feed Brcb
     // on the scale scatter slots.
@@ -281,7 +281,7 @@ public:
         Abs(tmpUb, xUb, row_count);
         PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < count; ++r) {
-            ReduceMax(tmp + r * dim, tmp + r * dim, dim);
+            ReduceMax(tmpUb[r * dim], tmpUb[r * dim], dim);
         }
         PipeBarrier<PIPE_V>();
         // The gather and the dup/muls below run on [0, count) lanes (Level-2 counts).

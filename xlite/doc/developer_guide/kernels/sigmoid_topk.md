@@ -96,10 +96,10 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 | `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | bias 的空指针判据经 `biasGm.GetPhyAddr()` 完成(null `GM_ADDR` 绑定后即空指针),不保留裸 `__gm__` 成员;排序/归约缓冲按 int32/uint32 语义各绑一个同址视图(`Gather`/`Brcb`/`Muls` 调用面) |
 | UB 标量读写 `*(p + i)` / `p[i]` | `LocalTensor::SetValue/GetValue` | S 管线同一条解引用 |
 
-**迁移面注记**(`vreducev2` 已于 R16 换出;树归约 helper 仍属共享头 CCE 签名保留面):
+**迁移面注记**(`vreducev2` 已于 R16 换出;`bitmapSet` 仍属共享头裸指针保留面,树归约 helper 已张量化):
 
 - `vreducev2` ×2(组选路抽组号、`SelectTopK` 抽 topK 索引):R16 换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),两处调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
-- `kernel_macro.h` 的 `ReduceSum`/`SetMask`/`bitmapSet` helper:共享头,按 `__ubuf__` 裸指针交互(`reduceTmp`/`weightsTopK`/`routingMapOut` 等槽位为此保留 raw 指针地址簿);
+- `kernel_macro.h` 的 `ReduceSum`/`SetMask`:共享头,`ReduceSum` 为 `LocalTensor` 签名(直接吃 `reduceTmpUb`/`weightsTopKUb` 等张量视图,不再要求 raw 槽位);`SetMask`/`bitmapSet` 仍按 `__ubuf__` 裸指针交互(`routingMapOut` 等槽位为此保留 raw 指针地址簿);
 - `set_mask_norm`/`set_vector_mask` 全局初始化与恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)、`SetMask` 及 Level-0 `Muls`/`Div` 不自管掩码状态(判据),不可删。
 
 **迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。

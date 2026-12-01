@@ -86,7 +86,7 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 - `block_idx`/`block_num`(Init 的 qk 双缓冲基址 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务轮转):**MIX 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);RunAic 的 `dbg_printf` 中既有 `GetBlockIdx()` 为迁移前调试代码(AIC 上与裸值等价),保持原样;
 - `ffts_cross_core_sync` ×2(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×3(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(与 cxa/flash 系同款保留面);
-- `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——softmax_attn_aiv.h 的树归约 helper(ReduceMaxV2/ReduceSumV2;CCE 裸指针签名壳保留,内部自 R15 起 AscendC 化、仍不自管掩码)与 Level-0 掩码调用读取掩码寄存器状态,入口全掩码 norm 初态与迁移前保持一致。
+- `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——softmax_attn_aiv.h 的树归约 helper(ReduceMaxV2/ReduceSumV2;LocalTensor 签名,内部自 R15 起 AscendC 化、仍不自管掩码)与 Level-0 掩码调用读取掩码寄存器状态,入口全掩码 norm 初态与迁移前保持一致。
 
 ### 任务划分与 M0 自适应
 
