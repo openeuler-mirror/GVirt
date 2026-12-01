@@ -13,16 +13,18 @@ below one token's cache bytes (degenerates the burst copy-in to token-by-token,
 exact-compare branch), block sizes 16/128, latent/rope shapes 128/32..512/128,
 variable query lengths, and sequential mode (empty topk_indices: each batch's
 whole causal cache expands into one output row, rows == batch).
+
+Collected by pytest; also directly executable:
+``python tests/kernels/test_gather_sparse_kv_cache_c8.py``.
 """
 
-import logging
+import sys
 
+import pytest
 import torch
 import torch_npu
 
-from xlite._C import Runtime, gather_sparse_kv_cache
-
-npu_id = 0
+from xlite._C import gather_sparse_kv_cache
 
 
 def quantize(latent, pe):
@@ -38,8 +40,9 @@ def dequantize(cache):
     return (q.float() * scale.repeat_interleave(128, -1)).bfloat16(), pe
 
 
-def test_gather(
-    rt,
+@torch.inference_mode()
+def check_gather(
+    runtime,
     block_size,
     lengths,
     topk,
@@ -55,20 +58,20 @@ def test_gather(
     tokens = sum(query_lens)
     width = (max(lengths) + block_size - 1) // block_size
     count = batch * width * block_size
-    latent = torch.randn(count, latent_dim, dtype=torch.bfloat16, device="npu")
-    pe = torch.randn(count, rope_dim, dtype=torch.bfloat16, device="npu")
+    latent = torch.randn(count, latent_dim, dtype=torch.bfloat16)
+    pe = torch.randn(count, rope_dim, dtype=torch.bfloat16)
     cache_bytes = latent_dim + rope_dim * 2 + (latent_dim // 128) * 4
     cache = quantize(latent, pe)
     decoded, pe = dequantize(cache)
     cache = [t.view(-1, block_size, 1, t.shape[-1]) for t in cache]
-    table = torch.randperm(batch * width, device="npu").view(batch, width).int()
+    table = torch.randperm(batch * width).view(batch, width).int()
     if sequential:
-        indices = torch.empty(0, dtype=torch.int32, device="npu")
+        indices = torch.empty(0, dtype=torch.int32)
     else:
-        indices = torch.full((tokens, topk), -1, dtype=torch.int32, device="npu")
+        indices = torch.full((tokens, topk), -1, dtype=torch.int32)
     rows = batch if sequential else tokens
-    k_out = torch.ones(rows, topk, latent_dim, dtype=torch.bfloat16, device="npu")
-    pe_out = torch.ones(rows, topk, rope_dim, dtype=torch.bfloat16, device="npu")
+    k_out = torch.ones(rows, topk, latent_dim, dtype=torch.bfloat16)
+    pe_out = torch.ones(rows, topk, rope_dim, dtype=torch.bfloat16)
     expected_k = k_out.clone()
     expected_pe = pe_out.clone()
     sparse_rows = []
@@ -80,20 +83,20 @@ def test_gather(
             sparse = not sequential and visible > topk
             sparse_rows.append(sparse)
             if sparse:
-                ids = torch.arange(visible - 1, visible - topk - 1, -1, device="npu")
+                ids = torch.arange(visible - 1, visible - topk - 1, -1)
                 indices[row] = ids.int()
             else:
-                ids = torch.arange(min(visible, topk), device="npu")
+                ids = torch.arange(min(visible, topk))
             slots = table[b, ids // block_size].long() * block_size + ids % block_size
             expected_k[row, : len(ids)] = decoded[slots]
             expected_pe[row, : len(ids)] = pe[slots]
         offset += qlen
-    lens = torch.tensor(query_lens, dtype=torch.int32, device="npu")
+    lens = torch.tensor(query_lens, dtype=torch.int32)
     starts = (lens.cumsum(0) - lens).int()
-    cached_lens = torch.tensor(lengths, dtype=torch.int32, device="npu") - lens
+    cached_lens = torch.tensor(lengths, dtype=torch.int32) - lens
     torch.npu.synchronize()
     gather_sparse_kv_cache(
-        rt,
+        runtime,
         cache[0],
         cache[1],
         table,
@@ -121,30 +124,35 @@ def test_gather(
             assert a == b, ("gathered KV rows", row)
         else:
             torch.testing.assert_close(actual[row], expected[row], rtol=0, atol=0)
-    logging.info(
-        "SFA-C8 gather block=%d lengths=%s dims=%d/%d burst=%d: passed",
+
+
+_CASES = [
+    pytest.param(16, [47, 129, 2049], 2048, 512, 64, None, 16 * 1024, False, id="bs16"),
+    pytest.param(128, [47, 129, 2049], 2048, 512, 64, None, 16 * 1024, False, id="bs128"),
+    pytest.param(128, [47, 129, 2049], 2048, 512, 64, None, 512, False, id="burst512"),
+    pytest.param(128, [47, 129, 2051], 2048, 512, 64, [3, 1, 4], 16 * 1024, False, id="varlen"),
+    pytest.param(16, [47, 130], 129, 128, 32, None, 16 * 1024, False, id="dim128x32"),
+    pytest.param(16, [47, 130], 129, 256, 64, None, 16 * 1024, False, id="dim256x64"),
+    pytest.param(16, [47, 130], 129, 384, 64, None, 16 * 1024, False, id="dim384x64"),
+    pytest.param(16, [47, 130], 129, 512, 128, None, 16 * 1024, False, id="dim512x128"),
+    pytest.param(128, [47, 129, 2051], 2048, 512, 64, [3, 1, 4], 16 * 1024, True, id="sequential"),
+]
+
+
+@pytest.mark.parametrize("block_size,lengths,topk,latent_dim,rope_dim,query_lens,burst_copy_size,sequential", _CASES)
+def test_gather_c8(runtime, block_size, lengths, topk, latent_dim, rope_dim, query_lens, burst_copy_size, sequential):
+    check_gather(
+        runtime,
         block_size,
         lengths,
+        topk,
         latent_dim,
         rope_dim,
+        query_lens,
         burst_copy_size,
+        sequential,
     )
 
 
-def main():
-    logging.basicConfig(level=logging.INFO)
-    torch.manual_seed(20261003)
-    torch.npu.set_device(npu_id)
-    rt = Runtime(npu_id, size=512)
-    for block_size in (16, 128):
-        test_gather(rt, block_size, [47, 129, 2049], 2048)
-    test_gather(rt, 128, [47, 129, 2049], 2048, burst_copy_size=512)
-    test_gather(rt, 128, [47, 129, 2051], 2048, query_lens=[3, 1, 4])
-    for latent_dim, rope_dim in ((128, 32), (256, 64), (384, 64), (512, 128)):
-        test_gather(rt, 16, [47, 130], 129, latent_dim, rope_dim)
-    test_gather(rt, 128, [47, 129, 2051], 2048, query_lens=[3, 1, 4], sequential=True)
-
-
 if __name__ == "__main__":
-    with torch.inference_mode():
-        main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

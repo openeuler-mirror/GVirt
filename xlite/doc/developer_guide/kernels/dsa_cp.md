@@ -158,7 +158,7 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 ## 验证
 
-- [tests/kernels/dsa_cp.py](../../../tests/kernels/dsa_cp.py):metadata 逐 rank 重构全局序列、cache 写入 gap/pitch/负 slot 精确比对、`dsa_cp_reorder_wo` 块置换(INT8 字节精确比对,覆盖单/多子块、尾子块与毒化输出缓冲)、局部全头 attention 对比 FP32 参考实现;
+- [tests/kernels/test_dsa_cp.py](../../../tests/kernels/test_dsa_cp.py):metadata 逐 rank 重构全局序列、cache 写入 gap/pitch/负 slot 精确比对、`dsa_cp_reorder_wo` 块置换(INT8 字节精确比对,覆盖单/多子块、尾子块与毒化输出缓冲)、局部全头 attention 对比 FP32 参考实现;
 - [tests/kernels/dsa_cp_comm.py](../../../tests/kernels/dsa_cp_comm.py):torchrun 双卡验证集体通信边界(Norm/AllGather 分片恒等);
 - [tests/kernels/test_mla.py](../../../tests/kernels/test_mla.py) 的 `test_dsa_cp_gather_mla`:含短/长历史、多请求、稠密行、乱序/降序索引、pitched block tables、多组溢出等 case,与 FP32 参考实现对比。
 

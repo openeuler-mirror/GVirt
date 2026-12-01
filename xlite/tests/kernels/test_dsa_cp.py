@@ -2,28 +2,24 @@
 # Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
 """DSA-CP metadata, replicated cache writes and all-head MLA kernel regression.
 
-Run on one NPU: pytest -q tests/kernels/dsa_cp.py
+Collected by the default pytest run; also directly executable:
+``pytest -q tests/kernels/test_dsa_cp.py``.
 Logical TP shards are exercised sequentially; this does not test collectives or
 establish GLM end-to-end accuracy.
 """
 
 import math
+import sys
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, dsa_cp_metadata, dsa_cp_reorder_wo, dsa_cp_write_kv_cache_by_slot, mla_v2
-
-
-@pytest.fixture(scope="module")
-def runtime():
-    torch.npu.set_device(0)
-    return Runtime(0, size=512)
+from xlite._C import dsa_cp_metadata, dsa_cp_reorder_wo, dsa_cp_write_kv_cache_by_slot, mla_v2
 
 
 def tensor(values):
-    return torch.tensor(values, dtype=torch.int32, device="npu")
+    return torch.tensor(values, dtype=torch.int32)
 
 
 @pytest.mark.parametrize(
@@ -41,7 +37,7 @@ def test_metadata(runtime, query_lens, cached_lens):
     local_token_capacity = math.ceil(total / 16)
     inputs = [tensor(values) for values in (query_start_loc, query_lens, cached_lens)]
     outputs = [torch.empty_like(inputs[0]) for _ in range(3)]
-    local_slot_mapping = torch.empty(local_token_capacity, dtype=torch.int32, device="npu")
+    local_slot_mapping = torch.empty(local_token_capacity, dtype=torch.int32)
     reconstructed = []
     for rank in range(16):
         shard_begin = min(rank * local_token_capacity, total)
@@ -70,10 +66,10 @@ def test_metadata(runtime, query_lens, cached_lens):
 def test_dsa_cp_write_kv_cache_by_slot(runtime, dtype, width, pitched_input):
     block_size = 16
     # Gaps between physical blocks must remain untouched.
-    storage = torch.full((8, block_size, width), -3, dtype=dtype, device="npu")
+    storage = torch.full((8, block_size, width), -3, dtype=dtype)
     cache = storage[::2]
     input_width = width * 2 if pitched_input else width
-    packed = torch.arange(5 * input_width, device="npu").reshape(5, input_width).to(dtype)
+    packed = torch.arange(5 * input_width).reshape(5, input_width).to(dtype)
     new = packed[:, width:] if pitched_input else packed
     slots = tensor([0, 17, -1, 63, 9])
     expected = storage.clone()
@@ -149,11 +145,11 @@ def test_local_all_head_attention(runtime, heads, flash, sparse, lengths, cached
     q, uk, uv = q.npu(), uk.npu(), uv.npu()
     k = k.reshape(batch * blocks, block_size, latent).npu()
     pe = pe.reshape(batch * blocks, block_size, rope).npu()
-    tables = torch.arange(batch * blocks, dtype=torch.int32, device="npu").reshape(batch, blocks)
+    tables = torch.arange(batch * blocks, dtype=torch.int32).reshape(batch, blocks)
     inputs = [tensor(values) for values in (starts, lengths, cached)]
     metadata = [torch.empty_like(inputs[0]) for _ in range(3)]
     local_token_capacity = math.ceil(total / 4)
-    local_slot_mapping = torch.empty(local_token_capacity, dtype=torch.int32, device="npu")
+    local_slot_mapping = torch.empty(local_token_capacity, dtype=torch.int32)
     for rank in range(4):
         shard_begin = min(rank * local_token_capacity, total)
         shard_end = min((rank + 1) * local_token_capacity, total)
@@ -164,7 +160,7 @@ def test_local_all_head_attention(runtime, heads, flash, sparse, lengths, cached
             continue
         local_q = q[shard_begin:shard_end].contiguous()
         qr = local_q[..., nope:].contiguous()
-        output = torch.empty(shard_len, heads, value, dtype=torch.bfloat16, device="npu")
+        output = torch.empty(shard_len, heads, value, dtype=torch.bfloat16)
         local_indices = indices[shard_begin:shard_end].contiguous().npu()
         torch.npu.synchronize()
         mla_v2(
@@ -193,3 +189,7 @@ def test_local_all_head_attention(runtime, heads, flash, sparse, lengths, cached
             tile_size_of_cached_kv=128,
         )
         torch.testing.assert_close(output.float().cpu(), expected[shard_begin:shard_end], atol=2e-3, rtol=0.05)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

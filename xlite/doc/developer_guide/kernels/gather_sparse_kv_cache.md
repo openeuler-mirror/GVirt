@@ -17,7 +17,7 @@ DSA(Dual Sparse Attention)长序列路径的 KV 收集算子,支持 **decode(que
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/gather_sparse_kv_cache.py`):
+Python 侧调用(`tests/kernels/test_gather_sparse_kv_cache.py`):
 
 ```python
 gather_sparse_kv_cache(
@@ -121,7 +121,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`csrc/kernels/gather_sparse_kv_cache.h` 的 `GatherSparseKVCache::Init` 以 `off` 偏移累进排布:先 `GATHER_SPARSE_KV_CACHE_BUF_NUM=2` 份轮转的数据缓冲(C8 路径每组前含反量化暂存并按 `UB_BANKGROUP_ROW_SIZE=512B` 对齐),再把剩余空间三等分给 queryStartLoc/queryLens/cachedLens 三批元数据窗口,窗口耗尽才回 GM 续载。本算子为纯向量核,仅使用 UB,硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)。dtype 记法:`Dtype` 为 paged cache 的 GM 元素类型(BF16 路径为 `bfloat16_t`,C8 路径为 `int8_t`),`OutDtype` 为 UB 数据缓冲与输出类型(C8 路径实例化为 `bfloat16_t`);`tokensPerTask` 为每任务槽位数,BF16 取 `GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32`、C8 取 `GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP=16`(均定义于 `csrc/kernels/kernel_param.h`)。典型配置取 glm5:kvLoraRank=512、ropeHeadDim=64、blockSize=128(`tests/kernels/gather_sparse_kv_cache.py`),两条 dtype 路径同取该形状,占用差异仅来自路径。top-k 下标已改 GM 标量直读,无 UB 索引缓冲。
+`csrc/kernels/gather_sparse_kv_cache.h` 的 `GatherSparseKVCache::Init` 以 `off` 偏移累进排布:先 `GATHER_SPARSE_KV_CACHE_BUF_NUM=2` 份轮转的数据缓冲(C8 路径每组前含反量化暂存并按 `UB_BANKGROUP_ROW_SIZE=512B` 对齐),再把剩余空间三等分给 queryStartLoc/queryLens/cachedLens 三批元数据窗口,窗口耗尽才回 GM 续载。本算子为纯向量核,仅使用 UB,硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)。dtype 记法:`Dtype` 为 paged cache 的 GM 元素类型(BF16 路径为 `bfloat16_t`,C8 路径为 `int8_t`),`OutDtype` 为 UB 数据缓冲与输出类型(C8 路径实例化为 `bfloat16_t`);`tokensPerTask` 为每任务槽位数,BF16 取 `GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32`、C8 取 `GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP=16`(均定义于 `csrc/kernels/kernel_param.h`)。典型配置取 glm5:kvLoraRank=512、ropeHeadDim=64、blockSize=128(`tests/kernels/test_gather_sparse_kv_cache.py`),两条 dtype 路径同取该形状,占用差异仅来自路径。top-k 下标已改 GM 标量直读,无 UB 索引缓冲。
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | BF16 双通道占用(B) | C8 占用(B) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -161,7 +161,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 | 轮转缓冲 | `LocalTensor` 数组三参构造(`TPosition::VECCALC`, off, elems)同址绑定,不引入 TPipe;每份容量 = 补齐字节数 / 元素大小 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
 
-`assert(...)` 仅 debug 构建生效,release 由 host 检查 + 调用方保证。验证:`tests/kernels/gather_sparse_kv_cache.py`(主内核场景矩阵:双通道/nope 单通道/换位、变长 query、ratio 1/2、burst 512..16384、topK 1/16/100/512/2048、乱序/恒等块表、pitched cache、15697 行窗口重载、host 拒绝通道空置错配)与 `tests/kernels/gather_sparse_kv_cache_c8.py`(C8 入口:blockSize 16/128、latent_dim 128..512、sequential 模式、变长 query)。
+`assert(...)` 仅 debug 构建生效,release 由 host 检查 + 调用方保证。验证:`tests/kernels/test_gather_sparse_kv_cache.py`(主内核场景矩阵:双通道/nope 单通道/换位、变长 query、ratio 1/2、burst 512..16384、topK 1/16/100/512/2048、乱序/恒等块表、pitched cache、15697 行窗口重载、host 拒绝通道空置错配)与 `tests/kernels/test_gather_sparse_kv_cache_c8.py`(C8 入口:blockSize 16/128、latent_dim 128..512、sequential 模式、变长 query)迁移前基线与迁移后均 PASS、逐场景一致(NPU 实测)。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache/`。
 
 ## AscendC 迁移说明(per_query 变体;路线 A:保结构换 API)
 
@@ -188,4 +188,4 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 - cachedLens 窗口续载分支(EVENT_ID4)需 `groupLen` 超过窗口容量(glm5 形状下 30656 行)才可达,而 `groupLen <= 2 * aicNum`,现网不可达,仅作 UB 余量自适应的防御路径平移保留;
 - `assert(off + BLOCK_SIZE <= UB_SIZE && ...)` 仅 debug 构建生效,release 由 host 形参契约保证(与主内核一致)。
 
-验证:`tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache_per_query/`。
+验证:`tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/test_gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache_per_query/`。

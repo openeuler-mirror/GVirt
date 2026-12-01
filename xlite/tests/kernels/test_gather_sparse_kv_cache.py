@@ -25,22 +25,23 @@ grouping-edge pattern, permuted block tables, host channel swap, nope
 single-channel variants, a cachedLens window reload case (15697 rows, one row
 past the nope-k single-window capacity so the lens window actually reloads),
 and host-side rejection of a channel emptiness mismatch.
+
+Long-running coverage, so the module is marked ``slow`` and excluded from the
+default pytest run; opt in with ``pytest -m slow``. Also directly executable with
+explicit marker selection: ``python tests/kernels/test_gather_sparse_kv_cache.py -m slow``.
 """
 
 import itertools
-import logging
+import sys
 
 import numpy as np
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, gather_sparse_kv_cache
+from xlite._C import gather_sparse_kv_cache
 
-logging.getLogger().setLevel(logging.INFO)
-
-rt = Runtime(0, size=500)
-torch.npu.set_device(0)
-torch.npu.config.allow_internal_format = True
+pytestmark = pytest.mark.slow
 
 BLOCK_SIZE = 128
 CNT_ONE_LOOP = 32  # kernel processes topK in chunks of 32 slots per task
@@ -102,6 +103,80 @@ burst_sizes = [512, 5120, 8192, 16384]
 
 # topk index orders: ascending (indexer_topk contract), descending (legacy), random
 orders = ["asc", "desc", "random"]
+
+
+def _work_cases():
+    cases = []
+    for compress_ratio, work_list in ((1, work), (2, work_ratio2)):
+        for index, (batch, cached_lens, query_lens) in enumerate(work_list):
+            assert len(cached_lens) == batch and len(query_lens) == batch
+            cases.append((f"r{compress_ratio}-w{index}-b{batch}", compress_ratio, batch, cached_lens, query_lens))
+    return cases
+
+
+WORK_CASES = _work_cases()
+
+# primary matrix: glm5 shapes, both channels, every order and burst size
+PRIMARY_CASES = [
+    pytest.param(
+        compress_ratio,
+        batch,
+        cached_lens,
+        query_lens,
+        topK,
+        order,
+        burst_copy_size,
+        id=f"{case_id}-k{topK}-{order}-burst{burst_copy_size}",
+    )
+    for case_id, compress_ratio, batch, cached_lens, query_lens in WORK_CASES
+    for topK in topk_values
+    for order in orders
+    for burst_copy_size in burst_sizes
+]
+
+# topK not a multiple of 8 (kept as shape stress; indices are GM scalar
+# reads, so the old misaligned-GM-source motivation is gone) or of 32
+# (partial tail chunk; cached_len=99 is dense at topK=100); topK=16/1 edge
+UNALIGNED_CASES = [
+    pytest.param(topK, order, burst, id=f"k{topK}-{order}-burst{burst}")
+    for topK in (100, 16, 1)
+    for order in orders
+    for burst in (512, 8192)
+]
+
+# nope variants: single-channel gathers (empty tensor -> null channel)
+SINGLE_CHANNEL_CASES = [
+    pytest.param(
+        channels,
+        compress_ratio,
+        batch,
+        cached_lens,
+        query_lens,
+        order,
+        burst,
+        id=f"{channels}-r{compress_ratio}-b{batch}-{order}-burst{burst}",
+    )
+    for channels, compress_ratio, batch, cached_lens, query_lens in (
+        ("k", 1, 2, [8191, 2047], [1, 1]),
+        ("pe", 1, 2, [8191, 2047], [1, 1]),
+        ("k", 2, 2, [4096, 4097], [1, 1]),  # CXA-style compressed single-channel gather
+    )
+    for order in ("asc", "random")
+    for burst in (512, 8192)
+]
+
+# pitched caches: dim-0 stride double the contiguous pitch (buf[::2] views);
+# kernels must address blocks via the passed stride — mixed sparse/dense rows,
+# every order, the swapped-channel and single-channel (nope) variants
+PITCHED_CASES = [
+    pytest.param(order, channels, swapped, id=f"{order}-{channels}-{'swapped' if swapped else 'glm5'}")
+    for order, channels, swapped in (
+        ("asc", "both", False),
+        ("random", "both", False),
+        ("desc", "pe", False),
+        ("random", "k", True),
+    )
+]
 
 
 def max_blocks(cached_lens, query_lens, block_size):
@@ -249,7 +324,7 @@ def assert_row_set(out_rows, expected_rows):
 
 
 def run_test(
-    name,
+    runtime,
     kv_lora_rank,
     rope_head_dim,
     test_dtype,
@@ -283,90 +358,86 @@ def run_test(
         first_dim = rope_head_dim
     burst_cnt = burst_copy_cnt(first_dim, burst_copy_size)
 
-    torch.set_default_dtype(test_dtype)
-    with torch.device("npu"):
-        # shared_single_block: every row maps to physical block 0 (huge batch, one block)
-        kvcache_block_num = 1 if shared_single_block else max_num_blocks * batch
-        # pitched: keep every other physical block so dim-0 stride doubles — the
-        # kernels must address blocks via the passed cache stride, not the
-        # contiguous pitch (InitXTensor forwards the non-contiguous stride)
-        pitch = 2 if pitched else 1
-        if channels == "pe":
-            k_cache_xlite = torch.zeros(0, dtype=test_dtype)
-            pe_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, rope_head_dim)[::pitch]
-        elif channels == "k":
-            k_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, kv_lora_rank)[::pitch]
-            pe_cache_xlite = torch.zeros(0, dtype=test_dtype)
-        else:
-            k_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, kv_lora_rank)[::pitch]
-            pe_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, rope_head_dim)[::pitch]
+    # shared_single_block: every row maps to physical block 0 (huge batch, one block)
+    kvcache_block_num = 1 if shared_single_block else max_num_blocks * batch
+    # pitched: keep every other physical block so dim-0 stride doubles — the
+    # kernels must address blocks via the passed cache stride, not the
+    # contiguous pitch (InitXTensor forwards the non-contiguous stride)
+    pitch = 2 if pitched else 1
+    if channels == "pe":
+        k_cache_xlite = torch.zeros(0, dtype=test_dtype)
+        pe_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, rope_head_dim, dtype=test_dtype)[::pitch]
+    elif channels == "k":
+        k_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, kv_lora_rank, dtype=test_dtype)[::pitch]
+        pe_cache_xlite = torch.zeros(0, dtype=test_dtype)
+    else:
+        k_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, kv_lora_rank, dtype=test_dtype)[::pitch]
+        pe_cache_xlite = torch.randn(kvcache_block_num * pitch, BLOCK_SIZE, 1, rope_head_dim, dtype=test_dtype)[::pitch]
 
-        # block_tables: 2-D [batch, width]; persistent_table pads the width with
-        # stale trails (the op narrows to the lens-derived width, pitch unchanged)
-        if shared_single_block:
-            block_tables = torch.zeros(batch, bt_width, dtype=torch.int32)
-        elif permuted_blocks:
-            block_tables = torch.randperm(max_num_blocks * batch).to(torch.int32).reshape(batch, max_num_blocks)
-        else:
-            batch_indices = np.arange(batch, dtype=np.uint32).reshape(-1, 1)
-            block_indices = np.arange(max_num_blocks, dtype=np.uint32)
-            block_tables = torch.tensor((batch_indices * max_num_blocks + block_indices).tolist(), dtype=torch.int32)
-        if persistent_table:
-            padded = torch.zeros(batch, bt_width, dtype=torch.int32)
-            padded[:, :max_num_blocks] = block_tables
-            block_tables = padded
+    # block_tables: 2-D [batch, width]; persistent_table pads the width with
+    # stale trails (the op narrows to the lens-derived width, pitch unchanged)
+    if shared_single_block:
+        block_tables = torch.zeros(batch, bt_width, dtype=torch.int32)
+    elif permuted_blocks:
+        block_tables = torch.randperm(max_num_blocks * batch).to(torch.int32).reshape(batch, max_num_blocks)
+    else:
+        batch_indices = np.arange(batch, dtype=np.uint32).reshape(-1, 1)
+        block_indices = np.arange(max_num_blocks, dtype=np.uint32)
+        block_tables = torch.tensor((batch_indices * max_num_blocks + block_indices).tolist(), dtype=torch.int32)
+    if persistent_table:
+        padded = torch.zeros(batch, bt_width, dtype=torch.int32)
+        padded[:, :max_num_blocks] = block_tables
+        block_tables = padded
 
-        # topk_indices: [total_query_len, topK] (packed, one row per query token);
-        # for query token q of batch b the causal candidate range is
-        # [0, (cached_lens[b] + q + 1) // compress_ratio), so dense rows
-        # (candidate <= topK) get dummy in-range indices the kernel must not read
-        topk_indices_list = []
-        gq = 0  # global query-token index, for varying the clustering seed
-        for i in range(batch):
-            clen = cached_lens_list[i]
-            qlen = query_lens_list[i]
-            for q in range(qlen):
-                num_candidates = (clen + q + 1) // compress_ratio
-                if pattern and num_candidates > topK and topK == 2048 and qlen == 1:
-                    topk_indices_list.append(make_pattern_indices(num_candidates, topK))
-                    gq += 1
-                    continue
-                clustered = gq % 2 == 0
-                topk_indices_list.append(gen_topk_indices(num_candidates, topK, clustered, order))
+    # topk_indices: [total_query_len, topK] (packed, one row per query token);
+    # for query token q of batch b the causal candidate range is
+    # [0, (cached_lens[b] + q + 1) // compress_ratio), so dense rows
+    # (candidate <= topK) get dummy in-range indices the kernel must not read
+    topk_indices_list = []
+    gq = 0  # global query-token index, for varying the clustering seed
+    for i in range(batch):
+        clen = cached_lens_list[i]
+        qlen = query_lens_list[i]
+        for q in range(qlen):
+            num_candidates = (clen + q + 1) // compress_ratio
+            if pattern and num_candidates > topK and topK == 2048 and qlen == 1:
+                topk_indices_list.append(make_pattern_indices(num_candidates, topK))
                 gq += 1
-        topk_indices_tensor = torch.stack(topk_indices_list).to(dtype=torch.int32)
+                continue
+            clustered = gq % 2 == 0
+            topk_indices_list.append(gen_topk_indices(num_candidates, topK, clustered, order))
+            gq += 1
+    topk_indices_tensor = torch.stack(topk_indices_list).to("npu", dtype=torch.int32)
 
-        if channels == "pe":
-            k_dense_xlite = torch.zeros(0, dtype=test_dtype)
-            pe_dense_xlite = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype)
-        elif channels == "k":
-            k_dense_xlite = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype)
-            pe_dense_xlite = torch.zeros(0, dtype=test_dtype)
-        else:
-            k_dense_xlite = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype)
-            pe_dense_xlite = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype)
-        cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
-        query_lens = torch.tensor(query_lens_list, dtype=torch.int32).flatten()
-        # query_start_loc: exclusive prefix sum (cumsum - lens), as in mla_v2;
-        # decode (all-1) => [0, 1, ..., batch-1]
-        query_lens_np = np.array(query_lens_list)
-        query_start_loc_np = np.cumsum(query_lens_np) - query_lens_np
-        query_start_loc = torch.tensor(query_start_loc_np.tolist(), dtype=torch.int32).flatten()
+    if channels == "pe":
+        k_dense_xlite = torch.zeros(0, dtype=test_dtype)
+        pe_dense_xlite = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype)
+    elif channels == "k":
+        k_dense_xlite = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype)
+        pe_dense_xlite = torch.zeros(0, dtype=test_dtype)
+    else:
+        k_dense_xlite = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype)
+        pe_dense_xlite = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype)
+    cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32, device="npu").flatten()
+    query_lens = torch.tensor(query_lens_list, dtype=torch.int32, device="npu").flatten()
+    # query_start_loc: exclusive prefix sum (cumsum - lens), as in mla_v2;
+    # decode (all-1) => [0, 1, ..., batch-1]
+    query_lens_np = np.array(query_lens_list)
+    query_start_loc_np = np.cumsum(query_lens_np) - query_lens_np
+    query_start_loc = torch.tensor(query_start_loc_np.tolist(), dtype=torch.int32, device="npu").flatten()
 
     # reference gather mirroring the kernel chunk-by-chunk over packed query
     # tokens: sparse rows fill all topK slots from topk_indices; dense rows take
     # the prefix via the identity template (slot i -> token i); suffix slots stay
     # untouched (zero-init here)
-    k_dense_ref = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype)
-    pe_dense_ref = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype)
+    k_dense_ref = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype, device="cpu")
+    pe_dense_ref = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype, device="cpu")
     # stage the caches on host once: the reference below gathers group by group
     k_cache_src = k_cache_xlite.cpu()
     pe_cache_src = pe_cache_xlite.cpu()
     topk_indices_cpu = topk_indices_tensor.cpu()
     bt_row = block_tables.shape[1]  # logical row width (pitched views flatten to this)
     bt = block_tables.reshape(-1).tolist()  # flat host view: hit per token below
-    sparse_rows = 0
-    dense_rows = 0
     row_valid = []  # per query-token valid slot count, for the set-semantics oracle
     row_flat_idx = []  # per query-token flat cache token index per slot, ditto
     in_offset = 0
@@ -377,10 +448,8 @@ def run_test(
             num_candidates = (clen + q + 1) // compress_ratio
             valid_cnt = min(topK, num_candidates)
             if num_candidates <= topK:
-                dense_rows += 1
                 toks = None  # identity template: slot i -> token i
             else:
-                sparse_rows += 1
                 toks = topk_indices_cpu[in_offset].tolist()
             phys = [bt[b * bt_row + (t if toks is None else toks[t]) // BLOCK_SIZE] for t in range(valid_cnt)]
             off = [(t if toks is None else toks[t]) % BLOCK_SIZE for t in range(valid_cnt)]
@@ -397,7 +466,7 @@ def run_test(
 
     torch.npu.synchronize()
     gather_sparse_kv_cache(
-        rt,
+        runtime,
         k_cache_xlite,
         pe_cache_xlite,
         block_tables,
@@ -418,216 +487,119 @@ def run_test(
     )
     torch.npu.synchronize()
 
-    clens_repr = (
-        str(cached_lens_list)
-        if len(cached_lens_list) <= 8
-        else f"[{', '.join(str(c) for c in cached_lens_list[:4])}, ... x{len(cached_lens_list)}]"
-    )
-    qlens_repr = (
-        str(query_lens_list)
-        if len(query_lens_list) <= 8
-        else f"[{', '.join(str(q) for q in query_lens_list[:4])}, ... x{len(query_lens_list)}]"
-    )
-    logging.info(
-        "gather_sparse_kv_cache %s (kv_lora_rank=%d, rope_head_dim=%d, %s) "
-        "work (batch=%d, cached_lens=%s, query_lens=%s, total_q=%d, topK=%d, %s, "
-        "ratio=%d, burst=%d, channels=%s) executed! (%d sparse, %d dense)",
-        name,
+    k_out = k_dense_xlite.cpu() if channels != "pe" else None
+    pe_out = pe_dense_xlite.cpu() if channels != "k" else None
+    if k_out is not None:
+        torch.testing.assert_close(k_out, k_dense_ref, atol=0, rtol=0)
+    if pe_out is not None:
+        torch.testing.assert_close(pe_out, pe_dense_ref, atol=0, rtol=0)
+    # grouping-independent oracle: gathered slots must hold the expected
+    # token rows as a byte multiset (catches bugs mirrored into the reference)
+    for in_offset in range(total_query_len):
+        # index by (block, offset): row_flat_idx holds contiguous-layout flat
+        # slots, which resolve to the same rows on a pitched cache view too
+        flat = torch.tensor(row_flat_idx[in_offset], dtype=torch.int64, device="cpu")
+        blk_idx, off_idx = flat // BLOCK_SIZE, flat % BLOCK_SIZE
+        if k_out is not None:
+            k_rows = k_cache_src[blk_idx, off_idx].reshape(-1, kv_lora_rank)
+            assert_row_set(k_out[in_offset, : row_valid[in_offset]].reshape(-1, kv_lora_rank), k_rows)
+        if pe_out is not None:
+            pe_rows = pe_cache_src[blk_idx, off_idx].reshape(-1, rope_head_dim)
+            assert_row_set(pe_out[in_offset, : row_valid[in_offset]].reshape(-1, rope_head_dim), pe_rows)
+
+
+@pytest.mark.parametrize("compress_ratio,batch,cached_lens,query_lens,topK,order,burst", PRIMARY_CASES)
+def test_gather_primary(runtime, compress_ratio, batch, cached_lens, query_lens, topK, order, burst):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    run_test(
+        runtime,
         kv_lora_rank,
         rope_head_dim,
         test_dtype,
         batch,
-        clens_repr,
-        qlens_repr,
-        total_query_len,
+        cached_lens,
+        query_lens,
         topK,
         order,
         compress_ratio,
-        burst_copy_size,
-        channels,
-        sparse_rows,
-        dense_rows,
+        burst,
     )
 
-    try:
-        k_out = k_dense_xlite.cpu() if channels != "pe" else None
-        pe_out = pe_dense_xlite.cpu() if channels != "k" else None
-        if k_out is not None:
-            torch.testing.assert_close(k_out, k_dense_ref, atol=0, rtol=0)
-        if pe_out is not None:
-            torch.testing.assert_close(pe_out, pe_dense_ref, atol=0, rtol=0)
-        # grouping-independent oracle: gathered slots must hold the expected
-        # token rows as a byte multiset (catches bugs mirrored into the reference)
-        for in_offset in range(total_query_len):
-            # index by (block, offset): row_flat_idx holds contiguous-layout flat
-            # slots, which resolve to the same rows on a pitched cache view too
-            flat = torch.tensor(row_flat_idx[in_offset], dtype=torch.int64)
-            blk_idx, off_idx = flat // BLOCK_SIZE, flat % BLOCK_SIZE
-            if k_out is not None:
-                k_rows = k_cache_src[blk_idx, off_idx].reshape(-1, kv_lora_rank)
-                assert_row_set(k_out[in_offset, : row_valid[in_offset]].reshape(-1, kv_lora_rank), k_rows)
-            if pe_out is not None:
-                pe_rows = pe_cache_src[blk_idx, off_idx].reshape(-1, rope_head_dim)
-                assert_row_set(pe_out[in_offset, : row_valid[in_offset]].reshape(-1, rope_head_dim), pe_rows)
-        logging.info(
-            "gather_sparse_kv_cache case passed (exact match + set semantics; %d dense rows).",
-            dense_rows,
-        )
-    except AssertionError as e:
-        logging.error(f"gather_sparse_kv_cache mismatch: {e}")
-        logging.error(f"k_dense_xlite: {k_dense_xlite.cpu()}")
-        logging.error(f"k_dense_ref:   {k_dense_ref}")
-        logging.error(f"pe_dense_xlite: {pe_dense_xlite.cpu()}")
-        logging.error(f"pe_dense_ref:   {pe_dense_ref}")
-        raise
 
-
-def run_host_check_cases():
-    """The op must reject a channel input/output emptiness mismatch (it would
-    write through a null dense-cache pointer or leave the output unwritten)."""
-    kv, pe, topK, clen = 512, 64, 2048, 8191
-    mnb = max_blocks([clen], [1], BLOCK_SIZE)
-    with torch.device("npu"):
-        k_cache = torch.randn(mnb, BLOCK_SIZE, 1, kv, dtype=torch.bfloat16)
-        pe_cache = torch.randn(mnb, BLOCK_SIZE, 1, pe, dtype=torch.bfloat16)
-        block_tables = torch.arange(mnb, dtype=torch.int32)
-        topk_indices = torch.randperm(clen)[:topK].to(torch.int32).unsqueeze(0)
-        cached_lens = torch.tensor([clen], dtype=torch.int32)
-        query_lens = torch.tensor([1], dtype=torch.int32)
-        query_start_loc = torch.tensor([0], dtype=torch.int32)
-        k_dense = torch.zeros(1, topK, 1, kv, dtype=torch.bfloat16)
-
-    def expect_rejected(desc, *args, **kwargs):
-        try:
-            gather_sparse_kv_cache(rt, *args, **kwargs)
-        except RuntimeError as e:
-            logging.info("host check rejected %s as expected: %s", desc, e)
-            return
-        raise AssertionError(f"host check accepted invalid input: {desc}")
-
-    expect_rejected(
-        "channel mismatch",
-        k_cache,
-        pe_cache,
-        block_tables,
-        topk_indices,
-        query_start_loc,
-        query_lens,
+@pytest.mark.parametrize("burst", burst_sizes, ids=lambda x: f"burst{x}")
+def test_gather_pattern(runtime, burst):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    batch, cached_lens, query_lens = work_pattern
+    run_test(
+        runtime,
+        kv_lora_rank,
+        rope_head_dim,
+        test_dtype,
+        batch,
         cached_lens,
-        k_dense,
-        torch.zeros(0, dtype=torch.bfloat16),
+        query_lens,
+        2048,
+        "pattern",
         1,
-        topK,
-        BLOCK_SIZE,
-        kv,
-        pe,
-        kv_heads=1,
-        compress_ratio=1,
-        burst_copy_size=16 * 1024,
+        burst,
+        "both",
+        True,
     )
 
 
-def main():
-    name, kv_lora_rank, rope_head_dim, test_dtype = models[0]
-    # primary matrix: glm5 shapes, both channels, every order and burst size
-    work_cases = [
-        (compress_ratio, batch, cached_lens, query_lens)
-        for compress_ratio, cases in ((1, work), (2, work_ratio2))
-        for batch, cached_lens, query_lens in cases
-    ]
-    assert all(
-        len(cached_lens) == batch and len(query_lens) == batch for _, batch, cached_lens, query_lens in work_cases
-    )
-    for (compress_ratio, batch, cached_lens, query_lens), topK, order, burst_copy_size in itertools.product(
-        work_cases, topk_values, orders, burst_sizes
-    ):
-        run_test(
-            name,
-            kv_lora_rank,
-            rope_head_dim,
-            test_dtype,
-            batch,
-            cached_lens,
-            query_lens,
-            topK,
-            order,
-            compress_ratio,
-            burst_copy_size,
-        )
+@pytest.mark.parametrize("topK,order,burst", UNALIGNED_CASES)
+def test_gather_unaligned_topk(runtime, topK, order, burst):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    run_test(runtime, kv_lora_rank, rope_head_dim, test_dtype, 3, [99, 8191, 45841], [1, 1, 1], topK, order, 1, burst)
 
-    # deterministic grouping edges (topK=2048 only, both channels)
-    for burst_copy_size in burst_sizes:
-        run_test(
-            name,
-            kv_lora_rank,
-            rope_head_dim,
-            test_dtype,
-            *work_pattern,
-            2048,
-            "pattern",
-            1,
-            burst_copy_size,
-            "both",
-            True,
-        )
 
-    # topK not a multiple of 8 (kept as shape stress; indices are GM scalar
-    # reads, so the old misaligned-GM-source motivation is gone) or of 32
-    # (partial tail chunk; cached_len=99 is dense at topK=100); topK=16/1 edge
-    for topK in (100, 16, 1):
-        for order, burst_copy_size in itertools.product(orders, (512, 8192)):
-            run_test(
-                name,
-                kv_lora_rank,
-                rope_head_dim,
-                test_dtype,
-                3,
-                [99, 8191, 45841],
-                [1, 1, 1],
-                topK,
-                order,
-                1,
-                burst_copy_size,
-            )
-
+@pytest.mark.parametrize("order", ("asc", "random"))
+def test_gather_permuted_blocks(runtime, order):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
     # fragmented cache: random logical -> physical block mapping
-    for order in ("asc", "random"):
-        run_test(
-            name,
-            kv_lora_rank,
-            rope_head_dim,
-            test_dtype,
-            3,
-            [2047, 8191, 45841],
-            [1, 1, 1],
-            2048,
-            order,
-            1,
-            8192,
-            permuted_blocks=True,
-        )
+    run_test(
+        runtime,
+        kv_lora_rank,
+        rope_head_dim,
+        test_dtype,
+        3,
+        [2047, 8191, 45841],
+        [1, 1, 1],
+        2048,
+        order,
+        1,
+        8192,
+        permuted_blocks=True,
+    )
 
+
+@pytest.mark.parametrize("order", ("asc", "random"))
+def test_gather_persistent_table(runtime, order):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
     # persistent block tables: over-wide 1-D flat tables whose per-row trails
     # hold stale in-bounds ids (physical block 0) — the kernel must stride rows
     # by the table width and never follow a trail id; mixed sparse/dense rows,
     # plus the fragmented-mapping variant padded the same way
-    for order in ("asc", "random"):
-        run_test(
-            name,
-            kv_lora_rank,
-            rope_head_dim,
-            test_dtype,
-            3,
-            [2047, 8191, 45841],
-            [1, 1, 1],
-            2048,
-            order,
-            1,
-            8192,
-            persistent_table=True,
-        )
     run_test(
-        name,
+        runtime,
+        kv_lora_rank,
+        rope_head_dim,
+        test_dtype,
+        3,
+        [2047, 8191, 45841],
+        [1, 1, 1],
+        2048,
+        order,
+        1,
+        8192,
+        persistent_table=True,
+    )
+
+
+def test_gather_permuted_persistent_table(runtime):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    run_test(
+        runtime,
         kv_lora_rank,
         rope_head_dim,
         test_dtype,
@@ -642,44 +614,33 @@ def main():
         persistent_table=True,
     )
 
+
+@pytest.mark.parametrize("order,burst", list(itertools.product(orders, burst_sizes)), ids=lambda x: str(x))
+def test_gather_swapped_channels(runtime, order, burst):
     # swapped channels: kv_lora_rank < rope_head_dim exercises the host swap
-    for order, burst_copy_size in itertools.product(orders, burst_sizes):
-        run_test(
-            "swapped",
-            64,
-            512,
-            torch.bfloat16,
-            2,
-            [8191, 2047],
-            [1, 1],
-            2048,
-            order,
-            1,
-            burst_copy_size,
-        )
+    run_test(runtime, 64, 512, torch.bfloat16, 2, [8191, 2047], [1, 1], 2048, order, 1, burst)
 
-    # nope variants: single-channel gathers (empty tensor -> null channel)
-    for channels, compress_ratio, batch, cached_lens, query_lens in (
-        ("k", 1, 2, [8191, 2047], [1, 1]),
-        ("pe", 1, 2, [8191, 2047], [1, 1]),
-        ("k", 2, 2, [4096, 4097], [1, 1]),  # CXA-style compressed single-channel gather
-    ):
-        for order, burst_copy_size in itertools.product(("asc", "random"), (512, 8192)):
-            run_test(
-                name,
-                kv_lora_rank,
-                rope_head_dim,
-                test_dtype,
-                batch,
-                cached_lens,
-                query_lens,
-                2048,
-                order,
-                compress_ratio,
-                burst_copy_size,
-                channels,
-            )
 
+@pytest.mark.parametrize("channels,compress_ratio,batch,cached_lens,query_lens,order,burst", SINGLE_CHANNEL_CASES)
+def test_gather_single_channel(runtime, channels, compress_ratio, batch, cached_lens, query_lens, order, burst):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    run_test(
+        runtime,
+        kv_lora_rank,
+        rope_head_dim,
+        test_dtype,
+        batch,
+        cached_lens,
+        query_lens,
+        2048,
+        order,
+        compress_ratio,
+        burst,
+        channels,
+    )
+
+
+def test_gather_cached_lens_window_reload(runtime):
     # cachedLens window reload: a batch one row past the nope-k window
     # capacity; three metadata arrays share the UB left by two chunk buffers,
     # all rows share one physical block to keep the batch cheap. Layout:
@@ -691,7 +652,7 @@ def main():
     reload_batch = window_bytes // 4 + 1
     assert reload_batch == 15697  # re-derive if the kernel layout changes
     run_test(
-        "swapped",
+        runtime,
         64,
         512,
         torch.bfloat16,
@@ -706,33 +667,63 @@ def main():
         shared_single_block=True,
     )
 
-    # pitched caches: dim-0 stride double the contiguous pitch (buf[::2] views);
-    # kernels must address blocks via the passed stride — mixed sparse/dense rows,
-    # every order, the swapped-channel and single-channel (nope) variants
-    for order, channels, swapped in (
-        ("asc", "both", False),
-        ("random", "both", False),
-        ("desc", "pe", False),
-        ("random", "k", True),
-    ):
-        run_test(
-            "swapped" if swapped else name,
-            64 if swapped else kv_lora_rank,
-            512 if swapped else rope_head_dim,
-            test_dtype,
-            3,
-            [2047, 8191, 45841],
-            [1, 1, 1],
-            2048,
-            order,
-            1,
-            8192,
-            channels,
-            pitched=True,
-        )
 
-    run_host_check_cases()
+@pytest.mark.parametrize("order,channels,swapped", PITCHED_CASES)
+def test_gather_pitched_caches(runtime, order, channels, swapped):
+    _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
+    run_test(
+        runtime,
+        64 if swapped else kv_lora_rank,
+        512 if swapped else rope_head_dim,
+        test_dtype,
+        3,
+        [2047, 8191, 45841],
+        [1, 1, 1],
+        2048,
+        order,
+        1,
+        8192,
+        channels,
+        pitched=True,
+    )
+
+
+def test_gather_host_check(runtime):
+    """The op must reject a channel input/output emptiness mismatch (it would
+    write through a null dense-cache pointer or leave the output unwritten)."""
+    kv, pe, topK, clen = 512, 64, 2048, 8191
+    mnb = max_blocks([clen], [1], BLOCK_SIZE)
+    k_cache = torch.randn(mnb, BLOCK_SIZE, 1, kv, dtype=torch.bfloat16)
+    pe_cache = torch.randn(mnb, BLOCK_SIZE, 1, pe, dtype=torch.bfloat16)
+    block_tables = torch.arange(mnb, dtype=torch.int32)
+    topk_indices = torch.randperm(clen)[:topK].to(torch.int32).unsqueeze(0)
+    cached_lens = torch.tensor([clen], dtype=torch.int32)
+    query_lens = torch.tensor([1], dtype=torch.int32)
+    query_start_loc = torch.tensor([0], dtype=torch.int32)
+    k_dense = torch.zeros(1, topK, 1, kv, dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError):
+        gather_sparse_kv_cache(
+            runtime,
+            k_cache,
+            pe_cache,
+            block_tables,
+            topk_indices,
+            query_start_loc,
+            query_lens,
+            cached_lens,
+            k_dense,
+            torch.zeros(0, dtype=torch.bfloat16),
+            1,
+            topK,
+            BLOCK_SIZE,
+            kv,
+            pe,
+            kv_heads=1,
+            compress_ratio=1,
+            burst_copy_size=16 * 1024,
+        )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
