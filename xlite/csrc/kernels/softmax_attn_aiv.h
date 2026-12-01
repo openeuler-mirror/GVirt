@@ -58,7 +58,7 @@ static_assert(8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE +
 //     requires ncCalcLen > indexTopK; flash_cxa tile 0 whenever the compress
 //     tile is wider than topK). The row outN <= MAX_SOFTMAX_PINGPONG_LEN is
 //     enforced by XliteOpFlashCXA (swaSegWidth + tileSizeOfCachedKV) for
-//     flash_cxa and by the Python layer for cxa (tests/kernels/cxa.py,
+//     flash_cxa and by the Python layer for cxa (tests/kernels/test_cxa.py,
 //     max_row check); swaSegWidth <= MAX_SWA_SEG_WIDTH is enforced by
 //     XliteOpCXA / XliteOpFlashCXA.
 // Both scenarios are therefore asserted at len = MAX_SOFTMAX_PINGPONG_LEN

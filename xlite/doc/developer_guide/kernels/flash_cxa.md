@@ -4,7 +4,7 @@
 
 CXA 的 flash(online-softmax)变体,是 cxa 的长序列路径:当某行压缩 KV 总宽 `compressTotalLen = (cachedLen + queryLen) / compressRatio` 超过 PingPong UB 预算(`MAX_SOFTMAX_PINGPONG_LEN = 10496`,`csrc/kernels/kernel_param.h` 的 `MAX_SOFTMAX_PINGPONG_LEN` 宏)时,由 Python 侧 `enable_flash_attention=True` 路由进入(`csrc/_C.cpp` 的 `CXA` 的 `else if (enableFlashAttention && compressRatio != 0)` 分支)。它把 KV-len(压缩 token)维度切成 `tileSizeOfCachedKV` 宽的 tile,每 tile 上 AIC 算 `QK = (q · swaK^T) | (q · compressK^T)` 与 `sv = softmax_local(QK) · K^T`,AIV 用 online softmax 跨 tile 增量合并,最终 `output = softmax_causal(QK) · K^T`。支持 DSA top-k token 选择(`topkIndices`)。
 
-与 cxa(单遍)的关系:cxa 把整行 `[swaSegWidth, kvSize]` 分数一次性算进 softmax,行宽受 UB 预算限制;flash_cxa 把压缩段切成 `tileSizeOfCachedKV` 个 tile,SWA 段**只挂在第一个 KV tile**(`kvIdx == 0`)上,其余 tile 是纯压缩段。每个 tile 的 QK/SV/softmax 五级流水重叠,跨 tile 用 online softmax 合并 max/sum 与 output。数学上两者等价(容差 `atol=5e-5, rtol=5e-2`,见 `tests/kernels/cxa.py` 的 `assert_close`(关键字 `atol=5e-5, rtol=5e-02`))。
+与 cxa(单遍)的关系:cxa 把整行 `[swaSegWidth, kvSize]` 分数一次性算进 softmax,行宽受 UB 预算限制;flash_cxa 把压缩段切成 `tileSizeOfCachedKV` 个 tile,SWA 段**只挂在第一个 KV tile**(`kvIdx == 0`)上,其余 tile 是纯压缩段。每个 tile 的 QK/SV/softmax 五级流水重叠,跨 tile 用 online softmax 合并 max/sum 与 output。数学上两者等价(容差 `atol=5e-5, rtol=5e-2`,见 `tests/kernels/test_cxa.py` 的 `assert_close`(关键字 `atol=5e-5, rtol=5e-02`))。
 
 SWA 段语义、压缩段分页寻址、attn_sink 并入分母、topk gather/scatter 等均与 cxa 完全一致,详见 [cxa.md](cxa.md);本文仅描述 flash 变体的差异部分。
 
@@ -133,7 +133,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpFlashCXA`(约束校验段,关键字 `MA
 
 AIC 侧与 cxa 完全共用 `csrc/kernels/cxa_aic_helper.h` 的 `CxaAicHelper::Init` 布局(flash 恒 sparse,tiling 常量与典型配置下的数值均与 cxa 一致,排布机制与逐表解读见 [cxa.md](cxa.md) 的同名小节):QK 段与 SV 段在同级的 `bufferAddr` 各自从 0 重新起排、串行互斥复用,该级实际占用取两段较大者。AIV 侧为 `RunAivSoftmaxPingPong` + `RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`)函数内联排布,`off` 从 0 顺序累进、每槽按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。
 
-dtype 记法:`FlashCXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/flash_cxa_bfloat16_t.cpp`),`Dtype`=bf16(2B),L0C mmad 累加器为 float(4B)。典型配置取 `tests/kernels/cxa.py` 的 c4a-topk 模型(nHeads=16、headDim=512、windowSize=128 → `swaSegWidth=272`、compressRatio=4、indexTopK=512、swaBlockSize=64、compressBlockSize=128)与长序列工作负载 `(1, [131071], [1])`(`tileSizeOfCachedKV=8192`:`compressTotalLen = 131072/4 = 32768` → `kvNum=4`,SWA 段只挂首 tile,`qkStride = 272+8192 = 8464`)。AIC 表与 cxa.md 相同(swaBlockSize=64、compressBlockSize=128、headDim=512),占用 = 单份大小 × 乒乓个数。
+dtype 记法:`FlashCXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/flash_cxa_bfloat16_t.cpp`),`Dtype`=bf16(2B),L0C mmad 累加器为 float(4B)。典型配置取 `tests/kernels/test_cxa.py` 的 c4a-topk 模型(nHeads=16、headDim=512、windowSize=128 → `swaSegWidth=272`、compressRatio=4、indexTopK=512、swaBlockSize=64、compressBlockSize=128)与长序列工作负载 `(1, [131071], [1])`(`tileSizeOfCachedKV=8192`:`compressTotalLen = 131072/4 = 32768` → `kvNum=4`,SWA 段只挂首 tile,`qkStride = 272+8192 = 8464`)。AIC 表与 cxa.md 相同(swaBlockSize=64、compressBlockSize=128、headDim=512),占用 = 单份大小 × 乒乓个数。
 
 **AIC L1(A1,容量 512KB)——QK 段**
 
@@ -252,7 +252,7 @@ flash 路径 `saveMaxSum` 恒为 true(`max[curr]`/`sum[curr]` 工作区非空,`m
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_cxa.h`):迁移前协作者均已是 AscendC——AIC 侧 `CxaAicHelper`(`csrc/kernels/cxa_aic_helper.h`,与 cxa 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致。验证(`tests/kernels/cxa.py` 全量跑):236 个断言场景全部 executed、0 mismatch/0 FAILED;其中 flash 分支实际触达本内核的 69 场景(c128a/c4a-ntok/c4a-topk 三个模型 × 23 组工作负载;`compressRatio == 0` 的 base-swa/swa 模型虽以 `enable_flash_attention=True` 调用,但 `csrc/_C.cpp` 的 `CXA`(关键字 `else if (enableFlashAttention && compressRatio != 0)`)把它们路由进非 flash 的 `XliteOpCXA`,不触达本内核);固定种子 A/B 对拍,迁移前后逐场景 max_abs_error 序列全等,两轮完整测试日志除容器告警时间戳外逐字节一致(位级一致)。
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_cxa.h`):迁移前协作者均已是 AscendC——AIC 侧 `CxaAicHelper`(`csrc/kernels/cxa_aic_helper.h`,与 cxa 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致。验证(`tests/kernels/test_cxa.py` 全量跑):236 个断言场景全部 executed、0 mismatch/0 FAILED;其中 flash 分支实际触达本内核的 69 场景(c128a/c4a-ntok/c4a-topk 三个模型 × 23 组工作负载;`compressRatio == 0` 的 base-swa/swa 模型虽以 `enable_flash_attention=True` 调用,但 `csrc/_C.cpp` 的 `CXA`(关键字 `else if (enableFlashAttention && compressRatio != 0)`)把它们路由进非 flash 的 `XliteOpCXA`,不触达本内核);固定种子 A/B 对拍,迁移前后逐场景 max_abs_error 序列全等,两轮完整测试日志除容器告警时间戳外逐字节一致(位级一致)。
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|

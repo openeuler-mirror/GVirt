@@ -18,7 +18,7 @@ cxa 是 DeepSeek-V4 使用的统一注意力算子(C4A and C128A attention,即�
 - `window_size = 0`:纯压缩注意力(无 SWA 段,`swaSegWidth = 0`,scores workspace 仅含压缩段);
 - `compress_ratio = 0`(或 `index_topk = 0`):纯滑窗 / 滑窗+全量压缩注意力(无 topk 选路,压缩段全保留)。
 
-与 Python 参考实现的对应关系:tests/kernels/cxa.py 将本算子与 tests/models/deepseek_v4_kernel.py 中的 `sparse_attn`(对拼接后的 `[window_size + compressed_kv_len]` KV 矩阵做一次 gather+softmax)逐 case 对比;dense 模式下两侧复用同一份采样的 topk_indices,SWA 路径不变。
+与 Python 参考实现的对应关系:tests/kernels/test_cxa.py 将本算子与 tests/models/deepseek_v4_kernel.py 中的 `sparse_attn`(对拼接后的 `[window_size + compressed_kv_len]` KV 矩阵做一次 gather+softmax)逐 case 对比;dense 模式下两侧复用同一份采样的 topk_indices,SWA 路径不变。
 
 ## 输入输出参数
 
@@ -70,7 +70,7 @@ CCE→AscendC 迁移状态(路线 A 收尾):wrapper 中 `set_atomic_none` 已换
 - `set_padding(0)` / `set_nd_para(1)`(`CXA::RunAic`):cube 侧 matmul/fixpipe 配置原语,无等价(保留面);
 - `CXA::RunAiv` 入口的 `set_mask_norm()` + `set_vector_mask(-1,-1)`:保守保留——softmax_attn_aiv.h 的树归并 helper(ReduceMaxV2/ReduceSumV2;LocalTensor 签名,内部自 R15 起 AscendC 化、仍不自管掩码)与 Level-0 掩码调用读取掩码寄存器状态。
 
-host 侧约束(`csrc/op.cpp` 的 `XliteOpCXA`(关键字 `dense=True requires` 约束)):dense 模式要求 `compressRatio > 0` 且 `indexTopK > 0`(dense cache 长度);sparse 路径非零 `indexTopK` 必须为 `TOPK_RUN_ALIGN=128` 的倍数(关键字 `indexTopK % TOPK_RUN_ALIGN`);`windowSize > 0` 时要求 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B ≤ MAX_SWA_SEG_WIDTH(4096)`(关键字 `swaSegWidth > MAX_SWA_SEG_WIDTH`):topK>0 路径的 PingPong softmax 需要宽 `topK + swaSegWidth` 的 `inTopK` 缓冲(见 softmax.md 的 UB 预算)。topK>0 的行宽合同 `outN = swaSegWidth + 逐行压缩宽 ≤ MAX_SOFTMAX_PINGPONG_LEN(10496)` 由 Python 层保证(`tests/kernels/cxa.py` 的 max_row 检查,超界路由 flash),host 无法校验(逐行、依赖 lens);topK==0 行走行宽容忍的 `RunAivSoftmaxLong`。host launch 末尾把 `rt._attnZeroBuffer.ptr` 作为 `zeroGm` 传给 kernel(`CXA_FUNC_DEFINE` 签名最后一参),`CxaAicHelper::Init` 用它把两份 L1B ping-pong 缓冲预填零,避免上一 tile 残留 K 数据导致 mmad NaN(与 attention 同源 nan bug 修复)。
+host 侧约束(`csrc/op.cpp` 的 `XliteOpCXA`(关键字 `dense=True requires` 约束)):dense 模式要求 `compressRatio > 0` 且 `indexTopK > 0`(dense cache 长度);sparse 路径非零 `indexTopK` 必须为 `TOPK_RUN_ALIGN=128` 的倍数(关键字 `indexTopK % TOPK_RUN_ALIGN`);`windowSize > 0` 时要求 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B ≤ MAX_SWA_SEG_WIDTH(4096)`(关键字 `swaSegWidth > MAX_SWA_SEG_WIDTH`):topK>0 路径的 PingPong softmax 需要宽 `topK + swaSegWidth` 的 `inTopK` 缓冲(见 softmax.md 的 UB 预算)。topK>0 的行宽合同 `outN = swaSegWidth + 逐行压缩宽 ≤ MAX_SOFTMAX_PINGPONG_LEN(10496)` 由 Python 层保证(`tests/kernels/test_cxa.py` 的 max_row 检查,超界路由 flash),host 无法校验(逐行、依赖 lens);topK==0 行走行宽容忍的 `RunAivSoftmaxLong`。host launch 末尾把 `rt._attnZeroBuffer.ptr` 作为 `zeroGm` 传给 kernel(`CXA_FUNC_DEFINE` 签名最后一参),`CxaAicHelper::Init` 用它把两份 L1B ping-pong 缓冲预填零,避免上一 tile 残留 K 数据导致 mmad NaN(与 attention 同源 nan bug 修复)。
 
 ## 实现原理
 
@@ -149,13 +149,13 @@ dense 模式下每 batch 取 compress cache 子视图 `compressKCache[queryTaskO
 
 ### 校验
 
-tests/kernels/cxa.py 覆盖 5 种模型配置(base-swa、swa、c128a、c4a-ntok、c4a-topk)× 多种 batch/长度组合(含 131071 超长 cached_len、多 batch 混合长度),与 `sparse_attn` 参考实现对比容差 `atol=5e-5, rtol=5e-2`;每条 case 同时覆盖 sparse 与 dense 两种模式(dense 模式要求 query_len == 1 per batch,两侧复用同一份采样的 topk_indices),topk 场景中参考实现的绝对压缩索引被换算到 op 的压缩相对坐标(压缩 token j -> 索引 j,kernel 将其置于分数列 `swaSegWidth + j`)。
+tests/kernels/test_cxa.py 覆盖 5 种模型配置(base-swa、swa、c128a、c4a-ntok、c4a-topk)× 多种 batch/长度组合(含 131071 超长 cached_len、多 batch 混合长度),与 `sparse_attn` 参考实现对比容差 `atol=5e-5, rtol=5e-2`;每条 case 同时覆盖 sparse 与 dense 两种模式(dense 模式要求 query_len == 1 per batch,两侧复用同一份采样的 topk_indices),topk 场景中参考实现的绝对压缩索引被换算到 op 的压缩相对坐标(压缩 token j -> 索引 j,kernel 将其置于分数列 `swaSegWidth + j`)。
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
 `csrc/kernels/cxa_aic_helper.h` 的 `CxaAicHelper::Init` 手动排布 AIC 侧全部片上缓冲:每级在 `TPosition::A1/A2/B2/CO1` 上累进 `bufferAddr`,且 **QK 段与 SV 段在同级的偏移各自从 0 重新起排**——`RunAic` 中 QK 与 SV 是串行阶段(`RunAicQK` 完全结束、FIX 把分数写回 scores workspace 之后才 `CrossCoreWaitFlag(1)` 进入 `RunAicSV`),两段物理上互斥复用同一块地址空间,该级实际占用取两段布局的较大者(下文各表按段分列,汇总按 max 聚合)。AIV 侧 `RunAivSoftmaxLong` / `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h`)为函数内联排布:`off` 从 0 顺序累进,每槽按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。
 
-dtype 记法:`CXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/cxa_bfloat16_t.cpp`),`Dtype`=bf16(2B),L0C mmad 累加器为 float(4B);AIV UB 布局随 `Dtype` 与运行期行宽缩放,单 dtype 无需分列。典型配置取 `tests/kernels/cxa.py` 的 c4a-topk 模型(nHeads=16、headDim=512、windowSize=128,即 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B = 272`、compressRatio=4、indexTopK=512、swaBlockSize=64、compressBlockSize=128)与 decode 工作负载 `(1, [4096], [1])`(sparse 由 lens 推导 `kvSize = ROUND_UP(4097/4, 4*CXA_SVCK0) = 1024`,`qkStride = 272+1024 = 1296`);tiling 常量为 `qkwn0=swaBlockSize=64`、`qkcn0=dense?MAX_N0:compressBlockSize=128`(dense 模式 host 传 `compressBlockSize=0`,helper 内改取 `MAX_N0=128`,与 sparse 取值一致)、`qkk0=256/sizeof(Dtype)=128`、`svn0=(swaBlockSize<=CXA_SVCK0)?256:128=256`、`svwk0=64`、`svck0=CXA_SVCK0=64`、`svwkMax=max(svwk0,svck0)=64`。下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布),占用 = 单份大小 × 乒乓个数。
+dtype 记法:`CXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/cxa_bfloat16_t.cpp`),`Dtype`=bf16(2B),L0C mmad 累加器为 float(4B);AIV UB 布局随 `Dtype` 与运行期行宽缩放,单 dtype 无需分列。典型配置取 `tests/kernels/test_cxa.py` 的 c4a-topk 模型(nHeads=16、headDim=512、windowSize=128,即 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B = 272`、compressRatio=4、indexTopK=512、swaBlockSize=64、compressBlockSize=128)与 decode 工作负载 `(1, [4096], [1])`(sparse 由 lens 推导 `kvSize = ROUND_UP(4097/4, 4*CXA_SVCK0) = 1024`,`qkStride = 272+1024 = 1296`);tiling 常量为 `qkwn0=swaBlockSize=64`、`qkcn0=dense?MAX_N0:compressBlockSize=128`(dense 模式 host 传 `compressBlockSize=0`,helper 内改取 `MAX_N0=128`,与 sparse 取值一致)、`qkk0=256/sizeof(Dtype)=128`、`svn0=(swaBlockSize<=CXA_SVCK0)?256:128=256`、`svwk0=64`、`svck0=CXA_SVCK0=64`、`svwkMax=max(svwk0,svck0)=64`。下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布),占用 = 单份大小 × 乒乓个数。
 
 **AIC L1(A1,容量 512KB)——QK 段**
 
