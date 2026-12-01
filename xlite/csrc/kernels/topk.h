@@ -29,7 +29,7 @@
 // #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 constexpr uint32_t BIT_SIZE_OF_U32 = 32;
 constexpr uint64_t SORT_RESULT_BLOCK_SIZE = SORT_BLOCK_SIZE * 2;
 constexpr uint32_t CHUNK_SIZE = 2048;

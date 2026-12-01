@@ -12,7 +12,7 @@
 #include "kernel_macro.h"
 #include "../gdn_metadata.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // Fence vconv UB writeback before a following V-pipe instruction reads it.
 #ifndef XLITE_V_FENCE
@@ -724,7 +724,7 @@ private:
     }
 #endif
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 #define CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                              \
     XliteCausalConv1dSiLUDecode<dtype> op;                                                     \
     op.Init(state, input, weight, output, batch, channels, kernelDim, 1u, indices, pageStride, \

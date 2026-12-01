@@ -4,7 +4,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 extern "C" __global__ __aicore__ void dsa_cp_gather_metadata(
     GM_ADDR queryStartLoc, GM_ADDR queryLens, GM_ADDR cachedLens, GM_ADDR groupQueryStartLoc,
     GM_ADDR groupQueryLens, GM_ADDR groupCachedLens, GM_ADDR groupRequestIds, uint32_t batch,

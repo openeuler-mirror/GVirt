@@ -11,7 +11,7 @@
 // out = 8B/elem each) exactly fill the 192KB UB.
 #define DEQUANT_N_TILE 12288
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 template <typename dtype>
 class Dequant

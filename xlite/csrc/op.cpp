@@ -922,8 +922,14 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         launchKernel = aclrtlaunch_matmul_float;
     } else if (EachXDtype(INT8, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int8_t;
+#ifndef XLITE_DISABLE_INT4_MATMUL
+        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not
+        // compiled (see matmul_int4b_t.cpp) and the aclrtlaunch symbol does not
+        // exist. Leave the branch out; INT4 requests hit the "not supported"
+        // error below instead of a link failure.
     } else if (EachXDtype(INT4, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int4b_t;
+#endif
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(out) +
                               " transpose=" + std::to_string(transpose);
@@ -1113,8 +1119,14 @@ void XliteOpGroupMatmul(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &de
         launchKernel = aclrtlaunch_group_matmul_float;
     } else if (in.dtype == INT8 && weightDtype == INT8 && output.dtype == FP16) {
         launchKernel = aclrtlaunch_group_matmul_int8_t;
+#ifndef XLITE_DISABLE_INT4_MATMUL
+        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not
+        // compiled (see group_matmul_int4b_t.cpp) and the aclrtlaunch symbol does
+        // not exist. Leave the branch out; INT4 requests hit the "not supported"
+        // error below instead of a link failure.
     } else if (in.dtype == INT4 && weightDtype == INT4 && output.dtype == FP16) {
         launchKernel = aclrtlaunch_group_matmul_int4b_t;
+#endif
     } else {
         std::string err_str = DBG_PREFIX;
         err_str += XT_STR(in) + XT_STR(output) + ", weight dtype:" + XDtypeStr(weightDtype);

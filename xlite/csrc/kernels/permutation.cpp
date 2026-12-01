@@ -4,7 +4,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 #define TOKEN_TILE 4096
 
 __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output,

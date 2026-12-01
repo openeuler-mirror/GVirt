@@ -4,7 +4,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #ifndef XLITE_CONCAT_SPLIT_MAX_INPUTS
 #define XLITE_CONCAT_SPLIT_MAX_INPUTS 8

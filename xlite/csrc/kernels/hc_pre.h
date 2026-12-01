@@ -10,7 +10,7 @@
 // pre is MTE2-loaded into preStage (ping-pong), ub2ub-relayed into preCalc, scalar-read
 // as the Axpy coefficient.
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
 __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dtype *yOut,
                               uint32_t m, uint32_t hcMult, uint32_t hidden)

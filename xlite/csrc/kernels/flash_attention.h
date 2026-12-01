@@ -401,9 +401,9 @@ public:
 
     __aicore__ inline void Run()
     {
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         RunAic();
-#elif __DAV_C220_VEC__
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         RunAiv();
 #endif
     }

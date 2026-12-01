@@ -345,7 +345,7 @@
 // op.cpp and micro_bench.py mirror this stride.
 #define BENCH_MTE_STRIDE 64
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // Streaming read. The post-window consume (one word of the last-loaded tile,
 // after the closing tick and an MTE2->S handshake) makes the dst value
@@ -592,7 +592,7 @@
 // in sync).
 #define BENCH_VEC_TMP_BYTES (VECTOR_MAX_REPEAT * VECTOR_MAX_BYTESIZE)
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // Binary chain body: dst = dst op cst over all elems per iteration, chunked
 // into <= VECTOR_MAX_REPEAT-repeat intrinsic calls. T = float / int32_t / half,
@@ -732,7 +732,7 @@
 // (without it a single-kernel cube TU has no type section and runtime
 // registration fails, RegisterAscendBinary ret 107000).
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
 
 // Cube matmul body: one Matmul::Run() (SetFlags → tile dispatch → WaitFlags),
 // bracketed by SYS_CNT ticks. Only the first block (block_idx < block_num)

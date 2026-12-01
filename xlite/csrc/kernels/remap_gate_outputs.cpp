@@ -15,7 +15,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_ADDR wOut,
                                                  GM_ADDR rOut, GM_ADDR log2phy, uint32_t M,

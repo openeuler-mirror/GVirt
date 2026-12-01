@@ -6,7 +6,7 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // reduce_sum / duplicate_item keep their raw __ubuf__* signatures:
 // indexer_prepare*, mla_prepare_c8 call them with raw pointers. The

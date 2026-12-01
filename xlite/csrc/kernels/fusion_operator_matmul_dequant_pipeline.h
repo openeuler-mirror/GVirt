@@ -23,10 +23,10 @@ public:
     __aicore__ inline void Init(uint64_t m0, uint64_t n0, uint64_t k0, bool hasBias,
                                 bool hasDeqScale, uint64_t transpose, uint64_t nz, bool hasOutScale)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->subOp.Init(m0, n0, k0, hasBias, hasDeqScale, transpose, nz,
                          FUSION_MATMUL_DQ_LINEAR_SWIZZLE);
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // AIC:AIV = 1:2, so m0 shrunk to m0 / 2, wish m0 to be even
         this->subOp.Init(m0 / GetTaskRatio() == 0 ? 1 : m0 / GetTaskRatio(), n0);
 #endif
@@ -46,7 +46,7 @@ public:
     // sync periods ahead when the loop ended; consume those acks here.
     __aicore__ inline void DrainBatchedV2CSync(int64_t tilesProcessed)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         if (tilesProcessed <= 0) {
             return;
         }
@@ -63,10 +63,10 @@ public:
                                             uint64_t m, uint64_t n, uint64_t k, int xSrcDValue = -1,
                                             int zDstDValue = -1)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->tileCount =
             this->subOp.TaskTilesInit(x, y, z, bias, deqScale, m, n, k, xSrcDValue, zDstDValue);
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // when tileCount is odd, pad one AIV core
         this->tileCount = this->subOp.TaskTilesInit(z, outScale, z, num, m, n, true);
 #endif
@@ -75,7 +75,7 @@ public:
 
     __aicore__ inline void RunTileByIdx(int64_t tileIdx, int64_t tilesProcessed)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         // Cross-core synchronization is performed every V2C_SYNC_INTERVAL times,
         // and synchronization is delayed for FUSION_PIPELINE_DEPTH times.
         if (tilesProcessed % V2C_SYNC_INTERVAL == 0 &&
@@ -84,7 +84,7 @@ public:
         }
         this->subOp.RunTileByIdx(tileIdx);
         CrossCoreSetFlag<0x2, PIPE_FIX>(C2V_CROSS_CORE_FLAG);
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // Mode 0x2 (MIX sub-block sync) pairs with the AIC's set above; an
         // un-templated call would fall back to the default mode 0.
         CrossCoreWaitFlag<0x2>(C2V_CROSS_CORE_FLAG);
@@ -115,9 +115,9 @@ public:
 private:
     int64_t tileCount = 0;
 
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     Matmul<Dtype, MatDtype, OutDtype> subOp;
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     Dequant<half> subOp;
 #endif
 };

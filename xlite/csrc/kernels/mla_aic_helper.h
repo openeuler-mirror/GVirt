@@ -140,7 +140,7 @@ public:
         svl0cBuf.address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
         svl0cBuf.address_.bufferAddr = reinterpret_cast<uint64_t>(off);
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         constexpr int kBs = 32 / sizeof(Dtype);
         int kRemBlockPad = ROUND_UP(2 * svk0, kBs);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {

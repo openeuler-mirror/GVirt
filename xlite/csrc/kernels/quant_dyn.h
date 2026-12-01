@@ -7,7 +7,7 @@
 #include "quant.h"
 #include "kernel_param.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // out = int8(x * 127 / absmax(x_row)), scale = absmax(x_row) / 127
 // dynamic per-token quantization, [m, k] activation; dtype = float16_t / bfloat16_t

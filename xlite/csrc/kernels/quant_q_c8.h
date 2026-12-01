@@ -6,7 +6,7 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // C8 query quantizer for the V4 indexer path: quantize the rope'd (but NOT
 // rotate_activation'd) BF16 indexer Q rows into the dense int8 q8 buffer that

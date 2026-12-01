@@ -10,7 +10,7 @@
 #include "kernel_macro.h"
 #include "../gdn_metadata.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
 class RecurrentGatedDeltaRulePaged
 {
@@ -667,7 +667,7 @@ private:
         RECURRENT_GATED_DELTA_RULE_PAGED_BODY(dtype)                                              \
     }
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 #define RECURRENT_GATED_DELTA_RULE_PREFILL_PAGED_BODY(dtype)                                    \
     RecurrentGatedDeltaRulePaged<dtype> op;                                                     \
     op.Init(query, key, value, beta, g, state, out, indices, batch, kHeads, vHeads, kDim, vDim, \

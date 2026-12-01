@@ -13,7 +13,7 @@
 // preSum: true = fused merge y=Σ_h pre[h]*x[h,hidden] + post writeback; false = write pre to
 // GM (merge done by hc_pre), always non-head.
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 __aicore__ inline void hc_col_normalize(LocalTensor<float> &comb, LocalTensor<float> &colBuf,
                                         uint32_t hcMult, uint32_t combRowStride, float eps)
 {

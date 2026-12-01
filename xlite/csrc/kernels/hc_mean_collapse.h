@@ -36,7 +36,7 @@
 #include "kernel_macro.h"
 #include "kernel_operator.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 template <typename Dtype>
 __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut, uint32_t m,

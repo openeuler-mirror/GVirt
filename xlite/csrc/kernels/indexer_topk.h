@@ -133,7 +133,7 @@ public:
         this->candidatesGm.SetGlobalBuffer((__gm__ int32_t *)candidates);
         this->candidateRelayGm.SetGlobalBuffer((__gm__ uint32_t *)candidateRelay);
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         /*
          * scores = k * q
          *     m: cachedTokens, n: queryLen * nHeads, k: headDim
@@ -215,7 +215,7 @@ public:
             off += scoresSize;
         }
 #endif
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         uint64_t maxSeqLen = MAX((uint64_t)blockSize * maxNumBlock, INIT_MIN_SEQ_POS);
         this->sortIndicesStart = (blockIdx * AIV_TO_AIC + subBlockIdx) %
                                  MAX(1, maxSeqLen / tileSizeOfCachedKV) * tileSizeOfCachedKV;
@@ -346,7 +346,7 @@ public:
         DataCopyPad(waitPrevSyncGm, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
     }
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     __aicore__ inline void RunAicIndexerScores(int queryLen,
                                                const GlobalTensor<uint32_t> &blockTable,
                                                int kvOffset, int kvLen,
@@ -541,7 +541,7 @@ public:
     }
 #endif
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     // ---- candidate pre-filter (two-level top-k level 1, V4.1) ----
     // Mode 1 follows the reference's select_candidate_blocks: group-max the scores by
     // candidateBlockSize, pin the causal-boundary group, keep the top candidateTopkBlocks.
@@ -1440,7 +1440,7 @@ public:
         return (pos + 1) / static_cast<int32_t>(compressRatio) - 1;
     }
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     // packTail row epilogue: patch tail lanes into the template UB so each row
     // goes out in one MTE3 copy; scalar S-pipe GM stores race the next row copy
     // even across set/wait fences.
@@ -1504,7 +1504,7 @@ public:
                                         int kvLen, int curr, const uint64_t *a2vSyncFlag,
                                         const uint64_t *v2aSyncFlag)
     {
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         (void)queryPosBase;
         CrossCoreWaitFlag((uint16_t)v2aSyncFlag[curr]);
         // kvSplit deals a tile's chunks to different blocks, so every work item reloads
@@ -1573,14 +1573,14 @@ public:
         // v2a = AIV->AIC (top-K merge done). Mode 2 = inner-group aic/aiv sync.
         uint64_t a2vSyncFlag[PINGPONG_BUF_NUM] = {flagIdx0, flagIdx1};
         uint64_t v2aSyncFlag[PINGPONG_BUF_NUM] = {flagIdx2, flagIdx3};
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         // set_padding/set_nd_para are cube-side matmul configuration builtins with no
         // AscendC equivalent in CANN 9.1 (same retained surface as attention/cxa/
         // mla_v2); kept as-is.
         set_padding(0);
         SetAtomicNone();
         set_nd_para((uint64_t)1);
-#elif __DAV_C220_VEC__
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         SetAtomicNone();
         // The mask init stays: the retained surfaces below (kernel_macro.h's
         // tree-merge MrgSort helper, ConvertInput's Level-0 Cast, the GatherMask
@@ -1624,7 +1624,7 @@ public:
 
         int totalIdx = 0;
         int curr = 0;
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         CrossCoreSetFlag<2, PIPE_MTE2>((uint16_t)v2aSyncFlag[0]);
         CrossCoreSetFlag<2, PIPE_MTE2>((uint16_t)v2aSyncFlag[1]);
 #endif
@@ -1658,7 +1658,7 @@ public:
                     int queryPosEndKvBound = MapPosToKv(queryPosEnd);
                     int kvIdx = idx % kvNumMax;
                     int kvOffset = kvIdx * tileSizeOfCachedKV;
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
                     if (assignedDefaultTopk && kvOffset == 0 &&
                         MapPosToKv(queryPosBase) < (int32_t)topK) {
                         StoreDefaultTopkRows(topkIndicesGm[(uint32_t)queryTaskOffset * outStride],
@@ -1697,7 +1697,7 @@ public:
                     // holds one row per block (compressed-block space when ratio>1, token
                     // space when ==1), so the bound is in KV rows.
                     int queryPosEndKvBound = MapPosToKv(queryPosEnd);
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
                     if (assignedDefaultTopk && MapPosToKv(queryPosBase) < (int32_t)topK) {
                         StoreDefaultTopkRows(topkIndicesGm[(uint32_t)queryTaskOffset * outStride],
                                              queryPosBase, queryTaskLen);
@@ -1738,7 +1738,7 @@ public:
                 }
             }
         }
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         CrossCoreWaitFlag((uint16_t)v2aSyncFlag[0]);
         CrossCoreWaitFlag((uint16_t)v2aSyncFlag[1]);
 #else
@@ -1803,7 +1803,7 @@ private:
     uint32_t candGroupsPerChunk =
         0;  // MAX_INDEXER_KV_TILE_LEN / candidateBlockSize (512 @ candBlockSize 8)
 
-#ifdef __DAV_C220_CUBE__
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     LocalTensor<Dtype> ql1Buf;                            // event 4
     LocalTensor<WeightDtype> wl1Buf;                      // event 4
     LocalTensor<Dtype> kl1Buf[PINGPONG_BUF_NUM];          // event 0/1
@@ -1814,7 +1814,7 @@ private:
     LocalTensor<WeightDtype> kql0bBuf[PINGPONG_BUF_NUM];  // event 2/3
     LocalTensor<MatDtype> qkl0cBuf[PINGPONG_BUF_NUM];     // event 0/1
     LocalTensor<float> l0cBuf[PINGPONG_BUF_NUM];          // event 2/3
-#elif __DAV_C220_VEC__
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     // Raw __ubuf__ sort slots, retained only for the raw-signature surfaces: the
     // candidate functions' mrgSortBuf1 sub-buffer families and the 4B
     // cross-core relay scratch window.

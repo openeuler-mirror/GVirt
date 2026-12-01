@@ -9,7 +9,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR counts,
                                           uint32_t moeEpSize, uint32_t nRoutedExperts,

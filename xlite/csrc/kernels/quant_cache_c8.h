@@ -6,7 +6,7 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // C8 cache writer for the V4 compressor path: quantize the post-norm/post-rope
 // BF16 weightedSum rows and scatter them into the paged int8 key cache plus

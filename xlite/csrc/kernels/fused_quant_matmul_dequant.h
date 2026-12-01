@@ -49,10 +49,10 @@ public:
     __aicore__ inline void Init(uint64_t m0, uint64_t n0, uint64_t k0, bool hasBias,
                                 bool hasDeqScale, uint64_t transpose, uint64_t nz)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->matmulOp.Init(m0, n0, k0, hasBias, hasDeqScale, transpose, nz,
                             FUSION_MATMUL_DQ_LINEAR_SWIZZLE);
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // AIC:AIV = 1:2, so the dequant row-halves are m0 / GetTaskRatio()
         // Both quant variants are initialized; the active one is selected in
         // Run based on whether quantScaleRec is null (dyn) or not (static).
@@ -67,7 +67,7 @@ public:
                                GM_ADDR deqScale, GM_ADDR outScale, GM_ADDR num, uint64_t m,
                                uint64_t n, uint64_t k, uint64_t m0, uint64_t n0)
     {
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         // Coarse V2C barrier in mode 0x2 (MIX sub-block sync): this wait
         // fires only after BOTH paired AIVs have set flag 9, and each set
         // is in turn ordered behind SyncAll<true> (the all-AIV soft barrier
@@ -86,7 +86,7 @@ public:
             CrossCoreSetFlag<0x2, PIPE_FIX>(C2V_CROSS_CORE_FLAG);
         }
         this->matmulOp.WaitFlags();
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // AIV block id = get_block_idx()*2 + subblockid: t in [0, 2N), paired
         // AIC = t/2, sub selects which row-half of each m-tile this core
         // dequantizes.
@@ -137,9 +137,9 @@ public:
     }
 
 private:
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     Matmul<Dtype, MatDtype, OutDtype> matmulOp;
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     Quant<XDtype> quantOp;
     QuantDyn<XDtype> quantDynOp;
     Dequant<half> dequantOp;

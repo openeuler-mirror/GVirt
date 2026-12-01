@@ -58,10 +58,10 @@ public:
         assert(m0 != (uint64_t)-1 && (!hasDeqScale || n0 <= 256));
         this->parentM0 = m0;
         this->aivN0 = n0;
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->groupMatmulOp.Init(m0, n0, k0, hasDeqScale, transpose, nz,
                                  FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE);
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // AIC:AIV = 1:2, so the dequant row-halves are m0 / GetTaskRatio().
         this->dequantOp.Init(m0 / GetTaskRatio() == 0 ? 1 : m0 / GetTaskRatio(), n0);
 #endif
@@ -77,7 +77,7 @@ public:
         w.Begin(counts, n, startIdx, endIdx, GetBlockIdx() / GetTaskRatio(),
                 static_cast<int64_t>(this->parentM0), static_cast<int64_t>(this->aivN0), kN,
                 std::is_same<Dtype, int4b_t>::value, FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE);
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->groupMatmulOp.SetFlags();
         int64_t tilesProcessed = 0;
         while (w.NextExpert()) {
@@ -105,7 +105,7 @@ public:
             }
         }
         this->groupMatmulOp.WaitFlags();
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // m is unused by the group mirror (rows come from the walker); only
         // the GM bindings and the row stride (n = kN) matter.
         this->dequantOp.TaskTilesInit(out, outScale, out, nullptr, 0, static_cast<uint64_t>(kN),
@@ -130,9 +130,9 @@ public:
     }
 
 private:
-#if defined(__DAV_C220_CUBE__)
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
     GroupMatmul<Dtype, MatDtype, OutDtype> groupMatmulOp;
-#elif defined(__DAV_C220_VEC__)
+#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     Dequant<OutDtype> dequantOp;
 #endif
     uint64_t parentM0 = 0;

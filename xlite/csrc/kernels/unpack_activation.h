@@ -5,7 +5,7 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // Unpack INT8 activations stored as packed INT8 into interleaved low/high INT4
 // rows for MSD (Mixed-precision Split-activation Decomposition) computation.

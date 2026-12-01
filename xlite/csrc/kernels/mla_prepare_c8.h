@@ -5,7 +5,7 @@
 #include "mla_cache_c8.h"
 #include "norm.h"
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
 __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias,
                                       GM_ADDR attnNormQc, GM_ADDR kvNorm, GM_ADDR kvNormBias,

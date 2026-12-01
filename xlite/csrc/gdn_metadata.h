@@ -6,7 +6,7 @@
 // (decayRow/betaRow are each XLITE_GDN_GATE_CAP * 4 bytes)
 constexpr uint32_t XLITE_GDN_GATE_CAP = 4096;
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 #define XLITE_GDN_INLINE __aicore__ inline
 #else
 #define XLITE_GDN_INLINE inline
@@ -27,7 +27,7 @@ XLITE_GDN_INLINE bool GdnHasInitialState(uint32_t cached)
     return cached != 0;
 }
 
-#ifdef __DAV_C220_VEC__
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // Legacy callers supply resolved 1D indices. V2 supplies raw tables and cached
 // lens. The page table arrives as a GlobalTensor view (callers keep no raw
 // twin); cachedLens stays a raw __gm__ pointer because no caller keeps a tensor
