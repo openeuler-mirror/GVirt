@@ -9,12 +9,13 @@
 """Shared fixtures for the pytest kernel suite.
 
 Migration into the suite is opt-in by filename: pytest collects only
-``test_*.py``, so the legacy loop-based scripts are never imported (their
-module-level code would run kernels at collection time) and keep working via
+``test_*.py``, so the remaining legacy loop-based scripts (the multi-NPU
+torchrun cases) are never imported (their module-level code would run
+kernels at collection time) and keep working via
 ``python tests/kernels/<script>.py``. A file joins the default run (the
 "stable gate") only after it passes repeatedly on the CI container; see
 doc/developer_guide/contributing.md for the migration recipe and the
-flaky/broken/multi_npu opt-in markers.
+flaky/broken/multi_npu/slow opt-in markers.
 
 Device selection follows ASCEND_RT_VISIBLE_DEVICES: fixtures use device 0,
 the first *visible* NPU.
@@ -68,6 +69,19 @@ def runtime(npu_session):
     return Runtime(0, size=int(os.environ.get("XLITE_TEST_RUNTIME_MB", "512")))
 
 
+@pytest.fixture(scope="session")
+def runtime_large(npu_session):
+    """Session-wide Runtime for kernels needing a larger workspace pool.
+
+    A few migrated scripts created a Runtime with a 2048/3000 MB pool; their
+    kernel workspace does not fit the default pool. Override with
+    XLITE_TEST_RUNTIME_LARGE_MB when sharing the device.
+    """
+    from xlite._C import Runtime
+
+    return Runtime(0, size=int(os.environ.get("XLITE_TEST_RUNTIME_LARGE_MB", "3000")))
+
+
 @pytest.fixture(autouse=True)
 def reproducible_rng(request):
     """Seed the RNG per test case so any failure reproduces on rerun.
@@ -76,5 +90,12 @@ def reproducible_rng(request):
     ATOL_RTOL in test_matmul.py) fire at random between runs. The seed derives
     from the test id via CRC32, which is stable across processes unlike
     hash(). Tests needing specific data reseed inside the test body afterwards.
+
+    The default dtype is restored as well: a few migrated helpers call
+    ``torch.set_default_dtype`` for implicit reference tensors, and that
+    process-wide state must not leak into later cases.
     """
+    default_dtype = torch.get_default_dtype()
     torch.manual_seed(zlib.crc32(request.node.nodeid.encode()))
+    yield
+    torch.set_default_dtype(default_dtype)

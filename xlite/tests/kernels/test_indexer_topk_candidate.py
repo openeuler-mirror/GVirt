@@ -20,7 +20,8 @@ relu(int8 dot)/1024 rounded to fp16, weighted per head, summed, scaled per
 KV row by k_scale_cache. The candidate source pools those post-staging fp32
 scores, i.e. after the k-scale multiply.
 
-Collected by the default pytest run; also directly executable:
+Long-running coverage, so the module is marked ``slow`` and excluded from the
+default pytest run; opt in with ``pytest -m slow``. Also directly executable:
 ``python tests/kernels/test_indexer_topk_candidate.py``.
 """
 
@@ -31,6 +32,8 @@ import torch
 import torch_npu  # noqa: F401
 
 from xlite._C import indexer_topk
+
+pytestmark = pytest.mark.slow
 
 logging.getLogger().setLevel(logging.INFO)
 
