@@ -381,6 +381,17 @@ target_include_directories(xlite PRIVATE
 
 add_dependencies(xlite xlite_aclrtlaunch_all)
 
+# A5 (Ascend950PR, dav-c310 / __NPU_ARCH__ 3510): CANN's LoadData 2dv2 rejects
+# int4b_t (dav_3510/kernel_operator_mm_impl.h static_assert), so the int4
+# matmul/group_matmul kernel TUs compile empty (gated on __DAV_C310__ inside
+# each TU) and their aclrtlaunch symbols do not exist. Mirror that on the host
+# side so op.cpp's INT4 dispatch branches are compiled out and requests fail
+# with "not supported" at runtime instead of a host link failure. Drop this
+# (and the TU guards) once an A5-native 4-bit load path lands.
+if(SOC_VERSION MATCHES "^Ascend950")
+    target_compile_definitions(xlite PRIVATE XLITE_DISABLE_INT4_MATMUL)
+endif()
+
 # ---------------------------------------------------------------------------
 # Debug control.
 #
