@@ -58,7 +58,7 @@ K 和 PE 使用连续 DMA；scale 行可能不足 32 字节，使用按字节长
 
 `mla_cache_c8`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`)为纯 AIV kernel,在函数入口自 UB 偏移 0 为两套 token 级乒乓缓冲顺序累进偏移并同址双重绑定:各段以 `(TPosition::VECCALC, 字节偏移, 容量)` 三参构造 `LocalTensor` 视图供 AscendC API 使用,`packed`/`xBuf`/`tmpBuf`/`amaxBufs`/`factorBufs` 的裸 `__ubuf__` 指针数组同步保留(供保持 CCE 形参签名的 `mla_cache_c8_quant` 调用);每套依次排布搬入行(`inputs`)、K/PE/scale 连续打包行(`packed`)、整行 fp32 数据(`xBuf`)、单组计算临时(`tmpBuf`/`amaxBufs`/`factorBufs`)与 fp16 中转行(`halfBuf`),每套末尾按 `UB_BANKGROUP_ROW_SIZE=512B` 行对齐垫片推进,尾部 `assert(off <= UB_SIZE)` 收口。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每核一份。
 
-dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B),latent INT8 / PE BF16 / scale FP32 由 `packed` 行内混排。典型配置取 `tests/kernels/mla_cache_c8.py` 的默认 `latentDim=512、ropeDim=64`(即模型 latent 档 `D=512、R=64`),`groupSize=128、groupNum=D/128=4`,每 token 打包行 `cacheBytes=D+2R+4×groupNum=656` B。
+dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B),latent INT8 / PE BF16 / scale FP32 由 `packed` 行内混排。典型配置取 `tests/kernels/test_mla_cache_c8.py` 的默认 `latentDim=512、ropeDim=64`(即模型 latent 档 `D=512、R=64`),`groupSize=128、groupNum=D/128=4`,每 token 打包行 `cacheBytes=D+2R+4×groupNum=656` B。
 
 | 变量 | shape(每套) | dtype | 乒乓套数 | 单套大小 | 占用(B) |
 |---|---|---|---|---|---|
@@ -105,7 +105,7 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 
 计数语义:本内核全部 repeat 形参被 64/128 整除(host 强制 `latentDim%128==0`,groupSize=128 常量),repeat 包络恒等于精确元素数,不存在"块取整写回依赖包络刷新尾 lane"的场景;写回路径恒为字节精确(块计数 `DataCopy` 或 `DataCopyPad` 精确字节),迁移前后 GM 字节逐位一致。
 
-验证:`tests/kernels/mla_cache_c8.py` 全部 22 场景(9 个 `mla_cache_c8` 直达场景 + 13 个经 `mla_prepare` 融合内核触达共享 `mla_cache_c8_quant` 的场景)迁移前基线与迁移后均 PASS(NPU 实测,基线/迁移后二进制分别构建;日志 `agent_log_scripts/ascendc_migration/mla_cache_c8/test_baseline.log` / `test_after.log`,两份日志逐行一致)。
+验证:`tests/kernels/test_mla_cache_c8.py` 全部 22 场景(9 个 `mla_cache_c8` 直达场景 + 13 个经 `mla_prepare` 融合内核触达共享 `mla_cache_c8_quant` 的场景)迁移前基线与迁移后均 PASS(NPU 实测,基线/迁移后二进制分别构建;日志 `agent_log_scripts/ascendc_migration/mla_cache_c8/test_baseline.log` / `test_after.log`,两份日志逐行一致)。
 
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 

@@ -102,7 +102,7 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-本算子族 5 个内部 kernel 各自独立 launch,UB 布局互不共存(launch 之间硬件自动回收),故按 kernel 分表。全部 kernel 为向量核(`KERNEL_TYPE_MIX_AIV_1_0`),无 L1/L0 分配;`dsa_cp_metadata` 与 `dsa_cp_gather_metadata` 为单核标量 kernel(纯标量 GM 读写,仅以 `DataCacheCleanAndInvalid` 维护 cache line 一致性),**无任何片上缓冲排布**;`dsa_cp_gather_mla` 链路的 MLA 段复用 `mla_v2` 算子(其 AIC L1/L0 与 AIV UB 布局见 [mla_v2](mla_v2.md),不在本文展开)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。典型配置取 `tests/kernels/mla.py` 的 `check_dsa_cp_gather_mla` 主配置:kvLoraRank=512、ropeHeadDim=64、blockSize=128、topK=2048、BF16(DeepSeek-V3.2 形状的 MLA,nHeads=64)。dtype 无关的搬运 kernel 按 dtype 字节宽整行搬运,占用与 dtype 无关。
+本算子族 5 个内部 kernel 各自独立 launch,UB 布局互不共存(launch 之间硬件自动回收),故按 kernel 分表。全部 kernel 为向量核(`KERNEL_TYPE_MIX_AIV_1_0`),无 L1/L0 分配;`dsa_cp_metadata` 与 `dsa_cp_gather_metadata` 为单核标量 kernel(纯标量 GM 读写,仅以 `DataCacheCleanAndInvalid` 维护 cache line 一致性),**无任何片上缓冲排布**;`dsa_cp_gather_mla` 链路的 MLA 段复用 `mla_v2` 算子(其 AIC L1/L0 与 AIV UB 布局见 [mla_v2](mla_v2.md),不在本文展开)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。典型配置取 `tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 主配置:kvLoraRank=512、ropeHeadDim=64、blockSize=128、topK=2048、BF16(DeepSeek-V3.2 形状的 MLA,nHeads=64)。dtype 无关的搬运 kernel 按 dtype 字节宽整行搬运,占用与 dtype 无关。
 
 **UB——`dsa_cp_write_kv_cache_by_slot`(GM→UB→GM 单缓冲中转)**
 
@@ -160,7 +160,7 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 - [tests/kernels/dsa_cp.py](../../../tests/kernels/dsa_cp.py):metadata 逐 rank 重构全局序列、cache 写入 gap/pitch/负 slot 精确比对、`dsa_cp_reorder_wo` 块置换(INT8 字节精确比对,覆盖单/多子块、尾子块与毒化输出缓冲)、局部全头 attention 对比 FP32 参考实现;
 - [tests/kernels/dsa_cp_comm.py](../../../tests/kernels/dsa_cp_comm.py):torchrun 双卡验证集体通信边界(Norm/AllGather 分片恒等);
-- [tests/kernels/mla.py](../../../tests/kernels/mla.py) 的 `check_dsa_cp_gather_mla`(以 `--dsa-cp` 运行):含短/长历史、多请求、稠密行、乱序/降序索引、pitched block tables、多组溢出等 case,与 FP32 参考实现对比。
+- [tests/kernels/test_mla.py](../../../tests/kernels/test_mla.py) 的 `test_dsa_cp_gather_mla`:含短/长历史、多请求、稠密行、乱序/降序索引、pitched block tables、多组溢出等 case,与 FP32 参考实现对比。
 
 ## AscendC 迁移说明(CCE → AscendC,路线 A)
 

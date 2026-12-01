@@ -6,7 +6,7 @@ MLA 吸收式注意力的 flash(在线 softmax)版本,是 mla_v2 的长序列路
 
 ## 输入输出参数
 
-Python 侧经 `mla_v2(..., enable_flash_attention=True)` 进入 host 分支(规范签名见 `xlite/_C.pyi` 的 `mla_v2`,关键字参数 `nz: bool = False`——已废弃,传入值被忽略,NZ 由 `InitXTensor` 自动检测——、`enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`、`dense: bool = False`;`tests/kernels/mla.py` 以局部变量按关键字传入 `enable_flash_attention=enable_flash`/`tile_size_of_cached_kv=tile_size`/`nz=weight_nz`):
+Python 侧经 `mla_v2(..., enable_flash_attention=True)` 进入 host 分支(规范签名见 `xlite/_C.pyi` 的 `mla_v2`,关键字参数 `nz: bool = False`——已废弃,传入值被忽略,NZ 由 `InitXTensor` 自动检测——、`enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`、`dense: bool = False`;`tests/kernels/test_mla.py` 以局部变量按关键字传入 `enable_flash_attention=enable_flash`/`tile_size_of_cached_kv=tile_size`/`nz=weight_nz`):
 
 ```python
 mla_v2(
@@ -122,7 +122,7 @@ topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内�
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(与 attention/flash_cxa/mla_v2 等同款保留面);
 - `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。
 
-验证(固定 seed=20261126,`tests/kernels/mla.py`):enable_flash=True 主路径 112 场景 + sparse-topk 260 场景(均经 `XliteOpFlashMLAV2` 走本算子)与 dense 260 场景(对照,走 gather+mla_v2 dense 分支)迁移前后执行场景集合逐行一致(556 executed / 0 FAIL / 0 skipped,flaky 集合为空);`tests/kernels/mla_flash_topk_align.py --seed 0` 30/30 PASS,判定逐条一致。日志 `agent_log_scripts/ascendc_migration/flash_mla_v2/`。
+验证(固定 seed=20261126,`tests/kernels/test_mla.py`):enable_flash=True 主路径 112 场景 + sparse-topk 260 场景(均经 `XliteOpFlashMLAV2` 走本算子)与 dense 260 场景(对照,走 gather+mla_v2 dense 分支)迁移前后执行场景集合逐行一致(556 executed / 0 FAIL / 0 skipped,flaky 集合为空);`tests/kernels/test_mla_flash_topk_align.py --seed 0` 30/30 PASS,判定逐条一致。日志 `agent_log_scripts/ascendc_migration/flash_mla_v2/`。
 
 ### 关键代码位置
 

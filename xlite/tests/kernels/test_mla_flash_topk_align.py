@@ -23,31 +23,27 @@ Cases (top_k/topk_stride = 2048/2048 control, 2051/2176 GLM5):
      (model.cpp mla_v2 call). Hit patterns "tail"/"two-blocks" cluster
      hits like the score-clustered indexer topk, so trailing tiles can
      be all-miss and clusters straddle tile boundaries.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_mla_flash_topk_align.py``.
 """
 
-import argparse
-import logging
 import sys
 
 import numpy as np
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
 from tests.models.weight_utils import matrix_nd2nz
-from xlite._C import Runtime, mla_v2
-
-logging.getLogger().setLevel(logging.INFO)
-
-rt = Runtime(0, size=3000)
-torch.npu.set_device(0)
-torch.npu.config.allow_internal_format = True
+from xlite._C import mla_v2
 
 BLOCK_SIZE = 128
 TILE_SIZE = 8192
 ENABLE_FLASH = True
 WEIGHT_NZ = True
 
-# glm5 shape family from mla.py
+# glm5 shape family from test_mla.py
 N_HEADS, ROPE, NOPE, V_DIM, KV_LORA = 8, 64, 192, 256, 512
 DTYPE = torch.bfloat16
 
@@ -82,7 +78,10 @@ WORKS = [
 ]
 
 # (top_k logical selection width, test-local physical row width)
-TOPK_CASES = [(2048, 2048), (2051, 2176)]
+TOPK_CASES = [
+    pytest.param(2048, 2048, id="topk2048"),
+    pytest.param(2051, 2176, id="topk2051-stride2176"),
+]
 
 # Both sides sit ~2.5% from the fp32 truth on these ill-conditioned elements
 # (bf16 round placement), so the default 5% tolerance is too tight there.
@@ -111,24 +110,24 @@ def sample_pool_indices(pool_cap, count, pattern):
     """
     assert pool_cap >= count, "hit patterns require pool_cap >= count"
     if pattern == "tail":
-        pool = torch.arange(max(0, pool_cap - 2 * count), pool_cap, device="npu")
+        pool = torch.arange(max(0, pool_cap - 2 * count), pool_cap)
     elif pattern == "two-blocks":
         pool = torch.cat(
             [
-                torch.arange(TILE_SIZE, TILE_SIZE + count, device="npu"),
-                torch.arange(pool_cap - 2 * count, pool_cap - count, device="npu"),
+                torch.arange(TILE_SIZE, TILE_SIZE + count),
+                torch.arange(pool_cap - 2 * count, pool_cap - count),
             ]
         )
     elif pattern == "late-tile":
         assert pool_cap >= 2 * TILE_SIZE + count, "late-tile pattern requires pool_cap >= 2*TILE_SIZE + count"
-        pool = torch.arange(2 * TILE_SIZE, 2 * TILE_SIZE + count, device="npu")
+        pool = torch.arange(2 * TILE_SIZE, 2 * TILE_SIZE + count)
         return pool
     elif pattern == "all-miss":
         # -1 everywhere: the kernel-side "no hit in any kv tile" row shape.
-        return torch.full((count,), -1, dtype=torch.int64, device="npu")
+        return torch.full((count,), -1, dtype=torch.int64)
     else:
-        return torch.randperm(pool_cap, device="npu")[:count]
-    pick = torch.randperm(pool.numel(), device="npu")[:count]
+        return torch.randperm(pool_cap)[:count]
+    pick = torch.randperm(pool.numel())[:count]
     return pool[pick]
 
 
@@ -146,7 +145,7 @@ def generate_topk_indices(cached_lens_list, query_len_list, topk_stride, tile1_o
             valid_len = clen + q_idx + 1
             pool_cap = min(valid_len, TILE_SIZE) if tile1_only else valid_len
             if pool_cap < topk_stride:
-                perm = torch.randperm(pool_cap, device="npu")
+                perm = torch.randperm(pool_cap)
                 perm = torch.cat([perm, perm.new_full((topk_stride - pool_cap,), -1)])
             else:
                 perm = sample_pool_indices(pool_cap, topk_stride, pattern)
@@ -161,6 +160,7 @@ def generate_topk_indices(cached_lens_list, query_len_list, topk_stride, tile1_o
 
 
 def run_case(
+    runtime,
     name,
     cached_lens_list,
     query_len_list,
@@ -178,34 +178,32 @@ def run_case(
     total_query_len = sum(query_len_list)
     scale = (NOPE + ROPE) ** -0.5
 
-    torch.set_default_dtype(DTYPE)
-    with torch.device("npu"):
-        qWithQr = rms_norm_last_dim(torch.randn(total_query_len, N_HEADS, NOPE + ROPE))
-        k_cache = rms_norm_last_dim(torch.randn(batch, max_seq_len, KV_LORA).clamp(0.2, 1))
-        pe_cache = rms_norm_last_dim(torch.randn(batch, max_seq_len, ROPE))
-        wkvb = torch.randn(N_HEADS * (NOPE + V_DIM), KV_LORA).clamp(0.2, 1)
-        wkvb = wkvb.view(N_HEADS, NOPE + V_DIM, KV_LORA)
+    qWithQr = rms_norm_last_dim(torch.randn(total_query_len, N_HEADS, NOPE + ROPE, dtype=DTYPE))
+    k_cache = rms_norm_last_dim(torch.randn(batch, max_seq_len, KV_LORA, dtype=DTYPE).clamp(0.2, 1))
+    pe_cache = rms_norm_last_dim(torch.randn(batch, max_seq_len, ROPE, dtype=DTYPE))
+    wkvb = torch.randn(N_HEADS * (NOPE + V_DIM), KV_LORA, dtype=DTYPE).clamp(0.2, 1)
+    wkvb = wkvb.view(N_HEADS, NOPE + V_DIM, KV_LORA)
 
-        kvcache_block_num = max_num_blocks * batch
-        k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, KV_LORA)
-        pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, ROPE)
+    kvcache_block_num = max_num_blocks * batch
+    k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, KV_LORA, dtype=DTYPE)
+    pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, ROPE, dtype=DTYPE)
 
-        query_lens = torch.tensor(query_len_list, dtype=torch.int32).flatten()
-        cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
-        query_lens_np = np.array(query_len_list)
-        query_start_loc_np = np.cumsum(query_lens_np) - query_lens_np
-        query_start_loc = torch.tensor(query_start_loc_np.tolist(), dtype=torch.int32).flatten()
+    query_lens = torch.tensor(query_len_list, dtype=torch.int32).flatten()
+    cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
+    query_lens_np = np.array(query_len_list)
+    query_start_loc_np = np.cumsum(query_lens_np) - query_lens_np
+    query_start_loc = torch.tensor(query_start_loc_np.tolist(), dtype=torch.int32).flatten()
 
-        batch_indices = np.arange(batch, dtype=np.uint32).reshape(-1, 1)
-        block_indices = np.arange(max_num_blocks, dtype=np.uint32)
-        block_tables_array = batch_indices * max_num_blocks + block_indices
-        block_tables = torch.tensor(block_tables_array.tolist(), dtype=torch.int32)
+    batch_indices = np.arange(batch, dtype=np.uint32).reshape(-1, 1)
+    block_indices = np.arange(max_num_blocks, dtype=np.uint32)
+    block_tables_array = batch_indices * max_num_blocks + block_indices
+    block_tables = torch.tensor(block_tables_array.tolist(), dtype=torch.int32)
 
-        qr_xlite = torch.empty(total_query_len, N_HEADS, ROPE)
-        wukT_xlite = wkvb[:, :NOPE].reshape(N_HEADS, NOPE, KV_LORA).contiguous()
-        wuv_xlite = wkvb[:, -V_DIM:].transpose(1, 2).contiguous()
-        wukT_xlite = matrix_nd2nz(wukT_xlite.reshape(N_HEADS * NOPE, KV_LORA))
-        wuv_xlite = matrix_nd2nz(wuv_xlite.reshape(N_HEADS * KV_LORA, V_DIM))
+    qr_xlite = torch.empty(total_query_len, N_HEADS, ROPE, dtype=DTYPE)
+    wukT_xlite = wkvb[:, :NOPE].reshape(N_HEADS, NOPE, KV_LORA).contiguous()
+    wuv_xlite = wkvb[:, -V_DIM:].transpose(1, 2).contiguous()
+    wukT_xlite = matrix_nd2nz(wukT_xlite.reshape(N_HEADS * NOPE, KV_LORA))
+    wuv_xlite = matrix_nd2nz(wuv_xlite.reshape(N_HEADS * KV_LORA, V_DIM))
 
     # qr split per sample (rope part of qWithQr)
     offset = 0
@@ -251,15 +249,18 @@ def run_case(
         sample_indices = topk_indices[indices_offset : indices_offset + qlen]
         indices_offset += qlen
 
-        hit = torch.zeros((qlen, total_len), dtype=torch.bool, device="npu")
+        hit = torch.zeros((qlen, total_len), dtype=torch.bool)
         valid = sample_indices >= 0
-        rows = torch.arange(qlen, device="npu").unsqueeze(1).expand_as(sample_indices)
+        rows = torch.arange(qlen).unsqueeze(1).expand_as(sample_indices)
         hit[rows[valid], sample_indices[valid]] = True
-        index_mask = torch.where(hit, 0.0, float("-inf")).unsqueeze(0)
+        # .to(DTYPE): without the legacy torch.set_default_dtype(DTYPE) the
+        # scalar-form where produces float32, which would promote the bf16
+        # scores and break the einsum dtype contract below
+        index_mask = torch.where(hit, 0.0, float("-inf")).to(DTYPE).unsqueeze(0)
 
-        cols = torch.arange(total_len, device="npu").unsqueeze(0)
-        rows = torch.arange(qlen, device="npu").unsqueeze(1)
-        mask = torch.where(cols > clen + rows, float("-inf"), 0.0)
+        cols = torch.arange(total_len).unsqueeze(0)
+        rows = torch.arange(qlen).unsqueeze(1)
+        mask = torch.where(cols > clen + rows, float("-inf"), 0.0).to(DTYPE)
 
         scores = scores + mask.unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
         scores = scores + index_mask.unsqueeze(2)
@@ -274,10 +275,10 @@ def run_case(
         outputs_ref.append(x.squeeze(0))
     ref = torch.cat(outputs_ref, dim=0)
 
-    output_xlite = torch.zeros(total_query_len, N_HEADS, V_DIM, device="npu", dtype=DTYPE)
+    output_xlite = torch.zeros(total_query_len, N_HEADS, V_DIM, dtype=DTYPE)
     torch.npu.synchronize()
     mla_v2(
-        rt,
+        runtime,
         qWithQr,
         qr_xlite,
         k_cache_xlite,
@@ -305,120 +306,39 @@ def run_case(
     )
     torch.npu.synchronize()
 
-    try:
-        # NaN > tol is False: check isnan first or 0/0 outputs pass silently.
-        n_nan = int(torch.isnan(output_xlite.float()).sum().item())
-        if n_nan:
-            logging.error(
-                "FAIL %s topk_stride=%d top_k=%d seed=%d: %d NaN elements in output",
-                name,
-                topk_stride,
-                top_k,
-                seed,
-                n_nan,
-            )
-            return False
-        diff = (output_xlite.float() - ref.float()).abs()
-        tol = 1e-5 + KNOWN_EDGE_RELTOL.get(name, 5e-2) * ref.float().abs()
-        bad = diff > tol
+    label = f"{name} topk_stride={topk_stride} top_k={top_k} seed={seed} (max_seq_len={max_seq_len})"
+    # NaN > tol is False: check isnan first or 0/0 outputs pass silently.
+    n_nan = int(torch.isnan(output_xlite.float()).sum().item())
+    assert n_nan == 0, f"FAIL {label}: {n_nan} NaN elements in output"
+    diff = (output_xlite.float() - ref.float()).abs()
+    tol = 1e-5 + KNOWN_EDGE_RELTOL.get(name, 5e-2) * ref.float().abs()
+    bad = diff > tol
+    if bool(bad.any()):
         n_bad = int(bad.sum().item())
-        if n_bad == 0:
-            logging.info(
-                "PASS %s topk_stride=%d top_k=%d seed=%d (max_seq_len=%d)",
-                name,
-                topk_stride,
-                top_k,
-                seed,
-                max_seq_len,
-            )
-            return True
         coords = bad.nonzero()[:8]
         pairs = {}
         for c in bad.nonzero().tolist():
             key = (c[0], c[1])
             pairs[key] = pairs.get(key, 0) + 1
         msg = [
-            f"Mismatched elements: {n_bad} / {bad.numel()}",
+            f"FAIL {label}: mismatched elements {n_bad} / {bad.numel()}",
             "  per (seq,head): " + ", ".join(f"({i},{h})x{n}" for (i, h), n in sorted(pairs.items())[:20]),
         ]
         for c in coords.tolist():
             i, h, d = c
             msg.append(f"  ({i},{h},{d}) xlite={output_xlite[i, h, d].item():.6f} ref={ref[i, h, d].item():.6f}")
-        logging.error(
-            "FAIL %s topk_stride=%d top_k=%d seed=%d (max_seq_len=%d):\n%s",
-            name,
-            topk_stride,
-            top_k,
-            seed,
-            max_seq_len,
-            "\n".join(msg),
-        )
-        return False
-    except Exception as e:
-        logging.error(
-            "FAIL %s topk_stride=%d top_k=%d seed=%d (max_seq_len=%d): %s",
-            name,
-            topk_stride,
-            top_k,
-            seed,
-            max_seq_len,
-            repr(e)[:2000],
-        )
-        return False
+        raise AssertionError("\n".join(msg))
 
 
-def main():
-    # One process per case: an aicore exception poisons the device for the rest.
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--work", default=None, help="run a single work case by name")
-    ap.add_argument("--topk-stride", type=int, default=None, help="run one physical topk row width")
-    ap.add_argument("--seed", type=int, default=0, help="rng seed for determinism")
-    args = ap.parse_args()
-
-    results = []
-    sweep = [t for t in TOPK_CASES if not args.topk_stride or t[1] == args.topk_stride]
-    if args.topk_stride and not sweep:
-        ap.error(f"unsupported --topk-stride {args.topk_stride}; choose from {[t[1] for t in TOPK_CASES]}")
-    for w in WORKS:
-        name, cached, query, neg_tail, tile1_only, pattern = w
-        if args.work and name != args.work:
-            continue
-        for top_k, topk_stride in sweep:
-            try:
-                ok = run_case(
-                    name,
-                    cached,
-                    query,
-                    top_k,
-                    topk_stride,
-                    neg_tail,
-                    tile1_only,
-                    args.seed,
-                    pattern,
-                )
-            except Exception as e:  # aicore exception surfaces here
-                logging.error(
-                    "CRASH %s top_k=%d topk_stride=%d: %s",
-                    name,
-                    top_k,
-                    topk_stride,
-                    repr(e)[:500],
-                )
-                ok = False
-            results.append((name, top_k, topk_stride, ok))
-    logging.info("==== SUMMARY ====")
-    for name, top_k, topk_stride, ok in results:
-        logging.info(
-            "%s top_k=%d topk_stride=%d -> %s",
-            name,
-            top_k,
-            topk_stride,
-            "PASS" if ok else "FAIL/CRASH",
-        )
-    bad = [r for r in results if not r[3]]
-    # A stray atexit TypeError after SUMMARY is cosmetic; verdicts above are final.
-    sys.exit(1 if bad else 0)
+# The legacy script ran one work case per process: an aicore exception can
+# poison the device for subsequent cases. Under pytest all cases share one
+# process, so a device-level crash aborts the run rather than failing one case.
+@pytest.mark.parametrize("top_k,topk_stride", TOPK_CASES)
+@pytest.mark.parametrize("work", WORKS, ids=[w[0] for w in WORKS])
+def test_mla_flash_topk_align(runtime_large, work, top_k, topk_stride):
+    name, cached, query, neg_tail, tile1_only, pattern = work
+    run_case(runtime_large, name, cached, query, top_k, topk_stride, neg_tail, tile1_only, pattern=pattern)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
