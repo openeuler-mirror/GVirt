@@ -1,11 +1,30 @@
-import argparse
+#!/usr/bin/python3
+#
+# Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+# ===============================================================================
+"""Indexer Top-K packTail tests against a self-contained pool reference.
+
+Covers the dense template, causal tail patching, pool-blocked decode/prefill,
+the GLM53 production geometry through both partitioning modes, and the
+topK-pool sweep. Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_indexer_topk_pack_tail.py``.
+"""
+
+import os
 import sys
 from collections import Counter
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, indexer_topk
+from xlite._C import indexer_topk
+
+DTYPES = [torch.bfloat16, torch.float16]
 
 
 def local_ref_pack_tail(query, cache, weights, block_table, positions, lens, pool_lens, max_pool, kpool, topk_pool):
@@ -44,15 +63,20 @@ def local_ref_pack_tail(query, cache, weights, block_table, positions, lens, poo
     return out, per_head, scores
 
 
-torch.manual_seed(0)
-DEV = "npu"
-rt = Runtime(0, size=500)
-torch.npu.set_device(0)
-torch.set_default_device(DEV)
-
-
 def run_case(
-    name, query, cache, weights, q_start_loc, lens, cached_lens, block_table, positions, topk_pool, kpool, kv_split=0
+    runtime,
+    name,
+    query,
+    cache,
+    weights,
+    q_start_loc,
+    lens,
+    cached_lens,
+    block_table,
+    positions,
+    topk_pool,
+    kpool,
+    kv_split=0,
 ):
     # indexer_topk works in pool space: topK = number of compressed rows; the
     # output width after packTail expansion is topk_pool*kpool + kpool - 1,
@@ -65,7 +89,7 @@ def run_case(
     got = torch.full((T, stride), -12345, dtype=torch.int32)
     torch.npu.synchronize()
     indexer_topk(
-        rt,
+        runtime,
         query,
         cache,
         weights,
@@ -183,7 +207,6 @@ def run_case(
             print(f"        got-only(extra)={extra}")
             print(f"        ref-only(missing)={missing}")
     print(f"[{name}] kv_split={kv_split}: mismatch={n_mismatch} -> {'PASS' if ok else 'FAIL'}")
-    import os
 
     save = os.environ.get("XLITE_SAVE_CASE")
     if save:
@@ -199,7 +222,7 @@ def run_case(
                 fh.write(f"RAW {t} got={'[' + ','.join(str(int(v)) for v in ng) + ']'}\n")
                 fh.write(f"RAW {t} ref={'[' + ','.join(str(int(v)) for v in nr) + ']'}\n")
         print(f"  saved token sets to {save} (pools got={len(pools_got)} ref={len(pools_ref)})")
-    return ok
+    assert ok, f"[{name}] kv_split={kv_split}: mismatch={n_mismatch}, pad_bad={pad_bad}"
 
 
 def flat_block_table(seq_lens, cached_lens, kpool, ibs=32):
@@ -216,7 +239,7 @@ def flat_block_table(seq_lens, cached_lens, kpool, ibs=32):
     return torch.tensor(table, dtype=torch.int32), blocks
 
 
-def scenario_a(dtype):
+def scenario_a(runtime, dtype):
     # small multi-request prefill; both rows take the dense template (fewer
     # visible pools than topK) plus the causal tail.
     D, NH, TOPK_POOL, KPOOL = 32, 16, 4, 4
@@ -235,46 +258,54 @@ def scenario_a(dtype):
     nblocks = 8
     cache = torch.randn(nblocks, ibs, 1, D, dtype=torch.bfloat16).to(dtype)
     table, _ = flat_block_table(seq_lens, cached, KPOOL, ibs)
-    ok = run_case(
-        f"S1-prefill/{dtype}", query, cache, weights, q_start_loc, lens, cached_lens, table, positions, TOPK_POOL, KPOOL
+    run_case(
+        runtime,
+        f"S1-prefill/{dtype}",
+        query,
+        cache,
+        weights,
+        q_start_loc,
+        lens,
+        cached_lens,
+        table,
+        positions,
+        TOPK_POOL,
+        KPOOL,
     )
-    return ok
 
 
-def scenario_b(dtype):
+def scenario_b(runtime, dtype, cached_extra):
     # decode shape: 1 query token over a long cached history; covers a
     # tail-full row (cached multiple of kpool) and a tail-partial row.
     D, NH, TOPK_POOL, KPOOL, IBS = 64, 16, 16, 4, 32
-    ok = True
-    for cached_extra in (0, 2):
-        cached = 97 + cached_extra
-        query = torch.randn(1, NH, D, dtype=torch.bfloat16).to(dtype)
-        weights = torch.randn(1, NH, dtype=torch.bfloat16).to(dtype)
-        pool_len = (cached + 1 + KPOOL - 1) // KPOOL
-        nblocks = max(1, (pool_len + IBS - 1) // IBS)
-        cache = torch.randn(nblocks, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
-        table = torch.arange(nblocks, dtype=torch.int32).unsqueeze(0)
-        lens = torch.tensor([1], dtype=torch.int32)
-        cached_lens = torch.tensor([cached], dtype=torch.int32)
-        q_start_loc = torch.tensor([0, 1], dtype=torch.int32)
-        positions = torch.arange(cached, cached + 1)
-        ok &= run_case(
-            f"S2-decode-tail{cached % KPOOL}/{dtype}",
-            query,
-            cache,
-            weights,
-            q_start_loc,
-            lens,
-            cached_lens,
-            table,
-            positions,
-            TOPK_POOL,
-            KPOOL,
-        )
-    return ok
+    cached = 97 + cached_extra
+    query = torch.randn(1, NH, D, dtype=torch.bfloat16).to(dtype)
+    weights = torch.randn(1, NH, dtype=torch.bfloat16).to(dtype)
+    pool_len = (cached + 1 + KPOOL - 1) // KPOOL
+    nblocks = max(1, (pool_len + IBS - 1) // IBS)
+    cache = torch.randn(nblocks, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
+    table = torch.arange(nblocks, dtype=torch.int32).unsqueeze(0)
+    lens = torch.tensor([1], dtype=torch.int32)
+    cached_lens = torch.tensor([cached], dtype=torch.int32)
+    q_start_loc = torch.tensor([0, 1], dtype=torch.int32)
+    positions = torch.arange(cached, cached + 1)
+    run_case(
+        runtime,
+        f"S2-decode-tail{cached % KPOOL}/{dtype}",
+        query,
+        cache,
+        weights,
+        q_start_loc,
+        lens,
+        cached_lens,
+        table,
+        positions,
+        TOPK_POOL,
+        KPOOL,
+    )
 
 
-def scenario_c(dtype):
+def scenario_c(runtime, dtype):
     # long single-request prefill spanning several pool blocks.
     D, NH, TOPK_POOL, KPOOL, IBS = 64, 16, 16, 4, 32
     seq = 400
@@ -287,7 +318,8 @@ def scenario_c(dtype):
     nblocks = (seq + KPOOL * IBS - 1) // (KPOOL * IBS)
     cache = torch.randn(nblocks, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
     table = torch.arange(nblocks, dtype=torch.int32).unsqueeze(0)
-    return run_case(
+    run_case(
+        runtime,
         f"S3-longprefill/{dtype}",
         query,
         cache,
@@ -302,7 +334,7 @@ def scenario_c(dtype):
     )
 
 
-def scenario_d(topk_pool=512, tag="S4-glm53-8k/bf16", kv_split=0):
+def scenario_d(runtime, topk_pool=512, tag="S4-glm53-8k/bf16", kv_split=0):
     # GLM53 production geometry (bf16): 8k cached tokens + 4 query tokens,
     # 4096 pools = 128 pool blocks, topK = 512 pools = 2048 token slots.
     D, NH, TOPK_POOL, KPOOL, IBS = 32, 32, topk_pool, 4, 32
@@ -318,7 +350,8 @@ def scenario_d(topk_pool=512, tag="S4-glm53-8k/bf16", kv_split=0):
     q_start_loc = torch.tensor([0, qlen], dtype=torch.int32)
     positions = torch.arange(cached, cached + qlen)
     name = tag if kv_split == 0 else tag.replace("/bf16", "-kvsplit/bf16")
-    return run_case(
+    run_case(
+        runtime,
         name,
         query,
         cache,
@@ -334,22 +367,21 @@ def scenario_d(topk_pool=512, tag="S4-glm53-8k/bf16", kv_split=0):
     )
 
 
-def scenario_d_kvsplit():
-    # same geometry through the cross-core kvSplit relay path.
-    D, NH, TOPK_POOL, KPOOL, IBS = 32, 32, 512, 4, 32
-    cached, qlen = 8192, 4
-    query = torch.randn(qlen, NH, D, dtype=torch.bfloat16)
-    weights = torch.randn(qlen, NH, dtype=torch.bfloat16)
-    pool_len = (cached + qlen) // KPOOL
-    nblocks = (pool_len + IBS - 1) // IBS
-    cache = torch.randn(nblocks, IBS, 1, D, dtype=torch.bfloat16)
-    table = torch.arange(nblocks, dtype=torch.int32).unsqueeze(0)
-    lens = torch.tensor([qlen], dtype=torch.int32)
-    cached_lens = torch.tensor([cached], dtype=torch.int32)
-    q_start_loc = torch.tensor([0, qlen], dtype=torch.int32)
-    positions = torch.arange(cached, cached + qlen)
-    return run_case(
-        "S4b-glm53-8k-kvsplit/bf16",
+def scenario_e(runtime, dtype, seq):
+    # boundary rows: query token exactly on a pool boundary (tail count 0 ->
+    # all tail slots sentinel) and a sub-kpool first chunk (tail count < kpool).
+    D, NH, TOPK_POOL, KPOOL, IBS = 32, 16, 4, 4, 32
+    positions = torch.arange(seq)
+    q_start_loc = torch.tensor([0, seq], dtype=torch.int32)
+    lens = torch.tensor([seq], dtype=torch.int32)
+    cached_lens = torch.zeros(1, dtype=torch.int32)
+    query = torch.randn(seq, NH, D, dtype=torch.bfloat16).to(dtype)
+    weights = torch.randn(seq, NH, dtype=torch.bfloat16).to(dtype)
+    cache = torch.randn(2, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
+    table = torch.arange(2, dtype=torch.int32).unsqueeze(0)
+    run_case(
+        runtime,
+        f"S5-boundary-len{seq}/{dtype}",
         query,
         cache,
         weights,
@@ -360,41 +392,10 @@ def scenario_d_kvsplit():
         positions,
         TOPK_POOL,
         KPOOL,
-        kv_split=1,
     )
 
 
-def scenario_e(dtype):
-    # boundary rows: query token exactly on a pool boundary (tail count 0 ->
-    # all tail slots sentinel) and a sub-kpool first chunk (tail count < kpool).
-    D, NH, TOPK_POOL, KPOOL, IBS = 32, 16, 4, 4, 32
-    ok = True
-    for seq in (4, 3, 1):
-        positions = torch.arange(seq)
-        q_start_loc = torch.tensor([0, seq], dtype=torch.int32)
-        lens = torch.tensor([seq], dtype=torch.int32)
-        cached_lens = torch.zeros(1, dtype=torch.int32)
-        query = torch.randn(seq, NH, D, dtype=torch.bfloat16).to(dtype)
-        weights = torch.randn(seq, NH, dtype=torch.bfloat16).to(dtype)
-        cache = torch.randn(2, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
-        table = torch.arange(2, dtype=torch.int32).unsqueeze(0)
-        ok &= run_case(
-            f"S5-boundary-len{seq}/{dtype}",
-            query,
-            cache,
-            weights,
-            q_start_loc,
-            lens,
-            cached_lens,
-            table,
-            positions,
-            TOPK_POOL,
-            KPOOL,
-        )
-    return ok
-
-
-def scenario_f(dtype):
+def scenario_f(runtime, dtype):
     # multi-request mixed lens with packed layout (both cached and cold starts).
     D, NH, TOPK_POOL, KPOOL, IBS = 32, 16, 8, 4, 32
     seq_lens = [5, 17, 3]
@@ -411,31 +412,69 @@ def scenario_f(dtype):
     nblocks = 32
     cache = torch.randn(nblocks, IBS, 1, D, dtype=torch.bfloat16).to(dtype)
     table, _ = flat_block_table(seq_lens, cached, KPOOL, IBS)
-    return run_case(
-        f"S6-packed/{dtype}", query, cache, weights, q_start_loc, lens, cached_lens, table, positions, TOPK_POOL, KPOOL
+    run_case(
+        runtime,
+        f"S6-packed/{dtype}",
+        query,
+        cache,
+        weights,
+        q_start_loc,
+        lens,
+        cached_lens,
+        table,
+        positions,
+        TOPK_POOL,
+        KPOOL,
     )
 
 
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_scenario_a(runtime, dtype):
+    torch.manual_seed(0)
+    scenario_a(runtime, dtype)
+
+
+@pytest.mark.parametrize("cached_extra", [0, 2], ids=lambda x: f"tail{x}")
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_scenario_b(runtime, dtype, cached_extra):
+    torch.manual_seed(0)
+    scenario_b(runtime, dtype, cached_extra)
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_scenario_c(runtime, dtype):
+    torch.manual_seed(0)
+    scenario_c(runtime, dtype)
+
+
+@pytest.mark.parametrize(
+    "topk_pool,tag,kv_split",
+    [
+        pytest.param(512, "S4-glm53-8k/bf16", 0, id="S4-glm53-8k"),
+        pytest.param(512, "S4-glm53-8k/bf16", 1, id="S4b-glm53-8k-kvsplit"),
+        pytest.param(64, "S4c-topk64/bf16", 0, id="S4c-topk64"),
+        pytest.param(100, "S4c-topk100/bf16", 0, id="S4c-topk100"),
+        pytest.param(128, "S4c-topk128/bf16", 0, id="S4c-topk128"),
+        pytest.param(256, "S4c-topk256/bf16", 0, id="S4c-topk256"),
+    ],
+)
+def test_scenario_d(runtime, topk_pool, tag, kv_split):
+    torch.manual_seed(0)
+    scenario_d(runtime, topk_pool, tag, kv_split)
+
+
+@pytest.mark.parametrize("seq", [4, 3, 1], ids=lambda x: f"len{x}")
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_scenario_e(runtime, dtype, seq):
+    torch.manual_seed(0)
+    scenario_e(runtime, dtype, seq)
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_scenario_f(runtime, dtype):
+    torch.manual_seed(0)
+    scenario_f(runtime, dtype)
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--rounds", type=int, default=1, help="repeat the full matrix to expose intermittent races")
-    parser.add_argument("--topksweep", action="store_true")
-    args = parser.parse_args()
-    ok = True
-    for round_idx in range(args.rounds):
-        print(f"ROUND {round_idx + 1}/{args.rounds}")
-        round_ok = True
-        for dtype in [torch.bfloat16, torch.float16]:
-            round_ok &= scenario_a(dtype)
-            round_ok &= scenario_b(dtype)
-            round_ok &= scenario_c(dtype)
-            round_ok &= scenario_e(dtype)
-            round_ok &= scenario_f(dtype)
-        round_ok &= scenario_d()
-        round_ok &= scenario_d(kv_split=1)
-        ok &= round_ok
-    if args.topksweep:
-        for tp in (64, 100, 128, 256):
-            ok &= scenario_d(topk_pool=tp, tag=f"S4c-topk{tp}/bf16")
-    print(f"indexer_topk pack_tail RESULT: {'PASS' if ok else 'FAIL'}")
-    sys.exit(0 if ok else 1)
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

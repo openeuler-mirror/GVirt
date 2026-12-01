@@ -136,7 +136,7 @@ Host 的 `RunIndexerPrepareC8` 启动一个 AIC/AIV 融合核：AIV 做 LN/RoPE�
 
 每个 AIV 处理半个 tile，K、Q 共用 69,568 字节 UB。AIC/AIV 通过跨核事件交接 GM 双缓冲。Runtime 复用一份 32 KiB Hadamard 矩阵；`[4,cores,32,128]` BF16 临时空间由内存池分配、归还，并计入 DummyRun，24 个 AIC 时为 768 KiB，不随 token 数继续增长。
 
-Python 接口见 `xlite/_C.pyi`；测试见 `tests/kernels/indexer_k_cache_c8.py` 和 `tests/kernels/indexer_c8.py`。
+Python 接口见 `xlite/_C.pyi`；测试见 `tests/kernels/test_indexer_k_cache_c8.py` 和 `tests/kernels/test_indexer_c8.py`。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

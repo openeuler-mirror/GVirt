@@ -15,7 +15,7 @@ position top-k. Oracle semantics follow select_candidate_blocks from
 vllm-ascend's DeepSeek V4.1 reference implementation.
 
 Runs on the C8 (int8) instance — the production V4.1 indexer path — so the
-scores follow the C8 formula from tests/kernels/indexer_c8.py: per-head
+scores follow the C8 formula from tests/kernels/test_indexer_c8.py: per-head
 relu(int8 dot)/1024 rounded to fp16, weighted per head, summed, scaled per
 KV row by k_scale_cache. The candidate source pools those post-staging fp32
 scores, i.e. after the k-scale multiply.

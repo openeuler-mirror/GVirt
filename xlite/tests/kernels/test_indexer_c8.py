@@ -6,12 +6,22 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-"""C8 Indexer prepare and Top-K tests."""
+"""C8 Indexer prepare and Top-K tests.
 
-import logging
+The prepare and top-K helpers intentionally build their random inputs on the
+host (the legacy scripts did too) and copy them to the NPU per launch, so each
+test body opens an explicit CPU device context. Collected by the default pytest
+run; also directly executable: ``python tests/kernels/test_indexer_c8.py``.
+"""
 
+import sys
+
+import pytest
 import torch
-from indexer_k_cache_c8 import NORM_EPS, check_values, frequencies, reference, rotation
+import torch_npu  # noqa: F401
+from test_indexer_k_cache_c8 import NORM_EPS, check_values, frequencies, reference, rotation
+
+from xlite._C import indexer_prepare, indexer_topk
 
 HEAD_DIM = 128
 ROPE_DIM = 64
@@ -22,7 +32,9 @@ K_CACHE_FILL = -101
 SCALE_CACHE_FILL = -17
 TOPK_FILL = -777
 
-npu_id = 0
+DEVICE = torch.device("npu:0")
+
+N_HEADS = [32, 64]
 
 
 def prepare_cases(n_heads):
@@ -39,7 +51,7 @@ def prepare_cases(n_heads):
 
 
 # Key lengths, query lengths, block size, topK.
-test_cases = [
+TEST_CASES = [
     ([33], [4], 16, 32),
     ([63, 4197], [5, 7], 64, 2048),
     ([65, 8257], [3, 9], 128, 512),
@@ -51,21 +63,26 @@ test_cases = [
 
 # Compressed-block cases: key lengths (tokens), query lengths, block size, topK, ratio.
 # One cache row per `ratio` tokens; the trailing incomplete block is causally excluded
-# (p0 = (P+1)//ratio - 1), mirroring the float-path ratio coverage in indexer_topk.py:
+# (p0 = (P+1)//ratio - 1), mirroring the float-path ratio coverage in test_indexer_topk.py:
 # no complete first block (all p0 = -1), in-kernel p0 = -1 rows beside sparse rows,
 # cached lengths not divisible by the ratio, and long prefills. Case 3 doubles as the
 # tie case (its q8 is zeroed, like ratio-1 case 3).
-test_cases_compressed = [
+TEST_CASES_COMPRESSED = [
     ([3], [3], 16, 32, 4),
     ([7, 8257], [7, 9], 16, 512, 4),
     ([2053, 98], [5, 1], 32, 512, 4),
     ([8257], [9], 128, 512, 4),
 ]
 
+# Packed-pool cases: vllm's native DSV4 layout with ratio=1 (pure int8 topk)
+# and the real DSV4 shape (ratio=4, blockSize=128).
+TEST_CASES_PACKED = [
+    (2, [65, 8257], [3, 9], 128, 512, 1),
+    (1, [8257], [9], 128, 512, 4),
+]
+
 
 def reference_q(q, weight, freqs, positions, device, n_heads):
-    import torch_npu
-
     pairs = q[..., :ROPE_DIM].float().reshape(-1, n_heads, ROPE_DIM // 2, 2)
     trig = freqs[positions].float().reshape(-1, 1, ROPE_DIM // 2, 2)
     real = pairs[..., 0] * trig[..., 0] - pairs[..., 1] * trig[..., 1]
@@ -84,9 +101,7 @@ def reference_q(q, weight, freqs, positions, device, n_heads):
     return rotated, q8.reshape(len(q), -1), q_scale, scaled_weights
 
 
-def run_prepare_test(rt, device, case, tokens, n_heads):
-    from xlite._C import indexer_prepare
-
+def run_prepare_case(runtime, device, case, tokens, n_heads):
     generator = torch.Generator().manual_seed(912403)
     k_norm = torch.randn(HEAD_DIM, generator=generator)
     k_norm_bias = torch.randn(HEAD_DIM, generator=generator)
@@ -153,7 +168,7 @@ def run_prepare_test(rt, device, case, tokens, n_heads):
 
             torch.npu.synchronize(device)
             indexer_prepare(
-                rt,
+                runtime,
                 kw_npu,
                 k_norm.to(device),
                 k_norm_bias.to(device),
@@ -207,7 +222,6 @@ def run_prepare_test(rt, device, case, tokens, n_heads):
                 else:
                     for value, expected in zip(q_result, q_baseline):
                         torch.testing.assert_close(value, expected, rtol=0, atol=0)
-            logging.info("indexer_c8 prepare %s (%d tokens, %s, is_long=%s) passed", case, tokens, freq_type, is_long)
 
 
 def score_reference(q8, k8, scaled_weights, k_scale, n_heads):
@@ -216,11 +230,9 @@ def score_reference(q8, k8, scaled_weights, k_scale, n_heads):
     return ((dot.float() / 1024).half().float() * scaled_weights.float()[..., None]).sum(1) * k_scale.float()[None, :]
 
 
-def run_topk_test(
-    rt, device, case, key_lengths, query_lengths, block_size, topk, generator, n_heads, ratio=1, packed=False
+def run_topk_case(
+    runtime, device, case, key_lengths, query_lengths, block_size, topk, generator, n_heads, ratio=1, packed=False
 ):
-    from xlite._C import indexer_topk
-
     # Compressed KV holds one cache row per `ratio` tokens; the trailing incomplete
     # block is never visible (p0 = (P+1)//ratio - 1), so it is not written either.
     kv_lengths = [key_len // ratio for key_len in key_lengths]
@@ -288,7 +300,7 @@ def run_topk_test(
 
             torch.npu.synchronize(device)
             indexer_topk(
-                rt,
+                runtime,
                 q8.reshape(-1, n_heads * HEAD_DIM).to(device),
                 k_cache,
                 scaled_weights.to(device),
@@ -340,44 +352,91 @@ def run_topk_test(
                         assert gap <= tolerance, ("Top-K score boundary", gap, tolerance)
                 query_offset += query_len
                 key_offset += kv_len
-            logging.info(
-                "indexer_c8 Top-K case %d (block_size=%d, topK=%d, ratio=%d, packed=%s, kv_split=%d, q_tile=%d) passed",
-                case,
-                block_size,
-                topk,
-                ratio,
-                packed,
-                kv_split,
-                q_tile,
-            )
 
 
-def main():
-    import torch_npu  # noqa: F401
-
-    from xlite._C import Runtime
-
-    logging.getLogger().setLevel(logging.INFO)
-    torch.npu.set_device(npu_id)
-    torch.set_num_threads(4)
-    device = torch.device(f"npu:{npu_id}")
-    rt = Runtime(device.index, size=160)
-
-    # 32 heads is the classic LI configuration; 64 exercises the chunked query tiling.
-    for n_heads in (32, 64):
+def prepare_params():
+    params = []
+    for n_heads in N_HEADS:
         for case, tokens in prepare_cases(n_heads):
-            run_prepare_test(rt, device, case, tokens, n_heads)
+            params.append(pytest.param(n_heads, case, tokens, id=f"h{n_heads}-{case}-tokens{tokens}"))
+    return params
+
+
+def topk_params():
+    params = []
+    for n_heads in N_HEADS:
+        for case, (key_lengths, query_lengths, block_size, topk) in enumerate(TEST_CASES):
+            params.append(
+                pytest.param(
+                    n_heads,
+                    case,
+                    key_lengths,
+                    query_lengths,
+                    block_size,
+                    topk,
+                    1,
+                    False,
+                    id=f"h{n_heads}-float-case{case}-bs{block_size}-k{topk}",
+                )
+            )
+        for case, (key_lengths, query_lengths, block_size, topk, ratio) in enumerate(TEST_CASES_COMPRESSED):
+            params.append(
+                pytest.param(
+                    n_heads,
+                    case,
+                    key_lengths,
+                    query_lengths,
+                    block_size,
+                    topk,
+                    ratio,
+                    False,
+                    id=f"h{n_heads}-compressed-case{case}-bs{block_size}-k{topk}-ratio{ratio}",
+                )
+            )
+        for case, key_lengths, query_lengths, block_size, topk, ratio in TEST_CASES_PACKED:
+            params.append(
+                pytest.param(
+                    n_heads,
+                    case,
+                    key_lengths,
+                    query_lengths,
+                    block_size,
+                    topk,
+                    ratio,
+                    True,
+                    id=f"h{n_heads}-packed-ratio{ratio}-case{case}",
+                )
+            )
+    return params
+
+
+@pytest.mark.parametrize("n_heads,case,tokens", prepare_params())
+def test_prepare(runtime, n_heads, case, tokens):
+    with torch.device("cpu"):
+        run_prepare_case(runtime, DEVICE, case, tokens, n_heads)
+
+
+@pytest.mark.parametrize(
+    "n_heads,case,key_lengths,query_lengths,block_size,topk,ratio,packed",
+    topk_params(),
+)
+def test_topk(runtime, n_heads, case, key_lengths, query_lengths, block_size, topk, ratio, packed):
+    with torch.device("cpu"):
         generator = torch.Generator().manual_seed(90128)
-        for case, (key_lengths, query_lengths, block_size, topk) in enumerate(test_cases):
-            run_topk_test(rt, device, case, key_lengths, query_lengths, block_size, topk, generator, n_heads)
-        for case, (key_lengths, query_lengths, block_size, topk, ratio) in enumerate(test_cases_compressed):
-            run_topk_test(rt, device, case, key_lengths, query_lengths, block_size, topk, generator, n_heads, ratio)
-        # The packed pool (vllm's native DSV4 layout): ratio=1 (pure int8 topk)
-        # and the real DSV4 shape (ratio=4, blockSize=128).
-        run_topk_test(rt, device, 2, [65, 8257], [3, 9], 128, 512, generator, n_heads, packed=True)
-        run_topk_test(rt, device, 1, [8257], [9], 128, 512, generator, n_heads, ratio=4, packed=True)
-    logging.info("indexer_c8 tests passed")
+        run_topk_case(
+            runtime,
+            DEVICE,
+            case,
+            key_lengths,
+            query_lengths,
+            block_size,
+            topk,
+            generator,
+            n_heads,
+            ratio,
+            packed,
+        )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
