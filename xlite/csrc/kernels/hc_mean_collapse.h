@@ -11,8 +11,9 @@
  * This is the unweighted counterpart of hc_pre (y = Σ_h pre[h] * x[m,h,*]).
  * Accumulation is done in fp32 (matching PyTorch's bf16 .mean() which upcasts),
  * then cast back to Dtype; the per-stream scale 1/hcMult is folded into the
- * vaxpy accumulator so no separate vmuls pass is needed. invHcMult is passed as
- * a host-computed float param (CCE forbids uint->float cast inside aicore).
+ * Axpy accumulator (dst = dst + src*scalar, the AscendC form of vaxpy) so no
+ * separate Muls pass is needed. invHcMult is passed as a host-computed float
+ * param (CCE forbids uint->float cast inside aicore).
  *
  * Synchronization: single (non-ping-pong) in/out UB buffers with self-contained
  * per-iteration set/wait pairs (mirrors indexer_kcache_store_glm5). This is
@@ -28,8 +29,8 @@
  *   xResid: [m, hcMult*hidden]  (Dtype, row-major; stream h at offset h*hidden)
  *   yOut:   [m, hidden]         (Dtype)
  *   Registered dtypes: bfloat16_t, float16_t (input is the model hidden-state
- *   dtype; fp32 hidden state is not a supported run config, and convert_input/
- *   convert_output have no float specialization).
+ *   dtype; fp32 hidden state is not a supported run config — ConvertInput/
+ *   ConvertOutput have no float specialization).
  */
 #pragma once
 #include "kernel_macro.h"
@@ -41,7 +42,7 @@ template <typename Dtype>
 __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut, uint32_t m,
                                         uint32_t hcMult, uint32_t hidden, float invHcMult)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -52,14 +53,26 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
     const uint64_t residFp32Len = ROUND_UP(hcMult * hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
     const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
 
+    GlobalTensor<Dtype> xResidGm;
+    GlobalTensor<Dtype> yOutGm;
+    xResidGm.SetGlobalBuffer(xResid);
+    yOutGm.SetGlobalBuffer(yOut);
+
+    // UB layout keeps the legacy 0-based byte-offset plan (segment sizes rounded up to
+    // 32B); one LocalTensor per segment via the (TPosition, addr, size) ctor, no TPipe.
+    // Sub-windows use operator[] element-offset views.
     uint64_t off = 0;
-    __ubuf__ Dtype *inDtype = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> inDtype(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(residDtypeLen / sizeof(Dtype)));
     off += residDtypeLen;
-    __ubuf__ Dtype *outDtype = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> outDtype(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)(yDtypeLen / sizeof(Dtype)));
     off += yDtypeLen;
-    __ubuf__ float *xFp32 = reinterpret_cast<__ubuf__ float *>(off);  // [hcMult, hidden] as fp32
+    LocalTensor<float> xFp32(TPosition::VECCALC, (uint32_t)off,
+                             (uint32_t)(residFp32Len / sizeof(float)));  // [hcMult, hidden] as fp32
     off += residFp32Len;
-    __ubuf__ float *yCalc = reinterpret_cast<__ubuf__ float *>(off);  // accumulator Σ_h x[h]
+    LocalTensor<float> yCalc(TPosition::VECCALC, (uint32_t)off,
+                             (uint32_t)(mergeFp32Len / sizeof(float)));  // accumulator Σ_h x[h]
     off += mergeFp32Len;
     assert(off <= UB_SIZE);
 
@@ -68,51 +81,55 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
     const uint32_t dBytes = hidden * sizeof(Dtype);
 
     for (uint32_t process = GetBlockIdx(); process < m; process += GetBlockNum()) {
-        __gm__ Dtype *xBase = xResid + (uint64_t)process * hcMult * hidden;
-        __gm__ Dtype *yRow = yOut + (uint64_t)process * hidden;
+        const uint64_t xBase = (uint64_t)process * hcMult * hidden;  // row's stream 0 offset
+        const uint64_t yRow = (uint64_t)process * hidden;
 
         // MTE2: load all hcMult input rows into inDtype.
         for (uint32_t h = 0; h < hcMult; h++) {
-            CopyGmToUbufAligned(inDtype + h * hidden, xBase + h * hidden, dBytes);
+            CopyGmToUbufAligned(inDtype[h * hidden], xResidGm[xBase + h * hidden], dBytes);
         }
-        pipe_barrier(PIPE_MTE2);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        PipeBarrier<PIPE_MTE2>();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        // V: convert Dtype -> fp32 (hcMult*hidden elements, chunked over vector repeats).
+        // V: convert Dtype -> fp32 (hcMult*hidden elements, chunked over vector repeats:
+        // the conversion repeat count is 8-bit). Host guarantees hidden % 64 == 0, so the
+        // repeat envelope equals the exact count.
         for (int chunk = 0; chunk < totalRep; chunk += VECTOR_MAX_REPEAT) {
             const int rep =
                 (totalRep - chunk) < VECTOR_MAX_REPEAT ? (totalRep - chunk) : VECTOR_MAX_REPEAT;
-            convert_input<Dtype>(xFp32 + chunk * calcPad, inDtype + chunk * calcPad, rep);
+            ConvertInput(xFp32[chunk * calcPad], inDtype[chunk * calcPad], (uint16_t)rep);
         }
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
 
         // V: yCalc = 0, then yCalc = Σ_h invHcMult * xFp32[h]  ==  mean over hcMult streams.
-        vector_dup(yCalc, 0.0f, vecRep, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
+        Duplicate(yCalc, 0.0f, (int32_t)(vecRep * calcPad));
+        PipeBarrier<PIPE_V>();
         for (uint32_t h = 0; h < hcMult; h++) {
-            vaxpy(yCalc, xFp32 + h * hidden, invHcMult, vecRep, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Axpy(yCalc, xFp32[h * hidden], invHcMult, (int32_t)(vecRep * calcPad));
+            PipeBarrier<PIPE_V>();
         }
 
-        // V: fp32 yCalc -> Dtype outDtype.
-        convert_output<Dtype>(outDtype, yCalc, vecRep);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        // V: fp32 yCalc -> Dtype outDtype. ConvertOutput dispatches the round mode per dtype
+        // (fp16: CAST_NONE, bf16: CAST_RINT) — numerically the same round-to-nearest-even,
+        // split only because dav_c220 implements CAST_NONE for f32->f16 but not f32->bf16.
+        ConvertOutput(outDtype, yCalc, (uint16_t)vecRep);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
         // MTE3: store output row.
-        CopyUbufToGmAligned(yRow, outDtype, dBytes);
-        pipe_barrier(PIPE_MTE3);
+        CopyUbufToGmAligned(yOutGm[yRow], outDtype, dBytes);
+        PipeBarrier<PIPE_MTE3>();
 
         // Inter-iter handoffs: inDtype (next iter's MTE2 load) and outDtype (next
         // iter's V write) must both wait for this iter's MTE3 store to finish. The
         // set+wait is in the same iteration (self-draining), so no flag carries
         // over -hang-free for m >= 1 and no tail drain required.
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 }
 

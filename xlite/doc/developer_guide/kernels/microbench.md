@@ -106,7 +106,7 @@ python tests/performance/micro_bench.py --analyze xlite_prof_results/<csv>
 - `GetSystemCycle()` 读 SYS_CNT，固定 50 MHz（非核频），`cycles / 50 = µs`，
   分辨率 20 ns；单条指令成本须用 iters 斜率法。
 - 三个采样点：t0 测量区起点；t1 循环/搬运全部下发完；t2
-  `pipe_barrier(PIPE_ALL)` 排空后（真实完成）。
+  `PipeBarrier<PIPE_ALL>()`（R15-2 换出，原 `pipe_barrier(PIPE_ALL)`，dav_c220 impl 同一条指令）排空后（真实完成）。
 - 三个口径：`issue = t1-t0`、`complete = t2-t0`（主口径）、`drain = t2-t1`
   （在飞指令排空）。
 - ticks 由调用方预分配，采样值先存寄存器，测量区关闭后批量回写；边采边写会让
@@ -134,7 +134,7 @@ block 数，MIX 指 Cube block 数（硬件配 2 个 AIV）。kernel 保留一�
 
 **测量有效性**：
 
-1. anti-DCE：累加结果在循环后直写 GM + `pipe_barrier(PIPE_ALL)`。
+1. anti-DCE：累加结果在循环后直写 GM + `PipeBarrier<PIPE_ALL>()`。
 2. anti-folding：仅靠运行时 `seed` 不够，bisheng 会把 `acc += x` 重结合为闭式解；
    故操作数与计数器纠缠。mul/div/fp32 链无廉价闭式解，无需纠缠。
 3. 链式语义：每迭代消费上一结果，测得“运算延迟 + 循环控制”，不是吞吐。
@@ -188,7 +188,7 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 `xor_u32` 不可实现（无 raw 32 位 vxor、host 无 INT16），以 add_i32 替代。
 
 **RAW 竞态**：相邻向量指令的读与在飞写会重叠，不插屏障时连续加法只有一次生效；
-每 chunk 末尾必须 `pipe_barrier(PIPE_V)`（二元与载体变体各恰一条，差分不受污染）。
+每 chunk 末尾必须 `PipeBarrier<PIPE_V>()`（原 `pipe_barrier(PIPE_V)`，指令不变；二元与载体变体各恰一条，差分不受污染）。
 因此小向量档测的是“一条指令 + 一条屏障”的节拍。
 
 **参数**：`src = [x0; c]`；`out` 每 block 独立一段；`elems` 为 repeat 量子整数倍，
@@ -217,7 +217,7 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 
 | 文件 | 职责 |
 |------|------|
-| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板 |
+| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板。R15-2 将其核内同步原语（`pipe_barrier` ×22、`set_flag`/`wait_flag` ×20）换为 AscendC `PipeBarrier<PIPE_ALL/PIPE_V>` 与 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE2_MTE3/MTE3_MTE2/MTE2_V>`（映射逐条平移，指令不变；MTE/VEC body 仅在 AIV flavor 编译，AIC no-op 守卫不触达） |
 | `csrc/kernels/kernel_param.h` | 共享常量与枚举；`BenchOp` 枚举（`BENCH_OP_*`），host 与 kernel 共用 |
 | `csrc/kernels/kernel_macro.h` | 通用 kernel 内 SYS_CNT 采样（`BENCH_TICK*`） |
 | `csrc/kernels/bench_aic.cpp` | 1 个 `bench_aic` kernel，`switch(op)` 分发 AIC 有效 op |
@@ -353,7 +353,7 @@ AIC L0C（CO1 区，容量 128KB）：
   64B/block 独占（MTE3 store 不受影响）。
 - `rt.stream` 与 torch 流不排序，不同步会与 H2D 上传 / `zeros` 填充竞态，且为
   间歇性；调用前必须同步。
-- V pipe 相邻指令存在真实 RAW 竞态，`pipe_barrier(PIPE_V)` 是载荷性的，生产
-  kernel 同样绕不开。
+- V pipe 相邻指令存在真实 RAW 竞态，`PipeBarrier<PIPE_V>()`（原 `pipe_barrier(PIPE_V)`）
+  是载荷性的，生产 kernel 同样绕不开。
 - Cube 不能在 kernel 内循环 `Matmul::Run()`；CANN 会在所有 cube core 上 launch，
   无 tile 的核必须早退。

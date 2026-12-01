@@ -819,6 +819,17 @@ void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out)
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // The kernel stages whole rows with block-aligned GM/UB DMA windows: a
+    // row width (in1.shape[1]) that is not a 32B multiple misaligns both the
+    // GM row addresses and the t2_out UB window, which the device rejects
+    // with a vector-core 507035 (verified: legacy and current builds both
+    // fault identically). No host check existed, so reject here instead of
+    // letting the kernel die on the device.
+    if (in1.shape[1] % 16 != 0) {  // 32B / 2B dtype = 16 elements
+        throw std::runtime_error(std::string(__func__) +
+                                 ": row width (in1.shape[1]) must be a multiple of 16 (32B) for "
+                                 "fp16/bf16 rows");
+    }
     KERNEL_PTR_TYPE(add) * launchKernel;
     if (EachXDtype(FP16, in1, in2, out)) {
         launchKernel = aclrtlaunch_add_float16_t;
@@ -2877,8 +2888,12 @@ void XliteOpRepeatInterleave(XRuntime &rt, XTensor &in, XTensor &out, uint32_t n
     if (nVHeads % nKHeads != 0) {
         throw std::runtime_error(std::string(__func__) + ": nVHeads must be divisible by nKHeads");
     }
-    // kernel stages one segment in half the UB; reject oversized heads here
-    constexpr uint64_t kMaxHeadBytes = 96 * 1024;
+    // kernel stages one segment in half the UB; reject oversized heads here.
+    // Also capped below 2^16: the segment copies lower to DataCopyParams whose
+    // blockLen is a uint16 (max 65535), so a headBytes in [65536, halfBuf] would
+    // silently truncate to headBytes - 65536 (review finding: uint16 window).
+    // 65472 = 0xFFC0 keeps every 32B-aligned headBytes inside the uint16 range.
+    constexpr uint64_t kMaxHeadBytes = 65472;
     if (headBytes > kMaxHeadBytes) {
         throw std::runtime_error(std::string(__func__) +
                                  ": headBytes exceeds kernel staging capacity");
@@ -3537,6 +3552,15 @@ void XliteOpHcAct(XRuntime &rt, XTensor &mixes, const XTensor &hcScale, const XT
     if (xResid.dtype != BF16 || output.dtype != BF16) {
         throw std::runtime_error(DBG_PREFIX + XT_STR(xResid) + XT_STR(output) +
                                  " (merge) must be BF16!");
+    }
+
+    // Gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult); hcMult == 8
+    // hits the len == typeLen (32 / sizeof(float) == 8) special case and becomes a
+    // full mask, so the gathers would collect 64 lanes instead of 8. Routed configs
+    // use hcMult == 4; reject the special-case value rather than run it wrong.
+    if (hcMult == 8) {
+        throw std::runtime_error(DBG_PREFIX +
+                                 "hcMult == 8 hits the SetMask full-mask special case");
     }
 
     uint32_t m = mixes.shape[0];

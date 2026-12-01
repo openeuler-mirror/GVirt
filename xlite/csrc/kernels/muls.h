@@ -11,86 +11,82 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
                      uint32_t shape1, uint32_t calcOffset, uint32_t calcNum, int coreOffset = 0,
                      int *nextCoreOffset = nullptr)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
+    GlobalTensor<Dtype> inputGm;
+    GlobalTensor<Dtype> outputGm;
+    inputGm.SetGlobalBuffer(input);
+    outputGm.SetGlobalBuffer(output);
 
+    // Five 256B-aligned UB segments (in1/in2/calc/out1/out2, each segment length
+    // rounded up to 256B); in/out rotate as double buffers across iterations.
     int actualLen = calcNum * sizeof(Dtype);
     uint64_t len = ROUND_UP(actualLen, VECTOR_MAX_BYTESIZE);
     uint64_t off = 0;
-    __ubuf__ Dtype *in1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> in1(TPosition::VECCALC, (uint32_t)off, (uint32_t)(len / sizeof(Dtype)));
     off += len;
-    __ubuf__ Dtype *in2 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> in2(TPosition::VECCALC, (uint32_t)off, (uint32_t)(len / sizeof(Dtype)));
     off += len;
-    __ubuf__ Dtype *in[2] = {in1, in2};
+    LocalTensor<Dtype> in[2] = {in1, in2};
 
-    __ubuf__ float *calc = (__ubuf__ float *)off;
+    uint64_t calcSize;
     if constexpr (std::is_same<Dtype, float>::value) {
-        off += len;
+        calcSize = len;
     } else {
-        off += ROUND_UP(calcNum * sizeof(float), VECTOR_MAX_BYTESIZE);
+        calcSize = ROUND_UP(calcNum * sizeof(float), VECTOR_MAX_BYTESIZE);
     }
+    LocalTensor<float> calc(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(calcSize / sizeof(float)));
+    off += calcSize;
 
-    __ubuf__ Dtype *out1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> out1(TPosition::VECCALC, (uint32_t)off, (uint32_t)(len / sizeof(Dtype)));
     off += len;
-    __ubuf__ Dtype *out2 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> out2(TPosition::VECCALC, (uint32_t)off, (uint32_t)(len / sizeof(Dtype)));
     off += len;
-    __ubuf__ Dtype *out[2] = {out1, out2};
-
-    int repeat = DIV_ROUND_UP(calcNum, calcPad);
+    LocalTensor<Dtype> out[2] = {out1, out2};
 
     if (nextCoreOffset) {
-        *nextCoreOffset = (coreOffset + shape0) % block_num;
+        *nextCoreOffset = (coreOffset + shape0) % GetBlockNum();
     }
 
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     int curr = 0;
-    int first = (block_idx + block_num - coreOffset) % block_num;
-    for (uint32_t process = first; process < shape0; process += uint32_t(block_num)) {
-        __gm__ Dtype *inPtr = input + process * shape1 + calcOffset;
-        __gm__ Dtype *outPtr = output + process * shape1 + calcOffset;
+    int first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
+    for (uint32_t process = first; process < shape0; process += uint32_t(GetBlockNum())) {
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+        CopyGmToUbufAligned(in[curr], inputGm[process * shape1 + calcOffset], (uint32_t)actualLen);
 
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-        CopyGmToUbufAligned(in[curr], inPtr, actualLen);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        Cast(calc, in[curr], RoundMode::CAST_NONE, calcNum);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
-        if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            vconv_bf162f32(calc, in[curr], repeat, 1, 1, 8, 4);
-        } else {
-            vconv_f162f32(calc, in[curr], repeat, 1, 1, 8, 4);
-        }
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+        Muls(calc, calc, scale, (int32_t)calcNum);
+        PipeBarrier<PIPE_V>();
 
-        vmuls(calc, calc, scale, repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
+        Cast(out[curr], calc, RoundMode::CAST_RINT, calcNum);
+        PipeBarrier<PIPE_V>();
 
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + curr);
-        if constexpr (std::is_same<Dtype, half>::value) {
-            vconv_f322f16r(out[curr], calc, repeat, 1, 1, 4, 8);
-        } else {
-            vconv_f322bf16r(out[curr], calc, repeat, 1, 1, 4, 8);
-        }
-        pipe_barrier(PIPE_V);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-
-        CopyUbufToGmAligned(outPtr, out[curr], actualLen);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0 + curr);
+        CopyUbufToGmAligned(outputGm[process * shape1 + calcOffset], out[curr],
+                            (uint32_t)actualLen);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
         curr = 1 - curr;
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
 }
 
 #define MULS_FUNC_DEFINE(dtype)                                                                    \

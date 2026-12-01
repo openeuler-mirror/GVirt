@@ -13,7 +13,7 @@ static __aicore__ inline void DumpBuffer(__ubuf__ T *buf, const __gm__ char *nam
                                          int step = 1, int offset = 0, bool toInt = false)
 {
 #ifdef XLITE_KERNEL_DEBUG
-    pipe_barrier(PIPE_ALL);
+    PipeBarrier<PIPE_ALL>();
     printf("%s (%lx): \n[", name, (unsigned long)buf);
     for (int i = 0; i < size; i++) {
         if (i % 10 == 0) {
@@ -26,7 +26,7 @@ static __aicore__ inline void DumpBuffer(__ubuf__ T *buf, const __gm__ char *nam
         }
     }
     printf("]\n");
-    pipe_barrier(PIPE_ALL);
+    PipeBarrier<PIPE_ALL>();
 #endif
 }
 

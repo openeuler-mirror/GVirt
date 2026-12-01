@@ -41,7 +41,7 @@ UB 被均分为 4 份,两份输入 ping-pong 缓冲(`VECIN`)+ 两份输出 ping-
 2. **Compute**:用 `TransDataTo5HD` 指令完成 16×16 矩阵的片上转置。对块内每个 `tileDim1` 行,构造 16 个源/目的 `LocalTensor` 列表,一次指令完成 16 列的同时转置;`dstRepStride = tileDim1 * 16`、`srcRepStride = 1` 控制转置后的排布(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Compute`,关键字 `TransDataTo5HD`)。
 3. **CopyOut**:`DataCopyPad` 将转置结果从 `outBuf[ping]` 写回 GM,输出侧的 `blockCount` / `blockLen` / stride 与输入侧互换(维度 1、2 角色对调),`dstStride = dim1 * 2 - blockLen` 反映输出行距(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::CopyOut`)。
 
-同步链:`MTE3→MTE2`(缓冲空闲)、`MTE2→V`(数据就绪)、`V→MTE3`(结果就绪),各用 `EVENT_ID0 + ping` 区分 ping/pong 两组事件(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::CopyIn` / `CopyOut`,关键字 `set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + ping)`)。
+同步链:`MTE3→MTE2`(缓冲空闲)、`MTE2→V`(数据就绪)、`V→MTE3`(结果就绪),各用 `EVENT_ID0 + ping` 区分 ping/pong 两组事件(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::CopyIn` / `CopyOut`,关键字 `SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + ping)`)。
 
 ### 边界处理
 
@@ -76,3 +76,33 @@ UB 被均分为 4 份,两份输入 ping-pong 缓冲(`VECIN`)+ 两份输出 ping-
 - 单块实际数据仅 32768 B,约为槽位(49152 B)的 2/3,余量来自固定划分而非数据需求,不存在运行期动态扩缩;
 - 无运行期断言或 host 侧容量校验:tile 尺寸(`tileDim1 = tileDim2 = 8`)硬编码,`Init` 一次排定全部缓冲;
 - 乒乓以 `EVENT_ID0 + ping` 区分两组事件,MTE2→V→MTE3 三级流水在 `inBuf`/`outBuf` 各两份之间轮转(见上文「三级流水」)。
+
+## AscendC 迁移说明(路线 A)
+
+本内核原已采用 AscendC 类封装风格(`GlobalTensor` / `DataCopyPad` / `TransDataTo5HD`),2026-11 按路线 A(保结构换 API)清除残留 CCE 内联接口:保留原函数骨架、UB 四段布局与 ping-pong 流水编排,仅逐条替换调用,迁移前后数值逐位一致。
+
+### 替换清单
+
+| 残留 CCE | AscendC 替换 | 说明 |
+|---|---|---|
+| `set_atomic_none()` | `SetAtomicNone()` | Init 防御性初始化 |
+| `set_flag` / `wait_flag(PIPE_A, PIPE_B, EVENT_ID0 + ping)` | `SetFlag` / `WaitFlag<HardEvent::A_B>(EVENT_ID0 + ping)` | 10 处逐条平移;A=设置侧、B=等待侧,与 CCE 参数顺序一致(`MTE3_MTE2` / `MTE2_V` / `V_MTE3`),三条同步链与双缓冲编排不变 |
+| Init 默认构造后手填 `address_.logicPos/.bufferAddr` | `LocalTensor<half>(TPosition, addr, size)` 三参构造 | UB 四段布局字节偏移不变(0 / `UB_SIZE/4` / `UB_SIZE/2` / 3×`UB_SIZE/4`);三字段一次绑齐,顺带修复原 `dataLen` 未初始化的问题 |
+
+有意保留项:
+
+- `set_mask_norm(); set_vector_mask(-1, -1);`: `TransDataTo5HD` 在 dav_c220 落到裸 `scatter_vnchwconv_b16` 指令(Level-0 形态,调用链内无 mask 自管理),依赖此处建立的全局 mask 状态;r11 起入口 mask 两行为全仓统一口径,不可删除。
+- `DumpBufferIndex(__ubuf__ float *, ...)` 调试桩:签名由共享 `debug.h` 的 `DumpBuffer(__ubuf__ T *, ...)` 接口决定,本内核内无调用点。
+- `TRANSPOSE_1_2_FUNC_DEFINE` 入口宏、launch stub 签名、`__DAV_C220_VEC__` 守卫与 `#else` 空桩分支不变。
+
+### 行为 / UB 包络
+
+UB 布局与迁移前逐字节一致(四等分各 `UB_SIZE / 4`,占用仍为 196608 B / 100%);唯一元数据差异是 `inBuf`/`outBuf` 的 `address_.dataLen` 由未初始化垃圾值变为真实槽位大小,设备路径不消费该字段,无行为影响。
+
+### 验证结果
+
+[tests/kernels/transpose_1_2.py](../../../tests/kernels/transpose_1_2.py) 全部 208 个场景(bfloat16/float16 × batch 1~8 × seq_len 2^0~2^12)迁移前后均 PASS,无行为差异。
+
+### 预存在缺陷
+
+- 无已知预存在缺陷;`dataLen` 垃圾值问题已随三参构造消除(非设备可见行为变化)。

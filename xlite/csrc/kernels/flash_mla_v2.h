@@ -58,6 +58,11 @@ public:
         this->qkStride = tileSizeOfCachedKV;
         ringSync.Init(sync);
 
+        // MIX_AIC_1_2 kernel: keep raw block_idx/block_num builtins here and in
+        // the RunAic/RunAiv task splits. AscendC GetBlockIdx() returns a
+        // subblock-flattened id on the AIV but the raw block id on the AIC;
+        // the task split and the qk/sv ping-pong workspace addressing must
+        // agree on the raw id on both sides.
         this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
         this->qk[1].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
                                     block_num * XLITE_MAX_M0 * qkStride);
@@ -65,14 +70,14 @@ public:
         this->sv[1].SetGlobalBuffer(((__gm__ Dtype *)sv) + block_idx * XLITE_MAX_M0 * kvLoraRank +
                                     block_num * XLITE_MAX_M0 * kvLoraRank);
         this->max[0].SetGlobalBuffer(((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 +
-                                     get_subblockid() * XLITE_MAX_M0);
+                                     GetSubBlockIdx() * XLITE_MAX_M0);
         this->max[1].SetGlobalBuffer(((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 +
-                                     get_subblockid() * XLITE_MAX_M0 +
+                                     GetSubBlockIdx() * XLITE_MAX_M0 +
                                      block_num * XLITE_MAX_M0 * 2);
         this->sum[0].SetGlobalBuffer(((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 +
-                                     get_subblockid() * XLITE_MAX_M0);
+                                     GetSubBlockIdx() * XLITE_MAX_M0);
         this->sum[1].SetGlobalBuffer(((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 +
-                                     get_subblockid() * XLITE_MAX_M0 +
+                                     GetSubBlockIdx() * XLITE_MAX_M0 +
                                      block_num * XLITE_MAX_M0 * 2);
         this->lastMax.SetGlobalBuffer((__gm__ float *)lastMax);
         this->lastSum.SetGlobalBuffer((__gm__ float *)lastSum);
@@ -83,15 +88,15 @@ public:
 
     __aicore__ inline void RunAic()
     {
+        // set_padding/set_nd_para are cube-side matmul config primitives with no
+        // AscendC counterpart in CANN 9.1.
         set_padding(0);
-        set_atomic_none();
+        SetAtomicNone();
         set_nd_para((uint64_t)1);
 
-        uint64_t flagIdx = 0;
-        uint64_t mode = 2;  // inner-group aic/aiv sync
-        uint64_t softmaxConfig = 1 | (mode << 4) | (flagIdx << 8);
-        flagIdx = 1;
-        uint64_t updateConfig = 1 | (mode << 4) | (flagIdx << 8);
+        // Cross-core handshake (AIC side), mode 2 = inner-group aic/aiv sync:
+        // flag 0 = QK scores done, flag 1 = SV update done (both AIC->AIV),
+        // flag 2 = softmax done (AIV->AIC, waited below).
 
         int lastBatchIdx, lastQueryTaskOffset, lastQueryTaskLen, last, lastKvOffset, lastKvLen;
         GlobalTensor<Dtype> lastKCache;
@@ -154,7 +159,7 @@ public:
                 }
                 int queryTaskOffset = queryStart + queryTaskStart;
 
-                // do queryIdx & (0，nHeads)'s QK
+                // QK for queryIdx across heads [0, nHeads).
                 uint32_t mhOffset = queryTaskOffset * nHeads;
                 uint32_t absorbOffset = mhOffset * kvLoraRank;
                 uint32_t qrOffset = mhOffset * ropeHeadDim;
@@ -165,11 +170,11 @@ public:
                            nHeads, kvOffset, kvOffset + kvLen, curr);
                 aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], batchKCache, batchPeCache,
                                    queryTaskLen, blockTable, kvOffset, kvLen, qk[curr]);
-                ffts_cross_core_sync(PIPE_FIX, softmaxConfig);
+                CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
                     // wait vector softmax done
-                    wait_flag_dev(2);
+                    CrossCoreWaitFlag(2);
                     // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                                "kv [%u - %u)} use %d temp buf: SV\n",
@@ -178,7 +183,7 @@ public:
                                kvOffset + kvLen, last);
                     aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable,
                                        lastKvOffset, lastKvLen, sv[last]);
-                    ffts_cross_core_sync(PIPE_FIX, updateConfig);
+                    CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
                 lastBatchIdx = batchIdx;
@@ -198,7 +203,7 @@ public:
 
         // do last softmax * V
         if (needDoSV != 0) {
-            wait_flag_dev(2);
+            CrossCoreWaitFlag(2);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                        "kv [%u - %u)} use %d temp buf: SV\n",
                        GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
@@ -206,18 +211,23 @@ public:
                        lastKvOffset + lastKvLen, last);
             aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable, lastKvOffset,
                                lastKvLen, sv[last]);
-            ffts_cross_core_sync(PIPE_FIX, updateConfig);
+            CrossCoreSetFlag<2, PIPE_FIX>(1);
         }
     }
 
     __aicore__ inline void RunAiv()
     {
-        set_atomic_none();
+        SetAtomicNone();
+        // Conservative mask-mode init: RunAiv itself issues no vector
+        // instructions and RunAivSoftmaxPingPong/Update re-init at their own entry
+        // (softmax_attn_aiv.h), but those functions mix Level-0 masked calls with
+        // the raw-pointer tree-reduction helpers that read the mask register, so
+        // keep the full-mask norm state here too.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        uint64_t flagIdx = 2;
-        uint64_t mode = 2;  // inner-group aic/aiv sync
-        uint64_t config = 1 | (mode << 4) | (flagIdx << 8);
+        // Cross-core handshake (AIV side), mode 2 = inner-group aic/aiv sync:
+        // flag 2 = softmax done (AIV->AIC), set below; flags 0/1 = QK/SV done
+        // (AIC->AIV), waited below.
 
         int dbgBlockIdx = block_idx;
 
@@ -282,7 +292,7 @@ public:
                 int nWork = queryTaskLen * nHeads;
                 int nWorkPerCore = DIV_ROUND_UP(nWork, 2);
                 int nWorkCurCore = nWorkPerCore;
-                int nWorkStart = get_subblockid() * nWorkPerCore;
+                int nWorkStart = GetSubBlockIdx() * nWorkPerCore;
                 if (nWorkStart + nWorkCurCore > nWork) {
                     nWorkCurCore = nWork - nWorkStart;
                 }
@@ -302,7 +312,7 @@ public:
                 }
 
                 // wait aic qk done
-                wait_flag_dev(0);
+                CrossCoreWaitFlag(0);
 
                 // do softmax
                 dbg_printf(
@@ -311,22 +321,22 @@ public:
                     "%u) "
                     "kv [%u - %u)} calcSoftmaxLen %u, off %u, stride %u, outN %u, use %d temp buf: "
                     "SOFTMAX\n",
-                    dbgBlockIdx, get_subblockid(), batchIdx, queryTaskOffset,
+                    dbgBlockIdx, GetSubBlockIdx(), batchIdx, queryTaskOffset,
                     queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore, kvOffset,
                     kvOffset + kvLen, actualCalcSoftmaxLen, nWorkStart, nHeads, outN, curr);
-                RunAivSoftmaxPingPong((__gm__ Dtype *)qk[curr][qkOffset].GetPhyAddr(), nWorkCurCore,
-                                      qkStride, actualCalcSoftmaxLen, outN, true, nWorkStart,
-                                      nHeads, (__gm__ float *)max[curr][nWorkStart].GetPhyAddr(),
-                                      (__gm__ float *)sum[curr][nWorkStart].GetPhyAddr(), true,
-                                      scale, kvOffset, calcLen > topK ? topkStride : 0,
-                                      (calcLen > topK && topK > 0)
-                                          ? topkIndices + topkStride * queryTaskOffset
-                                          : nullptr);
-                ffts_cross_core_sync(PIPE_MTE3, config);
+                GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                if (calcLen > topK && topK > 0) {
+                    topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
+                }
+                RunAivSoftmaxPingPong(qk[curr][qkOffset], nWorkCurCore, qkStride,
+                                      actualCalcSoftmaxLen, outN, true, nWorkStart, nHeads,
+                                      max[curr][nWorkStart], sum[curr][nWorkStart], true, scale,
+                                      kvOffset, calcLen > topK ? topkStride : 0, topkIndicesGm);
+                CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {
                     // wait aic sv done
-                    wait_flag_dev(1);
+                    CrossCoreWaitFlag(1);
                     if (lastKvOffset != 0) {
                         ringSync.WaitPrevCore();
                         resetPrevCore = 1;
@@ -335,24 +345,21 @@ public:
                                "query x head group [%u "
                                "- %u) "
                                "kv [%u - %u)} use %d temp buf: UPDATE\n",
-                               dbgBlockIdx, get_subblockid(), lastBatchIdx, lastQueryTaskOffset,
+                               dbgBlockIdx, GetSubBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, lastWorkStart,
                                lastWorkStart + lastWorkCurCore, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
                     // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
                     // max[last]
-                    RunAivSoftmaxUpdate(
-                        (__gm__ Dtype *)sv[last][lastWorkStart * kvLoraRank].GetPhyAddr(),
-                        (__gm__ float *)max[last][lastWorkStart].GetPhyAddr(),
-                        (__gm__ float *)sum[last][lastWorkStart].GetPhyAddr(),
-                        (__gm__ Dtype *)oAbsorb[lastOutOffset * kvLoraRank].GetPhyAddr(),
-                        (__gm__ float *)lastMax[lastOutOffset].GetPhyAddr(),
-                        (__gm__ float *)lastSum[lastOutOffset].GetPhyAddr(), lastWorkCurCore,
-                        nHeads, kvLoraRank, lastKvOffset == 0, lastActualCalcSoftmaxLen, true,
-                        lastWorkStart, nHeads);
+                    RunAivSoftmaxUpdate(sv[last][lastWorkStart * kvLoraRank],
+                                        max[last][lastWorkStart], sum[last][lastWorkStart],
+                                        oAbsorb[lastOutOffset * kvLoraRank], lastMax[lastOutOffset],
+                                        lastSum[lastOutOffset], lastWorkCurCore, nHeads, kvLoraRank,
+                                        lastKvOffset == 0, lastActualCalcSoftmaxLen, true,
+                                        lastWorkStart, nHeads);
                     if (!lastIsLastKvTile) {
-                        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                         ringSync.SetNextCore();
                     }
                 }
@@ -377,7 +384,7 @@ public:
         // do last update
         if (needDoUpdate != 0) {
             // wait aic sv done
-            wait_flag_dev(1);
+            CrossCoreWaitFlag(1);
             if (lastKvOffset != 0) {
                 ringSync.WaitPrevCore();
                 resetPrevCore = 1;
@@ -386,23 +393,20 @@ public:
                        "query x head group [%u "
                        "- %u) "
                        "kv [%u - %u)} use %d temp buf: UPDATE\n",
-                       dbgBlockIdx, get_subblockid(), lastBatchIdx, lastQueryTaskOffset,
+                       dbgBlockIdx, GetSubBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, lastWorkStart,
                        lastWorkStart + lastWorkCurCore, lastKvOffset, lastKvOffset + lastKvLen,
                        last);
             // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
             // max[last]
-            RunAivSoftmaxUpdate((__gm__ Dtype *)sv[last][lastWorkStart * kvLoraRank].GetPhyAddr(),
-                                (__gm__ float *)max[last][lastWorkStart].GetPhyAddr(),
-                                (__gm__ float *)sum[last][lastWorkStart].GetPhyAddr(),
-                                (__gm__ Dtype *)oAbsorb[lastOutOffset * kvLoraRank].GetPhyAddr(),
-                                (__gm__ float *)lastMax[lastOutOffset].GetPhyAddr(),
-                                (__gm__ float *)lastSum[lastOutOffset].GetPhyAddr(),
-                                lastWorkCurCore, nHeads, kvLoraRank, lastKvOffset == 0,
-                                lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads);
+            RunAivSoftmaxUpdate(sv[last][lastWorkStart * kvLoraRank], max[last][lastWorkStart],
+                                sum[last][lastWorkStart], oAbsorb[lastOutOffset * kvLoraRank],
+                                lastMax[lastOutOffset], lastSum[lastOutOffset], lastWorkCurCore,
+                                nHeads, kvLoraRank, lastKvOffset == 0, lastActualCalcSoftmaxLen,
+                                true, lastWorkStart, nHeads);
             if (!lastIsLastKvTile) {
-                set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 ringSync.SetNextCore();
             }
         }

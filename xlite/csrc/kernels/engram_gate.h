@@ -53,7 +53,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
                             __gm__ Dtype *out, uint32_t numTokens, uint32_t hcMult, uint32_t dim,
                             float eps)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -61,6 +61,9 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     const int repeat = DIV_ROUND_UP(static_cast<int>(dim), calcPad);
     const uint64_t dtypeLen = ROUND_UP(dim * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
     const uint64_t f32Len = ROUND_UP(dim * sizeof(float), UB_BUF_ALIGN_SIZE);
+    // The host validates dim % 64 == 0 (XliteOpEngramGate), so the repeat envelope
+    // is exact: vecCount == dim and the count APIs touch exactly the row's lanes.
+    const int vecCount = repeat * calcPad;
 
     // UB layout (DIM=5120: bf16 row=10KB, fp32=20KB; ~190KB < 196KB A3).
     // Ping-pong in/out buffers separated so MTE2 load and MTE3 store never
@@ -78,201 +81,234 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     // kwF is folded into calcKey (kw converts into calcKey, then qwF=qwF·kw
     // before calcKey is needed for the key convert).
     uint64_t off = 0;
-    __ubuf__ Dtype *hIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> hIn0(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *hIn1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> hIn1(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *keyIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> keyIn0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *keyIn1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> keyIn1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *valIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> valIn0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *valIn1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> valIn1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *resIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> resIn0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *resIn1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> resIn1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *outIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> outIn0(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *outIn1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> outIn1(TPosition::VECCALC, (uint32_t)off,
+                              (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *qwIn = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> qwIn(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *kwIn = reinterpret_cast<__ubuf__ Dtype *>(off);
+    LocalTensor<Dtype> kwIn(TPosition::VECCALC, (uint32_t)off,
+                            (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ float *qwF = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> qwF(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
-    __ubuf__ float *calcH = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> calcH(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
+    // calcH/calcKey keep raw __ubuf__ views alongside the LocalTensors: the
+    // shared kernel_macro.h ReduceSum tree helper is retained verbatim and
+    // still takes CCE pointers (same UB address).
+    __ubuf__ float *calcHRaw = reinterpret_cast<__ubuf__ float *>(off);
     off += f32Len;
-    __ubuf__ float *calcKey = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> calcKey(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(f32Len / sizeof(float)));
+    __ubuf__ float *calcKeyRaw = reinterpret_cast<__ubuf__ float *>(off);
     off += f32Len;
     // Scalar landing buffers: distinct UB words so V's write to one cannot race
-    // S's pending read of another.
-    __ubuf__ float *scalarRstdH = reinterpret_cast<__ubuf__ float *>(off);
+    // S's pending read of another. Slot capacity is the 32B-aligned word.
+    constexpr uint32_t scalarSlot = ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE) / sizeof(float);
+    LocalTensor<float> scalarRstdH(TPosition::VECCALC, (uint32_t)off, scalarSlot);
     off += ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE);
-    __ubuf__ float *scalarRstdK = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scalarRstdK(TPosition::VECCALC, (uint32_t)off, scalarSlot);
     off += ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE);
-    __ubuf__ float *scalarMag = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scalarMag(TPosition::VECCALC, (uint32_t)off, scalarSlot);
     off += ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE);
-    __ubuf__ float *scalarGate = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scalarGate(TPosition::VECCALC, (uint32_t)off, scalarSlot);
     off += ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE);
     assert(off <= UB_SIZE);
 
-    __ubuf__ Dtype *hIn[2] = {hIn0, hIn1};
-    __ubuf__ Dtype *keyIn[2] = {keyIn0, keyIn1};
-    __ubuf__ Dtype *valIn[2] = {valIn0, valIn1};
-    __ubuf__ Dtype *resIn[2] = {resIn0, resIn1};
-    __ubuf__ Dtype *outIn[2] = {outIn0, outIn1};
+    LocalTensor<Dtype> hIn[2] = {hIn0, hIn1};
+    LocalTensor<Dtype> keyIn[2] = {keyIn0, keyIn1};
+    LocalTensor<Dtype> valIn[2] = {valIn0, valIn1};
+    LocalTensor<Dtype> resIn[2] = {resIn0, resIn1};
+    LocalTensor<Dtype> outIn[2] = {outIn0, outIn1};
 
-    pipe_barrier(PIPE_V);
+    // GM row addressing: one SetGlobalBuffer per input at entry; per-work-item
+    // rows are element-offset views. hiddenResidual may be null (unrotated
+    // path): the tensor is bound but never dereferenced then — the resid view
+    // below aliases hiddenGm instead.
+    GlobalTensor<Dtype> hiddenGm;
+    GlobalTensor<Dtype> hiddenResidualGm;
+    GlobalTensor<Dtype> kvGm;
+    GlobalTensor<Dtype> qwGm;
+    GlobalTensor<Dtype> kwGm;
+    GlobalTensor<int32_t> maskGm;
+    GlobalTensor<Dtype> outGm;
+    hiddenGm.SetGlobalBuffer(hidden);
+    hiddenResidualGm.SetGlobalBuffer(hiddenResidual);
+    kvGm.SetGlobalBuffer(kv);
+    qwGm.SetGlobalBuffer(qw);
+    kwGm.SetGlobalBuffer(kw);
+    maskGm.SetGlobalBuffer(mask);
+    outGm.SetGlobalBuffer(out);
+
+    PipeBarrier<PIPE_V>();
 
     // total work = numTokens * hcMult, strided across blocks.
     const uint32_t totalWork = numTokens * hcMult;
     const uint32_t kvStrideT = (hcMult + 1) * dim;  // kv row stride in elements
     const float invDim = (float)1.0 / dim;
-    // Precompute dim^-0.5 via vsqrt (AIV has no scalar sqrtf).
-    SetMask(1);
-    vector_dup(scalarRstdH, 1.0f / dim, 1, 1, 1, 8, 0);
-    pipe_barrier(PIPE_V);
-    vsqrt(scalarRstdH, scalarRstdH, 1, 1, 1, 8, 8);
-    pipe_barrier(PIPE_V);
-    set_vector_mask((uint64_t)-1, (uint64_t)-1);
-    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    const float invSqrtDim = *scalarRstdH;
-    // Ack the scalar read before V rewrites scalarRstdH (vector_dup in the loop).
-    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    // Precompute dim^-0.5 via Sqrt on the scalar landing word (AIV has no
+    // scalar sqrtf); the count=1 forms set and restore their own masks.
+    Duplicate(scalarRstdH, 1.0f / dim, 1);
+    PipeBarrier<PIPE_V>();
+    Sqrt(scalarRstdH, scalarRstdH, 1);
+    PipeBarrier<PIPE_V>();
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    const float invSqrtDim = scalarRstdH.GetValue(0);
+    // Ack the scalar read before V rewrites scalarRstdH (Duplicate in the loop).
+    SetFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::S_V>(EVENT_ID0);
 
     // Prime: ID0/ID1 -> h/key slots; ID2/ID3 -> out slots; ID4 -> qw/kw slot;
     // ID5/ID6 -> val/res slots.
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID5);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID5);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID6);
 
     int curr = 0;
-    for (uint32_t work = block_idx; work < totalWork; work += uint32_t(block_num)) {
+    for (uint32_t work = GetBlockIdx(); work < totalWork; work += uint32_t(GetBlockNum())) {
         const uint32_t token = work / hcMult;
         const uint32_t branch = work % hcMult;
         const uint32_t branchDimOff = branch * dim;
-        const __gm__ Dtype *gmH = hidden + (uint64_t)token * hcMult * dim + branchDimOff;
-        // gmHResid: residual stream (rotated basis). On unrotated checkpoints the
+        const uint64_t rowOff = (uint64_t)token * hcMult * dim + branchDimOff;
+        // residGm: residual stream (rotated basis). On unrotated checkpoints the
         // caller may pass nullptr (host default) or alias hidden's storage; both
-        // mean "inject onto hidden". nullptr aliases gmH (no extra GM load).
-        const __gm__ Dtype *gmHResid =
-            (hiddenResidual != nullptr)
-                ? hiddenResidual + (uint64_t)token * hcMult * dim + branchDimOff
-                : gmH;
-        const __gm__ Dtype *gmKey = kv + (uint64_t)token * kvStrideT + branchDimOff;
-        const __gm__ Dtype *gmVal = kv + (uint64_t)token * kvStrideT + hcMult * dim;
-        const __gm__ Dtype *gmOut = out + (uint64_t)token * hcMult * dim + branchDimOff;
+        // mean "inject onto hidden". nullptr aliases hiddenGm (no extra GM load).
+        const GlobalTensor<Dtype> residGm =
+            (hiddenResidual != nullptr) ? hiddenResidualGm : hiddenGm;
+        const uint64_t kvKeyOff = (uint64_t)token * kvStrideT + branchDimOff;
+        const uint64_t kvValOff = (uint64_t)token * kvStrideT + hcMult * dim;
         const uint32_t dBytes = dim * sizeof(Dtype);
 
         // --- Load qw/kw (ID4) and precompute qw·kw into qwF. ---
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
-        CopyGmToUbufAligned(qwIn, qw + branchDimOff, dBytes);
-        CopyGmToUbufAligned(kwIn, kw + branchDimOff, dBytes);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+        // Row copies: host dim % 64 == 0 makes dBytes 32B-aligned, so each row
+        // copy is a single full burst.
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
+        DataCopy(qwIn, qwGm[branchDimOff], dim);
+        DataCopy(kwIn, kwGm[branchDimOff], dim);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
 
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
-        convert_input(qwF, qwIn, repeat);
-        convert_input(calcKey, kwIn, repeat);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        Cast(qwF, qwIn, RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast(calcKey, kwIn, RoundMode::CAST_NONE, (uint32_t)vecCount);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
 
-        vmul(qwF, qwF, calcKey, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Mul(qwF, qwF, calcKey, vecCount);
+        PipeBarrier<PIPE_V>();
 
         // --- Load h/key (ID0+curr) and val/res (ID5+curr). ---
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-        CopyGmToUbufAligned(hIn[curr], gmH, dBytes);
-        CopyGmToUbufAligned(keyIn[curr], gmKey, dBytes);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+        DataCopy(hIn[curr], hiddenGm[rowOff], dim);
+        DataCopy(keyIn[curr], kvGm[kvKeyOff], dim);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID5 + curr);
-        CopyGmToUbufAligned(valIn[curr], gmVal, dBytes);
-        CopyGmToUbufAligned(resIn[curr], gmHResid, dBytes);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5 + curr);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);
+        DataCopy(valIn[curr], kvGm[kvValOff], dim);
+        DataCopy(resIn[curr], residGm[rowOff], dim);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID5 + curr);
 
         // hh = Σ h², kk = Σ key².
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-        convert_input(calcH, hIn[curr], repeat);
-        convert_input(calcKey, keyIn[curr], repeat);
-        pipe_barrier(PIPE_V);
-        vmul(calcH, calcH, calcH, repeat, 1, 1, 1, 8, 8, 8);
-        vmul(calcKey, calcKey, calcKey, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-        ReduceSum(calcH, calcH, dim);
-        ReduceSum(calcKey, calcKey, dim);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        float hh = *calcH;
-        float kk = *calcKey;
-        // Ack the scalar reads before V reuses calcH/calcKey (convert_input below).
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+        Cast(calcH, hIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast(calcKey, keyIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        PipeBarrier<PIPE_V>();
+        Mul(calcH, calcH, calcH, vecCount);
+        Mul(calcKey, calcKey, calcKey, vecCount);
+        PipeBarrier<PIPE_V>();
+        // Retained CCE tree-reduction helper operates on the raw views.
+        ReduceSum(calcHRaw, calcHRaw, dim);
+        ReduceSum(calcKeyRaw, calcKeyRaw, dim);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        float hh = calcH.GetValue(0);
+        float kk = calcKey.GetValue(0);
+        // Ack the scalar reads before V reuses calcH/calcKey (Cast below).
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
 
         // hk = Σ (h · (qw·kw) · key). Reconvert h/key from UB (overwrite the
         // reduce scalars). h/key slot curr's last V read.
-        convert_input(calcH, hIn[curr], repeat);
-        convert_input(calcKey, keyIn[curr], repeat);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);  // release h/key slot curr
-        vmul(calcH, calcH, qwF, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-        vmul(calcH, calcH, calcKey, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-        ReduceSum(calcH, calcH, dim);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        float hk = *calcH;
-        // Ack the scalar read before V reuses calcH/calcKey (convert_input below).
-        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        Cast(calcH, hIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast(calcKey, keyIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release h/key slot curr
+        Mul(calcH, calcH, qwF, vecCount);
+        PipeBarrier<PIPE_V>();
+        Mul(calcH, calcH, calcKey, vecCount);
+        PipeBarrier<PIPE_V>();
+        ReduceSum(calcHRaw, calcHRaw, dim);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        float hk = calcH.GetValue(0);
+        // Ack the scalar read before V reuses calcH/calcKey (Cast below).
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
 
         // Convert res/value into calcH/calcKey (reused scratch — holding res/value).
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5 + curr);
-        convert_input(calcH, resIn[curr], repeat);
-        convert_input(calcKey, valIn[curr], repeat);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID5 + curr);  // release val/res slot curr
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID5 + curr);
+        Cast(calcH, resIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast(calcKey, valIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
 
         // --- Derive gate (scalar math). ---
-        SetMask(1);
-        vector_dup(scalarRstdH, hh * invDim + eps, 1, 1, 1, 8, 0);
-        vector_dup(scalarRstdK, kk * invDim + eps, 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        vsqrt(scalarRstdH, scalarRstdH, 1, 1, 1, 8, 8);
-        vsqrt(scalarRstdK, scalarRstdK, 1, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        float rstdH = 1.0f / *scalarRstdH;
-        float rstdK = 1.0f / *scalarRstdK;
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        Duplicate(scalarRstdH, hh * invDim + eps, 1);
+        Duplicate(scalarRstdK, kk * invDim + eps, 1);
+        PipeBarrier<PIPE_V>();
+        Sqrt(scalarRstdH, scalarRstdH, 1);
+        Sqrt(scalarRstdK, scalarRstdK, 1);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        float rstdH = 1.0f / scalarRstdH.GetValue(0);
+        float rstdK = 1.0f / scalarRstdK.GetValue(0);
         float rstd = rstdH * rstdK;
 
         // dot = hk * rstd * DIM^-0.5; mag = sqrt(max(|dot|, 1e-6)).
         float dot = hk * rstd * invSqrtDim;
         float absDot = dot < 0.0f ? -dot : dot;
         float magSrc = absDot > 1e-6f ? absDot : 1e-6f;
-        SetMask(1);
-        vector_dup(scalarMag, magSrc, 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        vsqrt(scalarMag, scalarMag, 1, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        float mag = *scalarMag;
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        Duplicate(scalarMag, magSrc, 1);
+        PipeBarrier<PIPE_V>();
+        Sqrt(scalarMag, scalarMag, 1);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        float mag = scalarMag.GetValue(0);
 
         // copysign(mag, dot): negate mag when dot's sign bit is set.
         union {
@@ -283,45 +319,50 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         float signedMag = (u.i & 0x80000000) ? -mag : mag;
         // gate = sigmoid(signedMag) = 1/(1+exp(-signedMag)). Reciprocal via
         // scalar divide (not vdiv/vrec).
-        SetMask(1);
-        vector_dup(scalarGate, -signedMag, 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        vexp(scalarGate, scalarGate, 1, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        vadds(scalarGate, scalarGate, 1.0f, 1, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        float gate = 1.0f / *scalarGate;
+        Duplicate(scalarGate, -signedMag, 1);
+        PipeBarrier<PIPE_V>();
+        Exp(scalarGate, scalarGate, 1);
+        PipeBarrier<PIPE_V>();
+        Adds(scalarGate, scalarGate, 1.0f, 1);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        float gate = 1.0f / scalarGate.GetValue(0);
 
         // mask: gate = mask[t] ? gate : 0
-        if (!mask[token]) {
+        if (maskGm.GetValue(token) == 0) {
             gate = 0.0f;
         }
 
         // --- FMA + store: out = res + gate·value. ---
-        vmuls(calcKey, calcKey, gate, repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        vadd(calcH, calcH, calcKey, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Muls(calcKey, calcKey, gate, vecCount);
+        PipeBarrier<PIPE_V>();
+        Add(calcH, calcH, calcKey, vecCount);
+        PipeBarrier<PIPE_V>();
 
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-        convert_output(outIn[curr], calcH, repeat);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-        CopyUbufToGmAligned(gmOut, outIn[curr], dBytes);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+        // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for the
+        // lossy f32->f16/bf16 conversions; the per-dtype pick exists because
+        // dav_c220 implements the CAST_NONE spelling only for f32->f16 (the
+        // f32->bf16 CAST_NONE case hits an unsupported-mode assert and emits no
+        // instruction). count = fullRepeat envelope (dim % 64 == 0).
+        constexpr RoundMode kRound =
+            std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
+        Cast(outIn[curr], calcH, kRound, (uint32_t)vecCount);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+        DataCopy(outGm[rowOff], outIn[curr], dim);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         curr = 1 - curr;
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID5);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID6);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
 }
 
 #define ENGRAM_GATE_FUNC_DEFINE(dtype)                                                            \

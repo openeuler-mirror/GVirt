@@ -31,7 +31,11 @@ public:
     __aicore__ inline void Init(GM_ADDR input, GM_ADDR output, uint32_t dim0, uint32_t dim1,
                                 uint32_t dim2)
     {
-        set_atomic_none();
+        SetAtomicNone();
+        // TransDataTo5HD lowers to the bare scatter_vnchwconv instruction
+        // (Level-0 form: the instruction takes no mask parameter and nothing in
+        // the call chain manages the mask), so it depends on the global mask
+        // state established here.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         this->input.SetGlobalBuffer((__gm__ half *)input);
@@ -43,18 +47,14 @@ public:
         tileDim1 = 8;
         tileDim2 = 8;
 
-        uint64_t off = 0;
-        inBuf[0].address_.logicPos = static_cast<uint8_t>(TPosition::VECIN);
-        inBuf[0].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
-        off += UB_SIZE / 4;
-        inBuf[1].address_.logicPos = static_cast<uint8_t>(TPosition::VECIN);
-        inBuf[1].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
-        off += UB_SIZE / 4;
-        outBuf[0].address_.logicPos = static_cast<uint8_t>(TPosition::VECOUT);
-        outBuf[0].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
-        off += UB_SIZE / 4;
-        outBuf[1].address_.logicPos = static_cast<uint8_t>(TPosition::VECOUT);
-        outBuf[1].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
+        // Four UB segments at byte offsets 0 / UB_SIZE/4 / UB_SIZE/2 / 3*UB_SIZE/4;
+        // inBuf lives in the VECIN half, outBuf in the VECOUT half.
+        const uint32_t slotBytes = UB_SIZE / 4;
+        const uint32_t slotElems = slotBytes / sizeof(half);
+        inBuf[0] = LocalTensor<half>(TPosition::VECIN, 0, slotElems);
+        inBuf[1] = LocalTensor<half>(TPosition::VECIN, slotBytes, slotElems);
+        outBuf[0] = LocalTensor<half>(TPosition::VECOUT, slotBytes * 2, slotElems);
+        outBuf[1] = LocalTensor<half>(TPosition::VECOUT, slotBytes * 3, slotElems);
     }
 
     __aicore__ inline void CopyIn(uint32_t b, uint32_t i, uint32_t j, uint32_t ping)
@@ -67,14 +67,14 @@ public:
         DataCopyPadExtParams<half> padParams{false, 0, uint8_t(padDim2 % 16), 0};
 
         uint32_t inOffset = b * dim1 * dim2 + i * dim2 + j;
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + ping);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + ping);
         DataCopyPad(inBuf[ping], input[inOffset], copyParamsIn, padParams);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + ping);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + ping);
     }
 
     __aicore__ inline void Compute(uint32_t ping)
     {
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + ping);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + ping);
         TransDataTo5HDParams transDataParams{false, false, tileDim2, 0, 0};
         if (tileDim2 != 1) {
             transDataParams.dstRepStride = uint16_t(tileDim1 * 16);
@@ -91,7 +91,7 @@ public:
             }
             TransDataTo5HD(dstLocalList, srcLocalList, transDataParams);
         }
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + ping);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + ping);
     }
 
     __aicore__ inline void CopyOut(uint32_t b, uint32_t i, uint32_t j, uint32_t ping)
@@ -103,15 +103,15 @@ public:
         copyParamsOut.dstStride = dim1 * 2 - copyParamsOut.blockLen;
 
         uint32_t outOffset = b * dim1 * dim2 + j * dim1 + i;
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0 + ping);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + ping);
         DataCopyPad(output[outOffset], outBuf[ping], copyParamsOut);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + ping);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + ping);
     }
 
     __aicore__ inline void Process()
     {
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         uint32_t ping = 0, aivCnt = 0;
         for (uint32_t b = 0; b < dim0; b++) {
             for (uint32_t i = 0; i < dim1; i += 16 * tileDim1) {
@@ -128,8 +128,8 @@ public:
                 }
             }
         }
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
 
 private:

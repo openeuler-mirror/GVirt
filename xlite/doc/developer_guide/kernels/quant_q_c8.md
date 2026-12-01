@@ -40,52 +40,60 @@ host 仅接受 `q.dtype == BF16`,kernel 入口符号为 `quant_q_c8_bfloat16_t`(
 
 ## 实现原理
 
-实现位于 [csrc/kernels/quant_q_c8.h](../../../csrc/kernels/quant_q_c8.h),函数 `quant_q_c8<dtype>`(模板;BF16 实例化由 `QUANT_Q_C8_FUNC_DEFINE` 宏展开为入口符号 `quant_q_c8_bfloat16_t`)。
+实现位于 [csrc/kernels/quant_q_c8.h](../../../csrc/kernels/quant_q_c8.h),函数 `quant_q_c8<dtype>`(模板;BF16 实例化由 `QUANT_Q_C8_FUNC_DEFINE` 宏展开为入口符号 `quant_q_c8_bfloat16_t`)。向量计算与搬运已从 CCE 内联接口迁移到 AscendC 官方 API(路线 A:保结构换 API,数值与迁移前逐位一致),`ConvertInput`/`ConvertOutput`/`CopyGmToUbufAligned`/`CopyUbufToGmAligned` 走 kernel_macro.h 共享 helper 张量化直调,`ReduceMax` 仍按 CCE 签名调用(裸 `__ubuf__` 指针与 AscendC `LocalTensor` 同址双绑定,仅 absValues 一段)。
 
 ### 分块策略
 
-- **行间多 Block 轮转 + ping-pong 流水**:`for (row = block_idx; row < rows; row += block_num)`,槽号 `curr` 每行翻转(`curr = 1 - curr`),GM→UB 载入位于循环顶部且仅此一处(见下文"流水线同步"):当前行的 MTE3 写出与下一行的 MTE2 载入重叠;行稠密(无 slot),无越界跳过分支。
-- **headWeight 标量**:每行随 q 行一起经 2B b16 路径 MTE2 载入(`CopyGmToUbufAligned` 的 b16 分支,与 2B scale 写出同族),**紧跟一次 `convert_input` 转 fp32**——放在 `V→MTE2` 释放 flag 之前,使该 flag 同时覆盖 qRow 与 headWeightHalf 的生命周期。
+- **行间多 Block 轮转 + ping-pong 流水**:`for (row = GetBlockIdx(); row < rows; row += GetBlockNum())`,槽号 `curr` 每行翻转(`curr = 1 - curr`),GM→UB 载入位于循环顶部且仅此一处(见下文"流水线同步"):当前行的 MTE3 写出与下一行的 MTE2 载入重叠;行稠密(无 slot),无越界跳过分支。
+- **行载入**:q 行与 headWeight 标量均经 `CopyGmToUbufAligned` 共享 helper 直调(q 行 `dim * sizeof(dtype)` 恒为 32B 整倍数走对齐分支;2B headWeight 走字节粒度分支)。
+- **headWeight 标量**:每行随 q 行一起 MTE2 载入,**紧跟一次 `ConvertInput` 转 fp32**——放在 `V→MTE2` 释放 flag 之前,使该 flag 同时覆盖 qRow 与 headWeightHalf 的生命周期。
 
 ### UB 内存布局(`csrc/kernels/quant_q_c8.h` 的 `quant_q_c8`)
 
-跨管线缓冲双缓冲(MTE2 写的 qRow/headWeightHalf、MTE3 读的 quant/scaledWeightsF16 各两份),V 内部缓冲单份(V 管线自身串行化行),总容量以 `QUANT_Q_C8_MAX_DIM` 为上限(20B/元素 + 7 个 256B 暂存,运行时 `assert(off <= UB_SIZE)` 守护):
+跨管线缓冲双缓冲(MTE2 写的 qRow/headWeightHalf、MTE3 读的 quant/scaledWeightsF16 各两份),V 内部缓冲单份(V 管线自身串行化行),总容量以 `QUANT_Q_C8_MAX_DIM` 为上限(20B/元素 + 7 个 256B 暂存,运行时 `assert(off <= UB_SIZE)` 守护)。各段以 `LocalTensor(TPosition, addr, size)` 三参构造供 AscendC 调用;仅 absValues 另持同址 `__ubuf__` 裸指针视图供共享头 `ReduceMax`(CCE 签名)调用:
 
 | 缓冲 | dtype | 用途 |
 |---|---|---|
 | qRow[2] | bfloat16 | 行输入(ping-pong) |
 | headWeightHalf[2] | bfloat16 | headWeight 标量载入(2B,lane 0 有效;ping-pong) |
 | qRowF32 | float | BF16→FP32;复用为 round-trip 的 fp32 中转 |
-| absValues | float | `vabs` 中间,`ReduceMax` 结果落点(absmax 在 absValues[0]) |
-| rounded | int32 | `vconv_f322s32r` 最近整数中转 |
+| absValues | float | `Abs` 中间,`ReduceMax` 结果落点(absmax 在 absValues[0]) |
+| rounded | int32 | `Cast(CAST_RINT)` 最近整数中转 |
 | halfValues | half | FP32→FP16 中转 |
-| quant[2] | int8 | `vconv_f162s8` 结果(ping-pong) |
+| quant[2] | int8 | `Cast`(f16→s8)结果(ping-pong) |
 | headWeightF32 | float | headWeight 的 fp32 形式(lane 0 有效) |
-| scaleF32 | float | `vmuls(absValues, rotateScale/127)` 的折叠去量化因子(lane 0 有效) |
-| scaledWeightsF32 | float | `vmul(scaleF32, headWeightF32)` 中转(lane 0 有效) |
+| scaleF32 | float | `Muls(absValues, rotateScale/127)` 的折叠去量化因子(lane 0 有效) |
+| scaledWeightsF32 | float | `Mul(scaleF32, headWeightF32)` 中转(lane 0 有效) |
 | scaledWeightsF16[2] | half | fp16 融合权重,256B 对齐供 2B MTE3 写出(ping-pong) |
 
 ### 流水线同步
 
-[muls](muls.md) 式 ping-pong,**per-slot 事件 ID**(`EVENT_ID0 + curr`)守护跨管线缓冲的归还:循环前预置四个归还 flag(`V→MTE2` × 2、`MTE3→V` × 2),`curr` 每行翻转,末尾 drain 四路 + `pipe_barrier(PIPE_ALL)`——空 launch 时循环不执行,四个预置 flag 恰好被 drain 配平,无需特判:
+[muls](muls.md) 式 ping-pong,**per-slot 事件 ID**(`EVENT_ID0 + curr`)守护跨管线缓冲的归还:循环前预置四个归还 flag(`V→MTE2` × 2、`MTE3→V` × 2),`curr` 每行翻转,末尾 drain 四路 + `PipeBarrier<PIPE_ALL>()`——空 launch 时循环不执行,四个预置 flag 恰好被 drain 配平,无需特判。事件用 `SetFlag/WaitFlag<HardEvent::A_B>`(A=设置侧、B=等待侧,与 CCE 参数顺序一致)平移,管内栅栏用 `PipeBarrier<PIPE_V>()`:
 
-- **载入链**(循环顶部,GM→UB 仅此一处):等 `V→MTE2[curr]`(该槽上一位使用者两行前归还;首两行由预置 flag 满足)后把 q 行 + headWeight 标量载入槽 curr,`MTE2→V` 同 ID set/wait 对确认载入完成后两次 `convert_input`(qRowF32、headWeightF32),`V→MTE2[curr]` 归还槽 curr(供两行后的载入复用);
-- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线读 `*absValues` 得 absmax,标量算 `factor = 127/absmax`(零行为 0)作为量化 `vmuls` 的立即数;折叠去量化因子在 V 管线(`vmuls(scaleF32, absValues, rotateScale/127)`);
+- **载入链**(循环顶部,GM→UB 仅此一处):等 `V→MTE2[curr]`(该槽上一位使用者两行前归还;首两行由预置 flag 满足)后经 `CopyGmToUbufAligned` 把 q 行 + headWeight 标量载入槽 curr,`MTE2→V` 同 ID set/wait 对确认载入完成后两次 `ConvertInput`(qRowF32Ub、headWeightF32Ub,张量直传),`V→MTE2[curr]` 归还槽 curr(供两行后的载入复用);
+- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线经 `absValuesUb.GetValue(0)` 读 absmax,标量算 `factor = 127/absmax`(零行为 0)作为量化 `Muls` 的立即数;折叠去量化因子在 V 管线(`Muls(scaleF32, absValues, rotateScale/127)`);
 - **写出链**:写 scaledWeightsF16[curr]/quant[curr] 前等 `MTE3→V[curr]`(两行前的写出已归还);量化链完成后 `V→MTE3` 同 ID set/wait 对,两笔写出(int8 行 + 2B 融合权重)后 `MTE3→V[curr]` 归还——当前行的 MTE3 写出与下一行的 MTE2 载入重叠。
 
 ### 关键计算步骤(`csrc/kernels/quant_q_c8.h` 的 `quant_q_c8`)
 
-1. 行 BF16 搬入并转 FP32;headWeight 2B 搬入并转 FP32(关键字 `convert_input<dtype>(headWeightF32`);
-2. `vabs` + `ReduceMax` 得**未缩放**行 absmax(关键字 `vabs(absValues`);
-3. S 管线读 absmax 算 factor(零行 → 0);V 管线 `vmuls(scaleF32, absValues, rotateScale/127)` → `vmul(scaledWeightsF32, scaleF32, headWeightF32)` → `vconv_f322f16(scaledWeightsF16)` 产出融合权重(关键字 `float descale`);
-4. `vmuls(qRowF32, qRowF32, factor)` 缩放,`vconv_f322s32r → vconv_s322f32 → vconv_f322f16 → vconv_f162s8` 四连转 INT8(与 indexer_prepare_c8 的 Q/K 量化链逐条一致);
-5. `CopyUbufToGmAligned` 写 int8 行到 `q8 + row*dim`(dim 为 64 倍数 → 块路径 32B 对齐恒成立,与 prepare_c8 的 q8 写出同款),2B 融合权重写 `scaledWeights + row`(b16 路径,关键字 `CopyUbufToGmAligned(q8Gm`)。
+1. 行 BF16 经 `CopyGmToUbufAligned` 搬入并 `ConvertInput` 转 FP32;headWeight 2B 搬入并 `ConvertInput` 转 FP32(共享 helper 张量化直调,关键字 `ConvertInput(headWeightF32Ub`);
+2. `Abs` + `ReduceMax` 得**未缩放**行 absmax(关键字 `Abs(absValuesUb`;
+3. S 管线读 absmax 算 factor(零行 → 0);V 管线 `Muls(scaleF32, absValues, rotateScale/127)` → `Mul(scaledWeightsF32, scaleF32, headWeightF32)` → `ConvertOutput(scaledWeightsF16, fullRepeat=1)` 产出融合权重(关键字 `float descale`);
+4. `Muls(qRowF32, qRowF32, factor)` 缩放,`Cast(CAST_RINT, f32→s32) → Cast(CAST_NONE, s32→f32) → ConvertOutput(f32→f16) → Cast(CAST_NONE, f16→s8)` 四连转 INT8(与 indexer_prepare_c8 的 Q/K 量化链逐条一致;`f162s8` 的 count 取包络 `quantRepeat * 128`,覆盖的 lane 集合与原全掩码 repeat 相同,尾部越界 lane 从不写出 GM);
+5. int8 行经 `CopyUbufToGmAligned` 写 `q8 + row*dim`(dim 为 64 倍数 → 32B 整倍数恒成立,与 prepare_c8 的 q8 写出同款),2B 融合权重经 `CopyUbufToGmAligned`(b16 分支)写 `scaledWeights + row`(关键字 `CopyUbufToGmAligned(q8Gm`)。
+
+### AscendC 迁移注记
+
+- 路线 A(保结构换 API):函数骨架、UB 偏移布局、事件编排、`__DAV_C220_VEC__` 守卫、`QUANT_Q_C8_FUNC_DEFINE` 入口宏与内核签名全部保持不变,逐条 CCE 调用换成 AscendC 对应 API(`vabs→Abs`、`vmuls→Muls`、`vmul→Mul`、`vconv×4→Cast/ConvertOutput`、`copy 系→CopyGmToUbufAligned/CopyUbufToGmAligned 直调`、`set/wait_flag→SetFlag/WaitFlag`、`pipe_barrier→PipeBarrier`、`block_idx/block_num→GetBlockIdx/GetBlockNum`、`set_atomic_none→SetAtomicNone`);
+- `set_mask_norm + set_vector_mask(-1,-1)` 初始化**保留**:共享 helper `ConvertInput` 发 isSetMask=false 的裸 vconv、依赖调用方的全局 mask 状态(`ReduceMax` 内部自管并恢复全掩码);其余向量计算均为 Level-2 count API(每次调用自设自恢复 mask),无这两行时首个 `ConvertInput` 将继承未定义 mask;
+- 单 lane 标量段(`vmuls/vmul/vconv` repeat=1 的 scaleF32/headWeightF32/scaledWeightsF32/F16)的 Level-2 count 取包络 64(= 1 repeat × 64 lane),与原 repeat=1 全掩码覆盖的 lane 集合一致;
+- GM 标量 2B 载入/写出经 `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 直调用(pad 分支落 b16 原语、全 0 pad 实参),字节语义与原 helper 的 b16 分支逐位一致。
 
 ### 边界处理
 
 - 零行:factor=0 → int8 全零,融合权重 = headWeight × 0 = 0;
 - 负 head_weight:融合权重为负(fp16 原生支持),量化不受影响;
-- dim 必须 64 的倍数(op 检查;`convert_input` 无 tail)且 ≤ `QUANT_Q_C8_MAX_DIM`(op 检查);
+- dim 必须 64 的倍数(op 检查;`ConvertInput` 无 tail)且 ≤ `QUANT_Q_C8_MAX_DIM`(op 检查);
 - host 侧 `q.shape[0] == 0` 直接返回(`csrc/op.cpp` 的 `XliteOpQuantQC8`)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)

@@ -41,26 +41,26 @@ host 校验 `xResid`/`yOut` 为 BF16、`pre` 为 FP32(`csrc/op.cpp` 的 `XliteOp
 
 ## 实现原理
 
-单 AIV 向量核 kernel,`m` 个 token 按 `process = block_idx; process < m; process += block_num` 网格切分(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `process = block_idx`),每 token 全流程在 UB 内完成,双缓冲(`curr = 0/1`)流水重叠 MTE2 载入与 V 计算。
+单 AIV 向量核 kernel,`m` 个 token 按 `process = GetBlockIdx(); process < m; process += GetBlockNum()` 网格切分(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `process = GetBlockIdx()`),每 token 全流程在 UB 内完成,双缓冲(`curr = 0/1`)流水重叠 MTE2 载入与 V 计算。
 
 ### UB 布局
 
-`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `inDtype0`/`preStage0`/`preCalc` 的 UB 分配段)依次分配:`inDtype0/1`(残差 bf16 双缓冲,`[K, hidden]`)、`outDtype0/1`(y bf16 双缓冲,`[hidden]`)、`preStage0/1`(pre fp32 双缓冲)、`preCalc`(ub2ub 中转目标,供标量核读取)、`xFp32`([K, hidden] 残差 fp32)、`yCalc`(累加器)。pre 经 MTE2 载入到 `preStage`,再由 `copy_ubuf_to_ubuf`(PIPE_V)中转到 `preCalc`,最后由标量核逐元素读取——这条 ub2ub 中转是让标量核安全访问 vector 写入值的关键(`copy_ubuf_to_ubuf` 是 PIPE_V 指令)。
+`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `inDtype0`/`preStage0`/`preCalc` 的 UB 分配段)依次分配:`inDtype0/1`(残差 bf16 双缓冲,`[K, hidden]`)、`outDtype0/1`(y bf16 双缓冲,`[hidden]`)、`preStage0/1`(pre fp32 双缓冲)、`preCalc`(ub2ub 中转目标,供标量核读取)、`xFp32`([K, hidden] 残差 fp32)、`yCalc`(累加器)。pre 经 MTE2 载入到 `preStage`,再由 `DataCopy`(UB→UB,底层同一条 `copy_ubuf_to_ubuf` 指令)中转到 `preCalc`,最后由标量核逐元素读取——这条 ub2ub 中转是让标量核安全访问的关键。
 
 ### 计算步骤
 
-每 token(`csrc/kernels/hc_pre.h` 的 `hc_pre` 的 token 循环体,关键字 `process = block_idx`):
+每 token(`csrc/kernels/hc_pre.h` 的 `hc_pre` 的 token 循环体,关键字 `process = GetBlockIdx()`):
 
-1. MTE2 载入 `preStage[curr]`(K 个 fp32)与 `inDtypeArr[curr]`(K×hidden bf16 残差,逐 h 载入,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `CopyGmToUbufAligned(preStage[curr]`);
-2. `copy_ubuf_to_ubuf(preCalc, preStage[curr])` 把 pre 中转到标量可读区(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `copy_ubuf_to_ubuf(preCalc, preStage[curr]`);
-3. bf16 残差整块转 fp32(`convert_input`,按 `VECTOR_MAX_REPEAT`(255)次 repeat 分块,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `convert_input(xFp32`、`VECTOR_MAX_REPEAT`),`vector_dup(yCalc, 0)` 清零累加器;
-4. `pipe_barrier(PIPE_V)` 排空上述 V 操作,随后 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0+curr)` 释放 mixesUb 给下一轮 MTE2(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `pipe_barrier(PIPE_V)` 与紧随其后的 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr)`);
-5. 经 `set_flag/wait_flag(PIPE_V, PIPE_S, EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `set_flag(PIPE_V, PIPE_S, EVENT_ID4)`/`wait_flag(PIPE_V, PIPE_S, EVENT_ID4)`),标量核从 `preCalc[h]` 逐个读出 `preH`,对 fp32 残差做 `vaxpy(yCalc, xFp32 + h*hidden, preH, vecRep)` 累加 K 次(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `vaxpy(yCalc, xFp32 + h * hidden, preH`);
-6. `convert_output` 把 `yCalc` 转 bf16,MTE3 写 `yRow`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `convert_output(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yRow`)。
+1. MTE2 载入 `preStage[curr]`(K 个 fp32)与 `inDtypeArr[curr]`(K×hidden bf16 残差,逐 h 载入;`CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `CopyGmToUbufAligned(preStage[curr]`);
+2. `DataCopy(preCalc, preStage[curr], DataCopyParams(...))` 把 pre 中转到标量可读区(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `DataCopy(preCalc, preStage[curr]`);
+3. bf16 残差逐行升精度转 fp32(`ConvertInput(xFp32[xfp], inDtypeArr[curr][h*hidden], vecRep)` 直调用,升精度固定 CAST_NONE,repeat 包络,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertInput(xFp32[xfp]`),`Duplicate(yCalc, 0.0f, vecCount)` 清零累加器;
+4. `PipeBarrier<PIPE_V>()` 排空上述 V 操作,随后 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0+curr)` 释放 `inDtypeArr[curr]` 给下一轮 MTE2(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `PipeBarrier<PIPE_V>()` 与紧随其后的 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)`);
+5. 经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`),标量核从 `preCalc.GetValue(h)` 逐个读出 `preH`,对 fp32 残差做 `Axpy(yCalc, xFp32[xfp], preH, vecCount)` 累加 K 次(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Axpy(yCalc, xFp32[xfp], preH`);
+6. `ConvertOutput(outDtypeArr[curr], yCalc, vecRep)` 直调用(bf16 舍入 round-to-nearest-even,由 helper 按 dtype 选 `CAST_RINT`)把 `yCalc` 转 bf16,MTE3 写 `yRow`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertOutput(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yRow`)。
 
 ### 流水线同步
 
-`EVENT_ID0/1+curr` 管理 pre+残差载入与 V 计算的交接(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr)` 与 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr)`),`EVENT_ID2/3+curr` 管理 y 的 bf16 转换与写出(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `convert_output(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yRow`),`EVENT_ID4` 做 V→S 事件往返让标量核安全读取 `preCalc`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `set_flag(PIPE_V, PIPE_S, EVENT_ID4)`/`wait_flag(PIPE_V, PIPE_S, EVENT_ID4)`)。收尾 wait 与启动 set 一一对应(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3)` 收尾段)。每轮 `curr = 1 - curr` 翻转缓冲。
+`EVENT_ID0/1+curr` 管理 pre+残差载入与 V 计算的交接(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)` 与 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)`),`EVENT_ID2/3+curr` 管理 y 的 bf16 转换与写出(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertOutput(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yRow`),`EVENT_ID4` 做 V→S 事件往返让标量核安全读取 `preCalc`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`)。收尾 wait 与启动 set 一一对应(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `WaitFlag<HardEvent::MTE3_V>(EVENT_ID3)` 收尾段)。每轮 `curr = 1 - curr` 翻转缓冲。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -97,7 +97,45 @@ dtype 记法(模板实参 `Dtype`,仅影响 `xResid`/`yOut`):唯一实例化 `hc
 
 - 模板入口:`csrc/kernels/hc_pre.h` 的 `hc_pre` 模板函数
 - `hc_pre_bfloat16_t` 导出宏:`csrc/kernels/hc_pre.h` 的 `HC_PRE_FUNC_DEFINE`
-- token 循环:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `process = block_idx`)
-- ub2ub pre 中转:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `copy_ubuf_to_ubuf(preCalc, preStage[curr]`)
-- vaxpy pre-sum:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `vaxpy(yCalc, xFp32 + h * hidden, preH`)
+- token 循环:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `process = GetBlockIdx()`)
+- ub2ub pre 中转:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `DataCopy(preCalc, preStage[curr]`)
+- pre-sum 累加:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `Axpy(yCalc, xFp32[xfp], preH`)
 - host 封装 `XliteOpHcPre`:`csrc/op.cpp` 的 `XliteOpHcPre`
+
+## AscendC 迁移说明
+
+hc_pre 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A(保结构换 API)**,与 `add`/`muls`/`cast` 同批样板。
+
+### 迁移方式(`csrc/kernels/hc_pre.h`)
+
+保留原函数骨架、UB 七段布局(0 基字节偏移、in/out/preStage 双缓冲轮转)、手工 set/wait flag 流水编排(含 V→S 的 `EVENT_ID4` 往返与 `EVENT_ID0..3 + curr` 动态 ID)、`__DAV_C220_VEC__` 守卫与 `HC_PRE_FUNC_DEFINE` 入口宏(导出 stub 签名不变),仅做调用替换:
+
+| 迁移前(CCE) | 迁移后(AscendC) |
+|---|---|
+| `(__ubuf__ Dtype *)off` 裸指针(含 ping-pong 指针数组) | `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造绑址;两元素数组聚合初始化(`preStage[2]`/`inDtypeArr[2]`/`xFp32[2]`) |
+| `__gm__ Dtype *` 指针算术(`xBase`/`yRow`) | `GlobalTensor` 入口 `SetGlobalBuffer` 一次,`gm[elemOff]` 偏移视图 |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(raw 指针形态) | 同名张量化共享 helper 直调用(helper 内部按 32B 对齐性分派块计数 `DataCopy` 与字节粒度 `DataCopyPad`;pre(fp32)/x(y,bf16)字节数恒偶,b8 分支不可达) |
+| `copy_ubuf_to_ubuf(preCalc, preStage[curr], 0, 1, preBlocks, 0, 0)` | `DataCopy(preCalc, preStage[curr], DataCopyParams(1, preBlocks, 0, 0))`(底层同一条 `copy_ubuf_to_ubuf` 指令,块参数逐字段相同) |
+| `convert_input`(升精度 vconv) | `ConvertInput(xFp32[xfp], inDtypeArr[curr][h*hidden], vecRep)` 直调用(升精度固定 CAST_NONE,dtype 由 LocalTensor 模板参数携带) |
+| `vaxpy(yCalc, xFp32[xfp], preH, vecRep, ...)` | `Axpy(yCalc, xFp32[xfp], preH, (int32_t)vecCount)`(Level-2,底层同一条 `vaxpy` 指令) |
+| `convert_output`(`vconv_f322bf16r`) | `ConvertOutput(outDtypeArr[curr], yCalc, vecRep)` 直调用(bf16 为 `CAST_RINT`,round-to-nearest-even,由 helper 按 dtype 分派) |
+| `vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate(yCalc, 0.0f, (int32_t)vecCount)` |
+| `preCalc[h]` 标量读 | `preCalc.GetValue(h)`(实现即同一 `__ubuf__` 解引用,S 管道) |
+| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`(V_MTE2/MTE2_V/V_MTE3/MTE3_V/V_S)、`PipeBarrier<PIPE_V>()`(逐条平移,事件 ID 与编排不变) |
+| `set_atomic_none()` | `SetAtomicNone()`;入口 `set_mask_norm`/`set_vector_mask(-1,-1)` 两行按 r11 检视恢复 legacy 形式(紧跟 `SetAtomicNone()`,防前序 kernel 残留掩码模式) |
+| `block_idx`/`block_num` | `GetBlockIdx()`/`GetBlockNum()` |
+
+### 包络计数
+
+原 repeat 型指令(`vaxpy`/`vector_dup`,repeat=`vecRep = DIV_ROUND_UP(hidden, 64)`、全 mask、每 repeat 64 个 fp32 lane)覆盖到 repeat 取整包络;`vconv` 走 `ConvertInput`/`ConvertOutput` 的 repeat 形态(同一包络),`vaxpy`/`vector_dup` 迁移后 Level-2 count 统一取 `vecCount = vecRep * calcPad` 包络计数,尾部 lane 的 UB 残留行为与迁移前一致。GM 写回只写精确 `hidden * sizeof(Dtype)` 字节(DataCopy 块计数或 DataCopyPad 字节粒度),尾部 lane 不外泄,GM 可见结果逐位一致。
+
+### 验证结果(NPU 实测,910B3)
+
+- `tests/kernels/hc_pre_sum.py`(直接 launch `hc_pre_bfloat16_t`,7 个直接场景 + 7 个 premix 路径场景):**14/14 全部通过**,与迁移前基线逐场景一致(y 检查 atol=1e-5/rtol=1e-3,对 bf16 输出而言接近逐位一致);
+- `tests/kernels/hc_pre.py`(`ForwardHcPre` 宿主链路 e2e,走 `hc_act` `preSum=1` 融合路径,不 launch 本内核):4 个场景 × 5 个检查项 **20/20 全部通过**,与迁移前基线一致。
+
+### 预存在缺陷与行为备注
+
+- 无迁移引入的缺陷。UB 各段偏移经 `ROUND_UP(…, 32)` 后天然 32B 对齐,GM↔UB 搬运无对齐问题;非 32B 整倍数的 pre 载入(hcMult=4 时 16B)由 `DataCopyPad` 字节粒度路径正确处理(与迁移前 `align_b16` 原语一致);
+- 调用点已改回 `ConvertInput`/`ConvertOutput`(`kernel_macro.h` 张量化共享 helper)直调:helper 对 float 是空操作,若模板未来实例化 float 等其它 Dtype,升/降精度将不生效——当前唯一实例化 `hc_pre_bfloat16_t`(bf16),无行为差异;
+- 老版本 `hc_pre.py` 曾因环境性 OOM 重试一次后全过(共享 NPU,非内核问题)。

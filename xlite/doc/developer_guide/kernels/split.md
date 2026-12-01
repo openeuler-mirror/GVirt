@@ -33,7 +33,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8�
 ### 段偏移表与任务切分（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `outOff[i] = outOff[i - 1] + sizes[i - 1]` 前缀和与 `for (uint64_t gbo =` 任务切分段）
 
 - `outOff[j]`：输出 j 的段在包内的起始字节偏移（前缀和，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `outOff[i] = outOff[i - 1] + sizes[i - 1]` 前缀和段）；
-- 总工作量 = `totalBytes = numPackets * totalSize`。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦源区间 `[0, totalBytes)`：`for (gbo = block_idx * segBufSize; gbo < totalBytes; gbo += block_num * segBufSize)`。头注释明确该平坦切分替代旧的 `totalJobs = numPackets * nOutputs` 分配方式（numPackets==1 时 3 个 job 摊到 48 核大量闲置，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `totalJobs = numPackets * nOutputs` 注释段）；
+- 总工作量 = `totalBytes = numPackets * totalSize`。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦源区间 `[0, totalBytes)`：`for (gbo = (uint64_t)GetBlockIdx() * segBufSize; gbo < totalBytes; gbo += (uint64_t)GetBlockNum() * segBufSize)`。头注释明确该平坦切分替代旧的 `totalJobs = numPackets * nOutputs` 分配方式（numPackets==1 时 3 个 job 摊到 48 核大量闲置，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `totalJobs = numPackets * nOutputs` 注释段）；
 - block 数由 host 侧按 `numPackets * totalSize` 字节缩放（`CopyKernelBlockNum`，tilePerCore≈2MB，`csrc/op.cpp` 的 `CopyKernelBlockNum` 定义与 `XliteOpSplitCol` / `XliteOpSplit` 中的调用点）。
 
 ### 子段分解与乒乓搬运（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `while (remain > 0)` 子段分解段）
@@ -42,15 +42,31 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8�
 
 1. 包内偏移 `inPkt = segGbo % totalSize`，线性查找覆盖它的输出 o（`while (o+1 < nOutputs && inPkt >= outOff[o+1]) o++`，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `while (o + 1 < nOutputs && inPkt >= outOff[o + 1])` 查找段）；
 2. `take = min(remain, sizes[o] - localOff, segBufSize)`；take 以 segBufSize 为上限的兜底仅发生在单段超过半个 UB 时（源在单个输出内仍连续，直接再切，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `cap to UB half` 注释段）；
-3. 源段是连续的：`CopyGmToUbufAligned(dataBuf[curr], in + segGbo, take)`；
-4. 写出目标需要重算（挂起的 pendGbo 是平坦偏移，写时重新分解为 `(pkt', o', localOff')`，nOutputs≤8 所以代价很低）：`CopyUbufToGmAligned(outputs[o'] + pkt'*sizes[o'] + localOff', dataBuf[1-curr], pendSize)`（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `pendGbo maps to` / `CopyUbufToGmAligned` 写出重算段）；
+3. 源段是连续的：`CopyGmToUbufAligned(dataBuf[curr], inGm[segGbo], take)`（kernel_macro.h 的字节粒度 GM→UB 读 helper，见「AscendC 迁移说明」）；
+4. 写出目标需要重算（挂起的 pendGbo 是平坦偏移，写时重新分解为 `(pkt', o', localOff')`，nOutputs≤8 所以代价很低）：`CopyUbufToGmAligned(outGm[o'][pkt'*sizes[o'] + localOff'], dataBuf[1-curr], pendSize)`（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `pendGbo maps to` / 写出重算段）；
 5. 乒乓：读当前段入 `dataBuf[curr]` 与写上一段出 `dataBuf[1-curr]` 重叠；循环外 flush 最后一段。
 
 与 concat 相同，每个子段固定从所在半区偏移 0 开始以满足 MTE3 读 UB 源的 block 对齐要求（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `Ping-pong UB staging` 注释段）。
 
 ### 流水线同步
 
-初始 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 预置两半区（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段 / 读当前段"用 `PIPE_MTE2→PIPE_MTE3`、`PIPE_MTE3→PIPE_MTE2` 的对应 EVENT_ID 握手；末尾 `wait_flag` ID0/1 + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。搬运原语按字节数 32B/2B/1B 对齐自适应（`csrc/kernels/kernel_macro.h` 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned`），支持任意奇数字节段。
+初始 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0/1)` 预置两半区（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段 / 读当前段"用 `HardEvent::MTE2_MTE3`、`HardEvent::MTE3_MTE2` 的对应 EVENT_ID 握手；末尾 `WaitFlag` ID0/1 + `PipeBarrier<PIPE_ALL>()` 收尾（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `PipeBarrier<PIPE_ALL>` 收尾段）。搬运原语按字节数 32B 整倍数与否二分派（32B 整倍数走元素计数 `DataCopy`，其余走字节粒度 `DataCopyPad`，kernel_macro.h 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned`），支持任意奇数字节段。
+
+### AscendC 迁移说明（路线 A）
+
+内核已从 CCE 内联 API 迁移到 AscendC 官方 API（路线 A：保结构换 API）。函数骨架、ping-pong UB 半区布局与"写上一段/读当前段"事件编排、`__DAV_C220_VEC__` 守卫、`extern "C" split` 入口签名（launch stub `aclrtlaunch_split` 参数不变）全部保留；UB 偏移布局与迁移前逐字节一致。替换映射（逐条与 dav_c220 实现核对，Level-2/count 调用落到同一条 CCE 指令）：
+
+| 原 CCE | AscendC | 说明 |
+|---|---|---|
+| `(__ubuf__ uint8_t *)((uintptr_t)0 / (uintptr_t)halfBuf)` ping-pong 裸指针数组 | `LocalTensor<uint8_t>(TPosition::VECCALC, 0/halfBuf, halfBuf)` 数组聚合初始化 | 裸整数 UB 地址直接作 ctor 的 addr 实参；半区起点 0 与 98304 均 32B 对齐（字节粒度 Pad 路径的 UB 侧硬约束） |
+| `(__gm__ uint8_t *)in + segGbo` / `(__gm__ uint8_t *)outputs[o] + ...` | `GlobalTensor<uint8_t>` 入口 `SetGlobalBuffer` 绑定一次 + `gm[byteOffset]` 视图 | 输出按 `outGm[i]` 数组逐个绑定；flat/行寻址全部走 `operator[]` |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned` 三分派（共享 helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`）：32B 整倍数 → 元素计数 `DataCopy`（uint8_t 元素数=字节数）；其余 → `DataCopyPad` + `DataCopyExtParams` | uint8_t 下 Pad 固定落到 `copy_gm_to_ubuf_align_b8` / `copy_ubuf_to_gm_align_b8`，与原 helper 偶数字节走的 b16 原语搬同样字节（奇数字节本就走 b8）；`DataCopyExtParams` 的 `blockLen`（字节）是 uint32，等价原 helper 的 lenBurst 位宽——`DataCopyParams.blockLen` 是 uint16，>64KiB 的非对齐 take 会被截断 |
+| `set_flag/wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + 半区)` | `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + 半区)`（MTE2↔MTE3 反向同式） | 事件 ID 为运行时实参（0/1 动态选择），编排逐条平移不重设计 |
+| `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` | |
+| `set_atomic_none()` + `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask((uint64_t)-1,(uint64_t)-1)`（原样保留） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态 |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
+
+验证（Ascend910B3 / CANN 9.1.0，NPU 6，迁移前后各跑一遍）：`tests/kernels/split.py` 全部 166 例 PASS（小尺寸 5 dtype × numPackets{1,2,4,8} × 7 组 sizes 含奇数字节段 [1]/[7,3]、多核大尺寸 fp16/bf16、minimax_m2 规模 210MB），迁移前后逐场景一致；`tests/kernels/split_col.py`（8×4096×6144 bf16 三等分，numPackets=32768 的列拆分路径）迁移前后均通过。数值为纯字节搬运，天然逐位一致。
 
 ### 边界处理与 host 侧校验
 
@@ -60,7 +76,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8�
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`split_kernel`（`csrc/kernels/split.cpp` 的 `split_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个子段固定从所在半区偏移 0 起排（MTE3 读 UB 源要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `__ubuf__ uint8_t` 字节搬运，任意 dtype 只影响字节总数、不影响缓冲布局，占用单列。典型配置：MoE packedRecv 解包镜像（bf16、hidden=7168，最大输出段 14336 B/包；hoist 量化时 int8 段 7168 B/包，fp16/bf16 同取）——子段按输出/包边界切分，单段上限 `segBufSize = halfBuf`，占用不随配置变化。
+`split_kernel`（`csrc/kernels/split.cpp` 的 `split_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个子段固定从所在半区偏移 0 起排（MTE3 读 UB 源要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `LocalTensor<uint8_t>` 字节搬运，任意 dtype 只影响字节总数、不影响缓冲布局，占用单列。典型配置：MoE packedRecv 解包镜像（bf16、hidden=7168，最大输出段 14336 B/包；hoist 量化时 int8 段 7168 B/包，fp16/bf16 同取）——子段按输出/包边界切分，单段上限 `segBufSize = halfBuf`，占用不随配置变化。
 
 **AIV UB（预算 `UB_SIZE=192KB`）**
 

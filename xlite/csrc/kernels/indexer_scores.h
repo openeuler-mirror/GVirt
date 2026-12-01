@@ -106,7 +106,7 @@ public:
         constexpr int kBlockSize = 32 / sizeof(Dtype);
 #ifdef __DAV_C220_CUBE__
         set_padding(0);
-        set_atomic_none();
+        SetAtomicNone();
         set_nd_para((uint64_t)1);
 #endif
         int queryTileSize = MAX_M0 / nHeads;
@@ -145,7 +145,9 @@ public:
 
             // do queryTileSize's QK^T * weight
             for (int idx = 0; idx < taskNum; idx++, totalIdx++) {
-                if (totalIdx % block_num != block_idx) {
+                // AIC-only TU (KERNEL_TYPE_AIC_ONLY): GetBlockIdx()/GetBlockNum()
+                // return the raw block values on the AIC.
+                if (totalIdx % GetBlockNum() != GetBlockIdx()) {
                     continue;
                 }
                 int kvIdx = idx % kvNum;
@@ -197,8 +199,12 @@ public:
                 // mmad scores (kvLen, queryTaskLen, nHeads)
                 WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
                 CalMmad(l0cBuf, l0aBuf[curr], l0bBuf[curr], mBlockPad, nBlockPad, headDim, true);
+                // Serialize L0C write-read between consecutive Mmads for small
+                // tiles (same small-tile Cube-scheduler hazard as matmul.h). The
+                // M pipe exists only on the cube core, so the barrier is
+                // AIC-only (see AicPipeBarrier).
                 if (mBlockNum * nBlockNum < 10) {
-                    PipeBarrier<PIPE_M>();
+                    AicPipeBarrier<PIPE_M>();
                 }
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
 
@@ -243,8 +249,11 @@ public:
                     CalMmad(l0cBuf, l0aBuf[curr], l0bBuf[curr], MBLOCKSIZE, wnBlockPad, nHeads,
                             true);
                     SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
+                    // Serialize L0C write-read between consecutive Mmads for
+                    // small tiles (same hazard and AIC-only barrier as the
+                    // scores Mmad above).
                     if (wnBlockNum < 10) {
-                        PipeBarrier<PIPE_M>();
+                        AicPipeBarrier<PIPE_M>();
                     }
 
                     SetFlag<HardEvent::M_FIX>(EVENT_ID0);

@@ -17,8 +17,8 @@ template <typename Dtype>
 class RingSync
 {
 public:
-    __gm__ int32_t *setNextSync;
-    __gm__ int32_t *waitPrevSync;
+    GlobalTensor<int32_t> setNextSync;
+    GlobalTensor<int32_t> waitPrevSync;
     int blockIdx;
     int subBlockIdx;
     int nextBlockIdx;
@@ -28,50 +28,63 @@ public:
 
     __aicore__ inline void Init(GM_ADDR sync)
     {
+        // Consumers are MIX kernels (flash_attention/flash_mla_v2/flash_cxa,
+        // MIX_AIC_1_2): block_idx/block_num stay raw CCE builtins. AscendC
+        // GetBlockIdx() flattens subblocks on the AIV (get_block_idx() *
+        // get_subblockdim() + get_subblockid()) while the AIC sees the raw
+        // value, so swapping them desynchronizes the cross-core chain.
+        // get_subblockid -> GetSubBlockIdx is 1:1 (both return the raw
+        // subblock id).
         blockIdx = block_idx;
-        subBlockIdx = get_subblockid();
+        subBlockIdx = GetSubBlockIdx();
         nextBlockIdx = (blockIdx + 1) % block_num;
         prevBlockIdx = blockIdx == 0 ? (block_num - 1) : (blockIdx - 1);
         setNextGeneration = 1;
         waitPrevGeneration = 1;
-        setNextSync = (__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx;
-        waitPrevSync = (__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx;
+        setNextSync.SetGlobalBuffer((__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx);
+        waitPrevSync.SetGlobalBuffer((__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx);
     }
 
     __aicore__ inline void SetNextCore()
     {
-        __ubuf__ int32_t *val = (__ubuf__ int32_t *)(0ull);
+        // The 4B scalar borrows the host kernel's UB offset 0 window; SetValue
+        // is an S-pipe store, hence the S->MTE3 sync before the copy. The 4B
+        // DataCopyPad stays inline: this header is parsed in the MIX host's
+        // AIC pass too, where the VEC-only shared copy helpers are not
+        // declared.
+        LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u set block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    nextBlockIdx, subBlockIdx, setNextGeneration);
-        *val = setNextGeneration;
-        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm_align_b16(setNextSync, val, 0, 1, sizeof(int32_t), 0, 0, 0, 0);
+        val.SetValue(0, (int32_t)setNextGeneration);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyPad(setNextSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
         PipeBarrier<PIPE_ALL>();
         setNextGeneration++;
     }
 
     __aicore__ inline void WaitPrevCore()
     {
-        __ubuf__ int32_t *val = (__ubuf__ int32_t *)(0ull);
+        LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u wait block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    prevBlockIdx, subBlockIdx, waitPrevGeneration);
         do {
-            copy_gm_to_ubuf_align_b16(val, waitPrevSync, 0, 1, sizeof(int32_t), 0, 0, 0, 0);
-            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        } while (*val < waitPrevGeneration);
+            DataCopyPad(val, waitPrevSync, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
+                        DataCopyPadExtParams<int32_t>());
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        } while (val.GetValue(0) < waitPrevGeneration);
         waitPrevGeneration++;
     }
 
     __aicore__ inline void ResetPrevCore()
     {
-        __ubuf__ int32_t *val = (__ubuf__ int32_t *)(0ull);
+        LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u reset block%d subblock%u\n", blockIdx, subBlockIdx,
                    prevBlockIdx, subBlockIdx);
-        *val = 0;
-        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm_align_b16(waitPrevSync, val, 0, 1, sizeof(int32_t), 0, 0, 0, 0);
+        val.SetValue(0, 0);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyPad(waitPrevSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
     }
 };

@@ -27,40 +27,40 @@ Python 调用方式（`tests/kernels/permutation.py` 中 `permutation(rt, x, rou
 |------|--------|-------------|
 | 纯 cpp（无模板实例化） | `csrc/kernels/permutation.cpp` | `permutation` |
 
-kernel 内部按 `elem_bytes`（由 `in.dtype` 推断：bfloat16=2、int8=1）参数化行搬运粒度（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `dmi_config`、`dim * elem_bytes`）；元数据（counts/unp_idx）固定 int32；仅支持 `__DAV_C220_VEC__`。
+kernel 内部按 `elem_bytes`（由 `in.dtype` 推断：bfloat16=2、int8=1）参数化行搬运粒度（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `rowParams`、`dim * elem_bytes`）；元数据（counts/unp_idx）固定 int32；仅支持 `__DAV_C220_VEC__`。
 
 ## 实现原理
 
-kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口依次调用 `permutation1`/`permutation2`/`permutation3`），阶段间用 `ffts_cross_core_sync` + `wait_flag_dev` 做全 block 同步：
+kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口依次调用 `permutation1`/`permutation2`/`permutation3`），阶段间用 AscendC `CrossCoreSetFlag<0, PIPE_MTE3>` + `CrossCoreWaitFlag`（原 `ffts_cross_core_sync` + `wait_flag_dev`，R15-2 换出，指令逐位等价）做全 block 同步：
 
 ### 阶段 1：permutation1 —— 计数与组内序号（`csrc/kernels/permutation.cpp` 的 `permutation1`）
 
 - 专家区间按 block 切分：`experts_local / experts_remain` 均分 [start, end)，边界 block（block 0 与最后一个 block）被强制扩展到 [0, n_routed_experts)，但循环内跳过区间外的专家（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `experts_local`、`local_start = 0`、`local_end = n_routed_experts`）。
 - token 按 `TOKEN_TILE = 4096` 分块（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `#define TOKEN_TILE 4096`），每块把 routing 位图 tile 从 GM 搬到 UB（`routing`，约 `TOKEN_TILE * n_routed_experts / 8` 字节）。
 - 对本 block 负责的每个专家 e：标量扫描 tile 内所有 token，若位图命中则 `routing_count[i] = c[e]；c[e]++`（c 为该专家的 UB 计数器），随后把整段 `routing_count` 写到 `unp_idx[e, token_start : token_start+token_tile]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `routing_count[i] = c[curr_expert - local_start]`）。即 `[e, t]` 记录 token t 在专家 e 段内的相对行号。
-- 结束后把每个本地专家的计数 c 写到 GM 的 `counts[e]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `counts_local`、`copy_ubuf_to_gm_align_b32`）。
+- 结束后把每个本地专家的计数 c 写到 GM 的 `counts[e]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `countsGm`、`DataCopyPad(countsGm[local_start]`）。
 
 ### 阶段 2：permutation2 —— 前缀和（仅 block 0，`csrc/kernels/permutation.cpp` 的 `permutation2`）
 
 - 从 GM 读回 counts，标量累加得到每个专家的排他前缀和 `s[e]`（专家 e 段在 output 中的起始行号）与总和 `sum`（assert `sum <= max_expert_sorted`）。
-- `s[0..n_routed_experts)` 写入 `unp_idx` 的最后一列（即 `unp_idx + n_routed_experts*n_tokens*4` 处，`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `copy_ubuf_to_gm_align_b32(unp_idx + n_routed_experts * n_tokens`）；总和 `psum` 写入 `unp_idx[0]`（`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `*psum = sum`），因此 `[0,0]` 位置的序号被覆盖 —— 阶段 3/`unpermutation` 读取时对 `off_T == 0` 特判为 0（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `off_T == 0 ? 0`；`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `off_T == 0 ? 0`）。
+- `s[0..n_routed_experts)` 写入 `unp_idx` 的最后一列（即 `unp_idx + n_routed_experts*n_tokens*4` 处，`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `DataCopyPad(unpIdxGm[n_routed_experts * n_tokens]`）；总和 `psum` 写入 `unp_idx[0]`（`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `*psum = sum`），因此 `[0,0]` 位置的序号被覆盖 —— 阶段 3/`unpermutation` 读取时对 `off_T == 0` 特判为 0（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `off_T == 0 ? 0`；`csrc/kernels/unpermutation.h` 的 `unpermutation` 模板，关键字 `off_T == 0 ? 0`）。
 
 ### 阶段 3：permutation3 —— 数据散射（`csrc/kernels/permutation.cpp` 的 `permutation3`）
 
 - token 维多 block 并行：`for (curr_token = block_idx; curr_token < n_tokens; curr_token += block_num)`（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `for (curr_token = block_idx`）。
 - 每个 token：把该 token 的 routing 位图行搬入 UB（双缓冲 `routing[2]`），对 [start, end) 内每个命中专家 e：
     - 首个命中专家时把 `input[curr_token, :]` 整行搬入 UB（双缓冲 `row[2]`），后续命中专家复用该行（一个 token 被多个专家接收时只读一次 GM，`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `first_iter`、`row[curr]`）；当提供 `scale_in` 时，同一批次把该 token 的 FP32 scale 搬入 UB（双缓冲 `scaleSlot[2]`，与 `row[]` 共享同一 `curr` 事件 ID 序列）；
-    - 读 `unp_idx[e, curr_token]` 得组内行号 j，把该行写到 `output[s[e] + j, :]`（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `copy_ubuf_to_gm(output + (s[curr_expert] + j)`；s 为阶段 2 的前缀和，从 `starts` 区域重新搬入 UB，`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `copy_gm_to_ubuf_align_b32(s, starts`）；提供 `scale_out` 时，把该 token 的 scale 散射到 `scale_out[s[e] + j]`，使 scale 与行 1:1 对齐喂给 `GroupMatmulDeQuant`。
+    - 读 `unp_idx[e, curr_token]` 得组内行号 j，把该行写到 `output[s[e] + j, :]`（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `DataCopy(outputGm[rowOff]`；s 为阶段 2 的前缀和，从 `starts` 区域重新搬入 UB，`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `DataCopyPad(sUb, startsGm`）；提供 `scale_out` 时，把该 token 的 scale 散射到 `scale_out[s[e] + j]`，使 scale 与行 1:1 对齐喂给 `GroupMatmulDeQuant`。
 
 ### 流水线同步
 
-- 阶段 1/2 内部用 MTE2/MTE3 ↔ S 的 `set_flag`/`wait_flag` 保证搬运与标量读写顺序；
-- 阶段 3 用 `routing`/`row`/`scaleSlot` 双缓冲 + `PIPE_MTE3 → PIPE_MTE2` 的 EVENT_ID0/1 乒乓，使上一 token 的 MTE3 写回与下一 token 的位图读入重叠（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `routing[2]`、`row[2]`、`scaleSlot[2]`、`curr = 1 - curr`）；`scaleSlot` 与 `row` 一样按 `curr` 索引，确保相邻 token（不同 `curr`）的 scale 槽不交叠，由同一 `curr` flag 序列串行化 MTE2 载入与 MTE3 散射；
-- 三个阶段之间 `ffts_cross_core_sync(PIPE_MTE3, config)` + `wait_flag_dev(flag_id)` 全核同步（`csrc/kernels/permutation.cpp` 的 `permutation` 入口，关键字 `ffts_cross_core_sync`），保证 counts/starts 全部就绪后再进入下一阶段。
+- 阶段 1/2 内部用 MTE2/MTE3 ↔ S 的 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE3_S/S_MTE3>`（迁移前 `set_flag`/`wait_flag`）保证搬运与标量读写顺序；
+- 阶段 3 用 `routing`/`row`/`scaleSlot` 双缓冲 + `HardEvent::MTE3_MTE2` 的 EVENT_ID0/1 乒乓（迁移前 `PIPE_MTE3 → PIPE_MTE2`），使上一 token 的 MTE3 写回与下一 token 的位图读入重叠（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `routing[2]`、`rowUb[2]`、`scaleSlotUb[2]`、`curr = 1 - curr`）；`scaleSlot` 与 `row` 一样按 `curr` 索引，确保相邻 token（不同 `curr`）的 scale 槽不交叠，由同一 `curr` flag 序列串行化 MTE2 载入与 MTE3 散射；
+- 三个阶段之间 `CrossCoreSetFlag<0, PIPE_MTE3>(0)` + `CrossCoreWaitFlag(0)` 全核同步（`csrc/kernels/permutation.cpp` 的 `permutation` 入口，关键字 `CrossCoreSetFlag`），保证 counts/starts 全部就绪后再进入下一阶段。
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-三个阶段在各自函数入口用 `get_imm` 手工排布 UB（`csrc/kernels/permutation.cpp` 的 `permutation1` / `permutation2` / `permutation3`），阶段间以 `ffts_cross_core_sync` + `wait_flag_dev` 全核同步，同一 UB 地址空间被串行复用、每阶段从偏移 0 重新起排，占用取三阶段峰值而非求和。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：阶段 1/2 的缓冲与 dtype 无关（单占用列）；阶段 3 的 `row[]` 行缓冲按 `dim * elem_bytes` 缩放——BF16 路径 elem_bytes=2（行 14336 B）、INT8 路径（量化前置 dispatch）elem_bytes=1（行 7168 B），其余缓冲两条路径相同。典型配置（两路径同取）：n_routed_experts=256（DSV3 系 256 专家）、dim=7168、TOKEN_TILE=4096，占用差异仅来自 `elem_bytes`。
+三个阶段在各自函数入口手工排布 UB（整数偏移，`csrc/kernels/permutation.cpp` 的 `permutation1` / `permutation2` / `permutation3`），阶段间以 AscendC `CrossCoreSetFlag` + `CrossCoreWaitFlag` 全核同步，同一 UB 地址空间被串行复用、每阶段从偏移 0 重新起排，占用取三阶段峰值而非求和。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：阶段 1/2 的缓冲与 dtype 无关（单占用列）；阶段 3 的 `row[]` 行缓冲按 `dim * elem_bytes` 缩放——BF16 路径 elem_bytes=2（行 14336 B）、INT8 路径（量化前置 dispatch）elem_bytes=1（行 7168 B），其余缓冲两条路径相同。典型配置（两路径同取）：n_routed_experts=256（DSV3 系 256 专家）、dim=7168、TOKEN_TILE=4096，占用差异仅来自 `elem_bytes`。
 
 **AIV UB——阶段 1：permutation1（计数与组内序号；与 dtype 无关）**
 
@@ -105,3 +105,30 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 - 阶段 1 占用 = `n_routed_experts*4 + ROUND_UP(TOKEN_TILE*n_routed_experts/8, BLOCK_SIZE) + TOKEN_TILE*4`，随 n_routed_experts 线性增长（E 为 8 的倍数时约 516E+16384 B），TOKEN_TILE=4096 不变时 UB 隐含 E≤349，当前 E=256 尚余约 1/4 容量；
 - 阶段 3 的 `row[ping]` 双缓冲按 `dim*elem_bytes` 分档：BF16 每槽 14336 B、INT8 每槽 7168 B；`scaleSlot[ping]` 是 1 个 FP32 scale 的 32B 对齐搭带槽（`BLOCK_SIZE`），仅提供 `scale_in` 时使用；
 - kernel 内 `assert(sum <= max_expert_sorted)`（`csrc/kernels/permutation.cpp` 的 `permutation2`）校验的是 GM 排序缓冲区容量而非 UB；UB 布局无显式断言，容量约束隐含在 TOKEN_TILE 与专家数的取值中。
+
+## AscendC 迁移说明（路线 A：保结构换 API）
+
+内核已从 CCE 内联 API 迁移到 AscendC 官方 API：三个阶段函数骨架、UB 布局（偏移逐字节不变，`get_imm` 已换算为等值整数偏移）、事件编排、`extern "C" permutation` 入口签名与 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0)`、`__DAV_C220_VEC__` 守卫全部保留，数值逐位一致。全核阶段同步原为 `ffts_cross_core_sync`/`wait_flag_dev`（R13 判为无等价而保留），R15-2 核验 dav_c220 impl 后已换 AscendC `CrossCoreSetFlag<0, PIPE_MTE3>(0)`/`CrossCoreWaitFlag(0)`（NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag)，逐位等价；mode 0 = 同核型广播）。逐项映射：
+
+| 原 CCE | AscendC | 备注 |
+|---|---|---|
+| `vector_dup(c, 0, rep, 1, 1, 8, 1)` | `Duplicate(cUb, 0, rep * 64)` | count 取包络（rep × 每 repeat 64 个 uint32 lane），repeat 取整的尾部越写行为与迁移前一致 |
+| `copy_gm_to_ubuf(routing, …, DIV_ROUND_UP(bytes, BLOCK_SIZE), 0, 0)` | `DataCopy(routingUb, routingGm[…], DataCopyParams(1, lenBurst, 0, 0))` | lenBurst 仍为 32B 块数；块取整的 GM 尾部越读（最后一个 tile）逐位保留 |
+| `copy_ubuf_to_gm_align_b32(gm, ub, 0, 1, bytes, 0, 0, 0, 0)` | `DataCopyPad(gmT[…], ubT, DataCopyExtParams(1, bytes, 0, 0, 0))` | dav_c220 上 T=uint32/float 的 DataCopyPad 直落同一条 align_b32 原语，blockLen 即原 uint32 字节 lenBurst |
+| `copy_gm_to_ubuf_align_b32(s, starts, …)` | `DataCopyPad(sUb, startsGm, DataCopyExtParams, DataCopyPadExtParams<uint32_t>())` | GM→UB 方向须显式第 4 参，NSDMI 全零 = 原 left/rightPadding 0 |
+| `copy_gm_to_ubuf_align_b16(scaleSlot, …, sizeof(float), …)` | `DataCopyPad(scaleSlotUb, scaleInGm[…], …, DataCopyPadExtParams<float>())` | T=float 落 b32 而非原 b16：同样搬 4 字节，GM 侧 float 张量天然 4B 对齐 |
+| `__set_dmi_config(0, 1, lenBurst, 0, 0)` + config 形态 copy | `DataCopyParams(1, lenBurst, 0, 0)` + `DataCopy(…)` | 字段一一对应（blockLen 单位 32B 块），sid 固化 0 |
+| `set_flag`/`wait_flag(PIPE_A, PIPE_B, ID)` | `SetFlag`/`WaitFlag<HardEvent::A_B>(ID)` | 运行时 curr 事件 ID（0/1 乒乓）合法 |
+| `pipe_barrier(PIPE_V)` / `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_V>()` / `PipeBarrier<PIPE_ALL>()` | |
+| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | 含入口处的 `block_idx == 0` 判定 |
+| `*((__gm__ uint32_t *)(unp_idx + off_T))` | `unpIdxGm.GetValue(off_T / sizeof(uint32_t))` | GM 标量读（S 管道同一条解引用） |
+| `set_atomic_none` + `set_mask_norm` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask((uint64_t)-1,(uint64_t)-1)`（permutation1/permutation3 入口，原样保留） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态（permutation2 基线本无此对，不添加） |
+
+迁移决策与保留项：
+
+- **同址双绑定**：`c`/`s`/`psum`/`routing_count` 标量表保留裸 `__ubuf__` 指针供 S 管道标量读写，同时按同地址绑 `LocalTensor` 供 AscendC 搬运/向量调用；routing 位图保留 `__ubuf__ uint64_t *`（permutation3 为数组形态）供共享头 `bitmapTest`，另绑 `LocalTensor<uint8_t>` 供 DataCopy（unpermutation/reorder_moe 同款）。
+- **UB 布局**：三阶段偏移改为整数表达式（原 `get_imm(s + n_routed_experts)` 等指针算术换算为等值字节偏移），布局与迁移前逐字节一致；permutation3 的 `row`/`scaleSlot` 只被 MTE 触达，不再保留裸指针。
+- **空 scale 指针**：`scaleInGm`/`scaleOutGm` 以空基址无条件绑定（SetGlobalBuffer 只写地址成员），拷贝仍由 `scale_in != nullptr` 守卫，从不解引用。
+- **保留的预存在行为**（迁移前后一致，不修）：① permutation1 末 tile 的 routing 位图 GM 读按 32B 块取整（越读 ≤31B，multi-tile 场景实际触达且通过）；② n_routed_experts 非 64 整倍数（如 160）时 `Duplicate` 包络计数把 `c` 越写进 routing 区（routing 随后被 GM 搬入覆盖，无外泄）；③ 位图行宽 `n_routed_experts/8` 非 32 整倍数时（如 160 → 20B）GM 源/目的地址非 32B 对齐（MTE 对 GM 侧宽容）。
+
+验证（NPU，`tests/kernels/permutation.py`）：160/256/384 × fp32/bf16/int8（int8 含 scale 搭带，`experts_sorted`/`scales_out` 对拍 atol=0）+ 8192 token 三 tile 尾块场景，迁移前后 13/13 全 PASS、输出逐行一致；bf16 场景同时复验已迁移的 unpermutation 组合路径。

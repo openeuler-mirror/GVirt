@@ -42,5 +42,29 @@ def test_add(runtime, dtype, seed):
     torch.testing.assert_close(standard, z, atol=1e-5, rtol=1e-3)
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [(8, 2041), (13, 999), (1, 17)],
+    ids=lambda x: f"{'x'.join(map(str, x))}",
+)
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_add_unaligned_rows_rejected(runtime, dtype, shape):
+    """A row width not a multiple of 16 must be rejected by the host.
+
+    The kernel stages whole rows through block-aligned GM/UB DMA windows, so
+    such a width misaligns both the GM row addresses and the UB staging
+    window — the device faults with 507035 (verified on the legacy build
+    too). The host used to let it through; now it fails fast.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype)
+    y = torch.randn(shape, dtype=dtype)
+    z = torch.empty(shape, dtype=dtype)
+
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="multiple of 16"):
+        add(runtime, x, y, z)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

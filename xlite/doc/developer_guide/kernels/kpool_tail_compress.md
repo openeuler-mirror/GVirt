@@ -70,8 +70,8 @@ workspace 类参数:无。`tailCache` 为原位读写,`indexerCache` 为纯输�
 | dtype 变体 | 源文件 | 说明 |
 |---|---|---|
 | `kpool_tail_compress_float` / `kpool_tail_spill_float` | `csrc/kernels/kpool_tail_compress_float.cpp` | indexerCache 存 fp32,accF 直接 store |
-| `kpool_tail_compress_float16_t` / `kpool_tail_spill_float16_t` | `csrc/kernels/kpool_tail_compress_float16_t.cpp` | indexerCache 存 fp16,store 前 `vconv_f322f16` |
-| `kpool_tail_compress_bfloat16_t` / `kpool_tail_spill_bfloat16_t` | `csrc/kernels/kpool_tail_compress_bfloat16_t.cpp` | indexerCache 存 bf16,store 前 `vconv_f322bf16r` |
+| `kpool_tail_compress_float16_t` / `kpool_tail_spill_float16_t` | `csrc/kernels/kpool_tail_compress_float16_t.cpp` | indexerCache 存 fp16,store 前 `Cast(..., CAST_RINT)` 降宽 |
+| `kpool_tail_compress_bfloat16_t` / `kpool_tail_spill_bfloat16_t` | `csrc/kernels/kpool_tail_compress_bfloat16_t.cpp` | indexerCache 存 bf16,store 前 `Cast(..., CAST_RINT)` 降宽 |
 
 FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tailCache 恒为 fp32**,与 dtype 变体无关——模板参数只选择 indexerCache 的 store 宽度;host 校验 `k.dtype != FP32 || gate.dtype != FP32` 即抛错。spill kernel 本身无 dtype 相关存储(tailCache/k/gate 全 fp32),仍按 dtype 名各导出一份实例,使 host 侧分派逻辑保持不变。host 分派段(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`,关键字 `aclrtlaunch_kpool_tail_compress_`)按 `indexerCache.dtype` 在 FP32/FP16/BF16 三者中选择,其余 dtype 抛错。
 
@@ -95,15 +95,15 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 2. **请求归属**:线性扫 `queryStartLoc`,最后一个 `start <= ti` 的 r 即所属请求;`seqLen = cachedLens[r] + lens[r]`,`reqStart = seqLen - lens[r]` 为本 batch 起始(与 `indexer_topk`/compressor 家族的 metadata 约定一致)。
 3. **池窗口收集**(`KpoolTailCompress::GatherWindow`):对池内每个槽位 p,`poolPos = pos - (kpool-1-p)`、`eff = max(poolPos, 0)`,三分支:
    - `poolPos >= reqStart && poolPos < seqLen`(本 batch 行):`srcRow = prevEnd + eff - reqStart`(`prevEnd = queryStartLoc[r]`),钳制到 `[0, numTokens-1]` 后用 `LoadRowF32` 把 k 行、gate 行各搬一份进 `kF`/`gF` 的第 p 行;
-   - `poolPos >= 0`(历史行):`physical = tailBlockTable[r]`,`pageOffset = eff % cap`,从 `tailCache + physical*tailStrideT + pageOffset*2*headDim` 读 k 行、`+headDim` 处读 gate 行;`physical` 越界(`< 0` 或 `>= tailBlocks`)时用 `vector_dup(0)` 填零;
-   - `poolPos < 0`(位置 0 之前):`vector_dup(0)` 填零。
-   每次行加载经 `pipe_barrier(PIPE_MTE2)` + `set_flag/wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0)` 保证 MTE2→V 的数据可见。
-4. **压缩计算**(`KpoolTailCompress::CompressAndStore`,全向量指令):
-   - 加权得分:逐池行 `vadd(gF[p], gF[p], apeF[p])` 得 `scores_p = gate_p + ape_p`;
-   - 数值稳定 softmax:先 `vmax` 链跨池行取逐维最大值进 `maxF`,再逐行 `vsub` 减 max、`vexp`;`vadd` 链累加得 `sumF`;
-   - 加权求和:逐行 `vmul(tmpF, kF[p], gF[p])` + `vadd(accF, accF, tmpF)` 累加,最后 `vdiv(accF, accF, sumF)` 归一;
-   - 每条向量指令后 `pipe_barrier(PIPE_V)` 串行定序(单程序内无流水重叠,正确性优先)。
-5. **分页 store**:池槽 `slot` 映射到 `(indexerBlock = slot / indexerBlockSize, indexerOffset = slot % indexerBlockSize)`,目标地址 `indexerCache + indexerBlock*idxStrideT + indexerOffset*headDim`(`idxStrideT` 为 indexerCache 的 dim-0 stride,dense 时等于 `indexerBlockSize*headDim`)。fp32 变体直接 `copy_ubuf_to_gm(accF)`;fp16/bf16 变体先经 `ConvFloatToHalf`(`vconv_f322f16` / `vconv_f322bf16r`,按 `VECTOR_MAX_REPEAT` 分段)降到 `gTmpD` 再搬运。每次 store 前 `set_flag/wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0)` 等 V 计算完成,`pipe_barrier(PIPE_MTE3)` 等写出排空;末尾再以 `set_flag/wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0)` 做 MTE3→MTE2 反向 fence,保证同一程序处理下一个 token 的 MTE2 装载不会越过本 token 的 MTE3 写出。
+   - `poolPos >= 0`(历史行):`physical = tailBlockTable[r]`,`pageOffset = eff % cap`,从 `tailCache + physical*tailStrideT + pageOffset*2*headDim` 读 k 行、`+headDim` 处读 gate 行;`physical` 越界(`< 0` 或 `>= tailBlocks`)时用 `Duplicate(0)` 填零;
+   - `poolPos < 0`(位置 0 之前):`Duplicate(0)` 填零。
+   每次行加载经 `PipeBarrier<PIPE_MTE2>()` + `SetFlag/WaitFlag<HardEvent::MTE2_V>(EVENT_ID0)` 保证 MTE2→V 的数据可见。
+4. **压缩计算**(`KpoolTailCompress::CompressAndStore`,全向量指令,均 Level-2 count 形态):
+   - 加权得分:逐池行 `Add(gF[p], gF[p], apeF[p])` 得 `scores_p = gate_p + ape_p`;
+   - 数值稳定 softmax:先 `Max` 链跨池行取逐维最大值进 `maxF`,再逐行 `Sub` 减 max、`Exp`;`Add` 链累加得 `sumF`;
+   - 加权求和:逐行 `Mul(tmpF, kF[p], gF[p])` + `Add(accF, accF, tmpF)` 累加,最后 `Div(accF, accF, sumF)` 归一;
+   - 每条向量指令后 `PipeBarrier<PIPE_V>()` 串行定序(单程序内无流水重叠,正确性优先)。
+5. **分页 store**:池槽 `slot` 映射到 `(indexerBlock = slot / indexerBlockSize, indexerOffset = slot % indexerBlockSize)`,目标地址 `indexerCache[indexerBlock*idxStrideT + indexerOffset*headDim]` 视图(`idxStrideT` 为 indexerCache 的 dim-0 stride,dense 时等于 `indexerBlockSize*headDim`)。fp32 变体直接 `DataCopy(indexerCache[...], accF)`;fp16/bf16 变体先经 `ConvFloatToHalf`(单条 `Cast(..., CAST_RINT)`,保留按 `VECTOR_MAX_REPEAT` 分段的循环骨架)降到 `gTmpD` 再搬运。每次 store 前 `SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` 等 V 计算完成,`PipeBarrier<PIPE_MTE3>()` 等写出排空;末尾再以 `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)` 做 MTE3→MTE2 反向 fence,保证同一程序处理下一个 token 的 MTE2 装载不会越过本 token 的 MTE3 写出。
 
 ### spill:KpoolTailSpill
 
@@ -111,7 +111,7 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 
 1. **任务分解**:`reqId = pid / cap`,`retainedOffset = pid % cap`;`row = queryStartLoc[reqId] + lens[reqId] - 1 - retainedOffset`,即该请求本 batch 的末尾第 `retainedOffset` 条保留行;`valid = (row >= start) && (row >= 0) && (row < numTokens)`,不满足直接返回(`retainedOffset >= lens[reqId]` 的任务自然落空)。
 2. **ring 槽寻址**:`pos = positions[row]`、`physical = tailBlockTable[reqId]`;`pos < 0` 或 `physical` 越界时返回;目标地址 `physical*tailStrideT + (pos % cap)*2*headDim`(逻辑槽公式与原生 tail builder 的 `block*cap + pos%cap` 一致,dim-0 页 padding 由 `tailStrideT` 吸收)。
-3. **两段写入**:k 行 `LoadRowF` 进 `rowF` → `set_flag/wait_flag(PIPE_V, PIPE_MTE3)` → `copy_ubuf_to_gm` 写 `tailCache + addr` → `pipe_barrier(PIPE_MTE3)`;随后 `set_flag/wait_flag(PIPE_MTE3, PIPE_V)` + `set_flag/wait_flag(PIPE_MTE3, PIPE_MTE2)` 双 fence(k 的 MTE3 store 排空后,才允许 `rowF` 被 gate 的 MTE2 装载/V 读取覆写);gate 行同流程写 `tailCache + addr + headDim`,再以 MTE3→MTE2 fence 收尾。
+3. **两段写入**:k 行 `LoadRowF` 进 `rowF` → `SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` → `DataCopy` 写 `tailCache[addr]` → `PipeBarrier<PIPE_MTE3>()`;随后 `SetFlag/WaitFlag<HardEvent::MTE3_V>(EVENT_ID0)` + `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)` 双 fence(k 的 MTE3 store 排空后,才允许 `rowF` 被 gate 的 MTE2 装载/V 读取覆写);gate 行同流程写 `tailCache[addr + headDim]`,再以 MTE3→MTE2 fence 收尾。
 
 ### host 侧约束(fail-closed 校验)
 
@@ -130,6 +130,21 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 ### 两个 kernel 的顺序依赖
 
 compress 读 ring 的历史行、spill 覆写同一批 ring 行,二者通过同 stream 顺序下发实现"先读后写"(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`,compress launch 在前、spill launch 在后):同 stream 上的 kernel 串行执行,spill 不会在 compress 仍在读取时覆盖历史行。两 kernel 之间无显式同步标志。
+
+### AscendC 迁移注记(路线 A)
+
+两个 kernel 已按路线 A 完成 CCE 内联 API → AscendC 迁移:类骨架、方法划分、UB 布局、逐条事件编排逐字节保持,仅替换调用表面(`set_atomic_none`→`SetAtomicNone`;`copy_gm_to_ubuf`/`copy_ubuf_to_gm`→`DataCopy` 块参数形态 `DataCopyParams(1, lenBurst, 0, 0)`,字段与 CCE 位实参一一对应、sid 固化 0;`vadd`/`vsub`/`vmul`/`vdiv`/`vmax`→`Add`/`Sub`/`Mul`/`Div`/`Max`、`vexp`→`Exp`、`vector_dup`→`Duplicate`、`vconv_f322f16r`/`vconv_f322bf16r`→`Cast(..., CAST_RINT)`,均 Level-2 count 形态;`set_flag`/`wait_flag`/`pipe_barrier`→`SetFlag`/`WaitFlag<HardEvent::...>`/`PipeBarrier<PIPE_...>()` 逐条平移)。本算子特有的处理:
+
+| 迁移点 | AscendC 处理 | 说明 |
+|---|---|---|
+| `__gm__ T *` 类成员 + 指针算术 | `GlobalTensor<T>` 成员 + `SetGlobalBuffer` 一次绑定,行/槽寻址经 `gm[elemOffset]` 视图 | 逐元素标量读(`slotMapping[ti]`、`positions[ti]`、`queryStartLoc[r]` 等)改走 `GetValue(i)`(embed/dequant 先例);`GlobalTensor<int64_t>` 为本算子新触达的 dtype(positions) |
+| `__ubuf__ T *` 成员 + `reinterpret_cast((uintptr_t)off)` | `LocalTensor<T>(TPosition::VECCALC, off, 段容量)` 三参构造拷贝赋值 | 0 基窗口偏移直接作 `bufferAddr`(transpose/beta_decay 先例),256B 段布局逐字节一致 |
+| 原 repeat 形向量指令(`headRepeat` 个 repeat、全掩码、连续 stride) | Level-2 count API 取包络 `calcCount = headRepeat × 64` | host 已校验 `headDim % 64 == 0`,包络 == 精确值;`ConvFloatToHalf` 的 `VECTOR_MAX_REPEAT` 分段循环保留,每段 count 取同包络(headDim ≤ 256 时恒单段) |
+| `ConvFloatToHalf` 的 fp16/bf16 dtype 分支 | 收敛为单条 `Cast(..., CAST_RINT)` | 两个 legacy 变体同为 round-to-nearest-even 后缀(`r`),仅 dst 宽度差异由 LocalTensor 模板参数携带(muls 先例) |
+| GM↔UB 单 burst 搬运 | `DataCopy` + `DataCopyParams(1, nBlocks, 0, 0)` | `lenBurst` 仍以 32B 块计(nBlocks = `DIV_ROUND_UP(bytes, 32)`),与原 `copy_gm_to_ubuf` 位实参一一对应;本算子无需 `DataCopyPad`(host 强制 headDim % 64 == 0,全部地址/长度 32B 对齐) |
+| `set_mask_norm` + `set_vector_mask(-1,-1)` 全局初始化 | 保留(两个类的 `Init` 内、`SetAtomicNone()` 之后) | 入口把掩码模式钉死为 bit 模式 + 全 1 掩码,防止同核上一内核残留 count 模式使后续位掩码被误读为计数 |
+
+迁移前后 `tests/kernels/kpool_tail_compress_chain.py` 全部 13 场景(3 dtype × S3A/S3A-PITCHED/S3B/S3A-D256 + headDim 对齐拒绝)逐场景误差值一致,数值逐位不变。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

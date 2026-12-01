@@ -23,83 +23,71 @@ Python 调用方式（`tests/kernels/test_add.py` 的 `add(rt, x, y, z)` 调用�
 | float16_t | `csrc/kernels/add_float16_t.cpp` | `add_float16_t` |
 | bfloat16_t | `csrc/kernels/add_bfloat16_t.cpp` | `add_bfloat16_t` |
 
-仅支持 `__DAV_C220_VEC__`（向量核），非该架构时导出空实现（`csrc/kernels/add.h` 的 `ADD_FUNC_DEFINE` 宏 `#else` 空实现分支）。
+仅支持向量核通道（`__DAV_C220_VEC__`，`csrc/kernels/add.h` 的编译守卫），非该架构时 `ADD_FUNC_DEFINE` 宏导出空实现。
 
 ## 实现原理
 
 ### 整体数据流
 
-每个 block（AI Vector Core）以"行"为单位处理：`for (process = block_idx; process < x_numel; process += block_num)`（`csrc/kernels/add.h` 的 `add` 模板函数，关键字 `for (process = block_idx`），即行间由多 block 并行（block 间步长为 `block_num`），行内 `y_numel` 个元素一次性整体搬入 UB 处理。单行数据流为：
+`csrc/kernels/add.h` 的模板函数 `add<Dtype>`（无 kernel 类、无 TPipe/TQue，LocalTensor 经 (TPosition, addr, size) 三参构造直接绑定 UB 字节偏移）。每个 block（AIV）以"行"为单位处理：`for (process = GetBlockIdx(); process < x_numel; process += GetBlockNum())`，行间多 block 并行；行整体搬入 UB（无行内分块），单行数据流为：
 
-GM(x 行) --MTE2--> UB(t1_dtype) --V: vconv--> UB(t1_float) \
-GM(y 行) --MTE2--> UB(t2_dtype) --V: vconv--> UB(t2_float) \
---V: vadd--> UB(t1_float) --V: vconv 舍入--> UB(t2_float) --MTE3--> GM(z 行)
-
-### UB 内存布局
-
-通过 `get_imm` 在编译期分配 4 个连续 UB 缓冲区（`csrc/kernels/add.h` 的 `add` 模板函数，关键字 `get_imm`），偏移按 dtype 尺寸（fp16/bf16 均为 2 字节）计算：
-
-| 缓冲区 | 偏移 | 大小 | 用途 |
-|--------|------|------|------|
-| t1_dtype | 0 | y_numel*2B | x 行的原始 dtype 数据 |
-| t2_dtype | y_numel*2 | y_numel*2B | y 行的原始 dtype 数据 |
-| t1_float | y_numel*4 | y_numel*4B | x 转换后的 float32（同时作为 vadd 的目的缓冲） |
-| t2_float | y_numel*8 | y_numel*4B | y 转换后的 float32；vconv 回 dtype 后作为 MTE3 搬出缓冲 |
-
-四段流水（t1_dtype / t2_dtype / t1_float / t2_float）使下一次迭代的 MTE2 搬入可以与当前迭代的 V 计算、MTE3 搬出重叠。注意 `y_numel * sizeof(Dtype)` 会向上取整到 32B 的 BLOCK_SIZE 粒度做搬运，因此 y_numel 较小时 UB 实际占用略大于标称大小。
+```text
+GM(x 行) --MTE2: DataCopy(块取整 copy_len)--> UB(t1_dtype)
+GM(y 行) --MTE2: DataCopy(块取整 copy_len)--> UB(t2_dtype)
+UB(t1_dtype) --V: Cast CAST_NONE--> UB(t1_float)
+UB(t2_dtype) --V: Cast CAST_NONE--> UB(t2_float)
+UB(t1_float) --V: Add(t1_float, t1_float, t2_float)--> UB(t1_float)   // fp32 原地
+UB(t1_float) --V: Cast CAST_RINT--> UB(t2_out == t2_float 同址)        // 舍回 dtype
+UB(t2_out)  --MTE3: DataCopy(块取整 copy_len)--> GM(z 行)
+```
 
 ### 向量计算步骤
 
-fp16/bf16 输入均升精度到 fp32 计算（`csrc/kernels/add.h` 的 `add` 模板函数，关键字 `vconv_f162f32` / `vadd` / `vconv_f322f16r` 的 V 计算段）：
+fp16/bf16 输入均升精度到 fp32 计算：
 
-1. `vconv_f162f32` / `vconv_bf162f32`：x、y 分别转 float32（repeat 数 `vec_repeat_float = DIV_ROUND_UP(y_numel * 4, 256)`）；
-2. `vadd`：`t1_float = t1_float + t2_float`，fp32 加法；
-3. `vconv_f322f16r` / `vconv_f322bf16r`：结果舍入（round-to-nearest-even）转回原 dtype，写入 t2_float。
+1. `Cast(t1_float, t1_dtype, RoundMode::CAST_NONE, y_numel)` / `Cast(t2_float, t2_dtype, ...)`：x、y 分别转 float32（Level-2 count API，count 为行内精确元素个数，内部按 mask count 模式自动跨 repeat 迭代）；
+2. `Add(t1_float, t1_float, t2_float, y_numel)`：fp32 原地加法（dst == src0，等价 legacy `vadd(t1, t1, t2)`；向量单元按 lane 升序先读后写，无写后读冲突）；
+3. `Cast(t2_out, t1_float, RoundMode::CAST_RINT, y_numel)`：结果按 round-to-nearest-even 舍回原 dtype（对应 legacy `vconv_f322f16r` / `vconv_f322bf16r`）。
 
-每条向量指令后都有 `pipe_barrier(PIPE_V)` 保证指令间依赖。
+### 流水线同步（手工 set_flag/wait_flag 编排）
 
-### 流水线同步（set_flag / wait_flag）
+不使用 TQue：三级流水（MTE2 搬入 / V 计算 / MTE3 搬出）由 `SetFlag`/`WaitFlag` 手工编排（与迁移前 CCE 事件编组逐条对应）：
 
-使用 3 个 event id 协调 MTE2（搬入）/ V（计算）/ MTE3（搬出）三条流水（`csrc/kernels/add.h` 的 `add` 模板函数，关键字 `set_flag` / `wait_flag` 流水同步段）：
+- `HardEvent::V_MTE2`（EVENT_ID0=x、EVENT_ID1=y）：MTE2 装载完成 → V 可读；V 读完释放缓冲 → MTE2 可复用（下一行迭代）；
+- `HardEvent::MTE3_V`（EVENT_ID0）：V 写完 t2_out → MTE3 可搬出；MTE3 搬完 → V 可复用 t2_out（下一行）；
+- 入口先置三面旗语（`SetFlag<V_MTE2>` ×2 + `SetFlag<MTE3_V>`），使首次迭代免等；
+- `t2_out` 与 `t2_float` 绑定同一 UB 地址：fp32 中转与 MTE3 搬出缓冲按行复用（上轮搬出完成后经 `WaitFlag<MTE3_V>` 才重新写）；
+- kernel 退出前 `WaitFlag` 三面收尾 + `PipeBarrier<PIPE_ALL>` 保证在飞事件清空。
 
-- 初始：`set_flag(PIPE_MTE3, PIPE_V, ID0)`（t2_float 空闲）、`set_flag(PIPE_V, PIPE_MTE2, ID0/ID1)`（t1_dtype/t2_dtype 空闲），使首次迭代无需等待；
-- MTE2 搬 x：`wait_flag(PIPE_V, PIPE_MTE2, ID0)` 等 V 释放 t1_dtype → 搬运 → `set_flag(PIPE_MTE2, PIPE_V, ID0)` 通知 V；
-- MTE2 搬 y：同上使用 EVENT_ID1；
-- V 转 x：`wait_flag(PIPE_MTE2, PIPE_V, ID0)` 等数据就绪，转换完成后 `set_flag(PIPE_V, PIPE_MTE2, ID0)` 归还 t1_dtype 给下一次迭代的 MTE2；
-- V 转 y：需先 `wait_flag(PIPE_MTE3, PIPE_V, ID0)`（上一轮 MTE3 已搬完 t2_float），完成后归还 t2_dtype；
-- MTE3 搬出：V `set_flag(PIPE_V, PIPE_MTE3, ID0)` → MTE3 `wait_flag` 后 `copy_ubuf_to_gm`，完成后 `set_flag(PIPE_MTE3, PIPE_V, ID0)` 归还 t2_float。
+原地更新（z 与 x 为同一 GM tensor）安全性：每行只归属一个 block，同一行的 MTE3 写在其 MTE2 读之后（同 block 内事件严格排序），无读写竞争。
 
-内核退出前 `wait_flag` 收尾并 `pipe_barrier(PIPE_ALL)` 确保全部流水完成（`csrc/kernels/add.h` 的 `add` 模板函数，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。
+### UB 内存布局
+
+四段同址布局（UB 字节偏移），fp16/bf16（2B）下总占用 `12 * y_numel` B：
+
+| 缓冲 | 偏移（字节） | 大小（字节） | 用途 |
+|------|-------------|-------------|------|
+| t1_dtype | `0` | 2*y_numel | x 行原始 dtype（MTE2 搬入 / Cast 源） |
+| t2_dtype | `y_numel * 2` | 2*y_numel | y 行原始 dtype |
+| t1_float | `y_numel * 4` | 4*y_numel | x 升精度 fp32；Add 的原地目的 |
+| t2_float / t2_out | `y_numel * 8` | 4*y_numel | y 升精度 fp32；结果舍回 dtype 后同址复用为 MTE3 搬出缓冲 |
+
+容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 UB_BANK_SIZE 4KB × UB_BANK_NUM 48）。fp16/bf16 同为 2B，占用与 dtype 无关：`12 * y_numel` ≤ 192KB 给出 **y_numel ≤ 16384 的隐性上限**（与 legacy 相同，无解除、无保护——超大 y_numel 需 host 侧先行切分）。
 
 ### 边界处理
 
-- GM↔UB 搬运的 burst 数按 `DIV_ROUND_UP(y_numel * sizeof(Dtype), BLOCK_SIZE)` 向上取整（32B 对齐），末尾可能的越界部分只影响 UB 内无效数据，最终按同样取整字节数写出，不会越界写 GM（z 每行长度与 x/y 相同）；
-- 要求 `y_numel` 每行数据能放入 UB（单行整体处理，无行内分块）；
-- 尾部元素若不满足 256B repeat 对齐，vconv/vadd 按取整后的 repeat 数执行，UB 中的 padding 数据不参与正确性（写出长度同样按 32B 取整）。
+- **行宽必须 32B 对齐**：行整体经块对齐 GM/UB DMA 窗口搬运，`y_numel` 非 16 倍数时 GM 行地址与 t2_out UB 窗口双双失对齐，设备以 507035 拒绝（legacy 同样如此，实测确认）。host 侧 `XliteOpAdd` 以 `y_numel % 16` 校验 fail fast（非对齐直接抛错，见 `tests/kernels/test_add.py` 的 `test_add_unaligned_rows_rejected`）；
+- GM→UB 搬入按 `ROUND_UP(y_numel * sizeof(Dtype), BLOCK_SIZE)` 取 32B 粒度（`copy_len` 元素），对齐行宽下 `copy_len == y_numel` 无多读；GM←UB 搬出同窗块拷贝，与搬入对称；
+- 每 step 的 `Cast`/`Add` 均以精确 `y_numel` 计数，padding 数据不参与正确性。
 
-### 片上缓冲分配与占用汇总（AIV UB）
+### 占用汇总（AIV UB）
 
-`add`（`csrc/kernels/add.h` 的 `add` 模板函数）为纯 AIV 算子，片上缓冲只有 UB：入口处以 `get_imm` 偏移把 4 个连续缓冲排成一段，自偏移 0 起依次为 t1_dtype/t2_dtype/t1_float/t2_float，每份大小随运行期 `y_numel` 缩放。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank）；无 L1/L0A/L0B/L0C 占用。dtype 记法：Dtype 为 x/y/z 元素类型，fp16/bf16 均为 2B，UB 布局与 dtype 无关，下表单占用列。典型配置：残差累加场景取 DSV4 hiddenSize=4096（每次处理元素数 y_numel=4096）；占用随 y_numel 线性，上限 y_numel=16384（总占用 12×y_numel B ≤ 192KB）。
-
-**AIV UB（容量 192KB）**
-
-| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | y_numel=4096 占用（B） |
-|---|---|---|---|---|---|
-| `t1_dtype` | `y_numel` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID0） | `y_numel*sizeof(Dtype)` | 8192 |
-| `t2_dtype` | `y_numel` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID1） | `y_numel*sizeof(Dtype)` | 8192 |
-| `t1_float` | `y_numel` 个 float | float | 1（V 内部顺序复用，无独立事件） | `y_numel*sizeof(float)` | 16384 |
-| `t2_float` | `y_numel` 个 float | float | 1（V↔MTE3，事件 ID0） | `y_numel*sizeof(float)` | 16384 |
-| **合计** | | | | | **49152** |
-
-**占用汇总**（vs 硬件容量）：
-
-| 存储级 | 硬件容量 | 占用（B） | 占比 |
-|---|---|---|---|
-| UB | 192 KB | 49152 | 25.0% |
+| 存储级 | 硬件容量 | 占用 |
+|---|---|---|
+| UB | 192 KB | `12 * y_numel` B（4096 → 24%，8192 → 48.1%，16384 → 100% 上限） |
 
 要点：
 
-- **容量约束完全隐式，无 assert、无 host 校验**：总占用 `12*y_numel` B 须 ≤ 192KB，即 `y_numel <= 16384`；超限无任何保护，上文边界处理「单行整体处理，无行内分块」即指此约束；
-- fp16/bf16 同为 2B，占用与 dtype 无关；4 个缓冲各持 1 份、跨迭代轮转复用（非成对乒乓），流水重叠来自四段轮转而非乒乓份数；
-- 两个 fp32 缓冲（合计 32768 B）是占用大头，占合计的 2/3——升精度计算使 fp32 中转成为必要开销；
-- GM↔UB 搬运 burst 按 `DIV_ROUND_UP(y_numel*sizeof(Dtype), 32)` 取 32B 粒度，`y_numel` 非 16 对齐时实际占用略高于标称（见上文 UB 内存布局）。
+- 占用大头是 fp32 中转（8B/元素）与 dtype 双缓冲（4B/元素）；
+- 与 legacy 完全同布局、同上限：本迁移是等价重写（API 替换 + 精确 pad 搬出加固），不改流水结构、不加行内分块；
+- GM↔UB 搬运中读入按 32B 粒度取整（多读不计算）、写出按精确字节 pad。

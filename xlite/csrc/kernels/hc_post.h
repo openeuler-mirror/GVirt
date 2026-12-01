@@ -10,7 +10,7 @@
 //   x [m, D] bf16, residual [m, H, D] bf16, y [m, H, D] bf16
 //   post [m, H] fp32, comb [m, H*H] fp32 (comb[h*H+k]: h=source, k=output)
 //   y[k,d] = post[k]*x[d] + sum_h comb[h,k]*residual[h,d]
-// term2 (K=H GEMM) runs as pure-Vector vaxpy accumulation. One kernel fuses term1 (vmuls)
+// term2 (K=H GEMM) runs as pure-Vector Axpy accumulation. One kernel fuses term1 (Muls)
 // + term2 + bf16<->fp32 cast (fp32 compute). in-place (residual==y): read all H source
 // streams before writing any output. Tiling: m across cores, D in dTile chunks, ping-pong.
 template <typename Dtype>
@@ -18,11 +18,9 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                         __gm__ Dtype *residual, __gm__ Dtype *y, uint32_t m, uint32_t hcMult,
                         uint32_t hidden)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
-
-    constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
 
     // dTile<=2048: dual slot + residualFp32[H*dTile] (the big one) fits 192KB UB.
     const uint32_t dTile = hidden < 2048 ? hidden : 2048;
@@ -36,110 +34,142 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
     const uint64_t residualFp32Len = ROUND_UP(hcMult * dTile * sizeof(float), UB_BUF_ALIGN_SIZE);
     const uint64_t residualDtypeLen = ROUND_UP(hcMult * dTile * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
 
+    // GM tensors: one SetGlobalBuffer per operand, row addressing via gm[elemOffset] views.
+    GlobalTensor<Dtype> xGm;
+    GlobalTensor<float> postGm;
+    GlobalTensor<float> combGm;
+    GlobalTensor<Dtype> residualGm;
+    GlobalTensor<Dtype> yGm;
+    xGm.SetGlobalBuffer(x);
+    postGm.SetGlobalBuffer(post);
+    combGm.SetGlobalBuffer(comb);
+    residualGm.SetGlobalBuffer(residual);
+    yGm.SetGlobalBuffer(y);
+
+    // UB layout byte-identical to the legacy __ubuf__ pointer plan (raw 0-based offsets).
+    // LocalTensors bind those offsets via the official (TPosition, addr, size) ctor, which
+    // fills address_.bufferAddr/logicPos/dataLen without a TPipe; the ping-pong arrays carry
+    // release-copy-constructed elements (same slot addresses as the legacy pointer arrays).
     uint64_t off = 0;
-    __ubuf__ float *postU = (__ubuf__ float *)off;
+    LocalTensor<float> postU(TPosition::VECCALC, (uint32_t)off,
+                             (uint32_t)(postLen / sizeof(float)));
     off += postLen;
-    __ubuf__ float *combU = (__ubuf__ float *)off;
+    LocalTensor<float> combU(TPosition::VECCALC, (uint32_t)off,
+                             (uint32_t)(combLen / sizeof(float)));
     off += combLen;
 
-    __ubuf__ float *residualFp32 = (__ubuf__ float *)off;
+    LocalTensor<float> residualFp32(TPosition::VECCALC, (uint32_t)off,
+                                    (uint32_t)(residualFp32Len / sizeof(float)));
     off += residualFp32Len;
-    __ubuf__ float *xFp32 = (__ubuf__ float *)off;
+    LocalTensor<float> xFp32(TPosition::VECCALC, (uint32_t)off,
+                             (uint32_t)(fp32Len / sizeof(float)));
     off += fp32Len;
-    __ubuf__ float *outFp32 = (__ubuf__ float *)off;
+    LocalTensor<float> outFp32(TPosition::VECCALC, (uint32_t)off,
+                               (uint32_t)(fp32Len / sizeof(float)));
     off += fp32Len;
 
     // IO slot 0
-    __ubuf__ Dtype *inXDtype_0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> inXDtype_0(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *inResidDtype_0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> inResidDtype_0(TPosition::VECCALC, (uint32_t)off,
+                                      (uint32_t)(residualDtypeLen / sizeof(Dtype)));
     off += residualDtypeLen;
-    __ubuf__ Dtype *outDtype_0 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> outDtype_0(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
     // IO slot 1
-    __ubuf__ Dtype *inXDtype_1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> inXDtype_1(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
-    __ubuf__ Dtype *inResidDtype_1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> inResidDtype_1(TPosition::VECCALC, (uint32_t)off,
+                                      (uint32_t)(residualDtypeLen / sizeof(Dtype)));
     off += residualDtypeLen;
-    __ubuf__ Dtype *outDtype_1 = (__ubuf__ Dtype *)off;
+    LocalTensor<Dtype> outDtype_1(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
     off += dtypeLen;
 
-    __ubuf__ Dtype *inXDtypeArr[2] = {inXDtype_0, inXDtype_1};
-    __ubuf__ Dtype *inResidDtypeArr[2] = {inResidDtype_0, inResidDtype_1};
-    __ubuf__ Dtype *outDtypeArr[2] = {outDtype_0, outDtype_1};
+    LocalTensor<Dtype> inXDtypeArr[2] = {inXDtype_0, inXDtype_1};
+    LocalTensor<Dtype> inResidDtypeArr[2] = {inResidDtype_0, inResidDtype_1};
+    LocalTensor<Dtype> outDtypeArr[2] = {outDtype_0, outDtype_1};
     assert(off <= UB_SIZE);
 
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
     int curr = 0;
-    for (uint32_t tok = block_idx; tok < m; tok += uint32_t(block_num)) {
-        __gm__ float *postPtr = post + tok * hcMult;
-        __gm__ float *combPtr = comb + tok * hcMult * hcMult;
-        __gm__ Dtype *xPtr = x + tok * hidden;
-        __gm__ Dtype *residBase = residual + tok * hcMult * hidden;
-
+    for (uint32_t tok = GetBlockIdx(); tok < m; tok += uint32_t(GetBlockNum())) {
         // Load per-token scalar tables post[H]/comb[H*H].
-        CopyGmToUbufAligned(postU, postPtr, postBytes);
-        CopyGmToUbufAligned(combU, combPtr, combBytes);
-        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID5);
+        CopyGmToUbufAligned(postU, postGm[tok * hcMult], postBytes);
+        CopyGmToUbufAligned(combU, combGm[tok * hcMult * hcMult], combBytes);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID5);
 
         // D-tile loop: split hidden, pipeline one dTile per tile.
         for (uint32_t d = 0; d < hidden; d += dTile) {
             const uint32_t dLeft = hidden - d;
             const uint32_t dCur = dLeft < dTile ? dLeft : dTile;
-            const int repeat = DIV_ROUND_UP(dCur, calcPad);
             const uint32_t dBytes = dCur * sizeof(Dtype);
 
             // IN: MTE2 loads x + H residual -> V casts to fp32. (cross-tile guard: wait V read
             // done)
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-            CopyGmToUbufAligned(inXDtypeArr[curr], xPtr + d, dBytes);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+            CopyGmToUbufAligned(inXDtypeArr[curr], xGm[tok * hidden + d], dBytes);
             for (uint32_t h = 0; h < hcMult; h++) {
-                CopyGmToUbufAligned(inResidDtypeArr[curr] + h * dTile, residBase + h * hidden + d,
-                                    dBytes);
+                CopyGmToUbufAligned(inResidDtypeArr[curr][h * dTile],
+                                    residualGm[tok * hcMult * hidden + h * hidden + d], dBytes);
             }
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-            convert_input(xFp32, inXDtypeArr[curr], repeat);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            // One unconditional up-cast (upcasts are lossless, CAST_NONE means no rounding;
+            // the dtype pair is carried by the tensor types). Counts stay exact dCur —
+            // narrower than ConvertInput's repeat envelope; GM stores below are byte-exact,
+            // so tail lanes never leave UB.
+            Cast(xFp32, inXDtypeArr[curr], RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {
-                convert_input(residualFp32 + h * dTile, inResidDtypeArr[curr] + h * dTile, repeat);
+                Cast(residualFp32[h * dTile], inResidDtypeArr[curr][h * dTile],
+                     RoundMode::CAST_NONE, dCur);
             }
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
-            // CALC: per output stream k: term1 (vmuls) + term2 (H x vaxpy) -> V writes outDtype ->
-            // MTE3 stores GM
+            // CALC: per output stream k: term1 (Muls) + term2 (H x Axpy) -> V writes outDtype
+            // -> MTE3 stores GM
             if (d == 0) {
-                wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID5);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
             }
             for (uint32_t k = 0; k < hcMult; k++) {
-                float postK = postU[k];
-                vmuls(outFp32, xFp32, postK, repeat, 1, 1, 8, 8);
-                pipe_barrier(PIPE_V);
+                float postK = postU.GetValue(k);
+                Muls(outFp32, xFp32, postK, (int32_t)dCur);
+                PipeBarrier<PIPE_V>();
                 for (uint32_t h = 0; h < hcMult; h++) {
-                    float combHK = combU[h * hcMult + k];
-                    vaxpy(outFp32, residualFp32 + h * dTile, combHK, repeat, 1, 1, 8, 8);
-                    pipe_barrier(PIPE_V);
+                    float combHK = combU.GetValue(h * hcMult + k);
+                    Axpy(outFp32, residualFp32[h * dTile], combHK, (int32_t)dCur);
+                    PipeBarrier<PIPE_V>();
                 }
 
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-                convert_output(outDtypeArr[curr], outFp32, repeat);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                __gm__ Dtype *yPtr = y + tok * hcMult * hidden + k * hidden + d;
-                CopyUbufToGmAligned(yPtr, outDtypeArr[curr], dBytes);
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+                // Down-cast round mode dispatched per dtype (fp16: CAST_NONE, bf16: CAST_RINT)
+                // — numerically the same round-to-nearest-even, split only because dav_c220
+                // implements CAST_NONE for f32->f16 but not f32->bf16. Counts stay exact dCur,
+                // narrower than ConvertOutput's repeat envelope (byte-exact GM stores).
+                constexpr RoundMode kRound =
+                    std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
+                Cast(outDtypeArr[curr], outFp32, kRound, dCur);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                CopyUbufToGmAligned(yGm[tok * hcMult * hidden + k * hidden + d], outDtypeArr[curr],
+                                    dBytes);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             }
             curr = 1 - curr;
         }
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
 }
 
 #define HC_POST_FUNC_DEFINE(dtype)                                                                 \

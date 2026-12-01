@@ -53,7 +53,9 @@ __aicore__ inline uint32_t state_block_id(__gm__ const uint32_t *stateBlockTable
     // (paged, V4): keep the multi-block column lookup. Row wrap (slot%stateBlockSize)
     // is the caller's rowInBlock.
     uint32_t col = (maxStateBlocks == 1) ? 0u : (slot / stateBlockSize);
-    return stateBlockTable[(uint64_t)b * maxStateBlocks + col];
+    GlobalTensor<uint32_t> table;
+    table.SetGlobalBuffer((__gm__ uint32_t *)stateBlockTable);
+    return table.GetValue((uint64_t)b * maxStateBlocks + col);
 }
 
 __aicore__ inline __gm__ float *state_row_addr(__gm__ float *state,
@@ -92,8 +94,8 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     __gm__ const uint32_t *stateBlockTable, uint32_t maxStateBlocks, uint32_t stateBlockSize,
     uint64_t stateCacheStrideDim0)
 {
-    const uint32_t blockNum = get_block_num();
-    const uint32_t blockIdx = get_block_idx();
+    const uint32_t blockNum = GetBlockNum();
+    const uint32_t blockIdx = GetBlockIdx();
     const uint32_t coff = 1 + overlap;
     const uint32_t rowFloats = coff * head_dim;     // one half-row (kv or score)
     const uint32_t stateRowFloats = 2 * rowFloats;  // [kv | score] per state slot
@@ -101,27 +103,27 @@ __aicore__ inline void compressor_spill_prefill_to_state(
 
     const uint32_t rowStride = ROUND_UP(rowFloats, calcPad);
     uint64_t off = 0;
-    __ubuf__ float *kvUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb0(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *kvUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb1(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *kvUb[2] = {kvUb0, kvUb1};
-    __ubuf__ float *scoreUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb[2] = {kvUb0, kvUb1};
+    LocalTensor<float> scoreUb0(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *scoreUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreUb1(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *scoreUb[2] = {scoreUb0, scoreUb1};
-    __ubuf__ float *apeUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreUb[2] = {scoreUb0, scoreUb1};
+    LocalTensor<float> apeUb0(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *apeUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> apeUb1(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *apeUb[2] = {apeUb0, apeUb1};
-    __ubuf__ float *scoreOutUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> apeUb[2] = {apeUb0, apeUb1};
+    LocalTensor<float> scoreOutUb0(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *scoreOutUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreOutUb1(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
-    __ubuf__ float *scoreOutUb[2] = {scoreOutUb0, scoreOutUb1};
-    __ubuf__ float *calcUb = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreOutUb[2] = {scoreOutUb0, scoreOutUb1};
+    LocalTensor<float> calcUb(TPosition::VECCALC, (uint32_t)off, SPILL_ROWS * rowStride);
     off += SPILL_ROWS * rowStride * sizeof(float);
     assert(off <= UB_SIZE);
 
@@ -131,17 +133,35 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     const uint32_t ubHalfStride = rowStride * sizeof(float) / BLOCK_SIZE - kvBlk;
     const uint32_t gmStateGap = stateRowFloats * sizeof(float) / BLOCK_SIZE - kvBlk;
 
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    // GM bases: one SetGlobalBuffer each; state rows re-bind per store (the
+    // block-table lookup makes their addresses dynamic). ape may be a null base —
+    // it is only dereferenced under the matching null guard.
+    GlobalTensor<float> kvGm;
+    kvGm.SetGlobalBuffer(gmKv);
+    GlobalTensor<float> scoreGm;
+    scoreGm.SetGlobalBuffer(gmScore);
+    GlobalTensor<float> apeGm;
+    apeGm.SetGlobalBuffer((__gm__ float *)ape);
+    GlobalTensor<uint32_t> ssmGm;
+    ssmGm.SetGlobalBuffer((__gm__ uint32_t *)stateSlotMapping);
+    GlobalTensor<int32_t> qStartGm;
+    qStartGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+    GlobalTensor<int32_t> qLensGm;
+    qLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+    GlobalTensor<int32_t> cachedGm;
+    cachedGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     int curr = 0;  // ping-pong half: 0/1
     for (uint32_t batchIdx = blockIdx; batchIdx < batch; batchIdx += blockNum) {
-        uint32_t qLen = (uint32_t)queryLens[batchIdx];
-        uint32_t qStart = (uint32_t)queryStartLoc[batchIdx];
-        uint32_t cachedLen = (uint32_t)cachedLens[batchIdx];
+        uint32_t qLen = (uint32_t)qLensGm.GetValue(batchIdx);
+        uint32_t qStart = (uint32_t)qStartGm.GetValue(batchIdx);
+        uint32_t cachedLen = (uint32_t)cachedGm.GetValue(batchIdx);
         uint32_t absEnd = cachedLen + qLen;        // absolute end position
         uint32_t cutoff = absEnd / ratio * ratio;  // last full-window boundary
         uint32_t spillBeginAbs = cutoff;           // tail start
@@ -162,76 +182,91 @@ __aicore__ inline void compressor_spill_prefill_to_state(
         uint32_t spillEnd = qStart + qLen;
         // Runs of consecutive slots capped at SPILL_ROWS and block boundaries.
         for (uint32_t tok = spillBegin; tok < spillEnd;) {
-            uint32_t firstSlot = stateSlotMapping[tok];
+            uint32_t firstSlot = ssmGm.GetValue(tok);
             uint32_t rows = 1;
             while (rows < SPILL_ROWS && tok + rows < spillEnd &&
-                   stateSlotMapping[tok + rows] == firstSlot + rows) {
+                   ssmGm.GetValue(tok + rows) == firstSlot + rows) {
                 rows++;
             }
             rows = state_rows_in_block(firstSlot, stateBlockSize, rows);
             __gm__ float *dstRow =
                 state_row_addr(state, stateBlockTable, maxStateBlocks, stateBlockSize,
                                stateCacheStrideDim0, stateRowFloats, batchIdx, firstSlot);
+            GlobalTensor<float> dstRowGm;  // state row view; re-bound per store
             const bool blockAllocated = state_block_id(stateBlockTable, maxStateBlocks,
                                                        stateBlockSize, batchIdx, firstSlot) != 0;
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
-            copy_gm_to_ubuf(kvUb[curr], gmKv + (uint64_t)tok * full_dim, 0, rows, kvBlk,
-                            gmTokStride, ubHalfStride);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+            DataCopy(kvUb[curr], kvGm[(uint64_t)tok * full_dim],
+                     DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)gmTokStride,
+                                    (uint16_t)ubHalfStride));
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
             if (blockAllocated) {
-                copy_ubuf_to_gm(dstRow, kvUb[curr], 0, rows, kvBlk, ubHalfStride, gmStateGap);
+                dstRowGm.SetGlobalBuffer(dstRow);
+                DataCopy(dstRowGm, kvUb[curr],
+                         DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)ubHalfStride,
+                                        (uint16_t)gmStateGap));
             }
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0 + curr);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
 
             // score half: load score + ape, vadd into calc half, store from it.
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-            copy_gm_to_ubuf(scoreUb[curr], gmScore + (uint64_t)tok * full_dim, 0, rows, kvBlk,
-                            gmTokStride, ubHalfStride);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+            DataCopy(scoreUb[curr], scoreGm[(uint64_t)tok * full_dim],
+                     DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)gmTokStride,
+                                    (uint16_t)ubHalfStride));
             // ape row = abs pos % ratio; run splits at ratio wrap. Skipped when null.
             if (ape != nullptr) {
                 uint32_t apeRow0 = (cachedLen + (tok - qStart)) % ratio;
                 if (apeRow0 + rows <= ratio) {
-                    copy_gm_to_ubuf(apeUb[curr], ape + (uint64_t)apeRow0 * full_dim, 0, rows, kvBlk,
-                                    gmTokStride, ubHalfStride);
+                    DataCopy(apeUb[curr], apeGm[(uint64_t)apeRow0 * full_dim],
+                             DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)gmTokStride,
+                                            (uint16_t)ubHalfStride));
                 } else {
                     uint32_t wrap = ratio - apeRow0;
-                    copy_gm_to_ubuf(apeUb[curr], ape + (uint64_t)apeRow0 * full_dim, 0, wrap, kvBlk,
-                                    gmTokStride, ubHalfStride);
-                    copy_gm_to_ubuf(apeUb[curr] + wrap * rowStride, ape, 0, rows - wrap, kvBlk,
-                                    gmTokStride, ubHalfStride);
+                    DataCopy(apeUb[curr], apeGm[(uint64_t)apeRow0 * full_dim],
+                             DataCopyParams((uint16_t)wrap, (uint16_t)kvBlk, (uint16_t)gmTokStride,
+                                            (uint16_t)ubHalfStride));
+                    DataCopy(apeUb[curr][wrap * rowStride], apeGm,
+                             DataCopyParams((uint16_t)(rows - wrap), (uint16_t)kvBlk,
+                                            (uint16_t)gmTokStride, (uint16_t)ubHalfStride));
                 }
             }
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             if (ape != nullptr) {
-                vadd(calcUb, scoreUb[curr], apeUb[curr], rows * repeat, 1, 1, 1, 8, 8, 8);
+                Add(calcUb, scoreUb[curr], apeUb[curr],
+                    (int32_t)(rows * repeat * VECTOR_MAX_NUM_OF_FP32));
             } else {
-                copy_ubuf_to_ubuf(calcUb, scoreUb[curr], 0, rows, kvBlk, ubHalfStride,
-                                  ubHalfStride);
+                DataCopy(calcUb, scoreUb[curr],
+                         DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)ubHalfStride,
+                                        (uint16_t)ubHalfStride));
             }
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-            copy_ubuf_to_ubuf(scoreOutUb[curr], calcUb, 0, rows, kvBlk, ubHalfStride, ubHalfStride);
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+            DataCopy(scoreOutUb[curr], calcUb,
+                     DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)ubHalfStride,
+                                    (uint16_t)ubHalfStride));
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
             if (blockAllocated) {
-                copy_ubuf_to_gm(dstRow + rowFloats, scoreOutUb[curr], 0, rows, kvBlk, ubHalfStride,
-                                gmStateGap);
+                dstRowGm.SetGlobalBuffer(dstRow + rowFloats);
+                DataCopy(dstRowGm, scoreOutUb[curr],
+                         DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)ubHalfStride,
+                                        (uint16_t)gmStateGap));
             }
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             curr = 1 - curr;
             tok += rows;
         }
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
 // Writes each decode request's single token (qLen==1) to state at its ABSOLUTE
@@ -246,158 +281,189 @@ __aicore__ inline void compressor_decode_token_state(
     uint32_t head_dim, uint32_t full_dim, __gm__ const uint32_t *stateBlockTable,
     uint32_t maxStateBlocks, uint32_t stateBlockSize, uint64_t stateCacheStrideDim0)
 {
-    const uint32_t blockNum = get_block_num();
-    const uint32_t blockIdx = get_block_idx();
+    const uint32_t blockNum = GetBlockNum();
+    const uint32_t blockIdx = GetBlockIdx();
     const uint32_t stateRowFloats = 2 * full_dim;
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t repeat = DIV_ROUND_UP(full_dim, calcPad);
     const uint32_t tokBlk = full_dim * sizeof(float) / BLOCK_SIZE;
 
     uint64_t off = 0;
-    __ubuf__ float *kvUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *kvUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb1(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *kvUb[2] = {kvUb0, kvUb1};
-    __ubuf__ float *scoreUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> kvUb[2] = {kvUb0, kvUb1};
+    LocalTensor<float> scoreUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *scoreUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreUb1(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *scoreUb[2] = {scoreUb0, scoreUb1};
-    __ubuf__ float *apeUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> scoreUb[2] = {scoreUb0, scoreUb1};
+    LocalTensor<float> apeUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *apeUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> apeUb1(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *apeUb[2] = {apeUb0, apeUb1};
-    __ubuf__ float *calcUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> apeUb[2] = {apeUb0, apeUb1};
+    LocalTensor<float> calcUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *calcUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> calcUb1(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *calcUb[2] = {calcUb0, calcUb1};
-    __ubuf__ float *outUb0 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> calcUb[2] = {calcUb0, calcUb1};
+    LocalTensor<float> outUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *outUb1 = reinterpret_cast<__ubuf__ float *>(off);
+    LocalTensor<float> outUb1(TPosition::VECCALC, (uint32_t)off, full_dim);
     off += full_dim * sizeof(float);
-    __ubuf__ float *outUb[2] = {outUb0, outUb1};
+    LocalTensor<float> outUb[2] = {outUb0, outUb1};
     assert(off <= UB_SIZE);
 
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+    GlobalTensor<float> kvGm;
+    kvGm.SetGlobalBuffer(gmKv);
+    GlobalTensor<float> scoreGm;
+    scoreGm.SetGlobalBuffer(gmScore);
+    GlobalTensor<float> apeGm;
+    apeGm.SetGlobalBuffer((__gm__ float *)ape);
+    GlobalTensor<int32_t> qStartGm;
+    qStartGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+    GlobalTensor<int32_t> qLensGm;
+    qLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+    GlobalTensor<int32_t> cachedGm;
+    cachedGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
     int curr = 0;
     for (uint32_t b = blockIdx; b < batch; b += blockNum) {
-        uint32_t qLen = (uint32_t)queryLens[b];
+        uint32_t qLen = (uint32_t)qLensGm.GetValue(b);
         if (qLen > 1) {
             continue;  // prefill request: handled by spill_remainder
         }
-        uint32_t pos = (uint32_t)cachedLens[b];
+        uint32_t pos = (uint32_t)cachedGm.GetValue(b);
         uint32_t row = pos % ratio;
         // mixed-batch: decode token is packed at its absolute gmKv row queryStartLoc[b];
         // pure decode batch has queryStartLoc[b]==b, unchanged.
-        uint32_t tokOff = (uint32_t)queryStartLoc[b];
+        uint32_t tokOff = (uint32_t)qStartGm.GetValue(b);
         __gm__ float *dstRow =
             state_row_addr(state, stateBlockTable, maxStateBlocks, stateBlockSize,
                            stateCacheStrideDim0, stateRowFloats, b, pos);
+        GlobalTensor<float> dstRowGm;  // state row view; re-bound per store
         const bool blockAllocated =
             state_block_id(stateBlockTable, maxStateBlocks, stateBlockSize, b, pos) != 0;
 
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
-        copy_gm_to_ubuf(kvUb[curr], gmKv + (uint64_t)tokOff * full_dim, 0, 1, tokBlk, 0, 0);
-        copy_gm_to_ubuf(scoreUb[curr], gmScore + (uint64_t)tokOff * full_dim, 0, 1, tokBlk, 0, 0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
+        DataCopy(kvUb[curr], kvGm[(uint64_t)tokOff * full_dim],
+                 DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
+        DataCopy(scoreUb[curr], scoreGm[(uint64_t)tokOff * full_dim],
+                 DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
         if (ape != nullptr) {
-            copy_gm_to_ubuf(apeUb[curr], ape + (uint64_t)row * full_dim, 0, 1, tokBlk, 0, 0);
+            DataCopy(apeUb[curr], apeGm[(uint64_t)row * full_dim],
+                     DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
         }
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         if (ape != nullptr) {
-            vadd(calcUb[curr], scoreUb[curr], apeUb[curr], repeat, 1, 1, 1, 8, 8, 8);
+            Add(calcUb[curr], scoreUb[curr], apeUb[curr],
+                (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
         } else {
-            copy_ubuf_to_ubuf(calcUb[curr], scoreUb[curr], 0, 1, tokBlk, 0, 0);
+            DataCopy(calcUb[curr], scoreUb[curr], DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
         }
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-        copy_ubuf_to_ubuf(outUb[curr], kvUb[curr], 0, 1, tokBlk, 0, 0);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+        DataCopy(outUb[curr], kvUb[curr], DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         if (blockAllocated) {
-            copy_ubuf_to_gm(dstRow, outUb[curr], 0, 1, tokBlk, 0, 0);
-            copy_ubuf_to_gm(dstRow + full_dim, calcUb[curr], 0, 1, tokBlk, 0, 0);
+            dstRowGm.SetGlobalBuffer(dstRow);
+            DataCopy(dstRowGm, outUb[curr], DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
+            dstRowGm.SetGlobalBuffer(dstRow + full_dim);
+            DataCopy(dstRowGm, calcUb[curr], DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
         }
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         curr = 1 - curr;
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
 // out = sum_k softmax(score[k] (+ ape[k])) * kv[k] over mergeSize rows of
-// rowStride. May alias kv (vmul consumes kv before out is written). dCur > 0
-// (tiled): only the first dCur channels are live (masked, restored after); 0 = all.
-__aicore__ inline void softmax_weighted_sum(__ubuf__ float *kv, __ubuf__ float *score,
-                                            __ubuf__ float *ape, __ubuf__ float *out,
-                                            __ubuf__ float *tmp, __ubuf__ float *mx,
-                                            __ubuf__ float *sm, uint32_t mergeSize,
+// rowStride; ape may be null (no +ape term). May alias kv (Mul consumes kv
+// before out is written). dCur > 0 (tiled): only the first dCur channels are
+// live; 0 = all lanes. Every instruction runs under the explicit maskArr (for
+// fp32, masks take the low 64 bits, applied per repeat); there is no trailing
+// mask restore — the register keeps the last maskArr for the caller.
+__aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<float> &score,
+                                            LocalTensor<float> *ape, LocalTensor<float> &out,
+                                            LocalTensor<float> &tmp, LocalTensor<float> &mx,
+                                            LocalTensor<float> &sm, uint32_t mergeSize,
                                             uint32_t rowStride, uint32_t repeat, uint32_t dCur)
 {
     float negInf = -3.4028235e+38f;
+    uint64_t maskArr[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
     if (dCur > 0) {
-        SetMask(dCur);  // only the low dCur lanes compute; UB stride unchanged
+        maskArr[0] = ((uint64_t)1 << dCur) - 1;  // only the low dCur lanes compute
+        maskArr[1] = 0;
     }
     const uint32_t totalRepeat = repeat * mergeSize;                                // <=255
     const uint32_t unitStride = (rowStride / repeat) * sizeof(float) / BLOCK_SIZE;  // blocks
     // 1) score += ape
     if (ape != nullptr) {
-        vadd(score, score, ape, totalRepeat, 1, 1, 1, unitStride, unitStride, unitStride);
-        pipe_barrier(PIPE_V);
+        Add(score, score, *ape, maskArr, (uint8_t)totalRepeat,
+            BinaryRepeatParams(1, 1, 1, (uint8_t)unitStride, (uint8_t)unitStride,
+                               (uint8_t)unitStride));
+        PipeBarrier<PIPE_V>();
     }
     // 2) mx = max_k score[k]
-    vector_dup(mx, negInf, repeat, 1, 1, 8, 0);
-    vector_dup(sm, 0.0f, repeat, 1, 1, 8, 0);
-    pipe_barrier(PIPE_V);
+    Duplicate(mx, negInf, maskArr, (uint8_t)repeat, 1, 8);
+    Duplicate(sm, 0.0f, maskArr, (uint8_t)repeat, 1, 8);
+    PipeBarrier<PIPE_V>();
     for (uint32_t k = 0; k < mergeSize; k++) {
-        vmax(mx, mx, score + k * rowStride, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Max(mx, mx, score[k * rowStride], maskArr, (uint8_t)repeat,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
     }
     // 3) tmp = score - mx
     for (uint32_t k = 0; k < mergeSize; k++) {
-        vsub(tmp + k * rowStride, score + k * rowStride, mx, repeat, 1, 1, 1, 8, 8, 8);
+        Sub(tmp[k * rowStride], score[k * rowStride], mx, maskArr, (uint8_t)repeat,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     }
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
     // 4) score = exp(tmp)
-    vexp(score, tmp, totalRepeat, 1, 1, unitStride, unitStride);
-    pipe_barrier(PIPE_V);
+    Exp(score, tmp, maskArr, (uint8_t)totalRepeat,
+        UnaryRepeatParams(1, 1, (uint8_t)unitStride, (uint8_t)unitStride));
+    PipeBarrier<PIPE_V>();
     // 5) sm = sum_k score[k]
     for (uint32_t k = 0; k < mergeSize; k++) {
-        vadd(sm, sm, score + k * rowStride, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Add(sm, sm, score[k * rowStride], maskArr, (uint8_t)repeat,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
     }
     // 6) score /= sm
     for (uint32_t k = 0; k < mergeSize; k++) {
-        vdiv(score + k * rowStride, score + k * rowStride, sm, repeat, 1, 1, 1, 8, 8, 8);
+        Div(score[k * rowStride], score[k * rowStride], sm, maskArr, (uint8_t)repeat,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     }
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
     // 7) tmp = score * kv
-    vmul(tmp, score, kv, totalRepeat, 1, 1, 1, unitStride, unitStride, unitStride);
-    pipe_barrier(PIPE_V);
+    Mul(tmp, score, kv, maskArr, (uint8_t)totalRepeat,
+        BinaryRepeatParams(1, 1, 1, (uint8_t)unitStride, (uint8_t)unitStride, (uint8_t)unitStride));
+    PipeBarrier<PIPE_V>();
     // 8) out = sum_k tmp[k]
-    vector_dup(out, 0.0f, repeat, 1, 1, 8, 0);
-    pipe_barrier(PIPE_V);
+    Duplicate(out, 0.0f, maskArr, (uint8_t)repeat, 1, 8);
+    PipeBarrier<PIPE_V>();
     for (uint32_t k = 0; k < mergeSize; k++) {
-        vadd(out, out, tmp + k * rowStride, repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-    }
-    if (dCur > 0) {
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);  // restore full lanes
+        Add(out, out, tmp[k * rowStride], maskArr, (uint8_t)repeat,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
     }
 }
 
@@ -410,8 +476,8 @@ __aicore__ inline void softmax_weighted_sum(__ubuf__ float *kv, __ubuf__ float *
 //     0 front / head_dim back — loads one half (front [:head_dim] / back [head_dim:]).
 //   * tiled column-slice (ratio=128, overlap=0): rowWidth=dCur, ubRowStride=slice,
 //     gmColOff=c0 — loads column slice [c0, c0+dCur) of [:head_dim].
-// noPredecessor front padding is the caller's job (skip the rows, vector_dup them).
-__aicore__ inline void load_window(__ubuf__ float *kvUb, __ubuf__ float *scoreUb,
+// noPredecessor front padding is the caller's job (skip the rows, Duplicate them).
+__aicore__ inline void load_window(LocalTensor<float> &kvUb, LocalTensor<float> &scoreUb,
                                    uint32_t ubStartOff, __gm__ float *gmKv, __gm__ float *gmScore,
                                    __gm__ float *state, __gm__ const uint32_t *stateBlockTable,
                                    uint32_t maxStateBlocks, uint32_t stateBlockSize,
@@ -425,6 +491,10 @@ __aicore__ inline void load_window(__ubuf__ float *kvUb, __ubuf__ float *scoreUb
     const uint32_t stateSrcGap = (stateRowFloats - rowWidth) * sizeof(float) / BLOCK_SIZE;
     const uint32_t dstGap = (ubRowStride - rowWidth) * sizeof(float) / BLOCK_SIZE;
 
+    // State rows resolve to dynamic GM addresses (paged block table), so every
+    // 2D burst re-binds srcGm at its row pointer: SetGlobalBuffer only writes
+    // address_, making per-run re-binding free.
+    GlobalTensor<float> srcGm;
     uint32_t k = 0;
     while (k < ratio) {
         uint32_t absPos = baseAbs + k;
@@ -440,10 +510,14 @@ __aicore__ inline void load_window(__ubuf__ float *kvUb, __ubuf__ float *scoreUb
                 state_row_addr(state, stateBlockTable, maxStateBlocks, stateBlockSize,
                                stateCacheStrideDim0, stateRowFloats, batchIdx, absPos);
             // kv at +gmColOff, score at +full_dim+gmColOff; both span rowWidth, same row stride.
-            copy_gm_to_ubuf(kvUb + ubStartOff + k * ubRowStride, srow + gmColOff, 0, run, blkPerRow,
-                            stateSrcGap, dstGap);
-            copy_gm_to_ubuf(scoreUb + ubStartOff + k * ubRowStride, srow + full_dim + gmColOff, 0,
-                            run, blkPerRow, stateSrcGap, dstGap);
+            srcGm.SetGlobalBuffer(srow + gmColOff);
+            DataCopy(kvUb[ubStartOff + k * ubRowStride], srcGm,
+                     DataCopyParams((uint16_t)run, (uint16_t)blkPerRow, (uint16_t)stateSrcGap,
+                                    (uint16_t)dstGap));
+            srcGm.SetGlobalBuffer(srow + full_dim + gmColOff);
+            DataCopy(scoreUb[ubStartOff + k * ubRowStride], srcGm,
+                     DataCopyParams((uint16_t)run, (uint16_t)blkPerRow, (uint16_t)stateSrcGap,
+                                    (uint16_t)dstGap));
             k += run;
         } else {
             // gmKv run: contiguous rows [k, k+run) all with abs >= cached.
@@ -452,12 +526,14 @@ __aicore__ inline void load_window(__ubuf__ float *kvUb, __ubuf__ float *scoreUb
                 run++;
             }
             uint32_t gmRow = qStart + ((baseAbs + k) - cached);
-            copy_gm_to_ubuf(kvUb + ubStartOff + k * ubRowStride,
-                            gmKv + (uint64_t)gmRow * full_dim + gmColOff, 0, run, blkPerRow,
-                            gmSrcGap, dstGap);
-            copy_gm_to_ubuf(scoreUb + ubStartOff + k * ubRowStride,
-                            gmScore + (uint64_t)gmRow * full_dim + gmColOff, 0, run, blkPerRow,
-                            gmSrcGap, dstGap);
+            srcGm.SetGlobalBuffer(gmKv + (uint64_t)gmRow * full_dim + gmColOff);
+            DataCopy(kvUb[ubStartOff + k * ubRowStride], srcGm,
+                     DataCopyParams((uint16_t)run, (uint16_t)blkPerRow, (uint16_t)gmSrcGap,
+                                    (uint16_t)dstGap));
+            srcGm.SetGlobalBuffer(gmScore + (uint64_t)gmRow * full_dim + gmColOff);
+            DataCopy(scoreUb[ubStartOff + k * ubRowStride], srcGm,
+                     DataCopyParams((uint16_t)run, (uint16_t)blkPerRow, (uint16_t)gmSrcGap,
+                                    (uint16_t)dstGap));
             k += run;
         }
     }
@@ -484,8 +560,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
     uint32_t mergeSize = (1 + overlap) * ratio;  // 2*ratio or ratio
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t paddedHeadDim = ROUND_UP(head_dim, calcPad);
-    const uint32_t blockNum = get_block_num();
-    const uint32_t blockIdx = get_block_idx();
+    const uint32_t blockNum = GetBlockNum();
+    const uint32_t blockIdx = GetBlockIdx();
     // Non-tiled (ratio=2/4) vs tiled (ratio=128) UB layout, chosen by size.
     // UB footprint of the non-tiled branch below, matched 1:1 to its `off` bumps:
     //   8 × (mergeSize * paddedHeadDim * sizeof(float))  -- kvUb[0/1], scoreUb[0/1],
@@ -497,32 +573,33 @@ __aicore__ inline void compressor_blocks_weighted_sum(
 
     if (!useTiled) {
         uint64_t off = 0;
-        __ubuf__ float *kvUb0 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb0(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *kvUb1 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb1(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *scoreUb0 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreUb0(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *scoreUb1 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreUb1(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ Dtype *kvOutUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+        LocalTensor<Dtype> kvOutUb0(TPosition::VECCALC, (uint32_t)off, paddedHeadDim);
         off += paddedHeadDim * sizeof(Dtype);
-        __ubuf__ Dtype *kvOutUb1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+        LocalTensor<Dtype> kvOutUb1(TPosition::VECCALC, (uint32_t)off, paddedHeadDim);
         off += paddedHeadDim * sizeof(Dtype);
-        __ubuf__ float *kvUb[2] = {kvUb0, kvUb1};
-        __ubuf__ float *scoreUb[2] = {scoreUb0, scoreUb1};
-        __ubuf__ Dtype *kvOutUb[2] = {kvOutUb0, kvOutUb1};
-        __ubuf__ float *kvCalcUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb[2] = {kvUb0, kvUb1};
+        LocalTensor<float> scoreUb[2] = {scoreUb0, scoreUb1};
+        LocalTensor<Dtype> kvOutUb[2] = {kvOutUb0, kvOutUb1};
+        LocalTensor<float> kvCalcUb(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *scoreCalcUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreCalcUb(TPosition::VECCALC, (uint32_t)off,
+                                       mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *mxUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> mxUb(TPosition::VECCALC, (uint32_t)off, paddedHeadDim);
         off += paddedHeadDim * sizeof(float);
-        __ubuf__ float *smUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> smUb(TPosition::VECCALC, (uint32_t)off, paddedHeadDim);
         off += paddedHeadDim * sizeof(float);
-        __ubuf__ float *tmpUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> tmpUb(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
-        __ubuf__ float *apeUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> apeUb(TPosition::VECCALC, (uint32_t)off, mergeSize * paddedHeadDim);
         off += mergeSize * paddedHeadDim * sizeof(float);
         assert(off <= UB_SIZE);
 
@@ -532,32 +609,50 @@ __aicore__ inline void compressor_blocks_weighted_sum(
         const uint32_t srcGap = (full_dim - head_dim) * sizeof(float) / BLOCK_SIZE;  // overlap only
         const uint32_t dstGap = (paddedHeadDim - head_dim) * sizeof(float) / BLOCK_SIZE;
 
+        // GM bases: ape/kv/score/weightedSum are base+element-offset addressable;
+        // ape may be a null base — only dereferenced under its null guard.
+        GlobalTensor<float> apeGm;
+        apeGm.SetGlobalBuffer((__gm__ float *)ape);
+        GlobalTensor<Dtype> wsGm;
+        wsGm.SetGlobalBuffer(weightedSum);
+        GlobalTensor<int32_t> qStartGm;
+        qStartGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+        GlobalTensor<int32_t> qLensGm;
+        qLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+        GlobalTensor<int32_t> cachedGm;
+        cachedGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+
         // Load ape once, rearranged to match scoreUb's row order.
         if (ape != nullptr) {
             if (overlap) {
-                copy_gm_to_ubuf(apeUb, ape, 0, ratio, blkPerRow, srcGap, dstGap);
-                copy_gm_to_ubuf(apeUb + ratio * paddedHeadDim, ape + head_dim, 0, ratio, blkPerRow,
-                                srcGap, dstGap);
+                DataCopy(apeUb, apeGm,
+                         DataCopyParams((uint16_t)ratio, (uint16_t)blkPerRow, (uint16_t)srcGap,
+                                        (uint16_t)dstGap));
+                DataCopy(apeUb[ratio * paddedHeadDim], apeGm[head_dim],
+                         DataCopyParams((uint16_t)ratio, (uint16_t)blkPerRow, (uint16_t)srcGap,
+                                        (uint16_t)dstGap));
             } else {
-                copy_gm_to_ubuf(apeUb, ape, 0, mergeSize, blkPerRow, 0, dstGap);
+                DataCopy(
+                    apeUb, apeGm,
+                    DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRow, 0, (uint16_t)dstGap));
             }
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         }
 
         uint32_t totalBlockIdx = 0;
         for (uint32_t batchIdx = 0; batchIdx < batch; batchIdx++) {
-            uint32_t qLen = (uint32_t)queryLens[batchIdx];
-            uint32_t qStart = (uint32_t)queryStartLoc[batchIdx];
-            uint32_t cachedLen = (uint32_t)cachedLens[batchIdx];
+            uint32_t qLen = (uint32_t)qLensGm.GetValue(batchIdx);
+            uint32_t qStart = (uint32_t)qStartGm.GetValue(batchIdx);
+            uint32_t cachedLen = (uint32_t)cachedGm.GetValue(batchIdx);
             uint32_t nBlocks = ((cachedLen + qLen) / ratio) - (cachedLen / ratio);
             if (nBlocks == 0) {
                 continue;
             }
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
             int curr = 0;
             for (uint32_t localBlockIdx = 0; localBlockIdx < nBlocks;
                  localBlockIdx++, totalBlockIdx++) {
@@ -566,7 +661,7 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 }
                 // bStart = absolute pos of block j's first token (ratio-aligned).
                 uint32_t bStart = (cachedLen / ratio + localBlockIdx) * ratio;
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                 // hasStateRows: window holds any state row (abs<cached). With ape!=null those
                 // rows already carry ape (spill baked it in), so gmKv rows are pre-added and
                 // softmax runs with ape=null (no double-add). overlap's front window extends the
@@ -609,23 +704,26 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                                 full_dim, head_dim, paddedHeadDim, ratio, bStart, cachedLen, qStart,
                                 batchIdx, 0);
                 }
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-                copy_ubuf_to_ubuf(kvCalcUb, kvUb[curr], 0, mergeSize, blkPerRow, 0, 0);
-                copy_ubuf_to_ubuf(scoreCalcUb, scoreUb[curr], 0, mergeSize, blkPerRow, 0, 0);
-                pipe_barrier(PIPE_V);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+                DataCopy(kvCalcUb, kvUb[curr],
+                         DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRow, 0, 0));
+                DataCopy(scoreCalcUb, scoreUb[curr],
+                         DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRow, 0, 0));
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                 if (noPredecessor) {
                     // Pad front half 0 (kv) / -inf (score) — load skipped it (same predicate).
-                    vector_dup(kvCalcUb, 0.0f, ratio * repeat, 1, 1, 8, 0);
-                    vector_dup(scoreCalcUb, negInf, ratio * repeat, 1, 1, 8, 0);
-                    pipe_barrier(PIPE_V);
+                    Duplicate(kvCalcUb, 0.0f, (int32_t)(ratio * repeat * VECTOR_MAX_NUM_OF_FP32));
+                    Duplicate(scoreCalcUb, negInf,
+                              (int32_t)(ratio * repeat * VECTOR_MAX_NUM_OF_FP32));
+                    PipeBarrier<PIPE_V>();
                 }
                 if (hasStateRows && ape != nullptr) {
                     // Pre-add ape to raw gmKv rows (abs>=cached) so all rows carry score+ape,
                     // then softmax with ape=null (state rows already carry ape). gmKv rows form a
                     // CONTIGUOUS SUFFIX within each half-window (abs increases with k, crossing
-                    // cachedLen at most once per half), so each half's gmKv rows are one vadd over
+                    // cachedLen at most once per half), so each half's gmKv rows are one Add over
                     // [firstGm, halfEnd) instead of a per-row loop. repeat*rows <= 8*4=32 <= 255.
                     if (overlap) {
                         // Back half [ratio, 2*ratio): row k -> abs = bStart + (k - ratio).
@@ -633,9 +731,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                         if (firstGmBack < ratio) {  // has gmKv rows in back half
                             uint32_t off = (ratio + firstGmBack) * paddedHeadDim;
                             uint32_t rows = ratio - firstGmBack;
-                            vadd(scoreCalcUb + off, scoreCalcUb + off, apeUb + off, repeat * rows,
-                                 1, 1, 1, 8, 8, 8);
-                            pipe_barrier(PIPE_V);
+                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                            PipeBarrier<PIPE_V>();
                         }
                         // Front half [0, ratio): row k -> abs = frontBase + k. noPredecessor skips
                         // it entirely (padded -inf; also avoids frontBase uint underflow).
@@ -646,9 +744,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                             if (firstGmFront < ratio) {  // has gmKv rows in front half
                                 uint32_t off = firstGmFront * paddedHeadDim;
                                 uint32_t rows = ratio - firstGmFront;
-                                vadd(scoreCalcUb + off, scoreCalcUb + off, apeUb + off,
-                                     repeat * rows, 1, 1, 1, 8, 8, 8);
-                                pipe_barrier(PIPE_V);
+                                Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                    (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                                PipeBarrier<PIPE_V>();
                             }
                         }
                     } else {
@@ -657,63 +755,76 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                         if (firstGm < ratio) {  // has gmKv rows (suffix)
                             uint32_t off = firstGm * paddedHeadDim;
                             uint32_t rows = ratio - firstGm;
-                            vadd(scoreCalcUb + off, scoreCalcUb + off, apeUb + off, repeat * rows,
-                                 1, 1, 1, 8, 8, 8);
-                            pipe_barrier(PIPE_V);
+                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                            PipeBarrier<PIPE_V>();
                         }
                     }
                 }
-                __ubuf__ float *apeArg = (hasStateRows || ape == nullptr) ? nullptr : apeUb;
+                LocalTensor<float> *apeArg = (hasStateRows || ape == nullptr) ? nullptr : &apeUb;
                 softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvCalcUb, tmpUb, mxUb, smUb,
                                      mergeSize, paddedHeadDim, repeat, 0);
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
-                convert_output(kvOutUb[curr], kvCalcUb, DIV_ROUND_UP(head_dim, calcPad));
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                CopyUbufToGmAligned(weightedSum + (uint64_t)totalBlockIdx * head_dim, kvOutUb[curr],
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+                // The helper's isSetMask=false Cast reads the mask register, which
+                // softmax_weighted_sum leaves full here (dCur==0 path).
+                ConvertOutput(kvOutUb[curr], kvCalcUb, (uint16_t)repeat);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                CopyUbufToGmAligned(wsGm[(uint64_t)totalBlockIdx * head_dim], kvOutUb[curr],
                                     head_dim * sizeof(Dtype));
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
                 curr = 1 - curr;
             }
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
     } else {
         const uint32_t slice = calcPad / 2;  // tiled compress column (32 floats)
         uint32_t nSlice = DIV_ROUND_UP(head_dim, slice);
         uint64_t off = 0;
-        __ubuf__ float *kvUb0 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb0(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *kvUb1 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb1(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *kvUb[2] = {kvUb0, kvUb1};
-        __ubuf__ float *scoreUb0 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvUb[2] = {kvUb0, kvUb1};
+        LocalTensor<float> scoreUb0(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *scoreUb1 = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreUb1(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *scoreUb[2] = {scoreUb0, scoreUb1};
-        __ubuf__ float *kvCalcUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreUb[2] = {scoreUb0, scoreUb1};
+        LocalTensor<float> kvCalcUb(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *scoreCalcUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> scoreCalcUb(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *kvOutF32Ub = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> kvOutF32Ub(TPosition::VECCALC, (uint32_t)off, slice);
         off += slice * sizeof(float);
-        __ubuf__ Dtype *kvOutUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+        LocalTensor<Dtype> kvOutUb0(TPosition::VECCALC, (uint32_t)off, slice);
         off += slice * sizeof(Dtype);
-        __ubuf__ Dtype *kvOutUb1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+        LocalTensor<Dtype> kvOutUb1(TPosition::VECCALC, (uint32_t)off, slice);
         off += slice * sizeof(Dtype);
-        __ubuf__ Dtype *kvOutUb[2] = {kvOutUb0, kvOutUb1};
-        __ubuf__ float *mxUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<Dtype> kvOutUb[2] = {kvOutUb0, kvOutUb1};
+        LocalTensor<float> mxUb(TPosition::VECCALC, (uint32_t)off, slice);
         off += slice * sizeof(float);
-        __ubuf__ float *smUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> smUb(TPosition::VECCALC, (uint32_t)off, slice);
         off += slice * sizeof(float);
-        __ubuf__ float *tmpUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> tmpUb(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
-        __ubuf__ float *apeUb = reinterpret_cast<__ubuf__ float *>(off);
+        LocalTensor<float> apeUb(TPosition::VECCALC, (uint32_t)off, mergeSize * slice);
         off += mergeSize * slice * sizeof(float);
         assert(off <= UB_SIZE);  // head_dim=512, ratio=128: ~128KB <= 192KB
+
+        GlobalTensor<float> apeGm;
+        apeGm.SetGlobalBuffer((__gm__ float *)ape);
+        GlobalTensor<Dtype> wsGm;
+        wsGm.SetGlobalBuffer(weightedSum);
+        GlobalTensor<int32_t> qStartGm;
+        qStartGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+        GlobalTensor<int32_t> qLensGm;
+        qLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+        GlobalTensor<int32_t> cachedGm;
+        cachedGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
 
         for (uint32_t sIdx = 0; sIdx < nSlice; sIdx++) {
             uint32_t c0 = sIdx * slice;
@@ -721,25 +832,30 @@ __aicore__ inline void compressor_blocks_weighted_sum(
             uint32_t blkPerRowSlice = dCur * sizeof(float) / BLOCK_SIZE;
             uint32_t srcGapSlice = (full_dim - dCur) * sizeof(float) / BLOCK_SIZE;
             uint32_t dstGapSlice = (slice - dCur) * sizeof(float) / BLOCK_SIZE;
+            // Only the low dCur lanes of each 32-float slice row are live (tail
+            // slice of head_dim); fp32 masks take the low 64 bits, applied per
+            // repeat.
+            uint64_t dcurMask[2] = {((uint64_t)1 << dCur) - 1, 0};
             if (ape != nullptr) {
-                copy_gm_to_ubuf(apeUb, ape + c0, 0, mergeSize, blkPerRowSlice, srcGapSlice,
-                                dstGapSlice);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+                DataCopy(apeUb, apeGm[c0],
+                         DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRowSlice,
+                                        (uint16_t)srcGapSlice, (uint16_t)dstGapSlice));
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             }
             uint32_t sliceBlockIdx = 0;
             for (uint32_t batchIdx = 0; batchIdx < batch; batchIdx++) {
-                uint32_t qLen = (uint32_t)queryLens[batchIdx];
-                uint32_t qStart = (uint32_t)queryStartLoc[batchIdx];
-                uint32_t cachedLen = (uint32_t)cachedLens[batchIdx];
+                uint32_t qLen = (uint32_t)qLensGm.GetValue(batchIdx);
+                uint32_t qStart = (uint32_t)qStartGm.GetValue(batchIdx);
+                uint32_t cachedLen = (uint32_t)cachedGm.GetValue(batchIdx);
                 uint32_t nBlocks = ((cachedLen + qLen) / ratio) - (cachedLen / ratio);
                 if (nBlocks == 0) {
                     continue;
                 }
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
                 int curr = 0;
                 for (uint32_t localBlockIdx = 0; localBlockIdx < nBlocks;
                      localBlockIdx++, sliceBlockIdx++) {
@@ -748,7 +864,7 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     }
                     uint32_t bStart = (cachedLen / ratio + localBlockIdx) * ratio;
                     bool hasStateRows = (bStart < cachedLen);
-                    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                     // Unified source: state rows (abs<cached) + gmKv rows (abs>=cached).
                     load_window(kvUb[curr], scoreUb[curr], /*ubStartOff=*/0, gmKv, gmScore, state,
                                 stateBlockTable, maxStateBlocks, stateBlockSize,
@@ -756,52 +872,57 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                                 /*rowWidth=*/dCur, /*ubRowStride=*/slice, ratio,
                                 /*baseAbs=*/bStart, cachedLen, qStart, batchIdx,
                                 /*gmColOff=*/c0);
-                    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-                    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0 + curr);
-                    copy_ubuf_to_ubuf(kvCalcUb, kvUb[curr], 0, mergeSize, blkPerRowSlice,
-                                      dstGapSlice, dstGapSlice);
-                    copy_ubuf_to_ubuf(scoreCalcUb, scoreUb[curr], 0, mergeSize, blkPerRowSlice,
-                                      dstGapSlice, dstGapSlice);
-                    pipe_barrier(PIPE_V);
-                    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+                    DataCopy(kvCalcUb, kvUb[curr],
+                             DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRowSlice,
+                                            (uint16_t)dstGapSlice, (uint16_t)dstGapSlice));
+                    DataCopy(scoreCalcUb, scoreUb[curr],
+                             DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRowSlice,
+                                            (uint16_t)dstGapSlice, (uint16_t)dstGapSlice));
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                     if (hasStateRows && ape != nullptr) {
                         // Pre-add ape to the gmKv rows (abs>=cached; state rows already carry
-                        // ape). gmKv rows form a contiguous suffix (abs rises with k), so one vadd
-                        // over [firstGm, mergeSize) replaces the per-row loop. SetMask(dCur) masks
+                        // ape). gmKv rows form a contiguous suffix (abs rises with k), so one Add
+                        // over [firstGm, mergeSize) replaces the per-row loop. The dcurMask masks
                         // each repeat unit; stride=slice/8 blocks (=slice floats) jumps the
                         // dstGapSlice between rows without clobbering.
                         uint32_t firstGm = cachedLen > bStart ? (cachedLen - bStart) : 0;
                         if (firstGm < mergeSize) {  // has gmKv rows (suffix)
-                            SetMask(dCur);
                             uint32_t off = firstGm * slice;
                             uint32_t nGm = mergeSize - firstGm;
-                            vadd(scoreCalcUb + off, scoreCalcUb + off, apeUb + off, nGm, 1, 1, 1,
-                                 slice / (BLOCK_SIZE / sizeof(float)),
-                                 slice / (BLOCK_SIZE / sizeof(float)),
-                                 slice / (BLOCK_SIZE / sizeof(float)));
-                            pipe_barrier(PIPE_V);
-                            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off], dcurMask,
+                                (uint8_t)nGm,
+                                BinaryRepeatParams(
+                                    1, 1, 1, (uint8_t)(slice / (BLOCK_SIZE / sizeof(float))),
+                                    (uint8_t)(slice / (BLOCK_SIZE / sizeof(float))),
+                                    (uint8_t)(slice / (BLOCK_SIZE / sizeof(float)))));
+                            PipeBarrier<PIPE_V>();
                         }
                     }
-                    __ubuf__ float *apeArg = (hasStateRows || ape == nullptr) ? nullptr : apeUb;
+                    LocalTensor<float> *apeArg =
+                        (hasStateRows || ape == nullptr) ? nullptr : &apeUb;
                     softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvOutF32Ub, tmpUb, mxUb,
                                          smUb, mergeSize, slice, 1, dCur);
-                    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+                    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+                    // The 32-float slice fits one repeat: program the dCur-lane
+                    // window the helper's isSetMask=false Cast reads. A full-mask
+                    // call would overrun the 32-element slice tensors.
                     SetMask(dCur);
-                    convert_output(kvOutUb[curr], kvOutF32Ub, 1);
-                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
-                    pipe_barrier(PIPE_V);
-                    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2 + curr);
-                    CopyUbufToGmAligned(weightedSum + (uint64_t)sliceBlockIdx * head_dim + c0,
+                    ConvertOutput(kvOutUb[curr], kvOutF32Ub, 1);
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+                    CopyUbufToGmAligned(wsGm[(uint64_t)sliceBlockIdx * head_dim + c0],
                                         kvOutUb[curr], dCur * sizeof(Dtype));
-                    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2 + curr);
+                    SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
                     curr = 1 - curr;
                 }
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             }
         }
     }
@@ -821,7 +942,7 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                                       stateBlockTable, maxStateBlocks, stateBlockSize,
                                       stateCacheStrideDim0);
     }
-    pipe_barrier(PIPE_ALL);
+    PipeBarrier<PIPE_ALL>();
 }
 
 // Top-level dispatch — UNIFIED. One compressor_blocks_weighted_sum pass handles
@@ -845,7 +966,11 @@ __aicore__ void compressor(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normW
                            bool hasRope, bool hasRotate = false, float rotateScale = 1.0f)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
-    set_atomic_none();
+    SetAtomicNone();
+    // Conservative mask-mode pin (retention
+    // criterion): the Level-0 bit-mask calls below only write the mask register
+    // value, not the mode; a previous kernel on this core may have left count
+    // mode, which would reinterpret those bit masks as counts.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 

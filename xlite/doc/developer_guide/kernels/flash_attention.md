@@ -6,7 +6,7 @@ MHA/GQA 的 flash(在线 softmax)注意力算子,是 attention 的长序列版�
 
 ## 输入输出参数
 
-Python 侧调用(规范签名见 `xlite/_C.pyi` 的 `attention`,关键字参数 `enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`;置 `enable_flash_attention=True` 即路由到本算子。`tests/kernels/attention.py` 以局部变量 `enable_flash` 按位置传入该开关,关键字 `enable_flash = False`):
+Python 侧调用(规范签名见 `xlite/_C.pyi` 的 `attention`,关键字参数 `enable_flash_attention: bool = False`、`tile_size_of_cached_kv: int = 8192`;置 `enable_flash_attention=True` 即路由到本算子。`tests/kernels/attention.py` 以局部变量 `enable_flash` 按位置传入该开关,默认 `enable_flash = False`,flash 路径全量回归以该开关置 True 驱动;`tests/kernels/attention_native_tail.py` 原生参数化 `flash ∈ {False, True}`,是唯一直达本算子的在库测试):
 
 ```python
 attention(
@@ -74,10 +74,10 @@ host 校验 qkv/qk/kCache/vCache/output dtype 一致(`csrc/op.cpp` 的 `XliteOpF
 
 每个 (query tile, kvHead, kv tile) 任务的执行顺序在时间上错开为:
 
-1. AIC `RunAicQK`(复用 `AicHelper`,见 attention 文档;`kvOffset/kvLen` 表达 KV tile 窗口)→ `ffts_cross_core_sync(PIPE_FIX, flag0)` 通知 AIV;
-2. AIV 对 qk tile 做 `RunAivSoftmaxPingPong`(单趟版 softmax,行宽 tileSizeOfCachedKV ≤ 10496,UB 常量校验见 `csrc/kernels/softmax_attn_aiv.h` 的 `static_assert` UB 校验块,关键字 `UB_SIZE`),同时把每行局部 max/sum 存到 `max/sum` workspace → `ffts_cross_core_sync(PIPE_MTE3, flag2)`;
-3. AIC `wait_flag_dev(2)` 等 softmax 完成,`RunAicSV`(gqaScatter=false,紧凑写 sv,行距 headSize)算出 `Σ softmax_local(qk)·V` → `ffts_cross_core_sync(PIPE_FIX, flag1)`;
-4. AIV `wait_flag_dev(1)` 等 SV 完成,`RunAivSoftmaxUpdate` 把 sv/max/sum 并入 output/lastMax/lastSum。
+1. AIC `RunAicQK`(复用 `AicHelper`,见 attention 文档;`kvOffset/kvLen` 表达 KV tile 窗口)→ `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_cross_core_sync(PIPE_FIX, softmaxConfig)`)通知 AIV;
+2. AIV 对 qk tile 做 `RunAivSoftmaxPingPong`(单趟版 softmax,行宽 tileSizeOfCachedKV ≤ 10496,UB 常量校验见 `csrc/kernels/softmax_attn_aiv.h` 的 `static_assert` UB 校验块,关键字 `UB_SIZE`),同时把每行局部 max/sum 存到 `max/sum` workspace → `CrossCoreSetFlag<2, PIPE_MTE3>(2)`(原 `ffts_cross_core_sync(PIPE_MTE3, config)`);
+3. AIC `CrossCoreWaitFlag(2)`(原 `wait_flag_dev(2)`)等 softmax 完成,`RunAicSV`(gqaScatter=false,紧凑写 sv,行距 headSize)算出 `Σ softmax_local(qk)·V` → `CrossCoreSetFlag<2, PIPE_FIX>(1)`;
+4. AIV `CrossCoreWaitFlag(1)`(原 `wait_flag_dev(1)`)等 SV 完成,`RunAivSoftmaxUpdate` 把 sv/max/sum 并入 output/lastMax/lastSum。
 
 相邻任务错峰:AIC 发起任务 i+1 的 QK 后回头做任务 i 的 SV;AIV 做完任务 i+1 的 softmax 后回头做任务 i 的 update(`csrc/kernels/flash_attention.h` 的 `RunAic`(关键字 `RunAicQK`/`RunAicSV`)与 `RunAiv`(关键字 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`)),QK/SV 在 Cube、softmax/update 在 Vector 各自成流水。
 
@@ -191,3 +191,20 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例
 - AIC 布局与 attention 一字不差(同一 `AicHelper`、同一典型配置;flash 的 `RunAicSV` 走 `gqaScatter=false` 紧凑写分支,只改写出路径,不新增片上缓冲),`qk`/`sv`/`max`/`sum`/`lastMax`/`lastSum`/`sync` 全在 GM,不占片上;
 - AIV UB 峰值在 softmax 段(115712B,58.9%),大头是 `in`/`out` 的乒乓 4×16KB(65536B,占该段 56.7%);update 段仅 7936B(sv 系 fp32 精度缓冲与乒乓统计槽),两段先后执行不叠加;
 - softmax 段的容量上界由编译期断言给出:`csrc/kernels/softmax_attn_aiv.h` 的 static_assert UB 校验块(关键字 `UB_SIZE`,按 `MAX_SOFTMAX_PINGPONG_LEN=10496`、`MAX_TOPK_NUM=2048` 满配验算 ≤ `UB_SIZE`),host 侧再经 `csrc/op.h` 的 `static_assert(MAX_KV_TILE_SIZE <= MAX_SOFTMAX_PINGPONG_LEN)` 保证 `tileSizeOfCachedKV ≤ 8192 ≤ 10496`——这是 `tileSizeOfCachedKV` 参数的容量来源(尾 tile 行宽更小,占用只会更低)。
+
+### CCE→AscendC 迁移面与保留面
+
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 attention 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致(`tests/kernels/attention_native_tail.py` 12 场景的逐场景 max_abs_error 与基线 md5 级一致;`attention` 156 flash 场景零误差,两轮对拍一致):
+
+| 原 CCE 调用 | AscendC 替换 | 备注 |
+|---|---|---|
+| `set_atomic_none()`(RunAic/RunAiv 入口两处) | `SetAtomicNone()` | 逐条平移 |
+| `set_flag`/`wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0)`(update 完成后 `ringSync.SetNextCore()` 前两对,含循环内与收尾) | `SetFlag`/`WaitFlag<HardEvent::MTE3_S>(EVENT_ID0)` | 逐条平移;MTE3 写排空后 S 侧才写 RingSync 计数器的语义不变 |
+| `get_subblockid()`(Init 的 max/sum 布局 4 处 + RunAiv 的 `nWorkStart` 行切分与调试输出 4 处) | `GetSubBlockIdx()` | 1:1 直落同一 intrinsic |
+
+**有意保留的 CCE 表面**:
+
+- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);AIC 侧 `dbg_printf` 中既有的 `GetBlockIdx()` 为迁移前调试代码(AIC 上与裸值等价),保持原样;
+- `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(flash_cxa/flash_mla_v2 等同款保留面);
+- `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。

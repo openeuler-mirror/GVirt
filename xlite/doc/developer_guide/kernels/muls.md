@@ -16,7 +16,7 @@
 | calcOffset | 标量 | - | uint32_t | 每行参与计算的起始列偏移（默认 0） |
 | calcNum | 标量 | - | uint32_t | 每行参与计算的元素个数（默认 UINT32_MAX，即取 shape1 - calcOffset；上限 `MAX_MULS_CALC_NUM = 16320`，`csrc/kernels/kernel_param.h` 的 `MAX_MULS_CALC_NUM` 宏) |
 
-kernel 侧实际地址为 `input + process * shape1 + calcOffset`（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `inPtr = input + process * shape1 + calcOffset`），即每行只处理 `[calcOffset, calcOffset+calcNum)` 这段连续数据。Python 调用方式（`tests/kernels/test_muls.py` 的 `muls(rt, x, scale, y)` 调用）：`muls(rt, x, scale, y)`（calcOffset/calcNum 走默认值，全量计算）。
+kernel 侧实际寻址为 `inputGm[process * shape1 + calcOffset]`（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `inputGm[process * shape1 + calcOffset]`，GlobalTensor 偏移视图），即每行只处理 `[calcOffset, calcOffset+calcNum)` 这段连续数据。Python 调用方式（`tests/kernels/test_muls.py` 的 `muls(rt, x, scale, y)` 调用）：`muls(rt, x, scale, y)`（calcOffset/calcNum 走默认值，全量计算）。
 
 ## 支持的数据类型
 
@@ -31,15 +31,15 @@ kernel 侧实际地址为 `input + process * shape1 + calcOffset`（`csrc/kernel
 
 ### 整体数据流
 
-主循环 `for (process = first; process < shape0; process += block_num)`（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `for (uint32_t process = first`），行间多 block 并行。每行处理 `calcNum` 个元素（GM 地址带 calcOffset 偏移）：
+主循环 `for (process = first; process < shape0; process += GetBlockNum())`（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `for (uint32_t process = first`），行间多 block 并行。每行处理 `calcNum` 个元素（GM 地址带 calcOffset 偏移）：
 
-GM(行切片) --MTE2--> UB(in[curr]) --V: vconv--> UB(calc) --V: vmuls--> UB(calc) --V: vconv 舍入--> UB(out[curr]) --MTE3--> GM(行切片)
+GM(行切片) --MTE2--> UB(in[curr]) --V: Cast 升精度--> UB(calc) --V: Muls 标量乘--> UB(calc) --V: Cast 舍入--> UB(out[curr]) --MTE3--> GM(行切片)
 
-起始行 `first = (block_idx + block_num - coreOffset) % block_num`：coreOffset 默认 0，用于多处 kernel 协作时错开起始 block（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `first = (block_idx + block_num - coreOffset)`）。
+起始行 `first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum()`：coreOffset 默认 0，用于多处 kernel 协作时错开起始 block（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `first = (GetBlockIdx() + GetBlockNum() - coreOffset)`）。
 
 ### UB 内存布局
 
-UB 偏移手工累加分配（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `__ubuf__ Dtype *in1` / `off += len` 的 UB 布局段），`len = ROUND_UP(calcNum * sizeof(Dtype), VECTOR_MAX_BYTESIZE)`（256B 对齐）：
+UB 偏移手工累加分配（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `LocalTensor<Dtype> in1` / `off += len` 的 UB 布局段），`len = ROUND_UP(calcNum * sizeof(Dtype), VECTOR_MAX_BYTESIZE)`（256B 对齐）；各缓冲用 `LocalTensor<T>(TPosition::VECCALC, 偏移, 容量)` 三参构造直接绑址，不引入 TPipe：
 
 | 缓冲区 | 大小 | 用途 |
 |--------|------|------|
@@ -49,32 +49,32 @@ UB 偏移手工累加分配（`csrc/kernels/muls.h` 的 `muls` 模板函数，�
 
 双缓冲（`in[2]`、`out[2]`，`curr` 在 0/1 之间翻转）使当前行的 MTE3 写回与下一行的 MTE2 搬入可以重叠。
 
-### 向量计算步骤（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `vconv_bf162f32` / `vmuls` / `vconv_f322bf16r` 的 V 计算段）
+### 向量计算步骤（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `RoundMode::CAST_NONE` / `Muls(calc, calc, scale` / `RoundMode::CAST_RINT` 的 V 计算段）
 
-`repeat = DIV_ROUND_UP(calcNum, 64)`（64 = 256B 内的 fp32 元素数）：
+AscendC Level-2 count API 按精确 `calcNum` 计数（无 repeat 取整）：
 
-1. `vconv_f162f32` / `vconv_bf162f32`：输入升精度到 fp32；
-2. `vmuls(calc, calc, scale, ...)`：fp32 标量乘（scale 为 fp32，因此 fp16 输入不会因半精度标量损失精度）；
-3. `vconv_f322f16r` / `vconv_f322bf16r`：舍入转回原 dtype。
+1. `Cast(calc, in[curr], RoundMode::CAST_NONE, calcNum)`：输入升精度到 fp32（升精度仅支持 CAST_NONE；dtype 由 LocalTensor 模板参数区分，迁移前 `vconv_f162f32`/`vconv_bf162f32` 的分支不再需要）；
+2. `Muls(calc, calc, scale, calcNum)`：fp32 标量乘（scale 为 fp32，因此 fp16 输入不会因半精度标量损失精度；底层与迁移前 `vmuls` 同一条指令）；
+3. `Cast(out[curr], calc, RoundMode::CAST_RINT, calcNum)`：round-to-nearest-even 舍回原 dtype（对应迁移前 `vconv_f322f16r`/`vconv_f322bf16r`）。
 
-每步之间 `pipe_barrier(PIPE_V)` 保证顺序。
+每步之间 `PipeBarrier<PIPE_V>()` 保证顺序。
 
 ### 流水线同步
 
-初始置 4 个 flag（V→MTE2 的 ID0/ID1、MTE3→V 的 ID0/ID1，`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)` 初始置旗段）。每轮迭代（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0 + curr)` 循环体）：
+初始置 4 个 flag（V→MTE2 的 ID0/ID1、MTE3→V 的 ID0/ID1，`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 初始置旗段）。每轮迭代（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)` 循环体）：
 
-- `wait_flag(PIPE_V, PIPE_MTE2, ID0+curr)` 等输入缓冲空闲 → `CopyGmToUbufAligned` 搬入（按 actualLen 字节数自动选择 32B/16B/8B 对齐的 DMA 原语，见 `csrc/kernels/kernel_macro.h` 的 `CopyGmToUbufAligned`）→ `set_flag(PIPE_MTE2, PIPE_V, ID0)`；
-- vconv 完成后 `set_flag(PIPE_V, PIPE_MTE2, ID0+curr)` 归还输入缓冲；
-- `wait_flag(PIPE_MTE3, PIPE_V, ID0+curr)` 等输出缓冲空闲 → vconv 转回 dtype → `set_flag(PIPE_V, PIPE_MTE3, ID0)` → `wait_flag` 后 `CopyUbufToGmAligned` 写回 → `set_flag(PIPE_MTE3, PIPE_V, ID0+curr)` 归还输出缓冲；
+- `WaitFlag<HardEvent::V_MTE2>(ID0+curr)` 等输入缓冲空闲 → 经共享 helper `CopyGmToUbufAligned`（`csrc/kernels/kernel_macro.h`）搬入（按字节数自适应：32B 整倍数走块计数 `DataCopy`，否则字节粒度 `DataCopyPad`）→ `SetFlag<HardEvent::MTE2_V>(ID0)`；
+- Cast 升精度完成后 `SetFlag<HardEvent::V_MTE2>(ID0+curr)` 归还输入缓冲；
+- `WaitFlag<HardEvent::MTE3_V>(ID0+curr)` 等输出缓冲空闲 → Cast 转回 dtype → `SetFlag<HardEvent::V_MTE3>(ID0)` → `WaitFlag` 后 `CopyUbufToGmAligned` 写回（只写精确字节）→ `SetFlag<HardEvent::MTE3_V>(ID0+curr)` 归还输出缓冲；
 - `curr = 1 - curr` 切换 ping-pong。
 
-退出前 `wait_flag` 收尾（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1)` 收尾段）。
+退出前 `WaitFlag` 收尾（`csrc/kernels/muls.h` 的 `muls` 模板函数，关键字 `WaitFlag<HardEvent::MTE3_V>(EVENT_ID1)` 收尾段）。
 
 ### 边界处理
 
-- 搬运用 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（按字节数 32B/2B/1B 对齐自适应选择 DMA 原语），支持 calcNum 非 32B 整数倍的场景，写回长度为精确的 `calcNum * sizeof(Dtype)` 字节；
+- 搬运经共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 按 `actualLen = calcNum * sizeof(Dtype)` 字节自适应（32B 整倍数走块计数 `DataCopy`，否则字节粒度 `DataCopyPad`），支持 calcNum 非 32B 整数倍的场景，写回长度为精确的 `calcNum * sizeof(Dtype)` 字节；
 - host 侧校验 `calcOffset < shape1`（越界抛错）；`calcNum` 超出 `shape1 - calcOffset` 时**静默 clamp** 到行尾（不报错）；`calcNum == 0` 或 `> MAX_MULS_CALC_NUM = 16320` 抛错（`csrc/op.cpp` 的 `XliteOpMuls`，关键字 `calcOffset` / `MAX_MULS_CALC_NUM` 校验段）；
-- calcNum 上限 16320 = 255 repeat × 64 fp32，即单行切片需一次性放入 UB 计算缓冲（无行内二次分块）。
+- calcNum 上限 16320（迁移前 = 255 repeat × 64 fp32；迁移后 Level-2 count API 无 repeat 上限，该上界由 host 的 `MAX_MULS_CALC_NUM` 与 UB 包络把守），即单行切片需一次性放入 UB 计算缓冲（无行内二次分块）。
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
@@ -97,7 +97,42 @@ UB 偏移手工累加分配（`csrc/kernels/muls.h` 的 `muls` 模板函数，�
 
 要点：
 
-- **上限配置把 UB 用到 99.9%**：196352 B 对 192KB 仅余 256 B；`MAX_MULS_CALC_NUM=16320` 由 repeat 上限决定（255 repeat × 64 fp32=16320，见上文向量计算步骤），该点 UB 布局恰好收敛到近满——host 侧 `calcNum > MAX_MULS_CALC_NUM` 抛错（`csrc/op.cpp` 的 `XliteOpMuls`），「单行切片需一次性放入 UB 计算缓冲（无行内二次分块）」即指此约束；
+- **上限配置把 UB 用到 99.9%**：196352 B 对 192KB 仅余 256 B；`MAX_MULS_CALC_NUM=16320` 在迁移前由 repeat 上限决定（255 repeat × 64 fp32=16320），迁移后由 host 上界与 UB 包络共同把守（Level-2 count API 无 repeat 上限），该点 UB 布局恰好收敛到近满——host 侧 `calcNum > MAX_MULS_CALC_NUM` 抛错（`csrc/op.cpp` 的 `XliteOpMuls`），「单行切片需一次性放入 UB 计算缓冲（无行内二次分块）」即指此约束；
 - in/out 各 65536 B、calc 65280 B，近似三等分，布局无冗余；占用随 calcNum 按 256B 粒度线性缩放，模型路径典型 calcNum=64（nopeDim）时合计仅 1280 B；
 - fp16/bf16 同为 2B，占用与 dtype 无关；`Dtype=float` 分支的 off 布局逻辑保留但未实例化（host 与实例化文件均只有 fp16/bf16，见上文支持的数据类型）；
 - kernel 侧无 assert，容量边界完全由 host 的 16320 上界把守。
+
+## AscendC 迁移说明
+
+muls 内核已从 CCE 内联 API 迁移到 AscendC 官方 API，采用**路线 A（保结构换 API）**，与 `add.h` 同批样板。
+
+### 迁移方式（`csrc/kernels/muls.h`）
+
+保留原函数骨架、UB 五段布局（字节偏移、双缓冲轮转）、手工 set/wait flag 流水编排、`__DAV_C220_VEC__` 守卫与 `MULS_FUNC_DEFINE` 入口宏（导出 stub 签名不变），仅做调用替换：
+
+| 迁移前（CCE） | 迁移后（AscendC） |
+|---|---|
+| `(__ubuf__ Dtype *)off` 裸指针 | `LocalTensor<Dtype>(TPosition::VECCALC, off, 容量)` 三参构造绑址（不引入 TPipe） |
+| `__gm__ Dtype *` 指针算术 | `GlobalTensor` 入口 `SetGlobalBuffer` 一次，`gm[elemOff]` 偏移视图 |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned` | 直调共享 helper（r11 起张量化新签名，内部 32B 整倍数块计数 `DataCopy` / 否则字节粒度 `DataCopyPad`） |
+| `vconv_f162f32` / `vconv_bf162f32` | `Cast(..., RoundMode::CAST_NONE, calcNum)`（dtype 由模板参数区分，分支合并） |
+| `vmuls(calc, calc, scale, repeat, ...)` | `Muls(calc, calc, scale, (int32_t)calcNum)`（Level-2 count，底层同一条 vmuls 指令） |
+| `vconv_f322f16r` / `vconv_f322bf16r` | `Cast(..., RoundMode::CAST_RINT, calcNum)`（round-to-nearest-even） |
+| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`、`PipeBarrier<PIPE_V>()`（逐条平移，事件 ID 与编排不变） |
+| `set_mask_norm`/`set_vector_mask`/`set_atomic_none` | `SetAtomicNone()`；mask 入口两行 r11 已恢复（紧跟 `SetAtomicNone()`，与全仓保留文件一致） |
+| `block_idx`/`block_num` | `GetBlockIdx()`/`GetBlockNum()`（均为 int64_t，算术语义不变） |
+
+### 行为与 UB 包络
+
+- UB 布局逐字节一致：in1/in2/calc/out1/out2 五段偏移与段长公式不变，段地址恒为 256B 对齐（`len = ROUND_UP(actualLen, 256)`），上限配置 UB 占用仍为 196352 B / 192KB；
+- 事件 choreography 逐条平移：4 个初始 flag、`EVENT_ID0 + curr` 双缓冲轮转 ID、MTE2→V 固定 ID0 的 set-wait 对、退出收尾 4 连 wait，顺序与配对全部保持；
+- Level-2 count 按精确 `calcNum` 计数：迁移前 repeat 写法会多算到 256B repeat 边界的尾随 lane，但这些 lane 从不写回 GM（写回长度为精确 actualLen 字节），GM 可见结果迁移前后一致；计算用指令（vconv 舍入模式、vmuls）不变，逐位一致。
+
+### 验证结果（NPU 实测，910B3）
+
+- `tests/kernels/test_muls.py`：fp16/bf16 各 2 个基础场景 + 3 组 large-N 多迭代（N=5120，20 seeds）共 **122/122 场景通过，0 失败**，与迁移前基线逐场景一致；
+- `tests/kernels/test_indexer_prepare.py`（下游回归，该内核已完成迁移，其 `#include "muls.h"` 组合路径）：**104/104 场景 `All tensors match`，0 mismatch**，与迁移前基线一致。
+
+### 预存在缺陷
+
+无。muls 的 UB 偏移恒 256B 对齐，非 32B 整倍数的 `calcNum` 由 DataCopyPad 字节粒度路径正确处理（与迁移前 `align_b16` 原语一致），迁移过程未发现亦未引入任何对齐缺陷。

@@ -11,35 +11,54 @@ extern "C" __global__ __aicore__ void dsa_cp_gather_metadata(
     uint32_t groupBegin, uint32_t groupEnd)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
-    set_atomic_none();
+    SetAtomicNone();
     const uint32_t groupLen = groupEnd - groupBegin;
-    // One vector core owns the small metadata arrays, including their cache lines.
+    // GM views of the metadata arrays, bound once at entry; scalar accesses go
+    // through GetValue/SetValue, which lower to the same __gm__ dereferences
+    // as the legacy raw pointer arithmetic.
+    GlobalTensor<int32_t> queryStartLocGm;
+    queryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+    GlobalTensor<int32_t> queryLensGm;
+    queryLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
+    GlobalTensor<int32_t> cachedLensGm;
+    cachedLensGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+    GlobalTensor<int32_t> groupQueryStartLocGm;
+    groupQueryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)groupQueryStartLoc);
+    GlobalTensor<int32_t> groupQueryLensGm;
+    groupQueryLensGm.SetGlobalBuffer((__gm__ int32_t *)groupQueryLens);
+    GlobalTensor<int32_t> groupCachedLensGm;
+    groupCachedLensGm.SetGlobalBuffer((__gm__ int32_t *)groupCachedLens);
+    GlobalTensor<int32_t> groupRequestIdsGm;
+    groupRequestIdsGm.SetGlobalBuffer((__gm__ int32_t *)groupRequestIds);
+    // One vector core owns the small metadata arrays, including their cache
+    // lines. The view passed to DataCacheCleanAndInvalid keeps the exact
+    // legacy dcci address and SINGLE_CACHE_LINE mode (the 2-arg intrinsic the
+    // old kernel_macro.h wrapper emitted).
     for (uint32_t i = 0; i < batch; i += 8) {
-        DataCacheCleanAndInvalid((__gm__ int32_t *)queryStartLoc + i);
-        DataCacheCleanAndInvalid((__gm__ int32_t *)queryLens + i);
-        DataCacheCleanAndInvalid((__gm__ int32_t *)cachedLens + i);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryStartLocGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryLensGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(cachedLensGm[i]);
     }
     for (uint32_t request = 0; request < batch; ++request) {
-        uint32_t requestBegin = ((__gm__ int32_t *)queryStartLoc)[request];
-        uint32_t requestLen = ((__gm__ int32_t *)queryLens)[request];
+        uint32_t requestBegin = queryStartLocGm.GetValue(request);
+        uint32_t requestLen = queryLensGm.GetValue(request);
         uint32_t intersectionBegin = MAX(requestBegin, groupBegin);
         uint32_t intersectionEnd = MIN(requestBegin + requestLen, groupEnd);
         for (uint32_t query = intersectionBegin; query < intersectionEnd; ++query) {
             uint32_t row = query - groupBegin;
-            ((__gm__ int32_t *)groupQueryStartLoc)[row] = row;
-            ((__gm__ int32_t *)groupQueryLens)[row] = 1;
+            groupQueryStartLocGm.SetValue(row, row);
+            groupQueryLensGm.SetValue(row, 1);
             // A query's prefix includes earlier tokens in this prefill chunk.
-            ((__gm__ int32_t *)groupCachedLens)[row] =
-                ((__gm__ int32_t *)cachedLens)[request] + query - requestBegin;
-            ((__gm__ int32_t *)groupRequestIds)[row] = request;
+            groupCachedLensGm.SetValue(row, cachedLensGm.GetValue(request) + query - requestBegin);
+            groupRequestIdsGm.SetValue(row, request);
         }
     }
     for (uint32_t i = 0; i < groupLen; i += 8) {
-        DataCacheCleanAndInvalid((__gm__ int32_t *)groupQueryStartLoc + i);
-        DataCacheCleanAndInvalid((__gm__ int32_t *)groupQueryLens + i);
-        DataCacheCleanAndInvalid((__gm__ int32_t *)groupCachedLens + i);
-        DataCacheCleanAndInvalid((__gm__ int32_t *)groupRequestIds + i);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(groupQueryStartLocGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(groupQueryLensGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(groupCachedLensGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(groupRequestIdsGm[i]);
     }
-    pipe_barrier(PIPE_ALL);
+    PipeBarrier<PIPE_ALL>();
 }
 #endif

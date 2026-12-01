@@ -49,30 +49,40 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 
 ### 任务划分
 
-`Run`(`csrc/kernels/softmax_topk.h` 的 `SoftmaxTopK::Run`):token 维循环跨核交错分配 `for (tokenIdx = block_idx; tokenIdx < nTokens; tokenIdx += block_num)`(`SoftmaxTopK::Run` 内 token 循环),每 token 独立,无核间同步。`indicesIn`(恒等索引表)在循环外一次性搬入 UB,所有 token 共享(`SoftmaxTopK::Run` 开头 `copy_gm_to_ubuf_align_b32(indicesIn, ...)`)。
+`Run`(`csrc/kernels/softmax_topk.h` 的 `SoftmaxTopK::Run`):token 维循环跨核交错分配 `for (tokenIdx = GetBlockIdx(); tokenIdx < nTokens; tokenIdx += GetBlockNum())`(`SoftmaxTopK::Run` 内 token 循环),每 token 独立,无核间同步。`indicesIn`(恒等索引表)在循环外一次性搬入 UB,所有 token 共享(`SoftmaxTopK::Run` 开头 `DataCopyPad(indicesInUb, ...)`,字节粒度 `DataCopyExtParams.blockLen`,uint32 编译期直落 b32 原语)。
 
 ### 单 token 流水
 
 每个 token 依次经过 6 个阶段(`SoftmaxTopK::Run` 内阶段调用序列):
 
-1. **`InitOutBuf`**(`SoftmaxTopK::InitOutBuf`):`vector_dup` 清零 `routingMapOut` 与 `weightsOut`,经 MTE3→V 事件确保上一轮 DMA 搬出已完成;
-2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(bf16 走 `socresInTmp` 中转,fp32 直入 `socresIn`);
-3. **`CalcSoftmax`**(`SoftmaxTopK::CalcSoftmax`):bf16 先 `vconv_bf162f32`;`ReduceMax` + `vbrcb`(标量广播到整 block)求 max;`vsub` 减 max 后 `vexp`;`ReduceSum` + `vbrcb` 求和;`vdiv` 归一 —— 标准的数值稳定 softmax,全程 fp32;
+1. **`InitOutBuf`**(`SoftmaxTopK::InitOutBuf`):`Duplicate`(Level-2 count 形态,包络 = 原全掩码 repeat 覆盖的 lane 数)清零 `routingMapOut` 与 `weightsOut`,经 MTE3→V 事件确保上一轮 DMA 搬出已完成;
+2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(`DataCopyPad` 字节粒度搬运;bf16 走 `socresInTmp` 中转、按 sizeof(Dtype)==2 落 b16 原语——与迁移前直调 b32 同字节不同原语,设备逐位一致;topk.h 同款备案;fp32 直入 `socresIn`、落 b32 原语不变);
+3. **`CalcSoftmax`**(`SoftmaxTopK::CalcSoftmax`):bf16 先经共享 `ConvertInput`(升精度 `CAST_NONE`)升 fp32;`ReduceMax` + `Brcb`(标量广播到整 block,2201 上落同一条 vbrcb 原语)求 max;`Sub` 减 max(Level-0 形态保真原 `vsub` 的 `src1BlkStride=0` 块内广播)后 `Exp`;`ReduceSum` + `Brcb` 求和;`Div` 归一(同 Level-0 广播形态)—— 标准的数值稳定 softmax,全程 fp32;
 4. **`SelectTopK`**(`SoftmaxTopK::SelectTopK`)—— **排序式 topk**(小专家数整行一次排完):
    - 排序宽度 `nSortScores = max(numRoutedExperts, 4*SORT_BLOCK_SIZE)`(`SORT_BLOCK_SIZE=32`,定义于 `csrc/kernels/kernel_macro.h`,即下限 128)。`vmrgsort4` 是无条件 4 路归并,候选不足 4 块时归并会消费未初始化 lane、静默污染 topK,故宽度补齐;
-   - `vbitsort(sortTmp, calc, indicesIn, nSortScores/32)`:`nSortScores/32` 组、每组 32 元素的位排序,输出值+索引成对的元素;
+   - `Sort32(sortTmpUb, calcUb, indicesInUb, nSortScores/32)`(proposal API,2201 上落同一条 vbitsort 原语):`nSortScores/32` 组、每组 32 元素的位排序,输出值+索引成对的元素;
    - 补齐段处理:`InitSortTail`(`SoftmaxTopK::InitSortTail`,每 Run 一次)把 `indicesIn` 的补齐 lane 索引填 0(与真实专家 0 重复,但永远不会被选中,见下)并以 `PIPE_ALL` 栅栏保序;`PadCalcTail`(`SoftmaxTopK::PadCalcTail`,每 token)把 `calc` 的补齐 lane 重钉为 `FLOAT_MIN`——`CalcSoftmax` 按 `DIV_ROUND_UP(numRoutedExperts, 64)` 个 repeat 重写 `calc`,专家数非 64 整数倍(如 96→2 repeat→128 lane)时写宽会覆写补齐段,故须逐 token 重钉;softmax 输出恒正,必须用 `FLOAT_MIN` 而非 0 才能保证排在最后、抢不走 topK 名额。两侧 `PIPE_ALL` 栅栏分别将 S 管线标量写保序于在飞的 V 管线读写;`numRoutedExperts >= 128` 时两函数直接早退,零开销;
-   - 归并(`SoftmaxTopK::SelectTopK`):`vbitsort` 之后统一调用 `MrgSort`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`)——它按 4 叉平衡树逐层归并 `nSortScores/SORT_BLOCK_SIZE` 个块;多 repeat 层为四队列等长全宽归并,仅在 `fullRepeat==1` 的末层与 remain 尾路径按 `topLen` 剪枝到 topK,因此候选数超过 128 时既不需要手写折叠循环,也不受 `vmrgsort4` 单次 4 队列的限制;函数通过出参返回结果所在缓冲(`sortTmp` 或 `sortMrgTmp`,取决于归并层数),后续 `vreducev2` 从该指针抽取;
-   - `vreducev2` 两次(mode=2 隔 2 取索引、mode=1 取值)分别抽出 topK 的**索引载荷** `indicesTopK` 与**值载荷** `weightsTopK`;
-   - `normTopKProb` 时 `ReduceSum` + `vbrcb` + `vdiv` 对 topK 权重归一化;
-5. **`FillOutMap`**(`SoftmaxTopK::FillOutMap`):S 管线标量循环 topK 次,`bitmapSet`(`csrc/kernels/kernel_macro.h` 的 `bitmapSet`,u64 字内置位)写路由位图,并按索引 scatter 权重到 `weightsOut` 稀疏槽位;bf16 时再 `vconv_f322bf16r` 转换输出;
+   - 归并(`SoftmaxTopK::SelectTopK`):`Sort32` 之后统一调用 `MrgSort`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`)——它按 4 叉平衡树逐层归并 `nSortScores/SORT_BLOCK_SIZE` 个块;多 repeat 层为四队列等长全宽归并,仅在 `fullRepeat==1` 的末层与 remain 尾路径按 `topLen` 剪枝到 topK,因此候选数超过 128 时既不需要手写折叠循环,也不受 `vmrgsort4` 单次 4 队列的限制;函数通过出参返回结果所在缓冲(`sortTmp` 或 `sortMrgTmp`,取决于归并层数),后续 `vreducev2` 从该指针抽取;
+   - `vreducev2` 两次(mode=2 隔 2 取索引、mode=1 取值)分别抽出 topK 的**索引载荷** `indicesTopK` 与**值载荷** `weightsTopK`;R16 起经 AscendC **GatherMask 非弃用立即数形态**发射(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`;dav_c220 impl 先按 reduceMode 切计数掩码模式、`set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切模式、不重置掩码值,寄存器残留 (0, mask),调用点以既有恢复行复位;deprecated 1:1 形态 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用);
+   - `normTopKProb` 时 `ReduceSum` + `Brcb` + `Div`(Level-0 广播形态)对 topK 权重归一化;
+5. **`FillOutMap`**(`SoftmaxTopK::FillOutMap`):S 管线标量循环 topK 次,`bitmapSet`(`csrc/kernels/kernel_macro.h` 的 `bitmapSet`,u64 字内置位)写路由位图,并按索引 scatter 权重到 `weightsOut` 稀疏槽位;bf16 时再经共享 `ConvertOutput`(bf16 `CAST_RINT`,round-to-nearest-even,对应原 `vconv_f322bf16r`)转换输出;
 6. **`CopyOutMap`**(`SoftmaxTopK::CopyOutMap`):位图(`nRoutedExperts/32` 个 u32)与稀疏权重行 GM 搬出。
 
 ### UB 内存布局与同步
 
 `Init`(`SoftmaxTopK::Init`)按 `nRoutedExperts` 上界分配:`socresIn`/`routingMapOut`/`weightsOut` 以 `pad = ROUND_UP(nRoutedExperts, 64) * 4` 字节定尺,bf16 额外有 `socresInTmp`/`weightsOutTmp`;`reduceTmp` 与 `weightsTopK` 各固定一个 `VECTOR_MAX_BYTESIZE`(256B),`indicesTopK` 则是 fp32 路径的末尾分配,其后无 off 增量。被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp`(各 2 倍)按补齐宽度定尺(`idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`);`numRoutedExperts >= 128` 时 `idxPad == pad`,UB 布局与旧版逐字节一致。
 
-同步:MTE2 搬入用 V↔MTE2 的 EVENT_ID0;搬出用 MTE3↔V 的 EVENT_ID0(位图)/EVENT_ID1(权重);S 管线消费 V 产出的 `indicesTopK` 前有 `set_flag(PIPE_V, PIPE_S)` / `wait_flag` 配对(`SelectTopK` 末尾 `set_flag(PIPE_V, PIPE_S, EVENT_ID0)` 与 `FillOutMap` 开头 `wait_flag`),保证标量读到的位图/权重已完成。循环结束统一 `wait_flag` 清算 + `pipe_barrier(PIPE_ALL)`(`SoftmaxTopK::Run` 末尾 drain 段)。
+同步:MTE2 搬入用 V↔MTE2 的 EVENT_ID0;搬出用 MTE3↔V 的 EVENT_ID0(位图)/EVENT_ID1(权重);S 管线消费 V 产出的 `indicesTopK` 前有 `SetFlag<HardEvent::V_S>` / `WaitFlag` 配对(`SelectTopK` 末尾与 `FillOutMap` 开头),保证标量读到的位图/权重已完成。循环结束统一 `WaitFlag` 清算 + `PipeBarrier<PIPE_ALL>`(`SoftmaxTopK::Run` 末尾 drain 段)。
+
+### AscendC 迁移注记(路线 A)
+
+内核已从 CCE 内联接口迁移到 AscendC 官方 API(路线 A:保结构换 API,UB 布局/事件编排/入口宏不变,数值逐位一致):
+
+- **双视图地址簿**:仅被保留 raw 面(树归约/归并 helper、`bitmapSet`、S 管线标量读写、pattern-form GatherMask 重解释)触达的槽位保留 raw `__ubuf__` 指针,全部槽位在同址用 `LocalTensor(TPosition, addr, numel)` 三参构造绑张量视图——`DataCopyPad`/`Cast`/`Duplicate`/`Brcb`/`Sort32`/Level-0 `Sub`/`Div` 按 LocalTensor 交互;`reduceTmp` 的 float/uint32 双视图对应原 `vbrcb` 的 `(__ubuf__ uint32_t *)` 重解释;
+- **保留面(继续裸调)**:kernel_macro.h 的树归约/归并 helper(`ReduceMax`/`ReduceSum`/`MrgSort`)、`vreducev2`(R16 起经 GatherMask 非弃用立即数形态发射,同一条指令,掩码残留 (0, mask) 由调用点既有恢复行复位)、`bitmapSet` 与 S 管线标量读写;因此 `Run` 的全局 `set_mask_norm`/`set_vector_mask(-1,-1)` 初始化按判据保留;
+- **Level-0 广播保真**:`Sub`/`Div` 的原 `vsub`/`vdiv` 携带 `src1BlkStride=0`(每 32B 块读 `reduceTmp` 块 0)块内广播,Level-2 的连续 stride 会读出 `Brcb` 广播窗之外,故这两处用 Level-0 `BinaryRepeatParams{1,1,0,8,8,0}` 逐实参保真;
+- **count 包络**:`Duplicate`/`Exp` 的 Level-2 count 取原全掩码 repeat 覆盖的 lane 包络(repeat×64),不做精确截断,保证尾部 lane 覆盖与迁移前一致;dtype 转换经共享 `ConvertInput`/`ConvertOutput`(Level-0 全掩码 repeat 形态,包络同上);
+- **`Brcb`(新映射)**:`vbrcb(dst, src, dstBlkStride, dstRepStride, repeat)` → `Brcb(dst, src, repeat, BrcbRepeatParams(dstBlkStride, dstRepStride))`,2201 上经 `BrcbImpl` 落同一条 vbrcb 原语,参数序一致。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

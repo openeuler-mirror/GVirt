@@ -50,7 +50,8 @@ Prefill 的任务是 (请求, tile) 二维展平后同样跨步分配，每个�
 token 全部算完，避免终态写回与 initial 历史读竞争。
 
 **权重列聚集（外提复用）**。权重 tile `[64][K]`（`w_f[c*K+j]`）每个任务装载并升 FP32
-一次，经 `vgather`（`off_k` 偏移表）重排为 `[K][64]`（`win_f[j*64+c]`），tap 累加由此
+一次，经 `Gather`（AscendC Level-2，`off_k` 偏移表；原 `vgather` 的绝对地址改由 src 基址 +
+`srcBaseOffset` 在 impl 内相加同值）重排为 `[K][64]`（`win_f[j*64+c]`），tap 累加由此
 变为每 tap 一次连续乘加；一次聚集在全 batch（decode）或整个 token 段（prefill）内复用。
 
 **Decode 双缓冲流水**。两套 staging（`s_raw/s_f` 与 `s_raw2/s_f2`，FP32 直接 DMA 或
@@ -61,15 +62,20 @@ MTE3→MTE2 释放标志后才复用缓冲。窗口 = `[row0..row(K-2), input]`�
 
 **Prefill 时间轴分块**。每 64 个 token（`kPrefillT`）为一个 block：输入 T 行 DMA 进
 扩展窗口 `y_f = [history(K-1), T 行输入]`。输出只依赖输入（无移位依赖），按时间轴批量
-计算——`win_f` 权重列跨 T 个 token 广播（repeat=T、源步长 0），K 个 tap 逐次乘加。
-尾部 `K-1` 行经 `vadds` 平移为下一 block 的历史；全部 block 处理完后一次性写回页面历史。
+计算——`win_f` 权重列跨 T 个 token 广播（repeat=T、源步长 0；AscendC Level-0 `Mul`/
+`Add` 逐参平移，src1 repeat stride=0 不可折叠 Level-2），K 个 tap 逐次乘加。
+尾部 `K-1` 行经 `Adds` 平移为下一 block 的历史；全部 block 处理完后一次性写回页面历史。
 
-**数值路径**。历史与输入统一升 FP32（`vconv_f162f32`/`vconv_bf162f32`，单次 vconv 上限
-4096 lane，超出分块）。Decode 保留 fused 的 FP32 SiLU 后舍入；Prefill 先将卷积结果
-round-trip 到 activation dtype 再做 SiLU，与 native conv1d 后接 SiLU 的顺序一致。
+**数值路径**。历史与输入统一升 FP32（`Cast` Level-2，`CAST_NONE`；升精度仅支持该模式，
+原 f162f32/bf162f32 的 dtype 分支收敛为单条张量类型化调用；单次分块上限 4096 lane 保留）。
+Decode 保留 fused 的 FP32 SiLU 后舍入；Prefill 先将卷积结果
+round-trip 到 activation dtype 再做 SiLU，与 native conv1d 后接 SiLU 的顺序一致
+（降精度 `Cast` 的舍入按 dtype 分叉保留：f16 无后缀截尾=CAST_NONE、bf16 round-to-
+nearest-even=CAST_RINT）。
 
-**同步**。`XLITE_V_FENCE`（V↔S 双向 set_flag/wait_flag）保证 vconv 的 UB 写回对后续
-V 指令可见（`pipe_barrier` 不覆盖该写回的 errata）。MTE2→V 标志数据就绪，MTE3→MTE2/V
+**同步**。`XLITE_V_FENCE`（V↔S 双向 `SetFlag`/`WaitFlag`，原 `set_flag`/`wait_flag`
+编排逐条平移）保证 vconv 的 UB 写回对后续 V 指令可见（`PipeBarrier` 不覆盖该写回的
+errata）。MTE2→V 标志数据就绪，MTE3→MTE2/V
 标志缓冲释放，V→MTE3 保证输出暂存写回就绪；prefill 的 y_f 由 V→MTE2（EVENT_ID5）
 授权重用。
 
@@ -124,3 +130,55 @@ Prefill → Decode 的同页交接，并以 `check_case_layout2` 覆盖 stateLay
 q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同一页面），
 非法 `state_layout`/`chan_offset` 组合在 `check_rejections` 中验证被拒绝。
 旧 W>4、W=1 等配置不在新接口支持范围内。
+
+## AscendC 迁移备注（路线 A，2026-11-26）
+
+本内核已按路线 A 从 CCE 内联 API 迁移到 AscendC 官方 API：函数骨架、UB
+布局（0 基累计偏移逐字节不变）、事件编排（EVENT_ID0..5 与 ping-pong 握手）、
+`__DAV_C220_VEC__` 守卫、`#else` 空桩与 `CONV1D_AND_SILU*_FUNC_DEFINE` 入口宏
+全部保留，launch stub 签名不变；仅逐条替换调用面。逐条映射如下：
+
+| 迁移前(CCE) | 迁移后(AscendC) |
+|---|---|
+| `(__ubuf__ T *)off` 裸指针成员（Init 累计偏移） | `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造拷贝赋值，UB 偏移逐字节不变 |
+| `__gm__ Dtype *state/input/weight/output` 指针算术 | `GlobalTensor<Dtype>` 入口 `SetGlobalBuffer` 一次，`gm[elemOff]` 视图寻址（页基址改存 `pageBase` 元素偏移） |
+| `__gm__ int32_t *stateIndices/cachedLens` | `GdnStatePage` 共享 helper 的 table 入参已张量化为 `GlobalTensor<int32_t>`，直接喂 `stateIndicesGm` 视图（标量读同走该视图）；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h helper） | 调用点直调共享 helper（张量签名）；迁移期临时内联的类内 `DmaGmIn`/`DmaUbOut` 分发已删除 |
+| `ConvUbToFloat` 的 `SetMask(take)`/`set_vector_mask` + `vconv_f162f32`/`bf162f32` 分块 | `Cast(dstF[done], src[done], CAST_NONE, take)`（Level-2，升精度 dtype 分支收敛）；本核全部 nElem 为 64 的倍数，全掩码 repeat 包络与精确 count 覆盖同一 lane 集；循环内逐点掩码管理与尾部恢复删除 |
+| `convert_output`/`convert_input`（共享 helper，raw vconv） | prefill 往返/写回与 `SiLU64(roundConv)` 路径直调共享 `ConvertOutput`/`ConvertInput`（repeat 包络，逐参同迁移前）；迁移前即内联 `vconv` 分叉的四处（SiLU 尾转换、updateState、null-page、终态 history）保留逐 dtype `Cast` + `kRound` 分派：两拼写语义同为就近偶（CANN RoundMode 文档），dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写，f32→bf16 须用 CAST_RINT |
+| decode tap 循环 `vmul`/`vadd`（repeat=1 全掩码连续 stride） | `Mul`/`Add` Level-2（count=64） |
+| prefill K 循环 `vmul`/`vadd`（repeat=T、src1RepStride=0 行广播） | Level-0 `Mul`/`Add(dst, s0, s1, uint64_t mask[2]{-1,-1}, (uint8_t)T, BinaryRepeatParams(1,1,1,8,8,0/8))` 逐参平移——repeat 维广播不可折叠 Level-2 |
+| SiLU 链 `vmuls`/`vexp`/`vadds`/`vdiv`（decode repeat=1 / prefill repeat=T 全掩码） | `Muls`/`Exp`/`Adds`/`Div` Level-2，count 取 64 或 T*kChanTile 包络（与原 repeat×lane 集合逐位相同） |
+| `vector_dup(out_f/y_f, 0.0f, rep, …)` | `Duplicate(…, (int32_t)(rep*64))`（包络计数） |
+| `vgather(dst, off_k, w_f 基址+j*4B, 8, 1)`（全掩码 repeat=1） | `Gather(dst[j*64], w_f, off_k, j*4, 64)`（Level-2 全 repeat 路径落同一条 vgather，dstRepStride=DEFAULT_REPEAT_STRIDE=8；绝对地址=src 基址+srcBaseOffset） |
+| `off_win[p]`/`off_k[c]` UB 标量写 | `SetValue`（S 管道同一 `__ubuf__` 解引用；`bounds[b]`/`hasInitial[b]`/`stateIndices[b]` GM 标量读 → `GetValue`） |
+| `set_flag`/`wait_flag`（MTE2_V/V_MTE3/MTE3_MTE2/MTE3_V/V_MTE2/S_V/V_S） | `SetFlag`/`WaitFlag<HardEvent::…>` 逐条平移，事件 ID 与编排不变（`XLITE_V_FENCE` 宏体同步 AscendC 化） |
+| `pipe_barrier(PIPE_V/PIPE_MTE2)` | `PipeBarrier<PIPE_V/PIPE_MTE2>()` |
+| `set_atomic_none()` | `SetAtomicNone()` |
+
+**掩码初始化保守保留**：入口 `set_mask_norm(); set_vector_mask(-1,-1);` 按判据保留（本核含 Level-0 位掩码调用——prefill K 循环的行广播 Mul/Add——
+与 `Gather`，它们只写掩码值、不设掩码模式，入口把 mode 钉在 norm 防同核上一 kernel
+残留 count 模式）；循环内逐点掩码管理全部删除，其余调用均自设自恢复。
+
+**包络计数**：原全掩码 repeat 型指令（SiLU 链、`vector_dup`、`vconv`、prefill K 循环
+外的批量段）迁移后 count 统一取 repeat × 64 lane 包络；本核所有调用点的包络与精确
+元素数重合（nElem 均为 64 的倍数），尾部 lane 行为与迁移前一致，GM 写回只写精确元素。
+
+**验证结果（NPU 910B3，2026-11-26，迁移前后基线逐场景一致）**：
+
+- `tests/kernels/gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
+  13 项拒绝校验，23 条 PASS）：全部通过，PASS 行与迁移前基线逐字节一致；
+- `tests/kernels/gdn_native_pages.py`（decode 入口 × legacy/none/align 三种 raw
+  block table 元数据模式 × 3 dtype，12 条 PASS）：全部通过，与基线一致；
+- 迁移后再各复跑两轮（含 clang-format 后重建产物），结果稳定不变。
+
+**预存在缺陷与行为备注**：
+
+- 无迁移引入缺陷。`SiLU64(roundConv=true)` 分支为死代码（两个调用点均默认 false），
+  迁移时按编译面保留并同样 AscendC 化，行为不可达；
+- `BuildRamps`/`off_win` 仍为未调用死代码（仅其写 `off_win`），`acc_f`/`r_f` 仍为
+  无引用遗留槽位——均按原状保留（UB 布局不变）；
+- 本核所有搬运字节数均为 32B 整倍数（kChanTile=64 lane × ≥2B），共享 helper 的
+  b16/b8 字节粒度分支在本核不可达；
+- host 侧强校验 `channels%64==0`、`W∈[2,4]`，非对齐 shape 无法到达内核，原 507035
+  对齐类预存在缺陷在本核不可触发（未做额外非对齐探针，因入口不可达）。

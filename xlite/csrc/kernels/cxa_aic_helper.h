@@ -253,7 +253,7 @@ public:
                             kBlockPad, kIdx == 0);
                     SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
                     if (mBlockNum * nBlockNum < 10) {
-                        PipeBarrier<PIPE_M>();
+                        AicPipeBarrier<PIPE_M>();
                     }
                     curr = 1 - curr;
                 }
@@ -343,7 +343,7 @@ public:
                             kBlockPad, kIdx == 0);
                     SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
                     if (mBlockNum * nBlockNum < 10) {
-                        PipeBarrier<PIPE_M>();
+                        AicPipeBarrier<PIPE_M>();
                     }
                     curr = 1 - curr;
                 }
@@ -492,7 +492,7 @@ public:
                     init = false;
                     SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
                     if (mBlockNum * nBlockNum < 10) {
-                        PipeBarrier<PIPE_M>();
+                        AicPipeBarrier<PIPE_M>();
                     }
                     curr = 1 - curr;
                 }
@@ -595,7 +595,7 @@ public:
                     init = false;
                     SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);
                     if (mBlockNum * nBlockNum < 10) {
-                        PipeBarrier<PIPE_M>();
+                        AicPipeBarrier<PIPE_M>();
                     }
                     curr = 1 - curr;
                 }

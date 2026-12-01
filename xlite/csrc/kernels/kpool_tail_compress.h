@@ -61,21 +61,21 @@ public:
                                 uint32_t mainBlockSize, uint32_t kStrideT, uint32_t gateStrideT,
                                 uint32_t tailStrideT, uint32_t idxStrideT)
     {
-        set_atomic_none();
+        SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-        this->tailCache = (__gm__ float *)tailCache;
-        this->indexerCache = (__gm__ Dtype *)indexerCache;
-        this->k = (__gm__ float *)k;
-        this->gate = (__gm__ float *)gate;
-        this->ape = (__gm__ float *)ape;
-        this->positions = (__gm__ int64_t *)positions;
-        this->queryStartLoc = (__gm__ int32_t *)queryStartLoc;
-        this->lens = (__gm__ int32_t *)lens;
-        this->cachedLens = (__gm__ int32_t *)cachedLens;
-        this->slotMapping = (__gm__ int32_t *)slotMapping;
-        this->tailBlockTable = (__gm__ int32_t *)tailBlockTable;
+        this->tailCache.SetGlobalBuffer((__gm__ float *)tailCache);
+        this->indexerCache.SetGlobalBuffer((__gm__ Dtype *)indexerCache);
+        this->k.SetGlobalBuffer((__gm__ float *)k);
+        this->gate.SetGlobalBuffer((__gm__ float *)gate);
+        this->ape.SetGlobalBuffer((__gm__ float *)ape);
+        this->positions.SetGlobalBuffer((__gm__ int64_t *)positions);
+        this->queryStartLoc.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+        this->lens.SetGlobalBuffer((__gm__ int32_t *)lens);
+        this->cachedLens.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+        this->slotMapping.SetGlobalBuffer((__gm__ int32_t *)slotMapping);
+        this->tailBlockTable.SetGlobalBuffer((__gm__ int32_t *)tailBlockTable);
         this->numReqs = numReqs;
         this->numTokens = numTokens;
         this->headDim = headDim;
@@ -99,66 +99,87 @@ public:
         headRepeat = DIV_ROUND_UP(headDim, VECTOR_MAX_NUM_OF_FP32);
         numIndexerSlots = idxBlocks * indexerBlockSize;
 
+        // UB layout: contiguous 256B-aligned sections from offset 0, each bound
+        // via the (TPosition, addr, size) ctor.
         uint64_t off = 0;
-        apeF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        apeF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
         off += ROUND_UP(poolBytesF, 256);
-        kF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        kF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
         off += ROUND_UP(poolBytesF, 256);
-        gF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        gF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
         off += ROUND_UP(poolBytesF, 256);
-        maxF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        maxF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
         off += ROUND_UP(headBytesF, 256);
-        sumF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        sumF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
         off += ROUND_UP(headBytesF, 256);
-        accF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        accF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
         off += ROUND_UP(headBytesF, 256);
-        tmpF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        tmpF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
         off += ROUND_UP(headBytesF, 256);
-        gTmpD = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+        gTmpD = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
+                                   (uint32_t)(ROUND_UP(headBytesD, 256) / sizeof(Dtype)));
         off += ROUND_UP(headBytesD, 256);
         assert(off <= UB_SIZE);
     }
 
-    __aicore__ inline void ConvFloatToHalf(__ubuf__ Dtype *dst, __ubuf__ float *src, int repeat)
+    __aicore__ inline void ConvFloatToHalf(const LocalTensor<Dtype> &dst,
+                                           const LocalTensor<float> &src, int repeat)
     {
         uint32_t done = 0;
         int remain = repeat;
         while (remain > 0) {
             int rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-            if constexpr (std::is_same<Dtype, float16_t>::value) {
-                // Use the round-to-nearest variant, matching BF16 and the other FP16
-                // output paths (muls/softmax). The truncating variant is not used here.
-                vconv_f322f16r(dst + done, src + done, rep, 1, 1, 4, 8);
-            } else {
-                vconv_f322bf16r(dst + done, src + done, rep, 1, 1, 4, 8);
-            }
-            pipe_barrier(PIPE_V);
+            // Rounds to nearest even for both fp16 and bf16 outputs (legacy
+            // f322f16r / f322bf16r), so one CAST_RINT Cast serves both dtypes
+            // with the per-chunk count envelope (rep x 64 fp32 lanes). Kept
+            // local rather than ConvertOutput: its fp16 spelling is CAST_NONE —
+            // the same rounding on dav_c220, but the explicit CAST_RINT states
+            // the rounding uniformly for both dtypes.
+            Cast(dst[done], src[done], RoundMode::CAST_RINT,
+                 static_cast<uint32_t>(rep) * VECTOR_MAX_NUM_OF_FP32);
+            PipeBarrier<PIPE_V>();
             done += static_cast<uint32_t>(rep) * VECTOR_MAX_NUM_OF_FP32;
             remain -= rep;
         }
     }
 
-    __aicore__ inline void LoadFloatVec(__ubuf__ float *dst, __gm__ float *src, uint32_t nBlocks)
+    // Single-burst GM->UB copy in the DataCopyParams block form (nBurst=1,
+    // lenBurst in 32B blocks, no gaps) bundled with the MTE2->V sync every
+    // caller needs; kept local because CopyGmToUbufAligned is copy-only and
+    // takes a byte count while callers hold 32B block counts.
+    __aicore__ inline void LoadFloatVec(const LocalTensor<float> &dst,
+                                        const GlobalTensor<float> &src, uint32_t nBlocks)
     {
-        copy_gm_to_ubuf(dst, src, 0, 1, nBlocks, 0, 0);
-        pipe_barrier(PIPE_MTE2);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        DataCopy(dst, src, DataCopyParams(1, (uint16_t)nBlocks, 0, 0));
+        PipeBarrier<PIPE_MTE2>();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
-    // Load one headDim row (FP32) from GM into a given FP32 UB slot.
-    __aicore__ inline void LoadRowF32(__ubuf__ float *dstF, __gm__ float *src)
+    // Load one headDim row (FP32) from GM into a given FP32 UB slot. Same
+    // block-form copy + fused MTE2->V sync as LoadFloatVec, so it stays local
+    // rather than calling the byte-count copy helper.
+    __aicore__ inline void LoadRowF32(const LocalTensor<float> &dstF,
+                                      const GlobalTensor<float> &src)
     {
-        copy_gm_to_ubuf(dstF, src, 0, 1, headBlocksF, 0, 0);
-        pipe_barrier(PIPE_MTE2);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        DataCopy(dstF, src, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        PipeBarrier<PIPE_MTE2>();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
     __aicore__ inline void GatherWindow(int32_t pos, int32_t reqStart, int32_t seqLen,
                                         int32_t prevEnd, uint32_t reqId)
     {
-        int32_t physical = tailBlockTable[reqId];
+        const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
+        int32_t physical = tailBlockTable.GetValue(reqId);
         for (uint32_t p = 0; p < kpool; ++p) {
             int32_t poolPos = pos - static_cast<int32_t>(kpool - 1 - p);
             int32_t eff = poolPos > 0 ? poolPos : 0;
@@ -170,29 +191,29 @@ public:
                 srcRow = srcRow > static_cast<int32_t>(numTokens - 1)
                              ? static_cast<int32_t>(numTokens - 1)
                              : srcRow;
-                LoadRowF32(kF + p * headDim, k + static_cast<size_t>(srcRow) * kStrideT);
-                LoadRowF32(gF + p * headDim, gate + static_cast<size_t>(srcRow) * gateStrideT);
+                LoadRowF32(kF[p * headDim], k[static_cast<uint64_t>(srcRow) * kStrideT]);
+                LoadRowF32(gF[p * headDim], gate[static_cast<uint64_t>(srcRow) * gateStrideT]);
             } else if (poolPos >= 0) {
                 // Older row: read from the request-owned fp32 tail ring.
                 int32_t pageOffset = eff % static_cast<int32_t>(cap);
-                size_t histBase = static_cast<size_t>(physical) * tailStrideT +
-                                  static_cast<size_t>(pageOffset) * 2 * headDim;
+                uint64_t histBase = static_cast<uint64_t>(physical) * tailStrideT +
+                                    static_cast<uint64_t>(pageOffset) * 2 * headDim;
                 bool histValid = (physical >= 0) && (static_cast<uint32_t>(physical) < tailBlocks);
                 if (histValid) {
-                    LoadRowF32(kF + p * headDim, tailCache + histBase);
-                    LoadRowF32(gF + p * headDim, tailCache + histBase + headDim);
+                    LoadRowF32(kF[p * headDim], tailCache[histBase]);
+                    LoadRowF32(gF[p * headDim], tailCache[histBase + headDim]);
                 } else {
-                    vector_dup(kF + p * headDim, float(0), headRepeat, 1, 0, 8, 0);
-                    pipe_barrier(PIPE_V);
-                    vector_dup(gF + p * headDim, float(0), headRepeat, 1, 0, 8, 0);
-                    pipe_barrier(PIPE_V);
+                    Duplicate(kF[p * headDim], float(0), calcCount);
+                    PipeBarrier<PIPE_V>();
+                    Duplicate(gF[p * headDim], float(0), calcCount);
+                    PipeBarrier<PIPE_V>();
                 }
             } else {
                 // Before position 0: masked load -> 0.
-                vector_dup(kF + p * headDim, float(0), headRepeat, 1, 0, 8, 0);
-                pipe_barrier(PIPE_V);
-                vector_dup(gF + p * headDim, float(0), headRepeat, 1, 0, 8, 0);
-                pipe_barrier(PIPE_V);
+                Duplicate(kF[p * headDim], float(0), calcCount);
+                PipeBarrier<PIPE_V>();
+                Duplicate(gF[p * headDim], float(0), calcCount);
+                PipeBarrier<PIPE_V>();
             }
         }
     }
@@ -201,69 +222,71 @@ public:
     // Expects kF/gF already gathered ([kpool, headDim] FP32 each) and apeF loaded.
     __aicore__ inline void CompressAndStore(int64_t slot)
     {
+        // Level-2 count envelope: headRepeat x 64 fp32 lanes (== headDim; the
+        // host validates headDim % 64 == 0, so the envelope is exact).
+        const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
         for (uint32_t p = 0; p < kpool; ++p) {
-            vadd(gF + p * headDim, gF + p * headDim, apeF + p * headDim, headRepeat, 1, 1, 1, 8, 8,
-                 8);
-            pipe_barrier(PIPE_V);
+            Add(gF[p * headDim], gF[p * headDim], apeF[p * headDim], calcCount);
+            PipeBarrier<PIPE_V>();
         }
-        vmax(maxF, gF, gF, headRepeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Max(maxF, gF, gF, calcCount);
+        PipeBarrier<PIPE_V>();
         for (uint32_t p = 1; p < kpool; ++p) {
-            vmax(maxF, maxF, gF + p * headDim, headRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Max(maxF, maxF, gF[p * headDim], calcCount);
+            PipeBarrier<PIPE_V>();
         }
         for (uint32_t p = 0; p < kpool; ++p) {
-            vsub(gF + p * headDim, gF + p * headDim, maxF, headRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            vexp(gF + p * headDim, gF + p * headDim, headRepeat, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            Sub(gF[p * headDim], gF[p * headDim], maxF, calcCount);
+            PipeBarrier<PIPE_V>();
+            Exp(gF[p * headDim], gF[p * headDim], calcCount);
+            PipeBarrier<PIPE_V>();
         }
-        vector_dup(sumF, float(0), headRepeat, 1, 0, 8, 0);
-        pipe_barrier(PIPE_V);
+        Duplicate(sumF, float(0), calcCount);
+        PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            vadd(sumF, sumF, gF + p * headDim, headRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Add(sumF, sumF, gF[p * headDim], calcCount);
+            PipeBarrier<PIPE_V>();
         }
-        vector_dup(accF, float(0), headRepeat, 1, 0, 8, 0);
-        pipe_barrier(PIPE_V);
+        Duplicate(accF, float(0), calcCount);
+        PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            vmul(tmpF, kF + p * headDim, gF + p * headDim, headRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
-            vadd(accF, accF, tmpF, headRepeat, 1, 1, 1, 8, 8, 8);
-            pipe_barrier(PIPE_V);
+            Mul(tmpF, kF[p * headDim], gF[p * headDim], calcCount);
+            PipeBarrier<PIPE_V>();
+            Add(accF, accF, tmpF, calcCount);
+            PipeBarrier<PIPE_V>();
         }
-        vdiv(accF, accF, sumF, headRepeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
+        Div(accF, accF, sumF, calcCount);
+        PipeBarrier<PIPE_V>();
 
         // Store into the paged indexer cache: slot -> (block, offset).
         uint32_t indexerBlock = static_cast<uint32_t>(slot / indexerBlockSize);
         uint32_t indexerOffset = static_cast<uint32_t>(slot % indexerBlockSize);
         if constexpr (std::is_same<Dtype, float>::value) {
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            copy_ubuf_to_gm(indexerCache + static_cast<size_t>(indexerBlock) * idxStrideT +
-                                indexerOffset * headDim,
-                            accF, 0, 1, headBlocksF, 0, 0);
-            pipe_barrier(PIPE_MTE3);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopy(indexerCache[static_cast<uint64_t>(indexerBlock) * idxStrideT +
+                                  indexerOffset * headDim],
+                     accF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+            PipeBarrier<PIPE_MTE3>();
         } else {
             ConvFloatToHalf(gTmpD, accF, headRepeat);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            copy_ubuf_to_gm(indexerCache + static_cast<size_t>(indexerBlock) * idxStrideT +
-                                indexerOffset * headDim,
-                            gTmpD, 0, 1, headBlocksD, 0, 0);
-            pipe_barrier(PIPE_MTE3);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopy(indexerCache[static_cast<uint64_t>(indexerBlock) * idxStrideT +
+                                  indexerOffset * headDim],
+                     gTmpD, DataCopyParams(1, (uint16_t)headBlocksD, 0, 0));
+            PipeBarrier<PIPE_MTE3>();
         }
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 
     __aicore__ inline void ProcessOneToken(uint32_t ti)
     {
         // Pooled write slot derived from the main-KV token slot: pooled = mainSlot/kpool
         // (mainSlot = block*mainBlockSize + r -> block*(mainBlockSize/kpool) + r/kpool).
-        int32_t mainSlot = slotMapping[ti];
-        int32_t pos = static_cast<int32_t>(positions[ti]);
+        int32_t mainSlot = slotMapping.GetValue(ti);
+        int32_t pos = static_cast<int32_t>(positions.GetValue(ti));
         int64_t slot = static_cast<int64_t>(mainSlot) >= 0
                            ? static_cast<int64_t>(mainSlot) / static_cast<int32_t>(kpool)
                            : -1;
@@ -279,14 +302,14 @@ public:
         // r with start <= ti owns the token.
         uint32_t reqId = 0;
         for (uint32_t r = 0; r < numReqs; ++r) {
-            if (ti >= static_cast<uint32_t>(queryStartLoc[r])) {
+            if (ti >= static_cast<uint32_t>(queryStartLoc.GetValue(r))) {
                 reqId = r;
             }
         }
-        int32_t queryStart = queryStartLoc[reqId];
-        int32_t queryLen = lens[reqId];
+        int32_t queryStart = queryStartLoc.GetValue(reqId);
+        int32_t queryLen = lens.GetValue(reqId);
         // Full sequence length = cached prefix + current batch query tokens.
-        int32_t seqLen = cachedLens[reqId] + queryLen;
+        int32_t seqLen = cachedLens.GetValue(reqId) + queryLen;
         int32_t reqStart = seqLen - queryLen;
 
         GatherWindow(pos, reqStart, seqLen, queryStart, reqId);
@@ -306,26 +329,26 @@ public:
     }
 
 private:
-    __gm__ float *tailCache;
-    __gm__ Dtype *indexerCache;
-    __gm__ float *k;
-    __gm__ float *gate;
-    __gm__ float *ape;
-    __gm__ int64_t *positions;
-    __gm__ int32_t *queryStartLoc;
-    __gm__ int32_t *lens;
-    __gm__ int32_t *cachedLens;
-    __gm__ int32_t *slotMapping;
-    __gm__ int32_t *tailBlockTable;
+    GlobalTensor<float> tailCache;
+    GlobalTensor<Dtype> indexerCache;
+    GlobalTensor<float> k;
+    GlobalTensor<float> gate;
+    GlobalTensor<float> ape;
+    GlobalTensor<int64_t> positions;
+    GlobalTensor<int32_t> queryStartLoc;
+    GlobalTensor<int32_t> lens;
+    GlobalTensor<int32_t> cachedLens;
+    GlobalTensor<int32_t> slotMapping;
+    GlobalTensor<int32_t> tailBlockTable;
 
-    __ubuf__ float *apeF;
-    __ubuf__ float *kF;
-    __ubuf__ float *gF;
-    __ubuf__ float *maxF;
-    __ubuf__ float *sumF;
-    __ubuf__ float *accF;
-    __ubuf__ float *tmpF;
-    __ubuf__ Dtype *gTmpD;
+    LocalTensor<float> apeF;
+    LocalTensor<float> kF;
+    LocalTensor<float> gF;
+    LocalTensor<float> maxF;
+    LocalTensor<float> sumF;
+    LocalTensor<float> accF;
+    LocalTensor<float> tmpF;
+    LocalTensor<Dtype> gTmpD;
 
     uint32_t numReqs;
     uint32_t numTokens;
@@ -365,17 +388,17 @@ public:
                                 uint32_t cap, uint32_t tailBlocks, uint32_t kStrideT,
                                 uint32_t gateStrideT, uint32_t tailStrideT)
     {
-        set_atomic_none();
+        SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-        this->tailCache = (__gm__ float *)tailCache;
-        this->k = (__gm__ float *)k;
-        this->gate = (__gm__ float *)gate;
-        this->queryStartLoc = (__gm__ int32_t *)queryStartLoc;
-        this->lens = (__gm__ int32_t *)lens;
-        this->tailBlockTable = (__gm__ int32_t *)tailBlockTable;
-        this->positions = (__gm__ int64_t *)positions;
+        this->tailCache.SetGlobalBuffer((__gm__ float *)tailCache);
+        this->k.SetGlobalBuffer((__gm__ float *)k);
+        this->gate.SetGlobalBuffer((__gm__ float *)gate);
+        this->queryStartLoc.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
+        this->lens.SetGlobalBuffer((__gm__ int32_t *)lens);
+        this->tailBlockTable.SetGlobalBuffer((__gm__ int32_t *)tailBlockTable);
+        this->positions.SetGlobalBuffer((__gm__ int64_t *)positions);
         this->numReqs = numReqs;
         this->numTokens = numTokens;
         this->headDim = headDim;
@@ -388,19 +411,22 @@ public:
         headBytesF = headDim * sizeof(float);
         headBlocksF = DIV_ROUND_UP(headBytesF, 32);
 
+        // UB layout: one 256B-aligned section from offset 0, bound via the
+        // (TPosition, addr, size) ctor.
         uint64_t off = 0;
-        rowF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        rowF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
         off += ROUND_UP(headBytesF, 256);
         assert(off <= UB_SIZE);
     }
 
     // Load one headDim row (FP32) into rowF.
-    __aicore__ inline void LoadRowF(__gm__ float *src)
+    __aicore__ inline void LoadRowF(const GlobalTensor<float> &src)
     {
-        copy_gm_to_ubuf(rowF, src, 0, 1, headBlocksF, 0, 0);
-        pipe_barrier(PIPE_MTE2);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        DataCopy(rowF, src, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        PipeBarrier<PIPE_MTE2>();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
     __aicore__ inline void ProcessOneRow(uint32_t pid)
@@ -410,8 +436,8 @@ public:
         if (reqId >= numReqs) {
             return;
         }
-        int32_t start = queryStartLoc[reqId];
-        int32_t end = start + lens[reqId];
+        int32_t start = queryStartLoc.GetValue(reqId);
+        int32_t end = start + lens.GetValue(reqId);
         int32_t row = end - 1 - static_cast<int32_t>(retainedOffset);
         bool valid = (row >= start) && (row >= 0) && (row < static_cast<int32_t>(numTokens));
         if (!valid) {
@@ -419,34 +445,34 @@ public:
         }
         // Absolute ring slot derived from the per-request tail block + row position
         // (native tail builder slot formula: block*cap + pos%cap).
-        int64_t pos = positions[row];
-        int32_t physical = tailBlockTable[reqId];
+        int64_t pos = positions.GetValue(row);
+        int32_t physical = tailBlockTable.GetValue(reqId);
         valid = (pos >= 0) && (physical >= 0) && (static_cast<uint32_t>(physical) < tailBlocks);
         if (!valid) {
             return;
         }
         uint32_t block = static_cast<uint32_t>(physical);
         uint32_t offset = static_cast<uint32_t>(pos) % cap;
-        size_t addr =
-            static_cast<size_t>(block) * tailStrideT + static_cast<size_t>(offset) * 2 * headDim;
-        LoadRowF(k + static_cast<size_t>(row) * kStrideT);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm(tailCache + addr, rowF, 0, 1, headBlocksF, 0, 0);
-        pipe_barrier(PIPE_MTE3);
+        uint64_t addr = static_cast<uint64_t>(block) * tailStrideT +
+                        static_cast<uint64_t>(offset) * 2 * headDim;
+        LoadRowF(k[static_cast<uint64_t>(row) * kStrideT]);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopy(tailCache[addr], rowF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        PipeBarrier<PIPE_MTE3>();
         // rowF is rewritten by the gate load/convert below; make sure the k
         // store above has drained first (MTE3 read vs V write / MTE2 write hazard).
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        LoadRowF(gate + static_cast<size_t>(row) * gateStrideT);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm(tailCache + addr + headDim, rowF, 0, 1, headBlocksF, 0, 0);
-        pipe_barrier(PIPE_MTE3);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        LoadRowF(gate[static_cast<uint64_t>(row) * gateStrideT]);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopy(tailCache[addr + headDim], rowF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        PipeBarrier<PIPE_MTE3>();
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 
     __aicore__ inline void Process()
@@ -461,15 +487,15 @@ public:
     }
 
 private:
-    __gm__ float *tailCache;
-    __gm__ float *k;
-    __gm__ float *gate;
-    __gm__ int32_t *queryStartLoc;
-    __gm__ int32_t *lens;
-    __gm__ int32_t *tailBlockTable;
-    __gm__ int64_t *positions;
+    GlobalTensor<float> tailCache;
+    GlobalTensor<float> k;
+    GlobalTensor<float> gate;
+    GlobalTensor<int32_t> queryStartLoc;
+    GlobalTensor<int32_t> lens;
+    GlobalTensor<int32_t> tailBlockTable;
+    GlobalTensor<int64_t> positions;
 
-    __ubuf__ float *rowF;
+    LocalTensor<float> rowF;
 
     uint32_t numReqs;
     uint32_t numTokens;

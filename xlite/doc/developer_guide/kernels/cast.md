@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-dtype 转换算子。当前实现两个方向：bf16 → float32（cast_up，升精度）和 float32 → bf16（cast_down 内部使用，舍入到偶数）。基于向量转换指令 `vconv_bf162f32` / `vconv_f322bf16r` 完成逐元素转换。
+dtype 转换算子。当前实现两个方向：bf16 → float32（cast_up，升精度）和 float32 → bf16（cast_down 内部使用，舍入到偶数）。基于向量转换指令 `vconv_bf162f32` / `vconv_f322bf16r` 完成逐元素转换（2026-11 起经 AscendC `Cast` API 发起：升精度 `RoundMode::CAST_NONE`，降精度 round-to-nearest-even 为 `RoundMode::CAST_RINT`，见下文 AscendC 迁移说明）。
 
 ## 输入输出参数
 
@@ -30,7 +30,7 @@ Python 绑定：
 
 ### 整体数据流
 
-把张量当作长度为 `length` 的一维数据流，切成 `process_num` 个 tile，跨 block 并行：`for (process = block_idx; process < process_num; process += block_num)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `for (uint32_t process = block_idx`）。每个 tile 的数据流：
+把张量当作长度为 `length` 的一维数据流，切成 `process_num` 个 tile，跨 block 并行：`for (process = GetBlockIdx(); process < process_num; process += GetBlockNum())`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `for (uint32_t process = GetBlockIdx`）。每个 tile 的数据流：
 
 GM --MTE2--> UB(t1, 源 dtype) --V: vconv--> UB(t2, 目标 dtype) --MTE3--> GM
 
@@ -47,7 +47,7 @@ GM --MTE2--> UB(t1, 源 dtype) --V: vconv--> UB(t2, 目标 dtype) --MTE3--> GM
 
 ### UB 内存布局
 
-两个缓冲区（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `get_imm` 的 t1/t2 分配段）：
+两个缓冲区（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `t1_addr`/`t2_addr` 分配段）：
 
 | 缓冲区 | 偏移 | 大小 | 用途 |
 |--------|------|------|------|
@@ -58,17 +58,18 @@ t2 的偏移表达式统一写为 `max_num * (bf16 ? 2 : 4)`，即按源 dtype �
 
 ### 向量计算指令
 
-- bf16 → fp32：`vconv_bf162f32(t2, t1, DIV_ROUND_UP(actual_len * 4, 256), 1, 1, 8, 4)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `vconv_bf162f32` 分支），repeat 数按 fp32 字节数折算；
-- fp32 → bf16：`vconv_f322bf16r(t2, t1, DIV_ROUND_UP(actual_len * 4, 256), 1, 1, 4, 8)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `vconv_f322bf16r` 分支），带 r 后缀为 round-to-nearest-even 舍入。
+- bf16 → fp32：`Cast(t2_float, t1_bf16, RoundMode::CAST_NONE, cast_count)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `Cast(t2_float` 分支），对应原 `vconv_bf162f32`；
+- fp32 → bf16：`Cast(t2_bf16, t1_float, RoundMode::CAST_RINT, cast_count)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `Cast(t2_bf16` 分支），对应原 `vconv_f322bf16r`，round-to-nearest-even 舍入；
+- `cast_count = DIV_ROUND_UP(actual_len * sizeof(float), VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(float))`，即原 vconv 的 repeat 包络（repeat 数 × 每 repeat 64 lane，= ROUND_UP(actual_len, 64)），刻意不取精确 actual_len：块取整的 GM 写会把 t2 的 [actual_len, 写回块长) 尾部 lane 带出，原 vconv 会把这些 lane 刷新为已加载数据的转换结果，用例 S4 依赖该行为（详见 AscendC 迁移说明）。
 
 ### 流水线同步
 
-两个方向使用同一套 flag 协议（以 bf16→fp32 为例，`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)` / `wait_flag` 同步段）：
+两个方向使用同一套 flag 协议（以 bf16→fp32 为例，`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` / `WaitFlag` 同步段；AscendC 形态下 set/wait 侧与事件 ID 与原 CCE 编排逐条对应，语义不变）：
 
 - 初始：`set_flag(PIPE_V, PIPE_MTE2, ID0)`（t1 空闲）、`set_flag(PIPE_MTE3, PIPE_V, ID0)`（t2 空闲）；
-- 每迭代：`wait_flag(PIPE_V, PIPE_MTE2, ID0)` 等 t1 空闲 → `copy_gm_to_ubuf` 搬入 → `set_flag(PIPE_MTE2, PIPE_V, ID0)` → V `wait_flag` 等数据就绪 → `wait_flag(PIPE_MTE3, PIPE_V, ID0)` 等 t2 空闲 → vconv → `set_flag(PIPE_V, PIPE_MTE2, ID0)` 归还 t1 → `set_flag(PIPE_V, PIPE_MTE3, ID0)` 通知 MTE3 → MTE3 `wait_flag` 后 `copy_ubuf_to_gm` 搬出 → `set_flag(PIPE_MTE3, PIPE_V, ID0)` 归还 t2。
+- 每迭代：`WaitFlag(V_MTE2, ID0)` 等 t1 空闲 → `DataCopy`(GM→UB) 搬入 → `SetFlag(MTE2_V, ID0)` → V `WaitFlag` 等数据就绪 → `WaitFlag(MTE3_V, ID0)` 等 t2 空闲 → `Cast` → `SetFlag(V_MTE2, ID0)` 归还 t1 → `SetFlag(V_MTE3, ID0)` 通知 MTE3 → MTE3 `WaitFlag` 后 `DataCopy`(UB→GM) 搬出 → `SetFlag(MTE3_V, ID0)` 归还 t2。
 
-该 kernel 为单缓冲（t1/t2 各一份），重叠来自不同迭代间 MTE2 搬入与 MTE3 搬出的跨流水并发。退出前 `wait_flag` 收尾 + `pipe_barrier(PIPE_ALL)`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。
+该 kernel 为单缓冲（t1/t2 各一份），重叠来自不同迭代间 MTE2 搬入与 MTE3 搬出的跨流水并发。退出前 `WaitFlag` 收尾 + `PipeBarrier<PIPE_ALL>()`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数，关键字 `PipeBarrier<PIPE_ALL>` 收尾段）。
 
 ### 边界处理
 
@@ -77,7 +78,7 @@ t2 的偏移表达式统一写为 `max_num * (bf16 ? 2 : 4)`，即按源 dtype �
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`cast_kernel`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数）为纯 AIV 算子，片上缓冲只有 UB：以 `get_imm` 偏移排布两个单份缓冲，t1 在偏移 0、t2 紧随其后，大小由编译期常量 `max_num = MAX_REPEAT_TIMES*VECTOR_MAX_BYTESIZE/sizeof(float) = 16320` 决定，布局不随运行期 length 缩放。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：SrcType/TarType 为源/目标元素类型，两个实例化方向互为镜像（bf16→float 与 float→bf16），下表给两列，两方向布局总占用相同。
+`cast_kernel`（`csrc/kernels/cast.h` 的 `cast_kernel` 模板函数）为纯 AIV 算子，片上缓冲只有 UB：以 UB 字节偏移排布两个单份缓冲，t1 在偏移 0、t2 紧随其后，大小由编译期常量 `max_num = MAX_REPEAT_TIMES*VECTOR_MAX_BYTESIZE/sizeof(float) = 16320` 决定，布局不随运行期 length 缩放。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：SrcType/TarType 为源/目标元素类型，两个实例化方向互为镜像（bf16→float 与 float→bf16），下表给两列，两方向布局总占用相同。
 
 **AIV UB（容量 192KB）**
 
@@ -99,3 +100,38 @@ t2 的偏移表达式统一写为 `max_num * (bf16 ? 2 : 4)`，即按源 dtype �
 - 容量上限来源是单次 vconv 的 repeat 能力：255 repeat × 256B ÷ 4B = 16320 个元素（见上文 tiling 策略），`max_num` 由此而来，与 muls 的 `MAX_MULS_CALC_NUM=16320` 同源；静态占用 97920 B ≤ 192KB 恒成立，无需运行期校验；
 - t2 偏移按源 dtype 计（`max_num*(bf16 ? 2 : 4)`，见上文 UB 内存布局）：bf16→fp32 方向 t2 直达布局末端；fp32→bf16 方向 t2 仅用 32640 B、末尾留有富余；
 - 两方向均为单缓冲（t1/t2 各 1 份，事件 ID0），重叠只来自迭代间 MTE2 搬入与 MTE3 搬出的跨流水并发。
+
+## AscendC 迁移说明
+
+2026-11 将 `csrc/kernels/cast.h` 从 CCE 内联 API 迁移到 AscendC 官方 API，**路线 A（保结构换 API）**，与 `add.h` 的迁移同款。
+
+### 迁移要点
+
+- 保留：函数骨架与 kernel 签名、UB 两段布局（原 `get_imm` 偏移，r11 起改写为裸偏移表达式）、手工 set/wait flag 流水编排（逐条平移，无新增栅栏）、`__DAV_C220_VEC__` 守卫、`CAST_FUNC_DEFINE` 入口宏（launch stub 签名不变）；
+- 替换：`set_atomic_none` → `SetAtomicNone()`；`set_mask_norm`/`set_vector_mask` 入口两行 r11 已恢复（紧跟 `SetAtomicNone()`，legacy 内建形式）；`__gm__`/`__ubuf__` 裸指针 → `GlobalTensor`/`LocalTensor`（入口 `SetGlobalBuffer` 一次 + `gm[off]` 视图；LocalTensor 用 `(TPosition::VECCALC, addr, size)` 三参构造绑 UB 字节偏移，同址按 dtype 绑两个视图：t1_bf16/t1_float 共 t1_addr，t2_float/t2_bf16 共 t2_addr）；`copy_gm_to_ubuf`/`copy_ubuf_to_gm` → `DataCopy` 的 `DataCopyParams{1, lenBurst, 0, 0}` 块参数形态，字段与原 CCE 位置参数一一对应（blockLen 仍以 32B 块计）；`vconv_bf162f32`/`vconv_f322bf16r` → `Cast`（`CAST_NONE`/`CAST_RINT`）；`set_flag`/`wait_flag` → `SetFlag`/`WaitFlag<HardEvent::...>`；`pipe_barrier` → `PipeBarrier`；`block_idx`/`block_num`/`get_block_num()` → `GetBlockIdx()`/`GetBlockNum()`；
+- 删除：`UBA(T)`/`GMA(T)` 宏（迁移后无剩余引用，仓库内无其他使用方依赖 cast.h 的定义）；
+- 类型检查陷阱：kernel 体内两个方向分支是普通 `if`（非 `if constexpr`），非活跃分支也要通过实例化——`DataCopy`/`Cast` 要求 dst/src 张量 dtype 一致，因此 GM/UB 张量必须按具体类型绑 4 个（xBf16Gm/xFloatGm/yFloatGm/yBf16Gm + 4 个 LocalTensor），不能写成模板类型 `GlobalTensor<SrcType>` 单个（死分支里 bf16 视图配 float GM 会编译失败；原 CCE 靠 `GMA(float)` 裸指针强转规避）。
+
+### 行为与 UB 包络
+
+迁移前后逐位一致：
+
+- UB 布局不变：t1@0（max_num×源 sizeof）、t2@max_num×源 sizeof（max_num×目标 sizeof），合计 97920B（49.8% UB），与迁移前相同；
+- 搬运字节数不变：`DataCopyParams` 的 blockLen 表达式与原 burst 数逐一相同，含 fp32→bf16 方向按 bf16 块对齐的加载块数（`2*DIV_ROUND_UP(actual_len*2, 32)`，即 0d31c55 之后的 load-count 修正行为）；
+- `Cast` 计数取原 vconv 的 repeat 包络（`ROUND_UP(actual_len, 64)`）而非精确 actual_len：保留对 t1 的尾部越界读与对 t2 的尾部越写。块取整的 GM 写回会把 t2 的 [actual_len, 写回块长) 带出 GM，vconv 包络保证这些 lane 是"已加载数据的转换结果"而非陈旧 UB，用例 S4（两输入交替 ×9 个触发长度）依赖此行为；若改用精确 actual_len 计数，S4 会在 padding lane 上 FAIL。
+
+### 验证结果
+
+`tests/kernels/test_cast.py` 全部 4 个场景迁移前后均 PASS（Ascend910B3 / CANN 9.1.0，2026-11-25 实测）：
+
+| 场景 | 基线 | 迁移后 |
+|---|---|---|
+| S1-cast_up-basic | PASS | PASS |
+| S2-cast_up-tailburst | PASS | PASS |
+| S3-castedOut-tailburst | PASS | PASS |
+| S4-cast_down-tailoverread | PASS | PASS |
+
+### 预存在缺陷（迁移未触碰）
+
+- 尾 tile 的块取整写回可越过 `length` 最多 28B（bf16→fp32，ceil-to-8 f32）/ 30B（fp32→bf16，ceil-to-16 bf16），落在输出张量的对齐 padding 内——预存在行为，S4 以 narrowed-view + 全 footprint 比较的方式固化验收，迁移后逐位一致；
+- `Cast` 包络对 t1 的越界读只覆盖已加载区域之后最多一个 repeat（64 lane）的 UB 内容，属预存在行为（vconv 指令自身特性），不影响正确性（垃圾 lane 不进入 GM 写回窗口）。

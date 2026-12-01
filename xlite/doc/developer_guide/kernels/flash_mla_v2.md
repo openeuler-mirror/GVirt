@@ -78,32 +78,51 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 
 每个 (query tile, kv tile) 任务:
 
-1. AIC `RunAicQK(qAbsorb, qr, batchKCache, batchPeCache, ..., kvOffset, kvLen, qk[curr])`——KV tile 窗口由 kvOffset/kvLen 表达；paged 查 blockTable，块基址 = 物理块号 × dim-0 跨度(kCacheStride/peCacheStride)；dense 先按请求跨度取子视图，再按 token 偏移读取。完成 `ffts_cross_core_sync(PIPE_FIX, flag0)`(`csrc/kernels/flash_mla_v2.h` 的 `RunAic`,关键字 `ffts_cross_core_sync(PIPE_FIX, softmaxConfig`);
-2. AIV `RunAivSoftmaxPingPong`:对 tile 内行做带 scale 的 softmax,行有效长度 `actualCalcSoftmaxLen = cachedLen + queryTaskStart + 1 - kvOffset`(clip 到 kvLen);输出行宽 `ROUND_UP(kvLen, 4*svk0)`(SV 每次 256 列预取,防残留脏数据,见 `csrc/kernels/flash_mla_v2.h` 的 `RunAiv`,关键字 `4 * svk0`);若 `calcLen > topK` 且 topK>0,走 vgather/scatter 的 top-k softmax 路径(见 `RunAiv`,关键字 `calcLen > topK`);局部 max/sum 写 workspace → `ffts_cross_core_sync(PIPE_MTE3, flag2)`;
-3. AIC `wait_flag_dev(2)` 后 `RunAicSV(qk[last], lastKCache, ..., lastKvOffset, lastKvLen, sv[last])`:`sv = softmax_local(QK)·kCache` → `ffts_cross_core_sync(PIPE_FIX, flag1)`；lastKCache 保留上一任务的请求视图；
-4. AIV `wait_flag_dev(1)` 后 `RunAivSoftmaxUpdate`:把 sv/max/sum 与 output/lastMax/lastSum 在线合并(算法见 flash_attention 文档;此处 headSize 参数为 kvLoraRank,maskStride=nHeads;all-miss tile 防御见下文「all-miss tile 的 zeroSum 防御」)。
+1. AIC `RunAicQK(qAbsorb, qr, batchKCache, batchPeCache, ..., kvOffset, kvLen, qk[curr])`——KV tile 窗口由 kvOffset/kvLen 表达；paged 查 blockTable，块基址 = 物理块号 × dim-0 跨度(kCacheStride/peCacheStride)；dense 先按请求跨度取子视图，再按 token 偏移读取。完成 `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_cross_core_sync(PIPE_FIX, softmaxConfig)`;`csrc/kernels/flash_mla_v2.h` 的 `RunAic`,关键字 `CrossCoreSetFlag<2, PIPE_FIX>(0)`);
+2. AIV `RunAivSoftmaxPingPong`:对 tile 内行做带 scale 的 softmax,行有效长度 `actualCalcSoftmaxLen = cachedLen + queryTaskStart + 1 - kvOffset`(clip 到 kvLen);输出行宽 `ROUND_UP(kvLen, 4*svk0)`(SV 每次 256 列预取,防残留脏数据,见 `csrc/kernels/flash_mla_v2.h` 的 `RunAiv`,关键字 `4 * svk0`);若 `calcLen > topK` 且 topK>0,走 `Gather`(原 `vgather`)/scatter 的 top-k softmax 路径(见 `RunAiv`,关键字 `calcLen > topK`);局部 max/sum 写 workspace → `CrossCoreSetFlag<2, PIPE_MTE3>(2)`;
+3. AIC `CrossCoreWaitFlag(2)`(原 `wait_flag_dev(2)`)后 `RunAicSV(qk[last], lastKCache, ..., lastKvOffset, lastKvLen, sv[last])`:`sv = softmax_local(QK)·kCache` → `CrossCoreSetFlag<2, PIPE_FIX>(1)`；lastKCache 保留上一任务的请求视图；
+4. AIV `CrossCoreWaitFlag(1)`(原 `wait_flag_dev(1)`)后 `RunAivSoftmaxUpdate`:把 sv/max/sum 与 output/lastMax/lastSum 在线合并(算法见 flash_attention 文档;此处 headSize 参数为 kvLoraRank,maskStride=nHeads;all-miss tile 防御见下文「all-miss tile 的 zeroSum 防御」)。
 
 相邻任务错峰(QK 先行、SV/update 滞后一个任务),末尾补做,与 flash_attention 完全一致(`csrc/kernels/flash_mla_v2.h` 的 `RunAic`(关键字 `RunAicQK`/`RunAicSV`)与 `RunAiv`(关键字 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`))。
 
 ### top-k(DSA)语义
 
-topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内局部计算 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)`,按 `topkIndices + topkStride * queryTaskOffset` 定位当前 query tile 的行;softmax 内用 vgather 只对 top-k token 的分数归一,scatter 回写后非 top-k 位置为 0,从而 SV 只在 top-k token 上有非零贡献(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `vcmpvs_ge`/`vgather` 与 scatter 段)。kvOffset 参数同时用于 topk 下标窗过滤(`vcmpvs_ge/lt` 与 [kvOffset, kvOffset+calcLen) 比较)。
+topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内局部计算 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)`,按 `topkIndices + topkStride * queryTaskOffset` 定位当前 query tile 的行;softmax 内用 `Gather` 只对 top-k token 的分数归一,scatter 回写后非 top-k 位置为 0,从而 SV 只在 top-k token 上有非零贡献(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `CompareScalar`/`Gather(inTopKU16` 与 scatter 段)。kvOffset 参数同时用于 topk 下标窗过滤(`CompareScalar`(原 `vcmpvs_ge`/`vcmpvs_lt`)与 [kvOffset, kvOffset+calcLen) 比较)。
 
 ### all-miss tile 的 zeroSum 防御
 
-**问题**:长序列 decode 下,某个 KV tile 内的所有 token 都未入选 topk(该 tile 的 QK score 经 top-k mask 后恒为 -inf),`RunAivSoftmaxPingPong` 对该 tile 输出的局部 `currSum=0`。`RunAivSoftmaxUpdate` 在线合并时 `newSum = sumPrev*scalePrev + sumCurr*scaleCurr` 也可能为 0,Step 10 归一化 `vdiv(svOut, svOut, newSum)` 变成 0/0=NaN,NaN 随 output/lastSum 写回并污染同一 query 后续所有 tile 的合并链,最终表现为长序列输出乱码(P0)。
+**问题**:长序列 decode 下,某个 KV tile 内的所有 token 都未入选 topk(该 tile 的 QK score 经 top-k mask 后恒为 -inf),`RunAivSoftmaxPingPong` 对该 tile 输出的局部 `currSum=0`。`RunAivSoftmaxUpdate` 在线合并时 `newSum = sumPrev*scalePrev + sumCurr*scaleCurr` 也可能为 0,Step 10 归一化 `Div(svOutFloatLt, svOutFloatLt, newSumOutLt[curr])`(原 `vdiv`)变成 0/0=NaN,NaN 随 output/lastSum 写回并污染同一 query 后续所有 tile 的合并链,最终表现为长序列输出乱码(P0)。
 
-**判定条件**:`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`(调用点:`csrc/kernels/flash_mla_v2.h` 的 `RunAiv`,关键字 `RunAivSoftmaxUpdate`)。Step 10 中 `newSum` 经 `vbrcb` 广播到 `newSumOutUb` 后,以标量读出首元素 `newSumScalar`,判定 `zeroSum = (newSumScalar == 0.0f) || (newSumScalar != newSumScalar)`——newSum 为 0 或 NaN(自反比较不成立)均视为 all-miss。
+**判定条件**:`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`(调用点:`csrc/kernels/flash_mla_v2.h` 的 `RunAiv`,关键字 `RunAivSoftmaxUpdate`)。Step 10 中 `newSum` 经 `Brcb`(原 `vbrcb`)广播到 `newSumOutUb` 后,以标量读出首元素 `newSumScalar`,判定 `zeroSum = (newSumScalar == 0.0f) || (newSumScalar != newSumScalar)`——newSum 为 0 或 NaN(自反比较不成立)均视为 all-miss。
 
-**修复**:`zeroSum` 命中时跳过 `vdiv`,`vector_dup` 将 `svOutFloatUb` 与 `newSumOutUb` 直接置 0 再走正常写回——output 清零、`lastSum=0`、`lastMax` 保留,下一个命中 topk 的 tile 从干净的 `lastSum=0` 重新起步,不再继承 NaN(任何后续 tile 一旦有 token 入选 topk,newSum 即非 0,归一化恢复正常)。
+**修复**:`zeroSum` 命中时跳过 `Div`,`Duplicate`(原 `vector_dup`)将 `svOutFloatUb` 与 `newSumOutUb` 直接置 0 再走正常写回——output 清零、`lastSum=0`、`lastMax` 保留,下一个命中 topk 的 tile 从干净的 `lastSum=0` 重新起步,不再继承 NaN(任何后续 tile 一旦有 token 入选 topk,newSum 即非 0,归一化恢复正常)。
 
-**同步链**:`newSumOutUb` 在 PIPE_V 上写入,标量读 `newSumScalar` 在 PIPE_S 上执行,跨 pipe 读必须显式同步——写读两侧用 `set_flag/wait_flag(PIPE_V, PIPE_S, EVENT_ID6)` 与 `set_flag/wait_flag(PIPE_S, PIPE_V, EVENT_ID6)` 夹住(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,函数头注释 `EVENT_ID6: V<->S sync around the newSum scalar read`);漏掉该链时标量读可能取到旧值,zeroSum 判定失真。
+**同步链**:`newSumOutUb` 在 PIPE_V 上写入,标量读 `newSumScalar` 在 PIPE_S 上执行,跨 pipe 读必须显式同步——写读两侧用 `SetFlag`/`WaitFlag`(原 `set_flag`/`wait_flag`)的 V→S、S→V 两对事件(`HardEvent::V_S`/`HardEvent::S_V`,EVENT_ID6)夹住(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,函数头注释 `EVENT_ID6: V<->S sync around the newSum scalar read`);漏掉该链时标量读可能取到旧值,zeroSum 判定失真。
 
-**topk 缓冲上限**:`MAX_TOPK_NUM=2048` 仍是编译期 topk 槽上限,`csrc/kernels/softmax_attn_aiv.h` 顶部的 UB 预算 `static_assert` 仍按它计算;运行期 topk 行宽可超出——GLM-5.3 kpool 路径把 PKI causal tail 打包进 topk 缓冲的 `[topK, topK+kpool-1)` 列(逻辑行宽 2048+3=2051),再按 `TOPK_RUN_ALIGN=128` 补齐到 `MAX_TOPK_RUN_NUM=2176`(`csrc/kernels/kernel_param.h`),padding 为 -1。host 的 `XliteOpFlashMLAV2`/`XliteOpMLAV2` 按 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)` 派生行距并拒绝超过 `MAX_TOPK_RUN_NUM` 的情况,同时校验 `topkIndices.shape[1]` 等于该派生值(`csrc/op.cpp`,关键字 `TOPK_RUN_ALIGN`);并用 `SoftmaxPingPongUbNeed(max(len, topkStride), topkStride)` 按实际行距校验 UB。kernel 内用同一个局部 `topkStride`,不再从参数或对象成员读取。逻辑 `topK` 只决定 `calcLen > topK` 时是否走 sparse。kernel 内 topk mask cache 按 `MAX_TOPK_RUN_NUM` 取上限,mask workspace 按 2048 槽粒度 `ROUND_UP(topkStride, 2048)` 分配;由于 topkStride 恒为 128 的倍数,vgather/scatter 的每个 128 槽 mask block 都是满块,不再需要 partial-tail 寄存器 clamp。编译期 static_assert 只覆盖基线 `MAX_TOPK_NUM` 形状,放宽后的运行期形状由 host 契约检查兜底。
+**topk 缓冲上限**:`MAX_TOPK_NUM=2048` 仍是编译期 topk 槽上限,`csrc/kernels/softmax_attn_aiv.h` 顶部的 UB 预算 `static_assert` 仍按它计算;运行期 topk 行宽可超出——GLM-5.3 kpool 路径把 PKI causal tail 打包进 topk 缓冲的 `[topK, topK+kpool-1)` 列(逻辑行宽 2048+3=2051),再按 `TOPK_RUN_ALIGN=128` 补齐到 `MAX_TOPK_RUN_NUM=2176`(`csrc/kernels/kernel_param.h`),padding 为 -1。host 的 `XliteOpFlashMLAV2`/`XliteOpMLAV2` 按 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)` 派生行距并拒绝超过 `MAX_TOPK_RUN_NUM` 的情况,同时校验 `topkIndices.shape[1]` 等于该派生值(`csrc/op.cpp`,关键字 `TOPK_RUN_ALIGN`);并用 `SoftmaxPingPongUbNeed(max(len, topkStride), topkStride)` 按实际行距校验 UB。kernel 内用同一个局部 `topkStride`,不再从参数或对象成员读取。逻辑 `topK` 只决定 `calcLen > topK` 时是否走 sparse。kernel 内 topk mask cache 按 `MAX_TOPK_RUN_NUM` 取上限,mask workspace 按 2048 槽粒度 `ROUND_UP(topkStride, 2048)` 分配;由于 topkStride 恒为 128 的倍数,`Gather`/scatter 的每个 128 槽 mask block 都是满块,不再需要 partial-tail 寄存器 clamp。编译期 static_assert 只覆盖基线 `MAX_TOPK_NUM` 形状,放宽后的运行期形状由 host 契约检查兜底。
 
 ### 跨核 RingSync
 
 同一 query 块的连续 KV tile 轮转落在不同核,update 读前一 tile 的 output/lastMax/lastSum 前必须 `ringSync.WaitPrevCore()`,非最后 tile 完成后 `SetNextCore()`,kernel 尾部 `PipeBarrier<PIPE_ALL>()` + `ResetPrevCore()` 复位(`csrc/kernels/flash_mla_v2.h` 的 `RunAiv`,RingSync 调用点关键字 `ringSync.WaitPrevCore`/`SetNextCore`/`ResetPrevCore`;实现 `csrc/kernels/ring_sync.h`)。
+
+### CCE→AscendC 迁移面与保留面
+
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_mla_v2.h`):迁移前协作者均已是 AscendC——AIC 侧 `MlaAicHelper`(`csrc/kernels/mla_aic_helper.h`,与 mla_v2 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致:
+
+| 原 CCE 调用 | AscendC 替换 | 备注 |
+|---|---|---|
+| `set_atomic_none()`(RunAic/RunAiv 入口两处) | `SetAtomicNone()` | 逐条平移(AIC 侧 CUBE 编译同样可用) |
+| `set_flag`/`wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0)`(update 完成后 `ringSync.SetNextCore()` 前两对,含循环内与收尾) | `SetFlag`/`WaitFlag<HardEvent::MTE3_S>(EVENT_ID0)` | 逐条平移;MTE3 写排空后 S 侧才写 RingSync 计数器的语义不变 |
+| `get_subblockid()`(Init 的 max/sum 布局 4 处 + RunAiv 的 `nWorkStart` 行切分与调试输出 4 处) | `GetSubBlockIdx()` | 1:1 直落同一 intrinsic |
+
+**有意保留的 CCE 表面**:
+
+- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 qk/sv ping-pong workspace 寻址(indexer_prepare_c8 实证死锁);`RunAic` 既有 `dbg_printf` 中的 `GetBlockIdx()` 为迁移前调试代码(AIC 上与裸值等价),保持原样;
+- `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(与 attention/flash_cxa/mla_v2 等同款保留面);
+- `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。
+
+验证(固定 seed=20261126,`tests/kernels/mla.py`):enable_flash=True 主路径 112 场景 + sparse-topk 260 场景(均经 `XliteOpFlashMLAV2` 走本算子)与 dense 260 场景(对照,走 gather+mla_v2 dense 分支)迁移前后执行场景集合逐行一致(556 executed / 0 FAIL / 0 skipped,flaky 集合为空);`tests/kernels/mla_flash_topk_align.py --seed 0` 30/30 PASS,判定逐条一致。日志 `agent_log_scripts/ascendc_migration/flash_mla_v2/`。
 
 ### 关键代码位置
 
@@ -116,7 +135,7 @@ topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内�
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-AIC 侧与 mla_v2 完全共用 `MlaAicHelper` 的 12 个 L1/L0 缓冲(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`,flash 的 `Init` 传入同一组几何参数,仅 qkStride 换成 tileSizeOfCachedKV,不影响布局):QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上从偏移 0 累进 `bufferAddr`,L0 三级物理独立;**QK 组与 SV 组复用同一物理空间**,两相位在核内经 set/wait_flag 严格串行(KV tile 上先 `RunAicQK` 后 `RunAicSV`),各存储级物理占用按两相位取 max;`Init` 用 `zeroGm` 把两份 `aktl1bBuf` 预填零。AIV 侧 UB 由 softmax 函数在每次调用入口自偏移 0 现场排布,tile softmax(`RunAivSoftmaxPingPong`,saveMaxSum=true)与 online update(`RunAivSoftmaxUpdate`)两个布局串行复用同一 UB,占用取 max。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
+AIC 侧与 mla_v2 完全共用 `MlaAicHelper` 的 12 个 L1/L0 缓冲(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`,flash 的 `Init` 传入同一组几何参数,仅 qkStride 换成 tileSizeOfCachedKV,不影响布局):QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上从偏移 0 累进 `bufferAddr`,L0 三级物理独立;**QK 组与 SV 组复用同一物理空间**,两相位在核内经 `SetFlag`/`WaitFlag` 严格串行(KV tile 上先 `RunAicQK` 后 `RunAicSV`),各存储级物理占用按两相位取 max;`Init` 用 `zeroGm` 把两份 `aktl1bBuf` 预填零。AIV 侧 UB 由 softmax 函数在每次调用入口自偏移 0 现场排布,tile softmax(`RunAivSoftmaxPingPong`,saveMaxSum=true)与 online update(`RunAivSoftmaxUpdate`)两个布局串行复用同一 UB,占用取 max。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
 
 dtype 记法:flash_mla_v2 仅 BF16 单路径(`csrc/kernels/flash_mla_v2_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B);几何常量(`MlaAicHelper::Init`)为 `qkk0=256/sizeof(Dtype)=128`、`qkn0=dense?MAX_N0:blockSize`、`svn0=256`、`svk0=64`。典型配置:kvLoraRank=512、ropeHeadDim=64、blockSize=128(AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim,与 nHeads 无关);AIV 侧按 tileSizeOfCachedKV=8192(Python 接口默认值,亦为 host 上限内常用档)与 DSA topK=2048 代入(运行期上限 `MAX_TOPK_RUN_NUM=2176` 的最坏情况见末尾要点),update 的 headSize=kvLoraRank=512;下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布)。
 

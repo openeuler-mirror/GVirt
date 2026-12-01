@@ -6,7 +6,7 @@ cxa 是 DeepSeek-V4 使用的统一注意力算子(C4A and C128A attention,即�
 
 - **滑动窗口段(SWA)**:query 位于绝对位置 `q` 时,只能看到窗口 `[max(0, q - window_size + 1), q]` 内的 SWA token;超出当前已生成长度的位置 mask 为 `-inf`。SWA cache 始终分页,两种模式均经 `swaBlockTables` 查页。
 - **压缩稀疏段**:对压缩 KV(每 `compress_ratio` 个 token 压缩成 1 个),仅保留 `topk_indices` 引用的位置;`topk_indices` 中为 `-1` 的项 mask 为 `-inf`(其 exp 贡献为 0)。
-- **attn_sink**:每头一个可学习的 sink 偏置(fp32),`exp(attn_sink - row_max)` 被加进 softmax 分母(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `*sink = attnSink[headIdx]`))。
+- **attn_sink**:每头一个可学习的 sink 偏置(fp32),`exp(attn_sink - row_max)` 被加进 softmax 分母(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `sinkLt.SetValue(0, attnSink.GetValue(headIdx))`))。
 
 两种压缩 cache 布局(`dense` 标志区分):
 
@@ -61,7 +61,14 @@ Python 签名见 `xlite/_C.pyi` 的 `def cxa(...)`,kernel 侧入口见 `csrc/ker
 
 仅 **bfloat16_t**:`csrc/kernels/cxa_bfloat16_t.cpp` 只实例化 `cxa_bfloat16_t`,host 侧 `XliteOpCXA`(`csrc/op.cpp` 的 `XliteOpCXA`)也仅接受 BF16 分支,否则抛异常。
 
-调度类型为 `KERNEL_TYPE_MIX_AIC_1_2`(`csrc/kernels/cxa.h` 的 `CXA::Init`(关键字 `KERNEL_TYPE_MIX_AIC_1_2`)):1 个 AIC(cube 核)配 2 个 AIV(vector 核)混合调度,AIC 负责 QK/SV 两个 cube GEMM,AIV 负责 softmax;AIC 与 AIV 之间用 `ffts_cross_core_sync` / `wait_flag_dev`(inner-group 同步,flag 0 = AIC→AIV 的 QK 完成,flag 1 = AIV→AIC 的 softmax 完成)做跨核握手。
+调度类型为 `KERNEL_TYPE_MIX_AIC_1_2`(`csrc/kernels/cxa.h` 的 `CXA::Init`(关键字 `KERNEL_TYPE_MIX_AIC_1_2`)):1 个 AIC(cube 核)配 2 个 AIV(vector 核)混合调度,AIC 负责 QK/SV 两个 cube GEMM,AIV 负责 softmax;AIC 与 AIV 之间用 AscendC `CrossCoreSetFlag` / `CrossCoreWaitFlag`(R15-2 换出,原 `ffts_cross_core_sync` / `wait_flag_dev`,dav_c220 impl 即同两条原语、flag 编排不变;inner-group 同步,flag 0 = AIC→AIV 的 QK 完成,flag 1 = AIV→AIC 的 softmax 完成)做跨核握手。
+
+CCE→AscendC 迁移状态(路线 A 收尾):wrapper 中 `set_atomic_none` 已换 `SetAtomicNone()`、`get_subblockid()` 已换 `GetSubBlockIdx()`(均 1:1 直落同一 intrinsic);AIC 侧 `GetBlockIdx()`/`GetBlockNum()` 在 AIC 上即裸值,可与裸内建互换。以下 CCE 表面**有意保留**(无 AscendC 等价,或换用后 AIC/AIV 两侧语义分叉):
+
+- `block_idx`/`block_num` 裸内建(`CXA::Init` 的 scores ping-pong 切分与 `CXA::RunAiv` 的任务轮转):MIX 下 AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平索引(`get_block_idx() * get_subblockdim() + get_subblockid()`)、在 AIC 返回裸值;Init 在两种核上都执行,scores workspace 寻址与任务编号必须两侧一致,否则跨核握手失配死锁;
+- 跨核阶段同步原语 `wait_flag_dev` / `ffts_cross_core_sync`:R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `set_padding(0)` / `set_nd_para(1)`(`CXA::RunAic`):cube 侧 matmul/fixpipe 配置原语,无等价(保留面);
+- `CXA::RunAiv` 入口的 `set_mask_norm()` + `set_vector_mask(-1,-1)`:保守保留——softmax_attn_aiv.h 的树归并 helper(ReduceMaxV2/ReduceSumV2;CCE 裸指针签名壳保留,内部自 R15 起 AscendC 化、仍不自管掩码)与 Level-0 掩码调用读取掩码寄存器状态。
 
 host 侧约束(`csrc/op.cpp` 的 `XliteOpCXA`(关键字 `dense=True requires` 约束)):dense 模式要求 `compressRatio > 0` 且 `indexTopK > 0`(dense cache 长度);sparse 路径非零 `indexTopK` 必须为 `TOPK_RUN_ALIGN=128` 的倍数(关键字 `indexTopK % TOPK_RUN_ALIGN`);`windowSize > 0` 时要求 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B ≤ MAX_SWA_SEG_WIDTH(4096)`(关键字 `swaSegWidth > MAX_SWA_SEG_WIDTH`):topK>0 路径的 PingPong softmax 需要宽 `topK + swaSegWidth` 的 `inTopK` 缓冲(见 softmax.md 的 UB 预算)。topK>0 的行宽合同 `outN = swaSegWidth + 逐行压缩宽 ≤ MAX_SOFTMAX_PINGPONG_LEN(10496)` 由 Python 层保证(`tests/kernels/cxa.py` 的 max_row 检查,超界路由 flash),host 无法校验(逐行、依赖 lens);topK==0 行走行宽容忍的 `RunAivSoftmaxLong`。host launch 末尾把 `rt._attnZeroBuffer.ptr` 作为 `zeroGm` 传给 kernel(`CXA_FUNC_DEFINE` 签名最后一参),`CxaAicHelper::Init` 用它把两份 L1B ping-pong 缓冲预填零,避免上一 tile 残留 K 数据导致 mmad NaN(与 attention 同源 nan bug 修复)。
 
@@ -87,33 +94,33 @@ scores workspace 整体被切成两块 ping-pong 缓冲(`PINGPONG_BUF_NUM = 2`):
 入口 `csrc/kernels/cxa.h` 的 `CXA::RunAic`,cube 核执行,按 batch 遍历,批内任务按 `firstCore = (blockIdx + blockNum - coreOffset) % blockNum` 起始、步长 `blockNum` 轮转分发(`coreOffset` 跨 batch 累积,避免所有 batch 都从 0 号核开始):
 
 1. `GetOptimalM0(queryLen, cachedLen)`(`csrc/kernels/kernel_macro.h` 的 `GetOptimalM0`)按序列长度选择 M0(短序列 16,totalLen ≤12K 取 128,随后随长度增大在 112/96/80/64/48/32 间逐级递减,超长序列降到 16);`queryTileSize = m0 / nHeads`(即一个 tile 内所有头一起算,`mSize = queryLen * nHeads` 行)。
-2. 每个 query tile 调 `CxaAicHelper::RunAicQK` 计算本 tile 的 QK 并把分数写入 `scores[curr]`,随后 `ffts_cross_core_sync(PIPE_FIX, config)` 通知 AIV "QK 完成"(flag 0,mode 2 = 组内 AIC/AIV 同步,`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `ffts_cross_core_sync(PIPE_FIX, config)`))。
-3. 当前 tile 的 QK 与上一 tile 的 `RunAicSV` 流水重叠:若 `needDoSV`,先 `wait_flag_dev(1)` 等 AIV 完成上一 tile 的 softmax,再执行 `RunAicSV(scores[last], ...)`,用上一 tile 的分数做 softmax×V,把输出原位写到 `output[lastMhOffset]`(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `RunAicSV(scores[last]`))。`last*` 系列变量缓存上一 tile 的全部上下文(batch、GM 偏移、block table 指针、`batchCompressKCache`、calcLen 等)。
+2. 每个 query tile 调 `CxaAicHelper::RunAicQK` 计算本 tile 的 QK 并把分数写入 `scores[curr]`,随后 `CrossCoreSetFlag<2, PIPE_FIX>(0)` 通知 AIV "QK 完成"(flag 0,mode 2 = 组内 AIC/AIV 同步;R15-2 换出,原 `ffts_cross_core_sync(PIPE_FIX, config)`,`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `CrossCoreSetFlag<2, PIPE_FIX>(0)`))。
+3. 当前 tile 的 QK 与上一 tile 的 `RunAicSV` 流水重叠:若 `needDoSV`,先 `CrossCoreWaitFlag(1)`(原 `wait_flag_dev(1)`)等 AIV 完成上一 tile 的 softmax,再执行 `RunAicSV(scores[last], ...)`,用上一 tile 的分数做 softmax×V,把输出原位写到 `output[lastMhOffset]`(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `RunAicSV(scores[last]`))。`last*` 系列变量缓存上一 tile 的全部上下文(batch、GM 偏移、block table 指针、`batchCompressKCache`、calcLen 等)。
 4. 循环结束后补做最后一个 tile 的 SV(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `do last softmax * V`))。
 
-dense 模式下每 batch 取 compress cache 子视图 `compressKCache[batchIdx * maxSeqLen * headDim]`(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `batchCompressKCache = compressKCache[batchIdx * maxSeqLen`)),`compressBt = nullptr`、`compressBlockTableStride = 0`;sparse 模式按表行跨度取该 batch 的 block table 指针(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `compressBt =` ... `compressBlockTables`))。
+dense 模式下每 batch 取 compress cache 子视图 `compressKCache[queryTaskOffset * compressKCacheStride]`(queryTaskOffset 为该 batch 的 query 起始偏移,`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `batchCompressKCache =`)),`compressBt = nullptr`、`compressBlockTableStride = 0`;sparse 模式按表行跨度取该 batch 的 block table 指针(`csrc/kernels/cxa.h` 的 `CXA::RunAic`(关键字 `compressBt =` ... `compressBlockTables`))。
 
 ### AIV 路径(RunAiv)
 
 入口 `csrc/kernels/cxa.h` 的 `CXA::RunAiv`,vector 核执行,任务划分与 AIC 完全一致(同样的 batch 遍历、`GetOptimalM0`、轮转起点),保证 AIC/AIV 对同一 tile 的编号一一对应。每个 tile:
 
-1. 拆分:`nWork = queryTaskLen * nHeads` 行 softmax 工作,均分给本 AIC 配对的 2 个 AIV 子核(`get_subblockid()`),每个子核处理 `nWorkPerCore` 行,起点偏移 `qkOffset = nWorkStart * qkStride`。
+1. 拆分:`nWork = queryTaskLen * nHeads` 行 softmax 工作,均分给本 AIC 配对的 2 个 AIV 子核(`GetSubBlockIdx()`),每个子核处理 `nWorkPerCore` 行,起点偏移 `qkOffset = nWorkStart * qkStride`。
 2. 计算 mask 相关量:
    - `calcSoftmaxLen = cachedLen + queryTaskStart + 1`:该 tile 第一行的因果可见长度(绝对坐标);
    - `winStart = max(0, calcSoftmaxLen - windowSize)`:第一行因果窗起点;`winCalcLen = calcSoftmaxLen - ROUND_DOWN(winStart, K_BLOCK_SIZE_2B)`(`csrc/kernels/cxa.h` 的 `CXA::RunAiv`(关键字 `winCalcLen`)):scores 列 0 对应 `alignStart`,故可见 SWA 列数是 `calcSoftmaxLen - alignStart`,窗滑动时比 `windowSize` 多出的部分就是 lead-in(<16);
    - `ncCalcLen = compressRatio == 0 ? 0 : calcLen / compressRatio`(`csrc/kernels/cxa.h` 的 `CXA::RunAiv`(关键字 `ncCalcLen`));`outN = swaSegWidth + ROUND_UP(ncCalcLen, 4 * svk0)`(上限 `qkStride`(`csrc/kernels/cxa.h` 的 `CXA::RunAiv`(关键字 `outN = qkStride`)),压缩比为 0 时无压缩段):本 tile 需要处理/回写的分数列数。dense 模式下 `ncCalcLen` 不再单独 clamp 到 `maxSeqLen`,而是靠 `outN` 被 `qkStride = swaSegWidth + ROUND_UP(maxSeqLen, 4 * svk0)` 兜底,把压缩段约束到 `maxSeqLen` 个 token。
-3. `wait_flag_dev(0)` 等 AIC 的 QK 完成,然后:
-   - **无 topk 路径**(`indexTopK == 0`,dense 模式恒走此路径):`RunAivSoftmax`(内部转 `RunAivSoftmaxLong`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmax`)直接在 scores 上做在线 softmax;`m0 > XLITE_MAX_M0 - 4` 时无 expBuf 暂存(传 nullptr)。
-   - **topk 路径**:调 `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`),传入 `topkIndices + indexTopK * queryTaskOffset`(`ncCalcLen > indexTopK` 时,否则视为无 topk)。压缩段分数不再整段参与 softmax,而是用 `vgather` 按 topk 索引从 GM 收集到 UB(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `CopyGmToUbufAligned(indices[curr], topkIndices`)),与 SWA 段拼成 `[swaSegWidth + topK]` 行做 softmax,再按 64-slot 粒度的 hit-mask scatter 回 scores workspace 对应压缩位置(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `CopyUbufToGmAligned(buf + idx * n`)),供 AIC 的 SV 读取。索引为 `-1` 的位置通过 `vcmpvs_ge`/`vcmpvs_lt` 边界比较(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vcmpvs_ge` / `vcmpvs_lt`))被排除在 gather/scatter 之外,等效 mask 为 `-inf`。
-4. softmax 完成后 `ffts_cross_core_sync(PIPE_MTE3, config)` 通知 AIC(flag 1),并翻转 ping-pong 缓冲 `curr`。
+3. `CrossCoreWaitFlag(0)`(原 `wait_flag_dev(0)`)等 AIC 的 QK 完成,然后:
+   - **无 topk 路径**(`indexTopK == 0`,dense 模式恒走此路径):`RunAivSoftmax`(内部转 `RunAivSoftmaxLong`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmax`)直接在 scores 上做在线 softmax;`m0 > XLITE_MAX_M0 - 4` 时无 expBuf 暂存(expBufGm 保持 NullGmTensor 空张量)。
+   - **topk 路径**:调 `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`),传入 `topkIndices + indexTopK * queryTaskOffset`(`ncCalcLen > indexTopK` 时,否则视为无 topk)。压缩段分数不再整段参与 softmax,而是用 `Gather`(原 `vgather`)按 topk 索引从 GM 收集到 UB(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `CopyGmToUbufAligned(indicesLt[curr], topkIndices`)),与 SWA 段拼成 `[swaSegWidth + topK]` 行做 softmax,再按 64-slot 粒度的 hit-mask scatter 回 scores workspace 对应压缩位置(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `CopyUbufToGmAligned(buf[(uint64_t)idx * n]`)),供 AIC 的 SV 读取。索引为 `-1` 的位置通过 `CompareScalar`(原 `vcmpvs_ge`/`vcmpvs_lt`)边界比较(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `CMPMODE::GE` / `CMPMODE::LT`))被排除在 gather/scatter 之外,等效 mask 为 `-inf`。
+4. softmax 完成后 `CrossCoreSetFlag<2, PIPE_MTE3>(1)` 通知 AIC(flag 1),并翻转 ping-pong 缓冲 `curr`。
 
-**窗口 causal mask**(`RunAivSoftmaxPingPong` 内):分数先转 fp32(`vconv_bf162f32`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vconv_bf162f32`)),再对 SWA 段 `[0, swaSegWidth)` 做双向 mask,均用 `vector_dup` 写 `-3.4028235e38`(fp32 最小值,≈-inf):
+**窗口 causal mask**(`RunAivSoftmaxPingPong` 内):分数先经 `ConvertInput`(原 `vconv_bf162f32`)转 fp32(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `ConvertInput(calLt`)),再对 SWA 段 `[0, swaSegWidth)` 做双向 mask,均用 `Duplicate`(原 `vector_dup`)写 `-3.4028235e38`(fp32 最小值,≈-inf):
 
 - **右 mask**:每行可见窗宽 `actualWinLen = min(winCalcLen + seqIdx, swaSegWidth)`,将 `[actualWinLen, swaSegWidth)` 填 `-inf`。按 64 元素(VECTOR_MAX_BYTESIZE/4)的 repeat 对齐处理:区间落在单个 repeat 内用 `SetMaskRange(lo, hi)` 精确置位(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `SetMaskRange(lo, hi)`)),跨 repeat 则首块用 `SetMaskFromHighBit`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `SetMaskFromHighBit`))、尾块用 `SetMask(wtail)` 位级控制(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `SetMask(wtail)`))。
-- **左 mask**:lead-in 列 `[0, lEnd)` 填 `-inf`,其中 `lEnd = actualWinLen > winSize ? actualWinLen - winSize : 0`,即窗起点之前的取整前导列,整 repeat 用普通 `vector_dup`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vector_dup(cal, min, lFull`)),余数用 `SetMask(lRem)`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `SetMask(lRem)`))。
+- **左 mask**:lead-in 列 `[0, lEnd)` 填 `-inf`,其中 `lEnd = actualWinLen > winSize ? actualWinLen - winSize : 0`,即窗起点之前的取整前导列,整 repeat 用普通 `Duplicate`(原 `vector_dup`)(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `Duplicate(calLt, min`)),余数用 `SetMask(lRem)`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `SetMask(lRem)`))。
 - 该行 causally 不可见(`actualCalcLen <= 0`)或 topk 全被 mask 且无 SWA 段时,直接清零输出并跳过计算。
 
-**attn_sink 并入分母**(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `*sink = attnSink[headIdx]`)):在线 softmax 得到 row_max 后,从 GM 读 `attnSink[headIdx]` 到 UB(同处 `*sink = attnSink[headIdx]` 一行),与分数同样地做 `sink - max`(`vsub`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vsub(sink, sink, temp`))→ `vexp`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vexp(sink, sink`)),并把 `vexp(sink)` 加到 `ReduceSumV2` 的结果上(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vadd(temp, temp, sink`)),即分母 `s = Σ exp(sᵢ - max) + exp(sink - max)`;最后 `vdiv` 归一化(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `vdiv(cal, cal, temp`))只作用于分数部分,sink 不进入输出。
+**attn_sink 并入分母**(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `sinkLt.SetValue(0, attnSink.GetValue(headIdx))`)):在线 softmax 得到 row_max 后,从 GM 读 `attnSink[headIdx]` 到 UB(同处 `sinkLt.SetValue(0, attnSink.GetValue(headIdx))` 一行),与分数同样地做 `sink - max`(`Sub`,原 `vsub`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `Sub(sinkLt, sinkLt, tempLt`))→ `Exp`(原 `vexp`,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `Exp(sinkLt, sinkLt`)),并把 `Exp(sinkLt)` 加到 `ReduceSumV2` 的结果上(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `Add(tempLt, tempLt, sinkLt`)),即分母 `s = Σ exp(sᵢ - max) + exp(sink - max)`;最后 `Div`(原 `vdiv`)归一化(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`(关键字 `Div(calLt, calLt, tempLt`))只作用于分数部分,sink 不进入输出。
 
 `RunAivSoftmaxLong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`)与 PingPong 版逻辑相同,区别在于 UB 布局:`Long` 版按 `MAX_SUB_CONTEXT_SIZE` 分子块支持超长行(无 attnSink 时上限 subBlockNum ≤ 127 / n ≤ 2064512,启用 attnSink 时 126 / 2048256,见 `RunAivSoftmaxLong` 上方注释);PingPong 版(topK>0 路径)用双缓冲 in/out 加速常规长度,行宽须 ≤ `MAX_SOFTMAX_PINGPONG_LEN`(10496,UB 预算见 softmax.md 与 `softmax_attn_aiv.h` 的 static_assert 块)。两版此前接收 `compressCap` 参数用于 dense 模式 clamp 压缩段因果长度,现已移除:dense 模式改由调用方 `outN` 被 `qkStride` 兜底(见 AIV 路径第 2 步)约束压缩段到 `maxSeqLen`。
 
@@ -146,7 +153,7 @@ tests/kernels/cxa.py 覆盖 5 种模型配置(base-swa、swa、c128a、c4a-ntok�
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-`csrc/kernels/cxa_aic_helper.h` 的 `CxaAicHelper::Init` 手动排布 AIC 侧全部片上缓冲:每级在 `TPosition::A1/A2/B2/CO1` 上累进 `bufferAddr`,且 **QK 段与 SV 段在同级的偏移各自从 0 重新起排**——`RunAic` 中 QK 与 SV 是串行阶段(`RunAicQK` 完全结束、FIX 把分数写回 scores workspace 之后才 `wait_flag_dev(1)` 进入 `RunAicSV`),两段物理上互斥复用同一块地址空间,该级实际占用取两段布局的较大者(下文各表按段分列,汇总按 max 聚合)。AIV 侧 `RunAivSoftmaxLong` / `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h`)为函数内联排布:`off` 从 0 顺序累进,每槽按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。
+`csrc/kernels/cxa_aic_helper.h` 的 `CxaAicHelper::Init` 手动排布 AIC 侧全部片上缓冲:每级在 `TPosition::A1/A2/B2/CO1` 上累进 `bufferAddr`,且 **QK 段与 SV 段在同级的偏移各自从 0 重新起排**——`RunAic` 中 QK 与 SV 是串行阶段(`RunAicQK` 完全结束、FIX 把分数写回 scores workspace 之后才 `CrossCoreWaitFlag(1)` 进入 `RunAicSV`),两段物理上互斥复用同一块地址空间,该级实际占用取两段布局的较大者(下文各表按段分列,汇总按 max 聚合)。AIV 侧 `RunAivSoftmaxLong` / `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h`)为函数内联排布:`off` 从 0 顺序累进,每槽按 `VECTOR_MAX_BYTESIZE=256B` 向上对齐。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每个 AIV subblock 各持一份独立 UB。
 
 dtype 记法:`CXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/cxa_bfloat16_t.cpp`),`Dtype`=bf16(2B),L0C mmad 累加器为 float(4B);AIV UB 布局随 `Dtype` 与运行期行宽缩放,单 dtype 无需分列。典型配置取 `tests/kernels/cxa.py` 的 c4a-topk 模型(nHeads=16、headDim=512、windowSize=128,即 `swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B = 272`、compressRatio=4、indexTopK=512、swaBlockSize=64、compressBlockSize=128)与 decode 工作负载 `(1, [4096], [1])`(sparse 由 lens 推导 `kvSize = ROUND_UP(4097/4, 4*CXA_SVCK0) = 1024`,`qkStride = 272+1024 = 1296`);tiling 常量为 `qkwn0=swaBlockSize=64`、`qkcn0=dense?MAX_N0:compressBlockSize=128`(dense 模式 host 传 `compressBlockSize=0`,helper 内改取 `MAX_N0=128`,与 sparse 取值一致)、`qkk0=256/sizeof(Dtype)=128`、`svn0=(swaBlockSize<=CXA_SVCK0)?256:128=256`、`svwk0=64`、`svck0=CXA_SVCK0=64`、`svwkMax=max(svwk0,svck0)=64`。下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布),占用 = 单份大小 × 乒乓个数。
 
@@ -227,7 +234,7 @@ dtype 记法:`CXA<Dtype>` 仅以 bfloat16_t 实例化(`csrc/kernels/cxa_bfloat16
 
 **AIV UB——`RunAivSoftmaxPingPong`(topk 路径,`indexTopK > 0`)**
 
-`len = MAX(outN, topK+swaSegWidth)`(典型 decode 行 `outN = qkStride = 1296`);`maxOut`/`sumOut` 仅 `saveMaxSum`(flash_cxa 传 max/sum 工作区,cxa 恒传 nullptr)时占用,此处为 0;`sink` 槽在 `attnSink` 非空时占用(cxa 恒传)。行内逐行处理,`in`/`out`/`indices` 乒乓与 GM 搬运重叠。
+`len = MAX(outN, topK+swaSegWidth)`(典型 decode 行 `outN = qkStride = 1296`);`maxOut`/`sumOut` 仅 `saveMaxSum`(flash_cxa 传 max/sum 工作区,cxa 恒传 NullGmTensor 空张量)时占用,此处为 0;`sink` 槽在 `attnSink` 非空时占用(cxa 恒传)。行内逐行处理,`in`/`out`/`indices` 乒乓与 GM 搬运重叠。
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|

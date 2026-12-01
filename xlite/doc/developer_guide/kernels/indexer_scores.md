@@ -75,7 +75,7 @@ dtype 分派要求四张 tensor 同 dtype(`csrc/op.cpp` 的 `XliteOpIndexerScore
 - 第一级 `scores = k * q`:m 维为 KV token 块(`blockSize`),n 维为 `queryTileSize*nHeads`(一次装下若干 query token 的全部头),k 维为 `headDim`;
 - 第二级 `index_scores = weight * scores`:m 维为 query(单 token),n 维为 KV token 块,k 维为 `nHeads` —— 即对每个 query token,用其 `nHeads` 个权重把各头得分加权求和。
 
-query tile 划分:`queryTileSize = MAX_M0 / nHeads`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `int queryTileSize = MAX_M0 / nHeads`,MAX_M0=128;nHeads=64 时 queryTileSize=2)。任务枚举(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `for (int batchIdx = 0; batchIdx < batch; batchIdx++)` 任务枚举段):外层 batch,内层 `taskNum = queryNum * kvNum`,其中 `kvNum = DIV_ROUND_UP(totalLen, blockSize)`(以 cache 物理块为粒度切 KV)。所有任务按 `totalIdx % block_num == block_idx` 静态分配到 Cube 核(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `if (totalIdx % block_num != block_idx) continue;`),核间无依赖、无需同步。
+query tile 划分:`queryTileSize = MAX_M0 / nHeads`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `int queryTileSize = MAX_M0 / nHeads`,MAX_M0=128;nHeads=64 时 queryTileSize=2)。任务枚举(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `for (int batchIdx = 0; batchIdx < batch; batchIdx++)` 任务枚举段):外层 batch,内层 `taskNum = queryNum * kvNum`,其中 `kvNum = DIV_ROUND_UP(totalLen, blockSize)`(以 cache 物理块为粒度切 KV)。所有任务按 `totalIdx % GetBlockNum() == GetBlockIdx()` 静态分配到 Cube 核(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `if (totalIdx % GetBlockNum() != GetBlockIdx()) continue;`)——本算子为 AIC-only TU,`GetBlockIdx()/GetBlockNum()` 在 Cube 核上返回裸块号,与 CCE 内建 `block_idx/block_num` 逐值等价,核间无依赖、无需同步。
 
 ### L1/L0 内存布局与乒乓
 
@@ -101,7 +101,7 @@ query tile 划分:`queryTileSize = MAX_M0 / nHeads`(`csrc/kernels/indexer_scores
 
 ### 流水线同步
 
-全部用 `HardEvent` 计数事件配对(MTE1↔MTE2、M↔MTE1、FIX↔M、MTE1↔FIX),`Run` 开头预置 11 个 flag 使首个任务无需等待(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `Run` 起始处连续 11 个 `SetFlag<HardEvent::...>` 预置段),结尾逐一 `WaitFlag` 清算(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `Run` 末尾连续 `WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID1)` 起的清算段)。mmad 结果写 GM 前经 `M_FIX`→`FIX_M` 配对保证 FIX 管线完成。
+全部用 `HardEvent` 计数事件配对(MTE1↔MTE2、M↔MTE1、FIX↔M、MTE1↔FIX),`Run` 开头预置 11 个 flag 使首个任务无需等待(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `Run` 起始处连续 11 个 `SetFlag<HardEvent::...>` 预置段),结尾逐一 `WaitFlag` 清算(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `Run` 末尾连续 `WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID1)` 起的清算段)。mmad 结果写 GM 前经 `M_FIX`→`FIX_M` 配对保证 FIX 管线完成。CCE→AscendC 迁移状态:核内 CCE 表面已清零,`set_atomic_none` 已换 `SetAtomicNone()`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Run`,关键字 `SetAtomicNone()`);仅 `set_padding(0)`/`set_nd_para(1)` 两处 Cube matmul 配置原语保留(CANN 9.1 无等价 API,与 indexer_topk/attention 系同款保留面)。
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C)
 

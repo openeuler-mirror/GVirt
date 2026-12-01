@@ -16,259 +16,315 @@ public:
     static constexpr uint32_t rope_dim = 64;
     static constexpr uint32_t rows = INDEXER_C8_TILE_ROWS / 2;
     static constexpr float quant_max = 127.0f;
-    __ubuf__ float *ub_weight;
-    __ubuf__ float *ub_bias;
-    __ubuf__ float *x;
+    // `tmp` keeps a raw __ubuf__ pointer: norm.h's reduce_sum and kernel_macro.h's
+    // ReduceMax retained their CCE __ubuf__* signatures and consume it directly.
+    // Every other window goes through the LocalTensor views below; the u32 views
+    // feed the fp32-bit-pattern Gathers, the u8/u64 views alias `rounded` for the
+    // CompareScalar bitmap and its scalar readback, and the u16 views feed Brcb
+    // on the scale scatter slots.
     __ubuf__ float *tmp;
-    __ubuf__ float *other;
-    __ubuf__ float *trig;
-    __ubuf__ float *cos;
-    __ubuf__ float *sin;
-    __ubuf__ bfloat16_t *bf;
-    __ubuf__ bfloat16_t *trig_bf;
-    __ubuf__ int32_t *rounded;
-    __ubuf__ half *half_values;
-    __ubuf__ half *scale_half;
-    __ubuf__ half *scale_scatter;
-    __ubuf__ half *scaled_weights;
-    __ubuf__ int8_t *quant;
-    __ubuf__ float *stats;
-    __ubuf__ float *scale;
-    __ubuf__ float *factor;
-    __ubuf__ float *numerator;
-    __ubuf__ int64_t *position[PINGPONG_BUF_NUM];
-    __ubuf__ int32_t *slot[PINGPONG_BUF_NUM];
-    __ubuf__ bfloat16_t *head_weight[PINGPONG_BUF_NUM];
-    __ubuf__ uint32_t *cos_indices;
-    __ubuf__ uint32_t *sin_indices;
-    __ubuf__ uint32_t *swap_indices;
-    __ubuf__ uint32_t *row_indices;
-    __ubuf__ float *rope_sign;
+    LocalTensor<float> weightUb, biasUb, xUb, tmpUb, otherUb, trigUb, cosUb, sinUb;
+    LocalTensor<uint32_t> xU32, tmpU32, otherU32, trigU32, cosU32, sinU32;
+    LocalTensor<bfloat16_t> bfUb, trigBfUb;
+    LocalTensor<int32_t> roundedUb, rowIdxI32Ub, cosIdxI32Ub, sinIdxI32Ub, swapIdxI32Ub;
+    LocalTensor<uint8_t> roundedU8Ub;
+    LocalTensor<uint64_t> roundedU64Ub;
+    LocalTensor<half> halfValuesUb, scaleHalfUb, scaleScatterUb, scaledWeightsUb;
+    LocalTensor<uint16_t> scaleHalfU16Ub, scaleScatterU16Ub;
+    LocalTensor<int8_t> quantUb;
+    LocalTensor<float> statsUb, scaleUb, factorUb, numeratorUb, ropeSignUb;
+    LocalTensor<uint32_t> statsU32, rowIndicesUb, cosIndicesUb, sinIndicesUb, swapIndicesUb;
+    LocalTensor<int64_t> positionUb[PINGPONG_BUF_NUM];
+    LocalTensor<int32_t> slotUb[PINGPONG_BUF_NUM];
+    LocalTensor<bfloat16_t> headWeightUb[PINGPONG_BUF_NUM];
 
     __aicore__ inline void Init(GM_ADDR normWeight, GM_ADDR normBias)
     {
         uint64_t off = 0;
-        ub_weight = reinterpret_cast<__ubuf__ float *>(off);
+        weightUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, dim);
         off += dim * sizeof(float);
-        ub_bias = reinterpret_cast<__ubuf__ float *>(off);
+        biasUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, dim);
         off += dim * sizeof(float);
-        x = reinterpret_cast<__ubuf__ float *>(off);
+        xUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        xU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(float);
         tmp = reinterpret_cast<__ubuf__ float *>(off);
+        tmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        tmpU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(float);
-        other = reinterpret_cast<__ubuf__ float *>(off);
+        otherUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        otherU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(float);
-        trig = reinterpret_cast<__ubuf__ float *>(off);
+        trigUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        trigU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(float);
-        cos = reinterpret_cast<__ubuf__ float *>(off);
+        cosUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        cosU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(float);
-        sin = reinterpret_cast<__ubuf__ float *>(off);
+        sinUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        sinU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(float);
-        bf = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
+        bfUb = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(bfloat16_t);
-        trig_bf = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
+        trigBfUb = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(bfloat16_t);
-        rounded = reinterpret_cast<__ubuf__ int32_t *>(off);
+        roundedUb = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        roundedU8Ub = LocalTensor<uint8_t>(TPosition::VECCALC, (uint32_t)off, 16);
+        roundedU64Ub = LocalTensor<uint64_t>(TPosition::VECCALC, (uint32_t)off, 2);
         off += rows * dim * sizeof(int32_t);
-        half_values = reinterpret_cast<__ubuf__ half *>(off);
+        halfValuesUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(half);
-        quant = reinterpret_cast<__ubuf__ int8_t *>(off);
+        quantUb = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(int8_t);
-        stats = reinterpret_cast<__ubuf__ float *>(off);
+        statsUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        statsU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
-        scale = reinterpret_cast<__ubuf__ float *>(off);
+        scaleUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
-        factor = reinterpret_cast<__ubuf__ float *>(off);
+        factorUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
-        numerator = reinterpret_cast<__ubuf__ float *>(off);
+        numeratorUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
-        scale_half = reinterpret_cast<__ubuf__ half *>(off);
+        scaleHalfUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
+        scaleHalfU16Ub =
+            LocalTensor<uint16_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
         off += VECTOR_MAX_BYTESIZE;
-        scale_scatter = reinterpret_cast<__ubuf__ half *>(off);
+        scaleScatterUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off,
+                                           rows * UB_BUF_ALIGN_SIZE / sizeof(half));
+        scaleScatterU16Ub = LocalTensor<uint16_t>(TPosition::VECCALC, (uint32_t)off,
+                                                  rows * UB_BUF_ALIGN_SIZE / sizeof(uint16_t));
         off += rows * UB_BUF_ALIGN_SIZE;
-        scaled_weights = reinterpret_cast<__ubuf__ half *>(off);
+        scaledWeightsUb =
+            LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
         off += VECTOR_MAX_BYTESIZE;
         for (uint32_t i = 0; i < PINGPONG_BUF_NUM; ++i) {
-            position[i] = reinterpret_cast<__ubuf__ int64_t *>(off);
+            positionUb[i] = LocalTensor<int64_t>(TPosition::VECCALC, (uint32_t)off, rows);
             off += rows * sizeof(int64_t);
-            slot[i] = reinterpret_cast<__ubuf__ int32_t *>(off);
+            slotUb[i] = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows);
             off += rows * sizeof(int32_t);
-            head_weight[i] = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
+            headWeightUb[i] = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows);
             off += rows * sizeof(bfloat16_t);
         }
-        cos_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
+        cosIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        cosIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(uint32_t);
-        sin_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
+        sinIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        sinIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(uint32_t);
-        swap_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
+        swapIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        swapIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
         off += rows * rope_dim * sizeof(uint32_t);
-        row_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
+        rowIndicesUb =
+            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        rowIdxI32Ub =
+            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
-        rope_sign = reinterpret_cast<__ubuf__ float *>(off);
+        ropeSignUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
         off += VECTOR_MAX_BYTESIZE;
         assert(off <= UB_SIZE);
 
         constexpr uint64_t sign_masks[] = {0xAAAAAAAAAAAAAAAA, 0xCCCCCCCCCCCCCCCC,
                                            0xF0F0F0F0F0F0F0F0, 0xFF00FF00FF00FF00,
                                            0xFFFF0000FFFF0000, 0xFFFFFFFF00000000};
-        vector_dup(rounded, int32_t(0), 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
+        // rounded[i] = i * sizeof(float): bit-decomposed masked adds. The
+        // set_vector_mask(0, sign_masks[bit]) windows are non-contiguous bit masks, so
+        // each Level-0 Adds carries its own mask (the count APIs cannot express them).
+        Duplicate(roundedUb, int32_t(0), VECTOR_MAX_NUM_OF_FP32);
+        PipeBarrier<PIPE_V>();
         for (uint32_t bit = 0; bit < 6; ++bit) {
-            set_vector_mask(0, sign_masks[bit]);
-            vadds(rounded, rounded, int32_t((1u << bit) * sizeof(float)), 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
+            uint64_t signMask[2] = {sign_masks[bit], 0};
+            Adds(roundedUb, roundedUb, int32_t((1u << bit) * sizeof(float)), signMask, 1,
+                 UnaryRepeatParams(1, 1, 8, 8));
+            PipeBarrier<PIPE_V>();
         }
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        vmuls(reinterpret_cast<__ubuf__ int32_t *>(row_indices), rounded, int32_t(dim), 1, 1, 1, 8,
-              8);
+        Muls(rowIdxI32Ub, roundedUb, int32_t(dim), VECTOR_MAX_NUM_OF_FP32);
         // Each row has a different gather base; fill its 64 offsets together.
         for (uint32_t r = 0; r < rows; ++r) {
-            auto *cos_index = reinterpret_cast<__ubuf__ int32_t *>(cos_indices) + r * rope_dim;
-            auto *sin_index = reinterpret_cast<__ubuf__ int32_t *>(sin_indices) + r * rope_dim;
-            auto *swap_index = reinterpret_cast<__ubuf__ int32_t *>(swap_indices) + r * rope_dim;
-            vadds(cos_index, rounded, int32_t(r * rope_dim * sizeof(float)), 1, 1, 1, 8, 8);
-            vadds(sin_index, rounded, int32_t((r * rope_dim + 1) * sizeof(float)), 1, 1, 1, 8, 8);
-            vadds(swap_index, rounded, int32_t((r * dim + 1) * sizeof(float)), 1, 1, 1, 8, 8);
-            pipe_barrier(PIPE_V);
-            set_vector_mask(0, sign_masks[0]);
-            vadds(cos_index, rounded, (int32_t(r * rope_dim) - 1) * int32_t(sizeof(float)), 1, 1, 1,
-                  8, 8);
-            vadds(sin_index, rounded, int32_t(r * rope_dim * sizeof(float)), 1, 1, 1, 8, 8);
-            vadds(swap_index, rounded, (int32_t(r * dim) - 1) * int32_t(sizeof(float)), 1, 1, 1, 8,
-                  8);
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            auto cosIdx = cosIdxI32Ub[r * rope_dim];
+            auto sinIdx = sinIdxI32Ub[r * rope_dim];
+            auto swapIdx = swapIdxI32Ub[r * rope_dim];
+            Adds(cosIdx, roundedUb, int32_t(r * rope_dim * sizeof(float)), VECTOR_MAX_NUM_OF_FP32);
+            Adds(sinIdx, roundedUb, int32_t((r * rope_dim + 1) * sizeof(float)),
+                 VECTOR_MAX_NUM_OF_FP32);
+            Adds(swapIdx, roundedUb, int32_t((r * dim + 1) * sizeof(float)),
+                 VECTOR_MAX_NUM_OF_FP32);
+            PipeBarrier<PIPE_V>();
+            // Odd-lane correction under the 0xAAAA window (legacy
+            // set_vector_mask(0, sign_masks[0])) -> Level-0 bit mask, same as above.
+            uint64_t oddMask[2] = {sign_masks[0], 0};
+            Adds(cosIdx, roundedUb, (int32_t(r * rope_dim) - 1) * int32_t(sizeof(float)), oddMask,
+                 1, UnaryRepeatParams(1, 1, 8, 8));
+            Adds(sinIdx, roundedUb, int32_t(r * rope_dim * sizeof(float)), oddMask, 1,
+                 UnaryRepeatParams(1, 1, 8, 8));
+            Adds(swapIdx, roundedUb, (int32_t(r * dim) - 1) * int32_t(sizeof(float)), oddMask, 1,
+                 UnaryRepeatParams(1, 1, 8, 8));
         }
-        vector_dup(rope_sign, 1.0f, 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        set_vector_mask(0, 0x5555555555555555);
-        vector_dup(rope_sign, -1.0f, 1, 1, 1, 8, 0);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        copy_gm_to_ubuf_align_b32(ub_weight, normWeight, 0, 1, dim * sizeof(float), 0, 0, 0, 0);
-        copy_gm_to_ubuf_align_b32(ub_bias, normBias, 0, 1, dim * sizeof(float), 0, 0, 0, 0);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        pipe_barrier(PIPE_V);
+        Duplicate(ropeSignUb, 1.0f, VECTOR_MAX_NUM_OF_FP32);
+        PipeBarrier<PIPE_V>();
+        // Sign flip on the odd lanes: the 0x5555... window is a non-contiguous bit
+        // mask -> Level-0 Duplicate carries it per call (legacy masked vector_dup).
+        uint64_t ropeOddMask[2] = {0x5555555555555555, 0};
+        Duplicate(ropeSignUb, -1.0f, ropeOddMask, 1, 1, 8);
+        // align_b32 form: byte-granular pad copy regardless of alignment
+        // (blockLen/strides in bytes; the 4th DataCopyPadExtParams defaults to the
+        // all-zero padding args).
+        GlobalTensor<float> normWeightGm;
+        GlobalTensor<float> normBiasGm;
+        normWeightGm.SetGlobalBuffer((__gm__ float *)normWeight);
+        normBiasGm.SetGlobalBuffer((__gm__ float *)normBias);
+        DataCopyPad(weightUb, normWeightGm, DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
+                    DataCopyPadExtParams<float>());
+        DataCopyPad(biasUb, normBiasGm, DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
+                    DataCopyPadExtParams<float>());
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void LayerNorm(uint32_t count, float norm_eps)
     {
         uint32_t norm_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
-        vmuls(tmp, x, 1.0f / dim, count * norm_repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        // Repeat envelopes: one repeat covers 64 fp32 lanes, so the Level-2 counts
+        // take repeat * lanes to keep the same lane coverage.
+        int32_t row_count = (int32_t)(count * norm_repeat * VECTOR_MAX_NUM_OF_FP32);
+        int32_t norm_count = (int32_t)(norm_repeat * VECTOR_MAX_NUM_OF_FP32);
+        Muls(tmpUb, xUb, 1.0f / dim, row_count);
+        PipeBarrier<PIPE_V>();
         reduce_sum(tmp, count, dim);
-        pipe_barrier(PIPE_V);
-        SetMask(count);
-        vgather((__ubuf__ uint32_t *)stats, row_indices, (uint32_t)(uint64_t)tmp, 8, 1);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        PipeBarrier<PIPE_V>();
+        // Gather Level-2: the count-mask window folds into the element-count mask
+        // (the tail path keeps repeat=1 and dstRepStride=8).
+        Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (uint32_t r = 0; r < count; ++r) {
-            vadds(x + r * dim, x + r * dim, -stats[r], norm_repeat, 1, 1, 8, 8);
+            Adds(xUb[r * dim], xUb[r * dim], -statsUb.GetValue(r), norm_count);
         }
-        pipe_barrier(PIPE_V);
-        vmul(tmp, x, x, count * norm_repeat, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-        vmuls(tmp, tmp, 1.0f / dim, count * norm_repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
+        Mul(tmpUb, xUb, xUb, row_count);
+        PipeBarrier<PIPE_V>();
+        Muls(tmpUb, tmpUb, 1.0f / dim, row_count);
+        PipeBarrier<PIPE_V>();
         reduce_sum(tmp, count, dim);
-        pipe_barrier(PIPE_V);
-        SetMask(count);
-        vgather((__ubuf__ uint32_t *)stats, row_indices, (uint32_t)(uint64_t)tmp, 8, 1);
-        pipe_barrier(PIPE_V);
-        vadds(stats, stats, norm_eps, 1, 1, 1, 8, 8);
-        vector_dup(numerator, 1.0f, 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        vsqrt(stats, stats, 1, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        vdiv(factor, numerator, stats, 1, 1, 1, 1, 8, 8, 8);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        PipeBarrier<PIPE_V>();
+        Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
+        PipeBarrier<PIPE_V>();
+        // Level-2 count APIs: only [0, count) lanes carry gathered stats, each call
+        // restores the full mask itself.
+        Adds(statsUb, statsUb, norm_eps, (int32_t)count);
+        Duplicate(numeratorUb, 1.0f, (int32_t)count);
+        PipeBarrier<PIPE_V>();
+        Sqrt(statsUb, statsUb, (int32_t)count);
+        PipeBarrier<PIPE_V>();
+        Div(factorUb, numeratorUb, statsUb, (int32_t)count);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (uint32_t r = 0; r < count; ++r) {
-            float rowFactor = factor[r];
-            vmuls(x + r * dim, x + r * dim, rowFactor, norm_repeat, 1, 1, 8, 8);
+            Muls(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), norm_count);
         }
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
+        // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
+        // the row-gapped strides (16 vs 8) cannot fold to a count -> Level-0 with
+        // positional strides under the full bit mask.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            vmul(x + off, x + off, ub_weight + off, count, 1, 1, 1, 16, 16, 0);
+            Mul(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
+                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            vadd(x + off, x + off, ub_bias + off, count, 1, 1, 1, 16, 16, 0);
+            Add(xUb[off], xUb[off], biasUb[off], fullMask, (uint8_t)count,
+                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
-        pipe_barrier(PIPE_V);
-        convert_output(bf, x, count * norm_repeat);
-        pipe_barrier(PIPE_V);
-        convert_input(x, bf, count * norm_repeat);
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
+        ConvertOutput(bfUb, xUb, count * norm_repeat);
+        PipeBarrier<PIPE_V>();
+        ConvertInput(xUb, bfUb, count * norm_repeat);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void RoPE(uint32_t count, bool isKey)
     {
         uint32_t calc_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
-        uint32_t trig_base = static_cast<uint32_t>(reinterpret_cast<uint64_t>(trig));
-        uint32_t x_base = static_cast<uint32_t>(reinterpret_cast<uint64_t>(x));
         uint32_t trigRows = isKey ? count : 1;
-        vgather((__ubuf__ uint32_t *)cos, cos_indices, trig_base, 8, trigRows);
-        vgather((__ubuf__ uint32_t *)sin, sin_indices, trig_base, 8, trigRows);
-        vgather((__ubuf__ uint32_t *)other, swap_indices, x_base, 8, count);
-        pipe_barrier(PIPE_V);
-        vmul(tmp, x, cos, count, 1, 1, 1, 8, 16, isKey ? 8 : 0);
-        vmul(other, other, sin, count, 1, 1, 1, 8, 8, isKey ? 8 : 0);
-        pipe_barrier(PIPE_V);
-        vmul(other, other, rope_sign, count, 1, 1, 1, 8, 8, 0);
-        pipe_barrier(PIPE_V);
-        vadd(x, tmp, other, count, 1, 1, 1, 16, 8, 8);
-        pipe_barrier(PIPE_V);
-        convert_output(bf, x, count * calc_repeat);
+        // Full-mask multi-repeat Gather (Level-0): each repeat writes one 64-lane
+        // row at dstRepStride=8.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Gather(cosU32, trigU32, cosIndicesUb, 0, fullMask, (uint8_t)trigRows, 8);
+        Gather(sinU32, trigU32, sinIndicesUb, 0, fullMask, (uint8_t)trigRows, 8);
+        Gather(otherU32, xU32, swapIndicesUb, 0, fullMask, (uint8_t)count, 8);
+        PipeBarrier<PIPE_V>();
+        // Row-gapped strides (dstRep 8 vs src0Rep 16, half-row vs row) and the query
+        // broadcast (src1RepStride=0) cannot fold to a count -> Level-0 with
+        // positional strides.
+        Mul(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
+            BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
+        Mul(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
+            BinaryRepeatParams(1, 1, 1, 8, 8, isKey ? 8 : 0));
+        PipeBarrier<PIPE_V>();
+        Mul(otherUb, otherUb, ropeSignUb, fullMask, (uint8_t)count,
+            BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+        PipeBarrier<PIPE_V>();
+        Add(xUb, tmpUb, otherUb, fullMask, (uint8_t)count, BinaryRepeatParams(1, 1, 1, 16, 8, 8));
+        PipeBarrier<PIPE_V>();
+        ConvertOutput(bfUb, xUb, count * calc_repeat);
     }
 
     __aicore__ inline void Quantize(uint32_t count)
     {
         uint32_t calc_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
         uint32_t quant_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP16);
-        vabs(tmp, x, count * calc_repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
+        // Full-mask repeat envelopes -> Level-2 counts (repeat * lanes).
+        int32_t row_count = (int32_t)(count * calc_repeat * VECTOR_MAX_NUM_OF_FP32);
+        Abs(tmpUb, xUb, row_count);
+        PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < count; ++r) {
             ReduceMax(tmp + r * dim, tmp + r * dim, dim);
         }
-        pipe_barrier(PIPE_V);
-        SetMask(count);
-        vgather((__ubuf__ uint32_t *)stats, row_indices, (uint32_t)(uint64_t)tmp, 8, 1);
-        vector_dup(factor, 0.0f, 1, 1, 1, 8, 0);
-        vector_dup(numerator, static_cast<float>(quant_max), 1, 1, 1, 8, 0);
-        pipe_barrier(PIPE_V);
-        vmuls(scale, stats, 1.0f / quant_max, 1, 1, 1, 8, 8);
-        vcmpvs_ne(reinterpret_cast<__ubuf__ uint8_t *>(rounded), stats, 0.0f, 1, 0, 1, 0, 8);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        uint64_t nonzero = *reinterpret_cast<__ubuf__ uint64_t *>(rounded);
+        PipeBarrier<PIPE_V>();
+        // The gather and the dup/muls below run on [0, count) lanes (Level-2 counts).
+        Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
+        Duplicate(factorUb, 0.0f, (int32_t)count);
+        Duplicate(numeratorUb, static_cast<float>(quant_max), (int32_t)count);
+        PipeBarrier<PIPE_V>();
+        Muls(scaleUb, statsUb, 1.0f / quant_max, (int32_t)count);
+        // CompareScalar (NE): the API mask argument is discarded by the impl
+        // (mask-agnostic bitmap), repeat/strides unchanged.
+        CompareScalar(roundedU8Ub, statsUb, 0.0f, CMPMODE::NE, (uint64_t)-1, 1,
+                      UnaryRepeatParams(0, 1, 0, 8));
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        uint64_t nonzero = roundedU64Ub.GetValue(0);
         nonzero &= (1ull << count) - 1;
         if (nonzero) {
-            set_vector_mask(0, nonzero);
-            vdiv(factor, numerator, stats, 1, 1, 1, 1, 8, 8, 8);
+            // Runtime bitmap window -> Level-0 Div with the bit mask (non-contiguous,
+            // cannot fold to a count).
+            uint64_t nonzeroMask[2] = {nonzero, 0};
+            Div(factorUb, numeratorUb, statsUb, nonzeroMask, 1,
+                BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
-        SetMask(count);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-        vconv_f322f16(scale_half, scale, 1, 1, 1, 4, 8);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        // Cast under the count window (Level-2 count form).
+        Cast(scaleHalfUb, scaleUb, RoundMode::CAST_NONE, count);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (uint32_t r = 0; r < count; ++r) {
-            float rowFactor = factor[r];
-            vmuls(x + r * dim, x + r * dim, rowFactor, calc_repeat, 1, 1, 8, 8);
+            Muls(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r),
+                 (int32_t)(calc_repeat * VECTOR_MAX_NUM_OF_FP32));
         }
-        pipe_barrier(PIPE_V);
+        PipeBarrier<PIPE_V>();
         // Preserve direct FP32 -> nearest INT32 rounding before INT8 packing.
-        vconv_f322s32r(rounded, x, count * calc_repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        vconv_s322f32(x, rounded, count * calc_repeat, 1, 1, 8, 8);
-        pipe_barrier(PIPE_V);
-        vconv_f322f16(half_values, x, count * calc_repeat, 1, 1, 4, 8);
-        pipe_barrier(PIPE_V);
-        vconv_f162s8(quant, half_values, count * quant_repeat, 1, 1, 4, 8);
+        Cast(roundedUb, xUb, RoundMode::CAST_RINT, (uint32_t)row_count);
+        PipeBarrier<PIPE_V>();
+        Cast(xUb, roundedUb, RoundMode::CAST_NONE, (uint32_t)row_count);
+        PipeBarrier<PIPE_V>();
+        Cast(halfValuesUb, xUb, RoundMode::CAST_NONE, (uint32_t)row_count);
+        PipeBarrier<PIPE_V>();
+        // f16->s8 envelope: count * quant_repeat repeats x 128 f16 lanes.
+        Cast(quantUb, halfValuesUb, RoundMode::CAST_NONE,
+             (uint32_t)(count * quant_repeat * VECTOR_MAX_NUM_OF_FP16));
     }
 };
 
@@ -288,7 +344,9 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
                                                uint32_t heads, uint32_t curr, IndexerC8Buffers &ub)
 {
     bool isKey = task < keyTiles;
-    uint32_t rowOffset = get_subblockid() * ub.rows;
+    // block_idx/block_num stay raw CCE builtins (see the MIX_AIC_1_2 note in
+    // indexer_prepare_c8); GetSubBlockIdx returns the raw subblock id.
+    uint32_t rowOffset = (uint32_t)(GetSubBlockIdx() * ub.rows);
     // Key tiles walk whole tokens (INDEXER_C8_TILE_ROWS rows per tile, split across the two
     // vector subblocks). Query tiles walk one token's head rows: heads beyond a single tile
     // span additional chunk tasks per token, so first is a head row inside the token.
@@ -308,73 +366,89 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     if (count == 0) {
         return;
     }
+    GlobalTensor<bfloat16_t> kwGm;
+    GlobalTensor<bfloat16_t> qGm;
+    GlobalTensor<float> freqsFp32Gm;
+    GlobalTensor<bfloat16_t> freqsBf16Gm;
+    GlobalTensor<int64_t> positionsGm;
+    GlobalTensor<int32_t> slotsGm;
+    GlobalTensor<bfloat16_t> preparedGm;
+    kwGm.SetGlobalBuffer((__gm__ bfloat16_t *)kw);
+    qGm.SetGlobalBuffer((__gm__ bfloat16_t *)q);
+    freqsFp32Gm.SetGlobalBuffer((__gm__ float *)freqs);
+    freqsBf16Gm.SetGlobalBuffer((__gm__ bfloat16_t *)freqs);
+    positionsGm.SetGlobalBuffer((__gm__ int64_t *)positions);
+    slotsGm.SetGlobalBuffer((__gm__ int32_t *)slots);
+    preparedGm.SetGlobalBuffer(prepared);
     // TODO: Use ping-pong UB input buffers to overlap loading and vector computation.
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    CopyGmToUbufAligned(ub.position[curr], (__gm__ int64_t *)positions + token,
-                        (isKey ? count : 1) * sizeof(int64_t));
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    uint32_t posBytes = (isKey ? count : 1) * sizeof(int64_t);
+    CopyGmToUbufAligned(ub.positionUb[curr], positionsGm[token], posBytes);
     if (isKey) {
-        CopyGmToUbufAligned(ub.slot[curr], (__gm__ int32_t *)slots + first,
-                            count * sizeof(int32_t));
-        copy_gm_to_ubuf_align_b16(ub.bf, (__gm__ bfloat16_t *)kw + (uint64_t)first * rowStride, 0,
-                                  count, ub.dim * sizeof(bfloat16_t), 0, 0,
-                                  (rowStride - ub.dim) * sizeof(bfloat16_t), 0);
+        CopyGmToUbufAligned(ub.slotUb[curr], slotsGm[first], count * sizeof(int32_t));
+        // Multi-burst row gather (align_b16 with a src row gap): nBurst,
+        // lenBurst (bytes) and srcGap map 1:1 onto DataCopyExtParams.
+        DataCopyPad(ub.bfUb, kwGm[(uint64_t)first * rowStride],
+                    DataCopyExtParams(count, ub.dim * sizeof(bfloat16_t),
+                                      (rowStride - ub.dim) * sizeof(bfloat16_t), 0, 0),
+                    DataCopyPadExtParams<bfloat16_t>());
     } else {
-        CopyGmToUbufAligned(ub.bf,
-                            (__gm__ bfloat16_t *)q + ((uint64_t)token * heads + first) * ub.dim,
+        CopyGmToUbufAligned(ub.bfUb, qGm[((uint64_t)token * heads + first) * ub.dim],
                             count * ub.dim * sizeof(bfloat16_t));
-        copy_gm_to_ubuf_align_b16(
-            ub.head_weight[curr],
-            (__gm__ bfloat16_t *)kw + (uint64_t)token * rowStride + ub.dim + first, 0, 1,
-            count * sizeof(bfloat16_t), 0, 0, 0, 0);
+        DataCopyPad(ub.headWeightUb[curr], kwGm[(uint64_t)token * rowStride + ub.dim + first],
+                    DataCopyExtParams(1, count * sizeof(bfloat16_t), 0, 0, 0),
+                    DataCopyPadExtParams<bfloat16_t>());
     }
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     uint32_t trigRows = isKey ? count : 1;
-    vector_dup(ub.trig, 0.0f, trigRows, 1, 1, 8, 0);
+    Duplicate(ub.trigUb, 0.0f, (int32_t)(trigRows * VECTOR_MAX_NUM_OF_FP32));
     if (!freqsFp32) {
-        pipe_barrier(PIPE_V);
-        convert_output(ub.trig_bf, ub.trig, trigRows);
+        PipeBarrier<PIPE_V>();
+        ConvertOutput(ub.trigBfUb, ub.trigUb, trigRows);
     }
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     for (uint32_t r = 0; r < trigRows; ++r) {
-        int64_t pos = ub.position[curr][r];
-        bool valid = isKey ? indexer_c8_valid(pos, ub.slot[curr][r], maxPosition, capacity)
-                           : pos >= 0 && static_cast<uint64_t>(pos) < maxPosition;
+        int64_t pos = ub.positionUb[curr].GetValue(r);
+        bool valid = isKey
+                         ? indexer_c8_valid(pos, ub.slotUb[curr].GetValue(r), maxPosition, capacity)
+                         : pos >= 0 && static_cast<uint64_t>(pos) < maxPosition;
         if (!valid) {
             continue;
         }
         if (freqsFp32) {
-            CopyGmToUbufAligned(ub.trig + r * ub.rope_dim,
-                                (__gm__ float *)freqs + pos * ub.rope_dim,
+            CopyGmToUbufAligned(ub.trigUb[r * ub.rope_dim],
+                                freqsFp32Gm[(uint64_t)pos * ub.rope_dim],
                                 ub.rope_dim * sizeof(float));
         } else {
-            CopyGmToUbufAligned(ub.trig_bf + r * ub.rope_dim,
-                                (__gm__ bfloat16_t *)freqs + pos * ub.rope_dim,
+            CopyGmToUbufAligned(ub.trigBfUb[r * ub.rope_dim],
+                                freqsBf16Gm[(uint64_t)pos * ub.rope_dim],
                                 ub.rope_dim * sizeof(bfloat16_t));
         }
     }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    convert_input(ub.x, ub.bf, count * 2);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    ConvertInput(ub.xUb, ub.bfUb, count * 2);
     if (freqsFp32) {
-        convert_output(ub.trig_bf, ub.trig, trigRows);
-        pipe_barrier(PIPE_V);
+        ConvertOutput(ub.trigBfUb, ub.trigUb, trigRows);
+        PipeBarrier<PIPE_V>();
     }
-    convert_input(ub.trig, ub.trig_bf, trigRows);
-    pipe_barrier(PIPE_V);
+    ConvertInput(ub.trigUb, ub.trigBfUb, trigRows);
+    PipeBarrier<PIPE_V>();
     if (isKey) {
         ub.LayerNorm(count, normEps);
     }
-    pipe_barrier(PIPE_V);
+    PipeBarrier<PIPE_V>();
     ub.RoPE(count, isKey);
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    CopyUbufToGmAligned(prepared + rowOffset * ub.dim, ub.bf, count * ub.dim * sizeof(bfloat16_t));
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    CopyUbufToGmAligned(preparedGm[rowOffset * ub.dim], ub.bfUb,
+                        count * ub.dim * sizeof(bfloat16_t));
     // The next tile loads into bf through MTE2, not V.
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
 __aicore__ inline void indexer_c8_store_tile(
@@ -384,7 +458,7 @@ __aicore__ inline void indexer_c8_store_tile(
     uint32_t heads, uint32_t curr, IndexerC8Buffers &ub)
 {
     bool isKey = task < keyTiles;
-    uint32_t rowOffset = get_subblockid() * ub.rows;
+    uint32_t rowOffset = (uint32_t)(GetSubBlockIdx() * ub.rows);
     // Same task decomposition as indexer_c8_prepare_tile.
     uint32_t token;
     uint32_t first;
@@ -399,59 +473,76 @@ __aicore__ inline void indexer_c8_store_tile(
         first = (task - keyTiles) % qChunks * INDEXER_C8_TILE_ROWS + rowOffset;
         count = first < heads ? MIN(ub.rows, heads - first) : 0;
     }
-    if (count == 0 || (!isKey && (ub.position[curr][0] < 0 ||
-                                  static_cast<uint64_t>(ub.position[curr][0]) >= maxPosition))) {
+    if (count == 0 ||
+        (!isKey && (ub.positionUb[curr].GetValue(0) < 0 ||
+                    static_cast<uint64_t>(ub.positionUb[curr].GetValue(0)) >= maxPosition))) {
         return;
     }
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    CopyGmToUbufAligned(ub.bf, rotated + rowOffset * ub.dim, count * ub.dim * sizeof(bfloat16_t));
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    convert_input(ub.x, ub.bf, count * 2);
-    pipe_barrier(PIPE_V);
+    GlobalTensor<bfloat16_t> rotatedGm;
+    rotatedGm.SetGlobalBuffer(rotated);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    CopyGmToUbufAligned(ub.bfUb, rotatedGm[rowOffset * ub.dim],
+                        count * ub.dim * sizeof(bfloat16_t));
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    ConvertInput(ub.xUb, ub.bfUb, count * 2);
+    PipeBarrier<PIPE_V>();
     ub.Quantize(count);
     if (!isKey) {
+        // ConvertInput's Cast runs with isSetMask=false and reads the mask register:
+        // keep the raw SetMask(count) window for the conversion below.
         SetMask(count);
-        convert_input(ub.tmp, ub.head_weight[curr], 1);
-        vconv_f162f32(ub.other, ub.scale_half, 1, 1, 1, 8, 4);
-        pipe_barrier(PIPE_V);
-        vmul(ub.tmp, ub.tmp, ub.other, 1, 1, 1, 1, 8, 8, 8);
-        pipe_barrier(PIPE_V);
-        vconv_f322f16(ub.scaled_weights, ub.tmp, 1, 1, 1, 4, 8);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        ConvertInput(ub.tmpUb, ub.headWeightUb[curr], 1);
+        // Level-2 counts: only [0, count) lanes carry valid values.
+        Cast(ub.otherUb, ub.scaleHalfUb, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+        Mul(ub.tmpUb, ub.tmpUb, ub.otherUb, (int32_t)count);
+        PipeBarrier<PIPE_V>();
+        Cast(ub.scaledWeightsUb, ub.tmpUb, RoundMode::CAST_NONE, count);
     } else {
-        // Each scattered 2-byte scale needs a 32-byte-aligned UB source.
-        vbrcb(reinterpret_cast<__ubuf__ uint16_t *>(ub.scale_scatter),
-              reinterpret_cast<__ubuf__ uint16_t *>(ub.scale_half), 1, 8, DIV_ROUND_UP(count, 8));
+        // Each scattered 2-byte scale needs a 32-byte-aligned UB source: Brcb
+        // scatters on the u16 views of the same slots.
+        Brcb(ub.scaleScatterU16Ub, ub.scaleHalfU16Ub, (uint8_t)DIV_ROUND_UP(count, 8),
+             BrcbRepeatParams(1, 8));
     }
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     if (isKey) {
+        GlobalTensor<int8_t> kCacheGm;
+        GlobalTensor<half> kScaleCacheGm;
+        kCacheGm.SetGlobalBuffer((__gm__ int8_t *)kCache);
+        kScaleCacheGm.SetGlobalBuffer((__gm__ half *)kScaleCache);
         // dest is a flat slot (block * blockSize + offsetInBlock).
         for (uint32_t r = 0; r < count; ++r) {
-            int32_t dest = ub.slot[curr][r];
-            if (!indexer_c8_valid(ub.position[curr][r], dest, maxPosition, capacity)) {
+            int32_t dest = ub.slotUb[curr].GetValue(r);
+            if (!indexer_c8_valid(ub.positionUb[curr].GetValue(r), dest, maxPosition, capacity)) {
                 continue;
             }
             uint32_t block = static_cast<uint32_t>(dest) / blockSize;
             uint32_t offset = static_cast<uint32_t>(dest) % blockSize;
-            copy_ubuf_to_gm_align_b8((__gm__ int8_t *)kCache +
-                                         (uint64_t)block * MAX(kCacheStride, blockSize * ub.dim) +
-                                         offset * ub.dim,
-                                     ub.quant + r * ub.dim, 0, 1, ub.dim, 0, 0, 0, 0);
-            CopyUbufToGmAligned((__gm__ half *)kScaleCache +
-                                    (uint64_t)block * MAX(kScaleCacheStride, blockSize) + offset,
-                                ub.scale_scatter + r * 16, sizeof(half));
+            // align_b8 form: byte-granular pad copy (blockLen in bytes).
+            DataCopyPad(
+                kCacheGm[(uint64_t)block * MAX(kCacheStride, blockSize * ub.dim) + offset * ub.dim],
+                ub.quantUb[r * ub.dim], DataCopyExtParams(1, ub.dim, 0, 0, 0));
+            CopyUbufToGmAligned(
+                kScaleCacheGm[(uint64_t)block * MAX(kScaleCacheStride, blockSize) + offset],
+                ub.scaleScatterUb[r * 16], sizeof(half));
         }
     } else {
         uint64_t row = (uint64_t)token * heads + first;
-        CopyUbufToGmAligned((__gm__ int8_t *)q8 + row * ub.dim, ub.quant, count * ub.dim);
-        CopyUbufToGmAligned((__gm__ half *)qScale + row, ub.scale_half, count * sizeof(half));
-        CopyUbufToGmAligned((__gm__ half *)scaledWeights + row, ub.scaled_weights,
-                            count * sizeof(half));
+        GlobalTensor<int8_t> q8Gm;
+        GlobalTensor<half> qScaleGm;
+        GlobalTensor<half> scaledWeightsGm;
+        q8Gm.SetGlobalBuffer((__gm__ int8_t *)q8);
+        qScaleGm.SetGlobalBuffer((__gm__ half *)qScale);
+        scaledWeightsGm.SetGlobalBuffer((__gm__ half *)scaledWeights);
+        CopyUbufToGmAligned(q8Gm[row * ub.dim], ub.quantUb, count * ub.dim);
+        uint32_t scaleBytes = count * sizeof(half);
+        CopyUbufToGmAligned(qScaleGm[row], ub.scaleHalfUb, scaleBytes);
+        CopyUbufToGmAligned(scaledWeightsGm[row], ub.scaledWeightsUb, scaleBytes);
     }
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 }
 #endif
 
@@ -465,6 +556,12 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
                                           uint32_t maxPosition, uint32_t capacity, bool freqsFp32,
                                           bool isLong, float normEps)
 {
+    // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2 kernel and
+    // AscendC GetBlockIdx() returns a subblock-flattened index on the AIV
+    // (get_block_idx() * get_subblockdim() + get_subblockid()) while the AIC sees the
+    // raw block id - the two sides disagree, the task/workspace/CrossCore* (ffts)
+    // choreography desynchronizes and the cross-core barrier deadlocks. They are only
+    // interchangeable when subblockdim == 1 (pure AIV kernels).
     uint32_t keyTiles = DIV_ROUND_UP(tokens, INDEXER_C8_TILE_ROWS);
     uint32_t qChunks = DIV_ROUND_UP(heads, INDEXER_C8_TILE_ROWS);
     uint32_t tasks = keyTiles + (isLong ? tokens * qChunks : 0);
@@ -491,30 +588,33 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
                             ? MIN(INDEXER_C8_TILE_ROWS, tokens - task * INDEXER_C8_TILE_ROWS)
                             : MIN(INDEXER_C8_TILE_ROWS,
                                   heads - (task - keyTiles) % qChunks * INDEXER_C8_TILE_ROWS);
-        wait_flag_dev(curr + 2);
+        CrossCoreWaitFlag((uint16_t)(curr + 2));
         mm.TaskTilesInit((GM_ADDR)prepared[curr], hadamard, (GM_ADDR)rotated[curr], nullptr,
                          nullptr, rows, 128, 128);
         mm.RunTileByIdx(0);
-        ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (curr << 8));
+        CrossCoreSetFlag<2, PIPE_FIX>((uint16_t)curr);
     }
     mm.WaitFlags();
-#elif defined(__DAV_C220_VEC__)
-    set_atomic_none();
+#elif __DAV_C220_VEC__
+    SetAtomicNone();
+    // The raw mask init stays: the retained CCE-surface consumers below
+    // (ConvertInput/ConvertOutput, norm.h reduce_sum, kernel_macro.h SetMask) read the
+    // mask-register state.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     IndexerC8Buffers ub;
     ub.Init(weight, bias);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     // Prime both slots; reuse a slot only after its consumer finishes.
     for (uint32_t i = 0; i < MIN(PINGPONG_BUF_NUM, perCore); ++i) {
         indexer_c8_prepare_tile(kw, freqs, positions, slots, q, prepared[i],
                                 block_idx + i * block_num, keyTiles, tokens, rowStride, maxPosition,
                                 capacity, freqsFp32, normEps, heads, i, ub);
-        ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | ((i + 2) << 8));
+        CrossCoreSetFlag<2, PIPE_MTE3>((uint16_t)(i + 2));
     }
     for (uint32_t i = 0; i < perCore; ++i) {
         uint32_t curr = i % PINGPONG_BUF_NUM;
-        wait_flag_dev(curr);
+        CrossCoreWaitFlag((uint16_t)curr);
         indexer_c8_store_tile(rotated[curr], kCache, kScaleCache, q8, qScale, scaledWeights,
                               block_idx + i * block_num, keyTiles, tokens, maxPosition, capacity,
                               kCacheStride, kScaleCacheStride, blockSize, heads, curr, ub);
@@ -523,11 +623,11 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
                                     block_idx + (i + PINGPONG_BUF_NUM) * block_num, keyTiles,
                                     tokens, rowStride, maxPosition, capacity, freqsFp32, normEps,
                                     heads, curr, ub);
-            ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | ((curr + 2) << 8));
+            CrossCoreSetFlag<2, PIPE_MTE3>((uint16_t)(curr + 2));
         }
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 #endif
 }
 

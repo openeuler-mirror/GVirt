@@ -61,33 +61,39 @@ UB 缓冲(全部按 `DIV_ROUND_UP(num_v_heads * sizeof, 256) * 256` 对齐分配
 
 ### 流水线同步
 
-由于每行数据量小、搬运与计算交替密集,采用逐行 MTE2/MTE3 事件握手 + `pipe_barrier`:
+由于每行数据量小、搬运与计算交替密集,采用逐行 MTE2/MTE3 事件握手 + `PipeBarrier`:
 
-- 搬入前 `set_flag(PIPE_MTE3, PIPE_MTE2)` / `wait_flag` 确保上一次 GM 写出完成、UB 缓冲可复用(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `set_flag(PIPE_MTE3, PIPE_MTE2)`);
-- `copy_gm_to_ubuf` + `pipe_barrier(PIPE_MTE2)` + `MTE2→V` 事件等待数据就绪(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `copy_gm_to_ubuf(b_buf`);
-- 计算完 `V→MTE3` 事件后写出,`pipe_barrier(PIPE_MTE3)` 收尾(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `copy_ubuf_to_gm(beta`)。
+- 搬入前 `SetFlag<HardEvent::MTE3_MTE2>` / `WaitFlag` 确保上一次 GM 写出完成、UB 缓冲可复用(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `SetFlag<HardEvent::MTE3_MTE2>`);
+- `DataCopy` + `PipeBarrier<PIPE_MTE2>` + `MTE2→V` 事件等待数据就绪(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `DataCopy(b_buf`);
+- 计算完 `V→MTE3` 事件后写出,`PipeBarrier<PIPE_MTE3>` 收尾(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `DataCopy(betaGm[bOffset]`)。
 
-fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `vconv_f162f32` / `vconv_bf162f32` 转 fp32,输出前反向转换(`vconv_f322f16` / `vconv_f322bf16r`)。
+fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `Cast`(f16/bf16→fp32,`RoundMode::CAST_NONE`)转 fp32,输出前反向转换按 dtype 选模式(fp16 用 `CAST_NONE`、bf16 用 `CAST_RINT`——两者同义 round-to-nearest-even,分派原因是 dav_c220 无 f32→bf16 的 `CAST_NONE` 指令实现,见 kernel_macro.h `ConvertOutput` 注释)。
 
 ### 关键计算步骤
 
 **Beta()**(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`),对每行 b:
 
-1. `vmuls(-1.0)` → `vexp` → `vadds(1.0)`:得 `1 + e^-x`;
-2. `vdiv(b_buf, ones_buf, b_buf)`:sigmoid(x) = 1 / (1 + e^-x)(用 ones_buf 做被除数实现求倒);
+1. `Muls(-1.0)` → `Exp` → `Adds(1.0)`:得 `1 + e^-x`;
+2. `Div(b_buf, ones_buf, b_buf)`:sigmoid(x) = 1 / (1 + e^-x)(用 ones_buf 做被除数实现求倒);
 3. 写回 `beta`。
 
 **Decay()**(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`):
 
-1. 循环外:A_log 搬入转 fp32 → `vexp` → `vmuls(-1.0)` 得每头 `-exp(A_log)`(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `vexp(A_log_buf`);dt_bias 搬入转 fp32 备用;
-2. 对每行 a:`vadd(a + dt_bias)` → `vexp` → `vadds(1.0)` → `vln`:softplus(x) = ln(1 + e^x)(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `vln(a_buf`);
-3. `vmul` 乘上 `-exp(A_log)`:得 g,写回(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `vmul(a_buf, a_buf, A_log_buf`)。
+1. 循环外:A_log 搬入转 fp32 → `Exp` → `Muls(-1.0)` 得每头 `-exp(A_log)`(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `Exp(A_log_buf`);dt_bias 搬入转 fp32 备用;
+2. 对每行 a:`Add(a + dt_bias)` → `Exp` → `Adds(1.0)` → `Ln`:softplus(x) = ln(1 + e^x)(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `Ln(a_buf`);
+3. `Mul` 乘上 `-exp(A_log)`:得 g,写回(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Decay`,关键字 `Mul(a_buf, a_buf, A_log_buf`)。
 
 ### 边界处理
 
 - `num_v_heads` 非 32B 块整数倍时,`num` 向上取整搬运(尾部会多搬补齐字节,但向量计算 `calcRepeat` 覆盖有效元素;写出同样按对齐块数);
 - bsz × seqlen 不是 block_num 整数倍时轮转条件自然跳过空闲核;
 - 每行元素数(num_v_heads)须 ≤ 向量一次 repeat 能覆盖的范围(calcRepeat 由 num 派生,16 头场景远在限内)。
+
+### AscendC 迁移注记(路线 A)
+
+本算子已按路线 A 完成 CCE 内联 API → AscendC 迁移:函数骨架、UB 布局、逐行事件编排逐字节保持,仅替换调用表面(`set_atomic_none`→`SetAtomicNone`、`copy_gm_to_ubuf`/`copy_ubuf_to_gm`→`DataCopy`(块参数形态)、`CopyGmToUbufAligned`/`CopyUbufToGmAligned`→直调共享 helper(r11 起张量化新签名)、`vector_dup`→`Duplicate`、`vmuls/vexp/vadds/vdiv/vadd/vln/vmul`→`Muls/Exp/Adds/Div/Add/Ln/Mul`(Level-2 count API,count 取 repeat × 每 repeat lane 数的包络)、`set_flag`/`wait_flag`/`pipe_barrier`→`SetFlag`/`WaitFlag`/`PipeBarrier`;入口 `set_mask_norm`+`set_vector_mask` 两行 r11 已恢复(紧跟 `SetAtomicNone()`,legacy 内建形式)。本次迁移捆绑更新共享调试头 [debug.h](../../../csrc/kernels/debug.h) 中仅有的 2 处 `pipe_barrier(PIPE_ALL)` → `PipeBarrier<PIPE_ALL>()`(1:1 平移,位于 `XLITE_KERNEL_DEBUG` 死分支内,编译行为不变,所有 include 它的内核受益)。
+
+`vconv_f162f32`/`vconv_bf162f32`/`vconv_f322f16`/`vconv_f322bf16r` 因原实现采用非规范对称 stride(`1,1,8,8`;f16<->f32 规范连续 stride 为 `1,1,8,4`,宽度不对称时窄侧减半),repeat>1 时 Level-2 `Cast` 的自动 stride 会改变行为——故按指令保真原则用 Level-0 `Cast`(全掩码 + `UnaryRepeatParams{1,1,8,8}` 逐参平移)。fp32 一元/二元指令 stride 均为规范连续值,Level-2 包络计数与之逐位一致。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -120,7 +126,7 @@ fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `vconv_f1
 
 - 占用可忽略(16 头时 2816/1792 B,占比 ≤1.4%),UB 从不是本算子的瓶颈;全部槽位按 256B 粒度对齐,16 头时每槽恰 256B——槽位数量(fp16/bf16 共 11 个、fp32 共 7 个)而非行宽主导占用,num_v_heads 再小也是每槽 256 B;
 - **`beta_buf`/`g_buf` 为保留占位**:Init 分配但当前计算路径未使用——Beta/Decay 的结果分别经 b_buf→conv_b、a_buf→conv_a 舍回原 dtype 后写 GM(见上文关键计算步骤),两槽位属冗余布局;
-- fp16/bf16 路径比 fp32 多 4 个 conv 中转槽位(共 1024 B);fp32 及 native 变体读 fp32 的 A_log/dt_bias 时经 `CopyGmToUbufAligned` 直达 fp32 缓冲,conv 槽位仍分配但闲置;
+- fp16/bf16 路径比 fp32 多 4 个 conv 中转槽位(共 1024 B);fp32 及 native 变体读 fp32 的 A_log/dt_bias 时经字节粒度 `DataCopy`/`DataCopyPad` 直达 fp32 缓冲,conv 槽位仍分配但闲置;
 - 无 assert/host 容量校验;`num_v_heads` 的实际上限来自向量 repeat 覆盖范围(`calcRepeat` 由 `num` 派生,见上文边界处理),远在 UB 约束之前就绑定。
 
 ## FP32 native gate 变体

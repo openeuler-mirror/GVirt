@@ -11,12 +11,20 @@
 
 #ifdef __DAV_C220_VEC__
 
+// Zeroing envelope: the Duplicate count must cover the whole repeat-rounded
+// region (repeatTimes x VECTOR_MAX_BYTESIZE bytes), not the bare byte count,
+// or the zeroed span would silently shrink.
+__aicore__ inline uint32_t dupZeroElems(uint32_t bytes)
+{
+    return DIV_ROUND_UP(bytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
+}
+
 __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
                                                  GM_ADDR tokens_per_epgroup,
                                                  GM_ADDR experts_counts_output,
                                                  uint32_t n_routed_experts, uint32_t ep_size)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     uint32_t experts_ep_group = n_routed_experts / ep_size;
@@ -24,75 +32,91 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     // ----- work distribution -----
     uint32_t row_start, row_end;
     {
-        uint32_t remain = ep_size % block_num;
-        uint32_t avg = ep_size / block_num;
-        if (block_idx < remain) {
-            row_start = block_idx * avg + block_idx;
+        uint32_t remain = ep_size % GetBlockNum();
+        uint32_t avg = ep_size / GetBlockNum();
+        if (GetBlockIdx() < remain) {
+            row_start = GetBlockIdx() * avg + GetBlockIdx();
             row_end = row_start + avg + 1;
         } else {
-            row_start = block_idx * avg + remain;
+            row_start = GetBlockIdx() * avg + remain;
             row_end = row_start + avg;
         }
     }
 
     // pick Phase 2 block: first idle block, or block 0 if none idle
-    uint32_t phase2Block = (ep_size < block_num) ? ep_size : 0;
+    uint32_t phase2Block = (ep_size < GetBlockNum()) ? ep_size : 0;
+
+    GlobalTensor<uint32_t> inputGm;
+    inputGm.SetGlobalBuffer((__gm__ uint32_t *)experts_counts_input);
+    GlobalTensor<uint32_t> epgGm;
+    epgGm.SetGlobalBuffer((__gm__ uint32_t *)tokens_per_epgroup);
+    GlobalTensor<uint32_t> outputGm;
+    outputGm.SetGlobalBuffer((__gm__ uint32_t *)experts_counts_output);
 
     // ----- Phase 1: compute tokens_per_epgroup -----
     if (row_start < ep_size) {
         uint32_t row_bytes = n_routed_experts * sizeof(uint32_t);
         uint32_t ep_counts_row_bytes = ep_size * sizeof(uint32_t);
 
+        // The accumulation cursors keep raw __ubuf__ pointers for the scalar
+        // (S-pipe) read-modify-write loops; the MTE- and Duplicate-touched
+        // buffers bind LocalTensors at the same addresses.
         uint64_t off = 0;
         __ubuf__ uint32_t *c_row = (__ubuf__ uint32_t *)((uintptr_t)off);
+        LocalTensor<uint32_t> cRowLocal(
+            TPosition::VECCALC, (uint32_t)off,
+            ROUND_UP(row_bytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
         off += ROUND_UP(row_bytes, VECTOR_MAX_BYTESIZE);
         __ubuf__ uint32_t *ep_counts_row = (__ubuf__ uint32_t *)((uintptr_t)off);
+        LocalTensor<uint32_t> epCountsLocal(TPosition::VECCALC, (uint32_t)off,
+                                            dupZeroElems(ep_counts_row_bytes));
 
         for (uint32_t ep_idx = row_start; ep_idx < row_end; ep_idx++) {
-            __gm__ uint32_t *input_row =
-                (__gm__ uint32_t *)experts_counts_input + ep_idx * n_routed_experts;
-            copy_gm_to_ubuf(c_row, input_row, 0, 1, DIV_ROUND_UP(row_bytes, BLOCK_SIZE), 0, 0);
-            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            DataCopy(cRowLocal, inputGm[ep_idx * n_routed_experts],
+                     DataCopyParams(1, (uint16_t)DIV_ROUND_UP(row_bytes, BLOCK_SIZE), 0, 0));
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-            vector_dup(ep_counts_row, uint32_t(0),
-                       DIV_ROUND_UP(ep_size * sizeof(uint32_t), VECTOR_MAX_BYTESIZE), 1, 0, 8, 0);
-            pipe_barrier(PIPE_V);
-            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            Duplicate(epCountsLocal, uint32_t(0), (int32_t)dupZeroElems(ep_counts_row_bytes));
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
             for (uint32_t curr_expert = 0; curr_expert < n_routed_experts; curr_expert++) {
                 uint32_t ep_id = curr_expert / experts_ep_group;
                 ep_counts_row[ep_id] += c_row[curr_expert];
             }
 
-            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            __gm__ uint32_t *epg_row = (__gm__ uint32_t *)tokens_per_epgroup + ep_idx * ep_size;
-            copy_ubuf_to_gm_align_b32(epg_row, ep_counts_row, 0, 1, ep_size * sizeof(uint32_t), 0,
-                                      0, 0, 0);
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            DataCopyPad(epgGm[ep_idx * ep_size], epCountsLocal,
+                        DataCopyExtParams(1, ep_counts_row_bytes, 0, 0, 0));
         }
     }
 
     // ----- Phase 2: one block computes experts_counts_output -----
-    if (block_idx == phase2Block) {
+    if (GetBlockIdx() == phase2Block) {
         uint32_t input_bytes = ep_size * n_routed_experts * sizeof(uint32_t);
 
         uint64_t off = 0;
         __ubuf__ uint32_t *c = (__ubuf__ uint32_t *)((uintptr_t)off);
+        LocalTensor<uint32_t> cLocal(TPosition::VECCALC, (uint32_t)off,
+                                     ROUND_UP(input_bytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
         off += ROUND_UP(input_bytes, VECTOR_MAX_BYTESIZE);
         __ubuf__ uint32_t *experts_counts = (__ubuf__ uint32_t *)((uintptr_t)off);
+        LocalTensor<uint32_t> expertsCountsLocal(TPosition::VECCALC, (uint32_t)off,
+                                                 dupZeroElems(n_routed_experts * sizeof(uint32_t)));
 
-        copy_gm_to_ubuf(c, experts_counts_input, 0, 1, DIV_ROUND_UP(input_bytes, BLOCK_SIZE), 0, 0);
-        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        DataCopy(cLocal, inputGm,
+                 DataCopyParams(1, (uint16_t)DIV_ROUND_UP(input_bytes, BLOCK_SIZE), 0, 0));
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-        vector_dup(experts_counts, uint32_t(0),
-                   DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE), 1, 0, 8,
-                   0);
-        pipe_barrier(PIPE_V);
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        Duplicate(expertsCountsLocal, uint32_t(0),
+                  (int32_t)dupZeroElems(n_routed_experts * sizeof(uint32_t)));
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
         for (uint32_t ep_idx = 0; ep_idx < ep_size; ep_idx++) {
             __ubuf__ uint32_t *c_row = c + ep_idx * n_routed_experts;
@@ -101,11 +125,11 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
             }
         }
 
-        set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm_align_b32(experts_counts_output, experts_counts, 0, 1,
-                                  n_routed_experts * sizeof(uint32_t), 0, 0, 0, 0);
-        pipe_barrier(PIPE_ALL);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyPad(outputGm, expertsCountsLocal,
+                    DataCopyExtParams(1, n_routed_experts * sizeof(uint32_t), 0, 0, 0));
+        PipeBarrier<PIPE_ALL>();
     }
 }
 

@@ -12,114 +12,133 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
                               uint32_t n_routed_experts, uint32_t experts_start_idx,
                               uint32_t experts_end_idx)
 {
-    set_atomic_none();
+    SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    GM_ADDR starts = unp_idx + n_routed_experts * n_tokens * sizeof(uint32_t);
+    // Per-purpose GlobalTensor views of the GM buffers (weights_map carries
+    // both a bf16 and an f32 view).
+    GlobalTensor<bfloat16_t> inputGm;
+    GlobalTensor<uint8_t> routingGm;
+    GlobalTensor<bfloat16_t> outputGm;
+    GlobalTensor<uint32_t> unpIdxGm;
+    GlobalTensor<uint32_t> startsGm;
+    GlobalTensor<bfloat16_t> wBf16Gm;
+    GlobalTensor<float> wF32Gm;
+    inputGm.SetGlobalBuffer((__gm__ bfloat16_t *)input);
+    routingGm.SetGlobalBuffer((__gm__ uint8_t *)routing_map);
+    outputGm.SetGlobalBuffer((__gm__ bfloat16_t *)output);
+    unpIdxGm.SetGlobalBuffer((__gm__ uint32_t *)unp_idx);
+    // Per-expert output start offsets live past the [n_routed_experts, n_tokens]
+    // index table in unp_idx.
+    startsGm.SetGlobalBuffer(
+        (__gm__ uint32_t *)(unp_idx + n_routed_experts * n_tokens * sizeof(uint32_t)));
+    wBf16Gm.SetGlobalBuffer((__gm__ bfloat16_t *)weights_map);
+    wF32Gm.SetGlobalBuffer((__gm__ float *)weights_map);
+
     uint32_t curr_token;
 
-    uint64_t routing_dmi_config =
-        __set_dmi_config(0, 1, DIV_ROUND_UP(n_routed_experts / 8, BLOCK_SIZE), 0, 0);
-    uint64_t weights_dmi_config = __set_dmi_config(
-        0, 1, DIV_ROUND_UP(n_routed_experts * sizeof(bfloat16_t), BLOCK_SIZE), 0, 0);
-    uint64_t dmi_config =
-        __set_dmi_config(0, 1, DIV_ROUND_UP(dim * sizeof(bfloat16_t), BLOCK_SIZE), 0, 0);
+    DataCopyParams routingParams(1, (uint16_t)DIV_ROUND_UP(n_routed_experts / 8, BLOCK_SIZE), 0, 0);
+    DataCopyParams weightsParams(
+        1, (uint16_t)DIV_ROUND_UP(n_routed_experts * sizeof(bfloat16_t), BLOCK_SIZE), 0, 0);
+    DataCopyParams rowParams(1, (uint16_t)DIV_ROUND_UP(dim * sizeof(bfloat16_t), BLOCK_SIZE), 0, 0);
     uint32_t repeats = DIV_ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
     uint32_t repeats32 = DIV_ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
+    // The count envelopes below round up to whole repeats: the block-rounded row
+    // copies and GM write-back read tail lanes past dim, which stay defined this way.
+    uint32_t rowCalcCount = repeats32 * VECTOR_MAX_NUM_OF_FP32;
+    uint32_t row3DupCount = repeats * VECTOR_MAX_NUM_OF_BF16;
+    uint32_t wCastCount =
+        DIV_ROUND_UP(n_routed_experts, VECTOR_MAX_NUM_OF_FP32) * VECTOR_MAX_NUM_OF_FP32;
 
-    __ubuf__ uint8_t *row = (__ubuf__ uint8_t *)get_imm(0);
-    __ubuf__ uint8_t *rowf32 =
-        (__ubuf__ uint8_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE));
-    __ubuf__ uint8_t *row1 =
-        (__ubuf__ uint8_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                    ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE));
-    __ubuf__ uint8_t *row2 =
-        (__ubuf__ uint8_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                    2 * ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE));
-    __ubuf__ uint8_t *row3 =
-        (__ubuf__ uint8_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                    3 * ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE));
-    __ubuf__ uint64_t *routing =
-        (__ubuf__ uint64_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                     3 * ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE) +
-                                     ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE));
-    __ubuf__ uint8_t *w_float_addr, *w_bf16_addr;
+    const uint64_t rowLen = ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
+    const uint64_t rowF32Len = ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
+    const uint64_t routingOff = rowLen + 3 * rowF32Len + rowLen;
+    LocalTensor<bfloat16_t> rowUb(TPosition::VECCALC, 0, (uint32_t)(rowLen / sizeof(bfloat16_t)));
+    LocalTensor<float> rowF32Ub(TPosition::VECCALC, (uint32_t)rowLen,
+                                (uint32_t)(rowF32Len / sizeof(float)));
+    LocalTensor<float> row1Ub(TPosition::VECCALC, (uint32_t)(rowLen + rowF32Len),
+                              (uint32_t)(rowF32Len / sizeof(float)));
+    LocalTensor<float> row2Ub(TPosition::VECCALC, (uint32_t)(rowLen + 2 * rowF32Len),
+                              (uint32_t)(rowF32Len / sizeof(float)));
+    LocalTensor<bfloat16_t> row3Ub(TPosition::VECCALC, (uint32_t)(rowLen + 3 * rowF32Len),
+                                   (uint32_t)(rowLen / sizeof(bfloat16_t)));
+    LocalTensor<uint8_t> routingUb(
+        TPosition::VECCALC, (uint32_t)routingOff,
+        (uint32_t)(DIV_ROUND_UP(n_routed_experts / 8, BLOCK_SIZE) * BLOCK_SIZE));
+    // bitmapTest still takes the raw __ubuf__ uint64_t * view of the routing
+    // bitmap (same address as routingUb).
+    __ubuf__ uint64_t *routingBits = (__ubuf__ uint64_t *)(uintptr_t)routingOff;
+    LocalTensor<float> wFloatUb;
+    LocalTensor<bfloat16_t> wBf16Ub;
     if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-        w_float_addr =
-            (__ubuf__ uint8_t *)get_imm(ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                        3 * ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE) +
-                                        ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-                                        ROUND_UP(n_routed_experts, VECTOR_MAX_BYTESIZE));
-        w_bf16_addr = (__ubuf__ uint8_t *)get_imm(
-            ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-            3 * ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE) +
-            ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) +
-            ROUND_UP(n_routed_experts, VECTOR_MAX_BYTESIZE) +
-            ROUND_UP(n_routed_experts * sizeof(float), VECTOR_MAX_BYTESIZE));
+        const uint64_t wFloatLen = ROUND_UP(n_routed_experts * sizeof(float), VECTOR_MAX_BYTESIZE);
+        // Assign a fully-constructed LocalTensor; the address fields cannot be
+        // set individually.
+        wFloatUb = LocalTensor<float>(
+            TPosition::VECCALC,
+            (uint32_t)(routingOff + ROUND_UP(n_routed_experts, VECTOR_MAX_BYTESIZE)),
+            (uint32_t)(wFloatLen / sizeof(float)));
+        wBf16Ub = LocalTensor<bfloat16_t>(
+            TPosition::VECCALC,
+            (uint32_t)(routingOff + ROUND_UP(n_routed_experts, VECTOR_MAX_BYTESIZE) + wFloatLen),
+            (uint32_t)(wFloatLen / sizeof(bfloat16_t)));
     }
 
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    for (curr_token = block_idx; curr_token < n_tokens; curr_token += block_num) {
-        copy_gm_to_ubuf(routing,
-                        (__gm__ uint8_t *)routing_map + (curr_token * n_routed_experts / 8),
-                        routing_dmi_config);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    for (curr_token = GetBlockIdx(); curr_token < n_tokens; curr_token += GetBlockNum()) {
+        DataCopy(routingUb, routingGm[curr_token * n_routed_experts / 8], routingParams);
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            copy_gm_to_ubuf((__ubuf__ bfloat16_t *)w_bf16_addr,
-                            (__gm__ bfloat16_t *)(weights_map + curr_token * n_routed_experts *
-                                                                    sizeof(bfloat16_t)),
-                            weights_dmi_config);
+            DataCopy(wBf16Ub, wBf16Gm[curr_token * n_routed_experts], weightsParams);
         }
-        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            uint64_t repeatf32 = DIV_ROUND_UP(n_routed_experts, VECTOR_MAX_NUM_OF_FP32);
-            uint64_t vector_bf162fp32_config = set_vector_1src_xt(8, 4, 1, 1, repeatf32);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-            vconv_bf162f32((__ubuf__ float *)w_float_addr, (__ubuf__ bfloat16_t *)w_bf16_addr,
-                           vector_bf162fp32_config);
-            set_flag(PIPE_V, PIPE_S, EVENT_ID1);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            Cast(wFloatUb, wBf16Ub, RoundMode::CAST_NONE, wCastCount);
+            SetFlag<HardEvent::V_S>(EVENT_ID1);
+            WaitFlag<HardEvent::V_S>(EVENT_ID1);
         }
 
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        vector_dup((__ubuf__ float *)(row2), (float)(0), repeats32, 1, 0, 8, 0);
-        vector_dup((__ubuf__ bfloat16_t *)(row3), (bfloat16_t)(0), repeats, 1, 0, 8, 0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        Duplicate(row2Ub, 0.0f, (int32_t)rowCalcCount);
+        Duplicate(row3Ub, (bfloat16_t)0, (int32_t)row3DupCount);
         for (uint32_t i = experts_start_idx; i < experts_end_idx; i++) {
-            if (bitmapTest(routing, i)) {
-                uint32_t start = *((__gm__ uint32_t *)(starts + i * sizeof(uint32_t)));
+            if (bitmapTest(routingBits, i)) {
+                uint32_t start = startsGm.GetValue(i);
                 uint32_t off_T = i * n_tokens * sizeof(uint32_t) + curr_token * sizeof(uint32_t);
-                uint32_t j = off_T == 0 ? 0 : *((__gm__ uint32_t *)(unp_idx + off_T));
+                // off_T == 0 skips the read: unp_idx[0] holds permutation2's psum,
+                // not a token offset.
+                uint32_t j = off_T == 0 ? 0 : unpIdxGm.GetValue(off_T / sizeof(uint32_t));
                 float w;
                 if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    w = *((__ubuf__ float *)(w_float_addr + i * sizeof(float)));
+                    w = wFloatUb.GetValue(i);
                 } else {
-                    w = *((__gm__ float *)(weights_map +
-                                           (curr_token * n_routed_experts + i) * sizeof(float)));
+                    w = wF32Gm.GetValue(curr_token * n_routed_experts + i);
                 }
-                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                copy_gm_to_ubuf(row, input + (start + j) * dim * sizeof(bfloat16_t), dmi_config);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                vconv_bf162f32((__ubuf__ float *)rowf32, (__ubuf__ bfloat16_t *)row, repeats32, 1,
-                               1, 8, 4);
-                vmuls((__ubuf__ float *)row1, (__ubuf__ float *)rowf32, w, repeats32, 1, 1, 8, 8);
-                vadd((__ubuf__ float *)row2, (__ubuf__ float *)row1, (__ubuf__ float *)row2,
-                     repeats32, 1, 1, 1, 8, 8, 8);
-                vconv_f322bf16r((__ubuf__ bfloat16_t *)row3, (__ubuf__ float *)row2, repeats32, 1,
-                                1, 4, 8);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                DataCopy(rowUb, inputGm[(start + j) * dim], rowParams);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                // Full-mask repeat forms with envelope counts; Add is in-place
+                // (dst == src1); the f32->bf16 downcast uses CAST_RINT
+                // (round-to-nearest-even, matching torch).
+                Cast(rowF32Ub, rowUb, RoundMode::CAST_NONE, rowCalcCount);
+                Muls(row1Ub, rowF32Ub, w, (int32_t)rowCalcCount);
+                Add(row2Ub, row1Ub, row2Ub, (int32_t)rowCalcCount);
+                Cast(row3Ub, row2Ub, RoundMode::CAST_RINT, rowCalcCount);
             }
         }
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        copy_ubuf_to_gm(output + curr_token * dim * sizeof(bfloat16_t), row3, dmi_config);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopy(outputGm[curr_token * dim], row3Ub, rowParams);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    pipe_barrier(PIPE_ALL);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    PipeBarrier<PIPE_ALL>();
 }
 
 #define UNPERMUTATION_FUNC_DEFINE(dtype)                                                          \
