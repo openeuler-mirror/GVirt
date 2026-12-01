@@ -141,6 +141,34 @@ def run(device, metadata_mode):
         assert torch.equal(before, conv), "rejected call changed conv state"
     print("PASS conv metadata device rejections", flush=True)
 
+    # C>=5 is the hybrid MTP widened-table contract, not a cached-length raw
+    # table. Both public decode families must reject the ambiguous combination
+    # before launching a kernel or mutating either cache.
+    widened = torch.ones(batch, 5, dtype=torch.int32, device="npu")
+    cached = torch.full((batch,), 64, dtype=torch.int32, device="npu")
+    rejection_cases = (
+        (
+            linear_att_conv_and_silu_paged,
+            (rt, x, conv, weight, torch.empty_like(x), widened),
+            conv,
+        ),
+        (
+            recurrent_gated_delta_rule_paged,
+            (rt, q, k, v, beta, g, ssm, torch.empty_like(v), widened, heads, heads, key_dim, value_dim),
+            ssm,
+        ),
+    )
+    for function, args, cache in rejection_cases:
+        before = cache.clone()
+        try:
+            function(*args, cached_lens=cached, state_block_size=64)
+        except RuntimeError as error:
+            assert "unsupported for widened MTP tables" in str(error), str(error)
+        else:
+            raise AssertionError(f"{function.__name__}: widened MTP cached_lens was accepted")
+        assert torch.equal(cache, before), f"{function.__name__}: rejected call changed state"
+    print("PASS widened MTP cached_lens rejections with unchanged Conv/SSM state", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

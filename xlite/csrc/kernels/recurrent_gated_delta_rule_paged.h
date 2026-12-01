@@ -526,7 +526,12 @@ public:
     }
 
     // One task owns a sequence/head/V tile throughout the query. FP32 scratch
-    // remains in UB; only the final state is committed to the native page.
+    // remains in UB; each token's snapshot follows the widened page table:
+    // token t of span [start, end) writes column 1+(t-start) while that lies
+    // within [1, C-4] (0 = skip). On the span-final token, a null target (0)
+    // or a target beyond the snapshot columns falls back to the col-0 live
+    // page; non-spec rows therefore always persist their final state.
+    // Column C-3 is reserved for the conv page and is never a snapshot target.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {
         GlobalTensor<int32_t> boundsGm;
@@ -543,7 +548,7 @@ public:
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
             }
-            int32_t page = indicesView.GetValue(b);
+            int32_t page = indicesView.GetValue((uint64_t)b * tableRowStride);
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
                 Duplicate(outF, 0.0f, (int32_t)64);
@@ -609,13 +614,33 @@ public:
                     }
                     MatVec(stateF, q, outF);
                     StoreVector(outGm[vo], outF, 64);
+                    // MTP widened table: token t of span [start, end) snapshots
+                    // to column 1+(t-start) while within [1, C-4]. A zero page
+                    // skips, except on the span-final token: it falls back to
+                    // col 0 so a non-spec row (only col 1 names the live page)
+                    // always persists its final state. A final token beyond the
+                    // snapshot columns keeps the legacy col-0 commit.
+                    uint64_t rowBase = (uint64_t)b * tableRowStride;
+                    uint32_t col = (uint32_t)(t - start) + 1;
+                    int32_t writePage = 0;
+                    if (tableColumns > 3 && col < tableColumns - 3) {
+                        writePage = indicesView.GetValue(rowBase + col);
+                    }
+                    if (writePage == 0 && t == end - 1) {
+                        writePage = indicesView.GetValue(rowBase);
+                    }
+                    if (writePage > 0 && (uint32_t)writePage < numPages) {
+                        StoreState((uint64_t)writePage * pageStride +
+                                   ((uint64_t)h * vDim + row) * kDim);
+                    } else {
+                        assert(writePage <= 0 || (uint32_t)writePage < numPages);
+                    }
                     if (i + 1 < n) {
                         PrefetchFinish(1 - cur);
                     }
                     cur = 1 - cur;
                 }
             }
-            StoreState(offset);
         }
     }
 
@@ -668,10 +693,11 @@ private:
     }
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-#define RECURRENT_GATED_DELTA_RULE_PREFILL_PAGED_BODY(dtype)                                    \
-    RecurrentGatedDeltaRulePaged<dtype> op;                                                     \
-    op.Init(query, key, value, beta, g, state, out, indices, batch, kHeads, vHeads, kDim, vDim, \
-            pageStride, numPages, stateFp32, scale, nullptr, 0, 0, 0, 0, gateFp32);             \
+#define RECURRENT_GATED_DELTA_RULE_PREFILL_PAGED_BODY(dtype)                                     \
+    RecurrentGatedDeltaRulePaged<dtype> op;                                                      \
+    op.Init(query, key, value, beta, g, state, out, indices, batch, kHeads, vHeads, kDim, vDim,  \
+            pageStride, numPages, stateFp32, scale, nullptr, tableRowStride, tableColumns, 0, 0, \
+            gateFp32);                                                                           \
     op.ProcessPrefill(starts, initial, tokens);
 #else
 #define RECURRENT_GATED_DELTA_RULE_PREFILL_PAGED_BODY(dtype)
@@ -681,7 +707,8 @@ private:
         GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR beta, GM_ADDR g, GM_ADDR state,        \
         GM_ADDR out, GM_ADDR indices, uint32_t batch, uint32_t kHeads, uint32_t vHeads,           \
         uint32_t kDim, uint32_t vDim, uint64_t pageStride, uint32_t numPages, uint32_t stateFp32, \
-        float scale, uint32_t gateFp32, GM_ADDR starts, GM_ADDR initial, uint32_t tokens)         \
+        float scale, uint32_t gateFp32, GM_ADDR starts, GM_ADDR initial, uint64_t tableRowStride, \
+        uint32_t tableColumns, uint32_t tokens)                                                   \
     {                                                                                             \
         RECURRENT_GATED_DELTA_RULE_PREFILL_PAGED_BODY(dtype)                                      \
     }

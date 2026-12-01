@@ -174,7 +174,9 @@ def _kda_token_step(cur, k_cpu, q_cpu, v_cpu, beta_b, g1_b, a_log_cpu, dt_bias_c
     return out, cur
 
 
-def check_prefill_case(rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False):
+def check_prefill_case(
+    rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_bound, scale, null_page=False, widened=False
+):
     tokens = sum(seg_lens)
     pages, offset = len(seg_lens) + 4, 32
     logical = vh * vd * kd
@@ -197,6 +199,12 @@ def check_prefill_case(rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_b
     if null_page:
         order[0] = 0
     indices = torch.tensor(order, dtype=torch.int32, device="npu")
+    if widened:
+        # Non-spec C=6 row: col0 and col1 alias the live page, col2 stays
+        # null, and the conv tail follows readRow=0/writeRows=K-1.
+        indices = torch.zeros(1, 6, dtype=torch.int32, device="npu")
+        indices[0, [0, 1, 3]] = order[0]
+        indices[0, 5] = 3
     starts = torch.tensor([0] + list(torch.cumsum(torch.tensor(seg_lens), 0)), dtype=torch.int32, device="npu")
     # Alternate fresh (initial=0: zero start, page overwritten at commit) and
     # continue (initial=1: keep and update the page's existing content).
@@ -268,8 +276,58 @@ def check_prefill_case(rt, dtype, state_dtype, seg_lens, kh, vh, kd, vd, lower_b
     )
     torch.testing.assert_close(out.cpu(), expected.flatten(1), rtol=tolerance[0], atol=tolerance[1])
     torch.testing.assert_close(raw.cpu(), reference, rtol=state_tolerance[0], atol=state_tolerance[1])
+    if widened:
+        # Continue through the same C=6 table without cached_lens. The SSM
+        # decode must select col 0, so it starts from the rounded live state.
+        page = order[0]
+        q_d = torch.randn(1, kh, kd)
+        k_d = torch.randn(1, kh, kd)
+        v_d = torch.randn(1, vh, vd) * 0.1
+        beta_d = torch.randn(1, vh) * 2
+        g1_d = torch.randn(1, kh, kd) * 2
+        expected_d, next_state = _kda_token_step(
+            ref_state[page].float().clone(),
+            k_d[0],
+            q_d[0],
+            v_d[0],
+            beta_d[0],
+            g1_d[0],
+            a_log_cpu,
+            dt_bias_cpu,
+            lower_bound,
+            scale,
+            dtype,
+        )
+        out_d = torch.full((1, vh * vd), float("nan"), dtype=dtype, device="npu")
+        torch.npu.synchronize()
+        recurrent_gated_delta_rule_kda_paged(
+            rt,
+            q_d.to(dtype).flatten(1).to("npu"),
+            k_d.to(dtype).flatten(1).to("npu"),
+            v_d.to(dtype).flatten(1).to("npu"),
+            beta_d.to(dtype).to("npu"),
+            g1_d.to(dtype).flatten(1).to("npu"),
+            a_log,
+            dt_bias,
+            state,
+            out_d,
+            indices,
+            kh,
+            vh,
+            kd,
+            vd,
+            scale,
+            lower_bound,
+            NORM_EPS,
+        )
+        torch.testing.assert_close(
+            out_d.cpu(), expected_d.to(dtype).flatten().unsqueeze(0), rtol=tolerance[0], atol=tolerance[1]
+        )
+        ref_state[page].copy_(next_state.to(state_dtype))
+        torch.testing.assert_close(raw.cpu(), reference, rtol=state_tolerance[0], atol=state_tolerance[1])
     print(
-        f"PASS prefill {dtype}/{state_dtype}: segs={seg_lens} Hk/Hv={kh}/{vh} K/V={kd}/{vd}",
+        f"PASS prefill{' + widened decode' if widened else ''} {dtype}/{state_dtype}: "
+        f"segs={seg_lens} Hk/Hv={kh}/{vh} K/V={kd}/{vd}",
         flush=True,
     )
 
@@ -330,6 +388,52 @@ def check_gate_dtype_reject(rt):
     print("PASS KDA gate dtype rejection", flush=True)
 
 
+def check_widened_cached_lens_reject(rt):
+    dev = "npu"
+    batch, kh, vh, kd, vd = 1, 2, 2, 64, 64
+    q = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
+    k = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
+    v = torch.randn(batch, vh * vd, dtype=torch.bfloat16, device=dev)
+    beta = torch.randn(batch, vh, dtype=torch.bfloat16, device=dev)
+    gate = torch.randn(batch, kh * kd, dtype=torch.bfloat16, device=dev)
+    a_log = torch.zeros(kh, dtype=torch.float32, device=dev)
+    dt_bias = torch.zeros(kh * kd, dtype=torch.float32, device=dev)
+    state = torch.zeros(4, vh, vd, kd, dtype=torch.float32, device=dev)
+    out = torch.empty(batch, vh * vd, dtype=torch.bfloat16, device=dev)
+    indices = torch.ones(batch, 5, dtype=torch.int32, device=dev)
+    cached = torch.full((batch,), 64, dtype=torch.int32, device=dev)
+    before = state.clone()
+    try:
+        recurrent_gated_delta_rule_kda_paged(
+            rt,
+            q,
+            k,
+            v,
+            beta,
+            gate,
+            a_log,
+            dt_bias,
+            state,
+            out,
+            indices,
+            kh,
+            vh,
+            kd,
+            vd,
+            1.0 / math.sqrt(kd),
+            0.5,
+            NORM_EPS,
+            cached_lens=cached,
+            state_block_size=64,
+        )
+    except RuntimeError as error:
+        assert "unsupported for widened MTP tables" in str(error), str(error)
+    else:
+        raise AssertionError("KDA widened MTP cached_lens was accepted")
+    assert torch.equal(state, before), "rejected KDA call changed state"
+    print("PASS KDA widened MTP cached_lens rejection", flush=True)
+
+
 def run(device):
     torch.npu.set_device(device)
     torch.manual_seed(73)
@@ -356,7 +460,13 @@ def run(device):
         check_prefill_case(rt, torch.bfloat16, torch.float32, [4, 0, 2], 2, 2, 64, 64, 0.5, eff_scale)
         check_prefill_case(rt, torch.bfloat16, torch.float32, [3, 1, 5, 2], 2, 4, 64, 128, 0.5, eff_scale)
         check_prefill_case(rt, torch.bfloat16, torch.float32, [2, 3], 2, 2, 64, 64, 0.5, eff_scale, null_page=True)
+        # C=6 non-spec spans 1/2/3: span 2 targets null col2, span 3 exceeds
+        # snapshot capacity, and span 1 keeps the live-page alias. Each then
+        # decodes through the same widened table without cached_lens.
+        for span in (1, 2, 3):
+            check_prefill_case(rt, torch.bfloat16, torch.float32, [span], 2, 2, 64, 64, 0.5, eff_scale, widened=True)
     check_gate_dtype_reject(rt)
+    check_widened_cached_lens_reject(rt)
     print("PASS KDA safe-gate paged recurrent: all cases", flush=True)
 
 

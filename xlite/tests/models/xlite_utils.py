@@ -27,8 +27,8 @@ def prepare_xlite_attnmeta_v2(
 
     One block_tables / slot_mapping entry per block_sizes element, matching
     C++'s per-kv-cache slotMapping/blockTables vectors. Hybrid models pass
-    gdn_state_pages ([batch] int32, nonzero) which is appended as
-    block_tables[1] = mamba state indices [batch, 1] (block id == state slot).
+    gdn_state_pages ([batch] or [batch, C] int32, nonzero), which is appended as
+    block_tables[1] = mamba state indices [batch, C] (block id == state slot).
 
     compress_ratios: the PER-LAYER CXA compress ratio list (DeepSeek-V4:
     44 entries incl. the trailing MTP phantom 0). When given, the CXA planes
@@ -80,14 +80,17 @@ def prepare_xlite_attnmeta_v2(
         slot_mapping_2d = batch_indices * slot_stride + positions_per_sample
         slot_mapping.append(torch.from_numpy(slot_mapping_2d.reshape(-1)).to(tokens.device, non_blocking=True))
 
-    # Hybrid family-slot contract: block_tables[1] = mamba state indices
-    # [batch, 1] int32 (block id == state slot, page 0 reserved). The C++
-    # side derives the per-layer paged GDN operands from this, cachedLens
-    # and queryStartLoc — no separate gdn_* metadata fields anymore.
+    # Hybrid family-slot contract: block_tables[1] = mamba state descriptors
+    # [batch, C] int32 (block id == state slot, page 0 reserved). C == 1 is the
+    # non-speculative live-page table: kernels read col 0 and the span-final
+    # token commits back to it. MTP callers widen to C >= 5 (see
+    # hybrid_mtp_state_contract.md). The C++ side derives the per-layer paged
+    # GDN operands from this table, cachedLens and queryStartLoc.
     # NOTE: pybind def_readwrite assignment copies the list in — the table
     # list must be complete BEFORE assigning meta.block_tables.
     if gdn_state_pages is not None:
-        block_tables.append(gdn_state_pages.to(torch.int32).to(tokens.device, non_blocking=True).reshape(-1, 1))
+        gdn_table = gdn_state_pages.to(torch.int32).to(tokens.device, non_blocking=True)
+        block_tables.append(gdn_table.reshape(batch, -1))
     meta.block_tables = block_tables
     meta.slot_mapping = slot_mapping
 

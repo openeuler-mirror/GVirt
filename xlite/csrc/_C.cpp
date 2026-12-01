@@ -71,6 +71,12 @@ struct CModelAttnMetaV2 : torch::CustomClassHolder {
     at::Tensor cachedLens;
     at::Tensor queryStartLoc;
     std::vector<at::Tensor> slotMapping;
+    // [rows >= batch, ceil(maxSeqLen/blockSize)] int32 device, per kv cache; entries
+    // beyond this step's lens are stale. Hybrid family slots: [0]=main KV,
+    // [1..]=mamba state descriptors [batch, C] (C==1 non-speculative live page;
+    // C>=5 MTP: col 0 read page, cols 1..C-4 snapshot write pages, col C-3 conv
+    // page (live), cols C-2/C-1 conv readRow/writeRows — see
+    // hybrid_mtp_state_contract.md) [+ KDA tail ring].
     std::vector<at::Tensor> blockTables;
     // TODO: device int32 [num_seqs]; seq i reads block-table row [i] instead of row i
     std::optional<at::Tensor> blockTablesSeqMapping;

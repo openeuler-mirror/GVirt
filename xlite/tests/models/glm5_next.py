@@ -150,6 +150,7 @@ class ModelArgs:
     index_n_heads: int = 32
     index_head_dim: int = 128
     index_topk: int = 2048
+    num_spec: int = 1
     index_kpool: int = 4
     index_kpool_compress: bool = True
     index_kpool_always_select_tail: bool = True
@@ -1502,8 +1503,8 @@ class GLM5Next(nn.Module):
         config.moe_ep_size = world_size
         config.moe_tp_size = 1
         # Family vector [main kernel page, pooled entries per main page, tail ring
-        # capacity] (capacity = kpool; no speculative lookahead in this test).
-        config.block_sizes = [block_size, block_size // args.index_kpool, args.index_kpool]
+        # capacity] (capacity includes speculative lookahead).
+        config.block_sizes = [block_size, block_size // args.index_kpool, args.index_kpool + args.num_spec]
         config.max_seq_len = args.max_seq_len
         config.max_batch_size = args.max_batch_size
         config.max_num_batched_tokens = args.max_num_batched_tokens
@@ -1782,7 +1783,9 @@ class GLM5Next(nn.Module):
         kv_size = 0
         for li in range(args.n_layers):
             if not is_mla_layer(li):
-                conv_state = torch.zeros(pool_slots, conv_k - 1, 3 * local_proj, dtype=dtype, device="npu")
+                conv_state = torch.zeros(
+                    pool_slots, conv_k - 1 + args.num_spec, 3 * local_proj, dtype=dtype, device="npu"
+                )
                 ssm_state = torch.zeros(
                     pool_slots, n_local_heads, args.la_head_dim, args.la_head_dim, dtype=torch.float32, device="npu"
                 )
@@ -1793,7 +1796,11 @@ class GLM5Next(nn.Module):
                 pe_cache = torch.zeros(block_num, block_size, 1, args.qk_rope_head_dim, dtype=dtype, device="npu")
                 index_k_cache = torch.zeros(block_num, idx_bs, 1, args.index_head_dim, dtype=dtype, device="npu")
                 tail_cache = torch.zeros(
-                    args.max_batch_size, args.index_kpool, 2 * args.index_head_dim, dtype=torch.float32, device="npu"
+                    args.max_batch_size,
+                    args.index_kpool + args.num_spec,
+                    2 * args.index_head_dim,
+                    dtype=torch.float32,
+                    device="npu",
                 )
                 kv_cache.append([k_cache, pe_cache, index_k_cache, tail_cache])
                 kv_size += (

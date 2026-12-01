@@ -28,16 +28,15 @@ XLITE_GDN_INLINE bool GdnHasInitialState(uint32_t cached)
 }
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-// Legacy callers supply resolved 1D indices. V2 supplies raw tables and cached
-// lens. The page table arrives as a GlobalTensor view (callers keep no raw
-// twin); cachedLens stays a raw __gm__ pointer because no caller keeps a tensor
-// view of it.
+// Legacy callers supply resolved 1D indices (rowStride == 1). V2 supplies raw
+// widened tables and cached lens. The page table arrives as a GlobalTensor view;
+// cachedLens stays a raw __gm__ pointer because no caller keeps a tensor view of it.
 XLITE_GDN_INLINE int32_t GdnStatePage(const GlobalTensor<int32_t> &table,
                                       __gm__ int32_t *cachedLens, uint32_t row, uint64_t rowStride,
                                       uint32_t columns, uint32_t blockSize, bool aligned)
 {
     if (cachedLens == nullptr) {
-        return table.GetValue(row);
+        return table.GetValue(static_cast<uint64_t>(row) * rowStride);
     }
     int32_t cached = cachedLens[row];
     if (cached < 0 || !GdnHasInitialState(static_cast<uint32_t>(cached))) {

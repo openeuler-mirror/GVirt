@@ -260,23 +260,32 @@ public:
         // Wait for the b-2 compute/writeback to release this buffer to MTE2.
         WaitFlag<HardEvent::MTE3_MTE2>(id);
 
-        int32_t page = GdnStatePage(stateIndicesGm, cachedLens, b, tableRowStride, tableColumns,
-                                    stateBlockSize, aligned != 0);
+        // Full MTP tables keep Conv on its live page, independent of the SSM
+        // read/snapshot columns. Single-token decode reads the explicit
+        // acceptance row; legacy/narrow tables retain resolved col0, row0.
+        uint64_t rowBase = (uint64_t)b * tableRowStride;
+        bool widened = cachedLens == nullptr && tableColumns > 4;
+        int32_t page = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 3)
+                               : GdnStatePage(stateIndicesGm, cachedLens, b, tableRowStride,
+                                              tableColumns, stateBlockSize, aligned != 0);
+        int32_t readRow = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
         if (page > 0 && (uint32_t)page < numPages) {
             uint64_t pageBase = (uint64_t)page * statePageStride;
             if constexpr (std::is_same<Dtype, float>::value) {
                 for (int r = 0; r < rows; ++r) {
-                    CopyGmToUbufAligned(sf[r * kChanTile],
-                                        stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        kChanTile * sizeof(float));
+                    CopyGmToUbufAligned(
+                        sf[r * kChanTile],
+                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        kChanTile * sizeof(float));
                 }
                 CopyGmToUbufAligned(sf[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
                                     kChanTile * sizeof(float));
             } else {
                 for (int r = 0; r < rows; ++r) {
-                    CopyGmToUbufAligned(sr[r * kChanTile],
-                                        stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        kChanTile * sizeof(Dtype));
+                    CopyGmToUbufAligned(
+                        sr[r * kChanTile],
+                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        kChanTile * sizeof(Dtype));
                 }
                 CopyGmToUbufAligned(sr[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
                                     kChanTile * sizeof(Dtype));
@@ -369,10 +378,11 @@ public:
     }
 
     // Paged path: vLLM-Ascend GDN conv pages. Per page layout is
-    // [stateRows, channels] (stateRows = K-1) with channels contiguous, which
-    // is the SD orientation used on Ascend. window = [row0..row(K-2), input];
-    // new state = [row1..row(K-2), input]. All rows/inputs are contiguous
-    // 64-channel slices, so no vgather-based window assembly is needed.
+    // [stateRows, channels] (stateRows >= K-1) with channels contiguous.
+    // Legacy/narrow tables read row0; full MTP tables read their explicit
+    // readRow. The shifted K-1 result rows are committed to the page head.
+    // All rows/inputs are contiguous 64-channel slices, so no vgather-based
+    // window assembly is needed.
     __aicore__ inline void ProcessPaged()
     {
         int K = (int)kernelDim;
@@ -438,9 +448,21 @@ public:
         for (uint32_t task = GetBlockIdx(); task < batch * tiles; task += GetBlockNum()) {
             uint32_t b = task / tiles;
             uint64_t c0 = (task % tiles) * kChanTile;
+            // Conv page/row selector: C == 1 uses the legacy col-0 page,
+            // readRow 0 and K-1 rows; compact C == 3/C == 4 keep the col-0
+            // page but read readRow/writeRows from cols C-2/C-1; C >= 5 owns
+            // a dedicated page column at C-3 so its rolling window never
+            // follows acceptance, with readRow/writeRows at C-2/C-1.
+            uint64_t rowBase = (uint64_t)b * tableRowStride;
+            const uint32_t convPageCol = tableColumns > 4 ? tableColumns - 3 : 0;
             int32_t start = boundsGm.GetValue(b);
             int32_t end = boundsGm.GetValue(b + 1);
-            int32_t page = stateIndicesGm.GetValue(b);
+            int32_t page = stateIndicesGm.GetValue(rowBase + convPageCol);
+            int32_t readRow =
+                tableColumns > 1 ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
+            int32_t writeRows = tableColumns > 1
+                                    ? stateIndicesGm.GetValue(rowBase + tableColumns - 1)
+                                    : (int32_t)(K - 1);
             assert(start >= 0 && end >= start && (uint32_t)end <= tokens);
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
@@ -488,13 +510,13 @@ public:
             if (hasInitialGm.GetValue(b)) {
                 if constexpr (std::is_same<Dtype, float>::value) {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + r * stateRowStride + c0], y_f[r * kChanTile],
-                              kChanTile * sizeof(float));
+                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
+                              y_f[r * kChanTile], kChanTile * sizeof(float));
                     }
                 } else {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + r * stateRowStride + c0], s_raw[r * kChanTile],
-                              kChanTile * sizeof(Dtype));
+                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
+                              s_raw[r * kChanTile], kChanTile * sizeof(Dtype));
                     }
                     ConvUbToFloat(s_raw, rows * kChanTile, y_f);
                     XLITE_V_FENCE();
@@ -601,6 +623,31 @@ public:
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 
+                // Verify spans stage every shifted history row. Commit only
+                // after the whole input window
+                // is loaded, since source and destination may share a page.
+                if (writeRows > (int32_t)rows) {
+                    int32_t count = (int32_t)rows + T - 1;
+                    for (int32_t i = 0; i < count; ++i) {
+                        const auto src = y_f[(i + 1) * kChanTile];
+                        if constexpr (!std::is_same<Dtype, float>::value) {
+                            ConvertOutput(st_stage, src, 1);
+                            XLITE_V_FENCE();
+                        }
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        uint64_t dstRow = (uint64_t)(t0 - start + i);
+                        if constexpr (std::is_same<Dtype, float>::value) {
+                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
+                                                src, kChanTile * sizeof(float));
+                        } else {
+                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
+                                                st_stage, kChanTile * sizeof(Dtype));
+                        }
+                        FinishStore();
+                    }
+                }
+
                 // Carry the tail as the next block's history:
                 // y_f[0..rows-1] = y_f[T .. T+rows-1].
                 for (uint32_t r = 0; r < rows; ++r) {
@@ -610,6 +657,9 @@ public:
                 }
             }
 
+            if (writeRows > (int32_t)rows) {
+                continue;
+            }
             // Commit the final history y_f[0..rows-1] back to the page.
             if constexpr (!std::is_same<Dtype, float>::value) {
                 // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
@@ -728,16 +778,17 @@ private:
 #define CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                              \
     XliteCausalConv1dSiLUDecode<dtype> op;                                                     \
     op.Init(state, input, weight, output, batch, channels, kernelDim, 1u, indices, pageStride, \
-            stateLayout, pages, nullptr, 0, 0, 0, 0);                                          \
+            stateLayout, pages, nullptr, tableRowStride, tableColumns, 0, 0);                  \
     op.ProcessPrefill(starts, initial, tokens);
 #else
 #define CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)
 #endif
-#define CONV1D_AND_SILU_PREFILL_PAGED_FUNC_DEFINE(dtype)                                        \
-    extern "C" __global__ __aicore__ void conv1d_and_silu_prefill_paged_##dtype(                \
-        GM_ADDR state, GM_ADDR input, GM_ADDR weight, GM_ADDR output, uint32_t batch,           \
-        uint32_t channels, uint32_t kernelDim, GM_ADDR indices, uint64_t pageStride,            \
-        uint32_t stateLayout, uint32_t pages, GM_ADDR starts, GM_ADDR initial, uint32_t tokens) \
-    {                                                                                           \
-        CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                               \
+#define CONV1D_AND_SILU_PREFILL_PAGED_FUNC_DEFINE(dtype)                              \
+    extern "C" __global__ __aicore__ void conv1d_and_silu_prefill_paged_##dtype(      \
+        GM_ADDR state, GM_ADDR input, GM_ADDR weight, GM_ADDR output, uint32_t batch, \
+        uint32_t channels, uint32_t kernelDim, GM_ADDR indices, uint64_t pageStride,  \
+        uint32_t stateLayout, uint32_t pages, GM_ADDR starts, GM_ADDR initial,        \
+        uint64_t tableRowStride, uint32_t tableColumns, uint32_t tokens)              \
+    {                                                                                 \
+        CONV1D_AND_SILU_PREFILL_PAGED_BODY(dtype)                                     \
     }
