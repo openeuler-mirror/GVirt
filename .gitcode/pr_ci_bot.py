@@ -108,8 +108,67 @@ REPO_NAME = "GVirt"
 COMMIT_URL = f"https://atomgit.com/{REPO_OWNER}/{REPO_NAME}/commit/"
 TREE_URL = f"https://atomgit.com/{REPO_OWNER}/{REPO_NAME}/tree/"
 DEFAULT_MASTER_URL = f"https://gitcode.com/{REPO_OWNER}/{REPO_NAME}.git"
+
+
+def _env_int(name: str, default: int) -> int:
+    """An integer environment override with a readable startup error: a
+    malformed value must fail the bot's start with a message, not its
+    import, and a non-positive one must be rejected, not silently
+    disarm the watchdog (setitimer treats 0 as cancel)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer number of seconds, got {raw!r}")
+    if value < 1:
+        raise SystemExit(f"{name} must be >= 1 second, got {value}")
+    return value
+
+
 HARNESS_RELATIVE_PATH = ".gitcode/run_ci_checks.py"
 HARNESS_TIMEOUT = 7200  # static + mypy + build + accuracy, with slack
+# The per-PR watchdog: one wedged PR (a jammed proxy read, a hung git,
+# the harness) must not stall the whole scan. Past the budget the run is
+# abandoned with a timeout comment and retried next scan — warm caches
+# from the abandoned round usually let the retry finish in budget.
+PER_PR_TIMEOUT = _env_int("XLITE_CI_PER_PR_TIMEOUT", 600)
+# The timeout comment's sentinel digest: never a real harness digest, so
+# it never reads as fresh, the next scan always retries, and advance mode
+# overwrites the same comment in place — one slot per head, no spam.
+TIMEOUT_DIGEST = "0" * 64
+
+
+class PrTimeout(Exception):
+    """The per-PR watchdog fired; process_pr posts the timeout comment
+    and moves on."""
+
+
+def _raise_pr_timeout(signum, frame):
+    raise PrTimeout()
+
+
+def build_timeout_comment(sha: str, request: int, suite: str) -> str:
+    """The abandoned-run notice — a verdict-shaped comment with the
+    sentinel digest, so freshness machinery treats it as stale and the
+    next scan re-checks; advance mode patches the eventual results into
+    this same comment."""
+    body = (
+        f"### CI results for [`{sha[:8]}`]({COMMIT_URL}{sha})\n"
+        "\n| Check | Result |\n| --- | --- |\n"
+        "| xlite CI | ⏱️ Timed out — the run exceeded the per-PR budget "
+        f"({PER_PR_TIMEOUT}s) and was abandoned; it re-runs next scan |\n"
+    )
+    body += f"\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{TIMEOUT_DIGEST}:{'0' * 40}:{request}:{suite} -->\n"
+    body += (
+        "*Posted automatically by the GVirt CI bot; it reruns on every new "
+        "commit, bot update, CI harness update, or a `/rerun` comment from "
+        "a codeowner or the PR author.*\n"
+    )
+    return body
+
+
 # Bot comments record bot version + head sha + harness digest + harness
 # commit + the /rerun comment id consumed by that check (0 = none) + the
 # suite that ran (ci | all). A bot or harness update (version or digest
@@ -193,6 +252,12 @@ def run_cmd(
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         out, err = proc.communicate()
         return f"timed out after {timeout}s\n{out or ''}", 1
+    except BaseException:
+        # The scan watchdog (PrTimeout) or a Ctrl-C interrupts the wait
+        # too; the tree must not survive either.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        raise
     output = out or ""
     if err:
         output += "\n" + err
@@ -454,6 +519,11 @@ def fresh_ci_request(comments: list, owners: set[str]) -> int | None:
     Comments without parsable times never count as fresh."""
     last_delivery = None
     for c in find_bot_comments(comments):
+        m = BOT_TAG_RE.search(c.get("body") or "")
+        if m and m.group("digest") == TIMEOUT_DIGEST:
+            # An abandoned run is not an answer: the /ci it was meant to
+            # trigger never happened, so the notice must not consume it.
+            continue
         when = comment_time(c, "updated_at") or comment_time(c, "created_at")
         if when and (last_delivery is None or when > last_delivery):
             last_delivery = when
@@ -1071,6 +1141,60 @@ def process_pr(
         return
     head_sha = head.get("sha", "")
 
+    # The per-PR watchdog: whatever jams (proxy, git, the harness), the
+    # itimer raise unwinds the run — run_cmd kills the harness tree, the
+    # worktree finally cleans up — and the notice below is all that is
+    # left; the loop moves to the next PR and this one retries next scan.
+    ctx: dict = {}
+    signal.signal(signal.SIGALRM, _raise_pr_timeout)
+    signal.setitimer(signal.ITIMER_REAL, PER_PR_TIMEOUT)
+    try:
+        _process_pr(client, pr, args, master, head_sha, ctx)
+    except PrTimeout:
+        log(
+            f"PR #{pr_number}: run exceeded {PER_PR_TIMEOUT}s, abandoning "
+            "— retry next scan"
+        )
+        body = build_timeout_comment(
+            head_sha, ctx.get("request", 0), ctx.get("suite", "ci")
+        )
+        if args.dry_run:
+            log(f"PR #{pr_number}: dry run, timeout comment would be:\n{body}")
+        else:
+            posted = post_comment(
+                client,
+                pr_number,
+                find_bot_comments(ctx.get("comments", [])),
+                body,
+                args.comment_mode,
+                head_sha,
+            )
+            if posted:
+                ack_commands(
+                    client,
+                    pr_number,
+                    ctx.get("comments", []),
+                    master["owners"],
+                    ctx.get("author", ""),
+                    posted[0],
+                    bool(posted[1]),
+                    False,
+                    True,
+                    posted[2],
+                )
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _process_pr(
+    client: GitCodeClient,
+    pr: dict,
+    args: argparse.Namespace,
+    master: dict,
+    head_sha: str,
+    ctx: dict,
+) -> None:
+    pr_number = pr["number"]
     comments = client.get_pr_comments(pr_number)
     author = (pr.get("user") or {}).get("login") or ""
     ci_approved = any(
@@ -1086,6 +1210,7 @@ def process_pr(
     trusted = author in master["owners"] or ci_approved
     fresh_ci = fresh_ci_request(comments, master["owners"])
     suite = "all" if all_suite_requested(comments, master["owners"]) else "ci"
+    ctx.update(comments=comments, author=author, request=request, suite=suite)
     log(
         f"PR #{pr_number}: author {author!r}, harness trust: {'PR copy' if trusted else 'master copy'}"
         + (f", re-check requested in comment {request}" if notes else "")
@@ -1202,7 +1327,15 @@ def process_pr(
         if reason:
             log(f"PR #{pr_number}: re-checking {sha[:8]} (stale comment: {reason})")
 
+        # The harness runs under its own bounded contract — run_cmd's
+        # HARNESS_TIMEOUT, whose expiry is a normal failed verdict with
+        # diagnosable output. The watchdog polices jams, not legitimate
+        # work, so it steps aside for that window and re-takes the
+        # per-PR budget afterwards; run_cmd's BaseException cleanup
+        # still kills the tree if the (long) watchdog does fire.
+        signal.setitimer(signal.ITIMER_REAL, PER_PR_TIMEOUT + HARNESS_TIMEOUT)
         checks = run_harness(script, wt, args)
+        signal.setitimer(signal.ITIMER_REAL, PER_PR_TIMEOUT)
         if script == master["script"] and touches_gitcode(
             client.get_pr_files(pr_number)
         ):

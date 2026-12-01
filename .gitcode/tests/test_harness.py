@@ -9,6 +9,8 @@ pytest .gitcode/tests
 
 import argparse
 import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -2081,3 +2083,255 @@ def test_ack_marker_in_a_reply_stops_re_acking():
     ]
     pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
     assert not client.replies and not client.posted
+
+
+# --- per-PR watchdog -------------------------------------------------------------
+
+
+def test_timeout_comment_is_stale_and_overwritten():
+    """A timed-out run is not a verdict: the notice's sentinel digest never
+    matches a real one, so the next scan always re-checks; its marker still
+    names the head sha, so advance mode patches the eventual results into
+    the same comment — one slot per head, no spam."""
+    body = pr_ci_bot.build_timeout_comment("b" * 40, 20, "ci")
+    assert "Timed out" in body
+    notice = {"id": 30, "user": {"login": "bot"}, "body": body}
+    m = pr_ci_bot.BOT_TAG_RE.search(body)
+    assert m and m.group("sha") == "b" * 40 and m.group("digest") == "0" * 64
+    assert not pr_ci_bot.find_fresh_comment([notice], "b" * 40, "d" * 64, 20, "ci")
+    assert pr_ci_bot.find_sha_comment([notice], "b" * 40, "bot")["id"] == 30
+    client = FakeClient()
+    pr_ci_bot.post_comment(client, 653, [notice], "NEW", "advance", "b" * 40)
+    assert client.patched == [(30, "NEW")] and not client.posted
+
+
+def test_process_pr_timeout_posts_notice_and_moves_on(tmp_path, monkeypatch):
+    """The watchdog raise unwinds the run and leaves only the notice: the
+    pending command is acked against the notice (its link stays valid when
+    the retry overwrites it), and nothing else posts."""
+    rerun = {
+        "id": 40,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d40",
+    }
+    verdict = sha_marker_comment(30, "c" * 40, request=5)
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: [verdict, rerun]
+    client.get_pr_files = lambda n: []
+    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    monkeypatch.setattr(
+        pr_ci_bot,
+        "fetch_ref",
+        lambda *a, **k: (_ for _ in ()).throw(pr_ci_bot.PrTimeout()),
+    )
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        comment_mode="advance",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "lulina1"},
+        "head": {"repo": {"full_name": "fork/repo"}, "ref": "branch"},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    ((pr_no, notice),) = client.posted
+    assert pr_no == 712 and "Timed out" in notice
+    assert (
+        f"<!-- gvirt-ci-bot:{pr_ci_bot.BOT_VERSION}:"
+        f"{'b' * 40}:{'0' * 64}:{'0' * 40}:40:ci -->" in notice
+    )
+    ((pr_no, discussion, ack_body),) = client.replies
+    assert (pr_no, discussion) == (712, "d40")
+    assert "consumed — CI results in [comment 901]" in ack_body
+    assert "<!-- gvirt-ci-ack:40 -->" in ack_body
+    assert not client.patched
+
+
+def test_env_int_rejects_bad_values(monkeypatch):
+    """The watchdog's override must fail the bot's start with a readable
+    error, not its import (a malformed value), and never silently disarm
+    (a zero would read as setitimer-cancel)."""
+    monkeypatch.delenv("XLITE_CI_PER_PR_TIMEOUT", raising=False)
+    assert pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 600
+    monkeypatch.setenv("XLITE_CI_PER_PR_TIMEOUT", "120")
+    assert pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 120
+    for bad in ("10m", "", "0", "-5"):
+        monkeypatch.setenv("XLITE_CI_PER_PR_TIMEOUT", bad)
+        with pytest.raises(SystemExit):
+            pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600)
+
+
+def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
+    """The harness runs under run_cmd's own HARNESS_TIMEOUT — a normal
+    failed verdict on expiry, not a jam — so the watchdog re-arms to
+    budget+harness window around it and re-takes the budget after; a
+    600s default must not cut a legitimate build/accuracy run short on
+    every scan (a PR that always exceeds the budget would never get a
+    verdict)."""
+    captured = []
+
+    def fake_harness(script, wt, args):
+        captured.append(signal.getitimer(signal.ITIMER_REAL)[0])
+        return sample_checks()
+
+    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
+    monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
+    monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(pr_ci_bot, "run_harness", fake_harness)
+    monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
+    monkeypatch.setattr(pr_ci_bot, "ref_contains", lambda *a, **k: True)
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: []
+    client.get_pr_files = lambda n: []
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=True,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        comment_mode="advance",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "someone"},
+        "head": {"repo": {"full_name": "fork/repo"}, "ref": "branch"},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    (window,) = captured
+    assert (
+        pr_ci_bot.HARNESS_TIMEOUT
+        < window
+        <= pr_ci_bot.PER_PR_TIMEOUT + pr_ci_bot.HARNESS_TIMEOUT
+    )
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0.0
+
+
+def test_fresh_ci_survives_a_timeout_notice():
+    """An abandoned run is not an answer: the notice (a marker comment)
+    must not consume a pending one-shot /ci, whose grant the abandoned
+    round never honored."""
+    served = marker_comment(10, 0, "c" * 40, created="2026-12-01T10:00:00+08:00")
+    ci = {
+        "id": 20,
+        "user": {"login": "lulina1"},
+        "body": "/ci",
+        "created_at": "2026-12-01T10:30:00+08:00",
+    }
+    notice = {
+        "id": 30,
+        "user": {"login": "bot"},
+        "body": pr_ci_bot.build_timeout_comment("c" * 40, 0, "ci"),
+        "created_at": "2026-12-01T10:40:00+08:00",
+        "updated_at": "2026-12-01T10:40:00+08:00",
+    }
+    assert pr_ci_bot.fresh_ci_request([served, ci, notice], {"lulina1"}) == 20
+
+
+def test_timeout_notice_targets_the_verdict_slot_under_replace(tmp_path, monkeypatch):
+    """The timeout path must feed post_comment the same marker-filtered
+    list as the verdict path: under replace mode the own filter is
+    login-only, so the raw list would pick the bot's newest non-marker
+    comment (an ack reply) and overwrite it instead of the verdict
+    slot."""
+    rerun = {
+        "id": 5,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d5",
+    }
+    verdict = marker_comment(20, 5, "c" * 40, login="bot")
+    ack = {
+        "id": 30,
+        "user": {"login": "bot"},
+        "discussion_id": "d5",
+        "body": "✅ `/rerun` (comment 5) consumed\n<!-- gvirt-ci-ack:5 -->",
+    }
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: [rerun, verdict, ack]
+    client.get_pr_files = lambda n: []
+    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    monkeypatch.setattr(
+        pr_ci_bot,
+        "fetch_ref",
+        lambda *a, **k: (_ for _ in ()).throw(pr_ci_bot.PrTimeout()),
+    )
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        comment_mode="replace",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "someone"},
+        "head": {"repo": {"full_name": "fork/repo"}, "ref": "branch"},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    ((target_id, notice),) = client.patched
+    assert target_id == 20 and "Timed out" in notice
+    assert not client.posted
+
+
+def test_run_cmd_kills_the_tree_on_watchdog_fire(tmp_path):
+    """run_cmd's interrupt cleanup is the safety-critical line: an
+    abandoned accuracy tree must not survive the watchdog (or a Ctrl-C)
+    holding NPU workers — a real itimer and a real grandchild; nothing
+    from the group lingers after the raise."""
+    import time as time_mod
+
+    signal.signal(signal.SIGALRM, pr_ci_bot._raise_pr_timeout)
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    try:
+        with pytest.raises(pr_ci_bot.PrTimeout):
+            pr_ci_bot.run_cmd(["sh", "-c", "sleep 30.5 & wait"], tmp_path, 60)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    time_mod.sleep(0.2)
+    leftover = subprocess.run(
+        ["pgrep", "-f", "sleep 30.5"], capture_output=True, text=True, check=False
+    )
+    assert leftover.returncode != 0
