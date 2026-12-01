@@ -20,7 +20,7 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 | 参数 | 方向 | Shape | Dtype | 说明 |
 | --- | --- | --- | --- | --- |
 | input_with_r | 输入 | `[num_tokens, n_local_heads, step_dim]` | float16 / bfloat16 | 每 token 的 head 数据;`offset` 指向其中 rope 区起始(CXA:`[remain \| rope]`,rope 在尾部;MLA:offset=0,rope 在头部) |
-| freqs | 输入 | `[max_pos, rope_dim]` | float32 | 复数频率表,交错存 `cos(pos·θ_k), sin(pos·θ_k)`(`torch.polar` 实部/虚部 flatten,见测试 [tests/kernels/rope_complex.py](../../../tests/kernels/rope_complex.py) 的 `precompute_freqs_cis`) |
+| freqs | 输入 | `[max_pos, rope_dim]` | float32 | 复数频率表,交错存 `cos(pos·θ_k), sin(pos·θ_k)`(`torch.polar` 实部/虚部 flatten,见测试 [tests/kernels/test_rope_complex.py](../../../tests/kernels/test_rope_complex.py) 的 `precompute_freqs_cis`) |
 | position | 输入 | `[num_tokens]` | int64 | 每 token 的位置 id,用于索引 freqs 行;二维(mrope)布局时仅消费第一行,host 打印一次性警告(`csrc/op.cpp` 的 `WarnPositions2D`) |
 | v_cache | 输出 | `[num_blocks, block_size, n_local_heads, vdim]` | 同 input | 每 slot 存一个完整 head(vdim);CXA 场景 vdim=step_dim 包含 remain,MLA pe cache 场景 vdim=rope_dim 只存 rope 区 |
 | slot_mapping | 输入 | `[num_tokens]` | int32 | token 的平坦 slot 索引;按 `v_cache + (slot / block_size) * MAX(vcacheStride, block_size*n_local_heads*vdim) + (slot % block_size) * n_local_heads * vdim` 分解寻址(块号方向步长经 MAX 钳制 ≥ 自然步长) |
@@ -105,8 +105,8 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 
 ### 测试参考
 
-- [tests/kernels/rope_complex.py](../../../tests/kernels/rope_complex.py):非 cache 路径(n_local_heads=64,inverse × interleaved × (rope_dim, q_dim) 组合,含 doRotate+`muls` 组合的 rotate_activation 对拍),与 torch `view_as_complex` 复数乘对比;
-- [tests/kernels/rope_complex_and_cache.py](../../../tests/kernels/rope_complex_and_cache.py):cache 路径(CXA `[remain|rope]` head_dim 512/128 与 MLA rope-only 64,n_local_heads=1,交错/半分 × doRotate),校验 vCache 逐 slot 与参考一致;另含 slot=-1 哨兵(跳过 paged 写)回归;
+- [tests/kernels/test_rope_complex.py](../../../tests/kernels/test_rope_complex.py):非 cache 路径(n_local_heads=64,inverse × interleaved × (rope_dim, q_dim) 组合,含 doRotate+`muls` 组合的 rotate_activation 对拍),与 torch `view_as_complex` 复数乘对比;
+- [tests/kernels/test_rope_complex_and_cache.py](../../../tests/kernels/test_rope_complex_and_cache.py):cache 路径(CXA `[remain|rope]` head_dim 512/128 与 MLA rope-only 64,n_local_heads=1,交错/半分 × doRotate),校验 vCache 逐 slot 与参考一致;另含 slot=-1 哨兵(跳过 paged 写)回归;
 - 组合回归:[tests/kernels/test_mla_prepare.py](../../../tests/kernels/test_mla_prepare.py)(norm + 本内核 pe-cache 路径)、[tests/kernels/test_indexer_prepare.py](../../../tests/kernels/test_indexer_prepare.py)(长序列 `is_long` 走已迁 indexer_prepare + 本内核多头扁平 Gather 路径,含 `minPosition=top_k` 跳行)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
