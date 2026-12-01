@@ -18,7 +18,7 @@
 
 统一模型（`concat_kernel`，`csrc/kernels/concat.cpp` 的 `concat_kernel` 函数签名段）中每个输入视为 `[numPackets, sizes[i]]`（sizes[i] = 每行字节数），输出为 `[numPackets, totalSize]`（totalSize = Σ sizes[i]），语义：`out[pkt, inOff[i] : inOff[i]+sizes[i]] = inputs[i][pkt, :]`。flat concat 即 numPackets=1、pkt 恒为 0、源地址退化为平铺的 inOff（`csrc/kernels/concat.cpp` 的 `concat` 函数，关键字 `Flat concat: a single packet` 注释）。
 
-Python 调用方式（`tests/kernels/concat.py` 的 `concat(rt, inputs, out)` 调用）：`concat(rt, inputs, out)`；列拼接 `concat_col(rt, inputs, out)`（`tests/kernels/concat_col.py` 的 `concat_col` 调用段）。
+Python 调用方式（`tests/kernels/test_concat.py` 的 `concat(rt, inputs, out)` 调用）：`concat(rt, inputs, out)`；列拼接 `concat_col(rt, inputs, out)`（`tests/kernels/test_concat_col.py` 的 `concat_col` 调用段）。
 
 ## 支持的数据类型
 
@@ -26,7 +26,7 @@ Python 调用方式（`tests/kernels/concat.py` 的 `concat(rt, inputs, out)` �
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（byte-wise 拷贝） | `csrc/kernels/concat.cpp` | `concat`（flat）、`concat_col`（按行/列） |
 
-host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/concat.py` 的 `run_test` / `run_test_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__`。
+host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/test_concat.py` 的 `run_test` / `run_test_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__`。
 
 ## 实现原理
 
