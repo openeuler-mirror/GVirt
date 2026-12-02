@@ -9,11 +9,18 @@
 # including files in nested directories — is included.
 #
 # CODEOWNERS: trust metadata, never check behavior.
-# pr_ci_bot.py: the entry script is deployed separately, so the running
-#   copy defines the behavior — the bot comment marker already records its
-#   hash (re-checks fire on deploy, not on master merges), and a codeowner
-#   can force a re-check with a `/rerun` comment when needed.
-digest_exclude = ["CODEOWNERS", "pr_ci_bot.py"]
+# pr_ci_bot.py and its ci_* sibling modules: the bot package is deployed
+#   separately, so the running copies define the behavior — the bot
+#   comment marker already records their combined hash (re-checks fire on
+#   deploy, not on master merges), and a codeowner can force a re-check
+#   with a `/rerun` comment when needed.
+digest_exclude = [
+    "CODEOWNERS",
+    "pr_ci_bot.py",
+    "ci_client.py",
+    "ci_comments.py",
+    "ci_harness.py",
+]
 # Harness files outside .gitcode, relative to the repository root; symlinks
 # resolve to the real file. The pre-commit config defines the checks, so it
 # belongs to the harness version even though it lives with the dev configs

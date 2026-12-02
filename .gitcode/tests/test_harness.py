@@ -14,6 +14,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import ci_client
+import ci_comments
+import ci_harness
 import pr_ci_bot
 import pytest
 import run_ci_checks
@@ -35,10 +38,10 @@ def digest_tree(tmp_path, name="a", config="repos: []\n"):
 
 def sample_checks():
     return [
-        pr_ci_bot.Check(
+        ci_harness.Check(
             "xlite static checks", "passed", "hook-a....Passed\nhook-b....Passed"
         ),
-        pr_ci_bot.Check("accuracy tests", "failed", "boom\n```diff\n-x\n```", "note"),
+        ci_harness.Check("accuracy tests", "failed", "boom\n```diff\n-x\n```", "note"),
     ]
 
 
@@ -95,30 +98,30 @@ class FakeSession:
 
 def test_digest_bumps_on_gitcode_change(tmp_path):
     tree = digest_tree(tmp_path)
-    before = pr_ci_bot.gitcode_digest(tree, EXC, INC)
+    before = ci_harness.gitcode_digest(tree, EXC, INC)
     (tree / ".gitcode/run_ci_checks.py").write_text("print(1)\n")
     (tree / ".gitcode/hooks/x.py").write_text("h\n")
-    assert pr_ci_bot.gitcode_digest(tree, EXC, INC) != before
+    assert ci_harness.gitcode_digest(tree, EXC, INC) != before
 
 
 def test_digest_excluded_file_change_does_not_bump(tmp_path):
     tree = digest_tree(tmp_path)
     (tree / ".gitcode/run_ci_checks.py").write_text("print(1)\n")
     (tree / ".gitcode/hooks/x.py").write_text("h\n")
-    before = pr_ci_bot.gitcode_digest(tree, EXC, INC)
+    before = ci_harness.gitcode_digest(tree, EXC, INC)
     (tree / ".gitcode/CODEOWNERS").write_text("/.gitcode @y @z\n")
-    assert pr_ci_bot.gitcode_digest(tree, EXC, INC) == before
+    assert ci_harness.gitcode_digest(tree, EXC, INC) == before
 
 
 def test_digest_outside_include_change_bumps(tmp_path):
     tree = digest_tree(tmp_path)
     (tree / ".gitcode/run_ci_checks.py").write_text("print(1)\n")
     (tree / ".gitcode/hooks/x.py").write_text("h\n")
-    before = pr_ci_bot.gitcode_digest(tree, EXC, INC)
+    before = ci_harness.gitcode_digest(tree, EXC, INC)
     (tree / "xlite/.pre-commit-config.yaml").write_text("repos: [x]\n")
-    assert pr_ci_bot.gitcode_digest(tree, EXC, INC) != before
+    assert ci_harness.gitcode_digest(tree, EXC, INC) != before
     (tree / "xlite/.pre-commit-config.yaml").write_text("repos: []\n")
-    assert pr_ci_bot.gitcode_digest(tree, EXC, INC) == before
+    assert ci_harness.gitcode_digest(tree, EXC, INC) == before
 
 
 def test_digest_order_independent(tmp_path):
@@ -129,7 +132,7 @@ def test_digest_order_independent(tmp_path):
     (same / ".gitcode/run_ci_checks.py").write_text("print(1)\n")
     (same / ".gitcode/hooks/x.py").write_text("h\n")
     (same / ".gitcode/CODEOWNERS").write_text("whatever\n")
-    assert pr_ci_bot.gitcode_digest(same, EXC, INC) == pr_ci_bot.gitcode_digest(
+    assert ci_harness.gitcode_digest(same, EXC, INC) == ci_harness.gitcode_digest(
         tree, EXC, INC
     )
 
@@ -143,7 +146,7 @@ def test_digest_symlink_include_resolves_to_real_content(tmp_path):
     (plain / "xlite").mkdir(parents=True)
     (plain / ".gitcode").mkdir()
     (plain / "xlite/.pre-commit-config.yaml").write_text("repos: []\n")
-    assert pr_ci_bot.gitcode_digest(linked, EXC, INC) == pr_ci_bot.gitcode_digest(
+    assert ci_harness.gitcode_digest(linked, EXC, INC) == ci_harness.gitcode_digest(
         plain, EXC, INC
     )
 
@@ -153,16 +156,16 @@ def test_digest_binary_file_raises(tmp_path):
     (tree / ".gitcode").mkdir(parents=True)
     (tree / ".gitcode/logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
     with pytest.raises(RuntimeError, match="binary"):
-        pr_ci_bot.gitcode_digest(tree, EXC, [])
+        ci_harness.gitcode_digest(tree, EXC, [])
 
 
 def test_digest_entry_script_excluded(tmp_path):
     tree = tmp_path / "f"
     (tree / ".gitcode").mkdir(parents=True)
     (tree / ".gitcode/run_ci_checks.py").write_text("v1\n")
-    before = pr_ci_bot.gitcode_digest(tree, EXC, [])
+    before = ci_harness.gitcode_digest(tree, EXC, [])
     (tree / ".gitcode/pr_ci_bot.py").write_text("print(2)\n")
-    assert pr_ci_bot.gitcode_digest(tree, EXC, []) == before
+    assert ci_harness.gitcode_digest(tree, EXC, []) == before
 
 
 def test_digest_config_sets_parsed(tmp_path):
@@ -171,7 +174,7 @@ def test_digest_config_sets_parsed(tmp_path):
     (tree / ".gitcode/ci.toml").write_text(
         '[harness]\ndigest_exclude = ["CODEOWNERS", "NOTES.md"]\ndigest_include = ["xlite/.pre-commit-config.yaml"]\n'
     )
-    assert pr_ci_bot.load_digest_config(tree) == (
+    assert ci_harness.load_digest_config(tree) == (
         {"CODEOWNERS", "NOTES.md"},
         ["xlite/.pre-commit-config.yaml"],
     )
@@ -180,7 +183,7 @@ def test_digest_config_sets_parsed(tmp_path):
 def test_digest_config_defaults_without_toml(tmp_path):
     tree = tmp_path / "m2"
     tree.mkdir()
-    assert pr_ci_bot.load_digest_config(tree) == ({"CODEOWNERS"}, [])
+    assert ci_harness.load_digest_config(tree) == ({"CODEOWNERS"}, [])
 
 
 # --- environment hygiene ---------------------------------------------------
@@ -244,18 +247,18 @@ def test_owners_parsed(tmp_path):
     (tree / ".gitcode/CODEOWNERS").write_text(
         "# comment\n/.gitcode @fusijie @duyiwei7w @sinever\n"
     )
-    assert pr_ci_bot.gitcode_owners(tree) == {"fusijie", "duyiwei7w", "sinever"}
+    assert ci_harness.gitcode_owners(tree) == {"fusijie", "duyiwei7w", "sinever"}
 
 
 def test_ci_request_word_boundary():
-    assert pr_ci_bot.ci_requested("/ci")
-    assert pr_ci_bot.ci_requested("/ci all")
-    assert pr_ci_bot.ci_requested("  /ci  ")
+    assert ci_comments.ci_requested("/ci")
+    assert ci_comments.ci_requested("/ci all")
+    assert ci_comments.ci_requested("  /ci  ")
     # A word boundary only: lookalikes never grant harness trust.
-    assert not pr_ci_bot.ci_requested("/cider")
-    assert not pr_ci_bot.ci_requested("/closing the PR")
-    assert not pr_ci_bot.ci_requested("please /ci")
-    assert not pr_ci_bot.ci_requested("nice PR")
+    assert not ci_comments.ci_requested("/cider")
+    assert not ci_comments.ci_requested("/closing the PR")
+    assert not ci_comments.ci_requested("please /ci")
+    assert not ci_comments.ci_requested("nice PR")
 
 
 def test_owner_ci_grants_trust():
@@ -267,12 +270,12 @@ def test_owner_ci_grants_trust():
     owners = {"fusijie"}
     assert any(
         (c.get("user") or {}).get("login") in owners
-        and pr_ci_bot.ci_requested(c.get("body") or "")
+        and ci_comments.ci_requested(c.get("body") or "")
         for c in comments
     )
     assert not any(
         (c.get("user") or {}).get("login") in owners
-        and pr_ci_bot.ci_requested(c.get("body") or "")
+        and ci_comments.ci_requested(c.get("body") or "")
         for c in [comments[0], comments[2]]
     )
 
@@ -284,10 +287,10 @@ def test_all_suite_requested_owner_only():
         {"user": {"login": "fusijie"}, "body": "/ci"},
         {"user": {"login": "fusijie"}, "body": "/rerun"},
     ]
-    assert pr_ci_bot.all_suite_requested(comments[1:], {"fusijie"})
-    assert not pr_ci_bot.all_suite_requested(comments[2:], {"fusijie"})
-    assert not pr_ci_bot.all_suite_requested(comments[:1], {"fusijie"})
-    assert not pr_ci_bot.all_suite_requested(comments[3:], {"fusijie"})
+    assert ci_comments.all_suite_requested(comments[1:], {"fusijie"})
+    assert not ci_comments.all_suite_requested(comments[2:], {"fusijie"})
+    assert not ci_comments.all_suite_requested(comments[:1], {"fusijie"})
+    assert not ci_comments.all_suite_requested(comments[3:], {"fusijie"})
 
 
 def test_rerun_latest_request_wins():
@@ -297,9 +300,9 @@ def test_rerun_latest_request_wins():
         {"id": 52, "user": {"login": "duyiwei7w"}, "body": "/rerun please"},
     ]
     owners = {"fusijie", "duyiwei7w"}
-    assert pr_ci_bot.latest_rerun_request(comments, owners) == (52, "duyiwei7w")
-    assert pr_ci_bot.latest_rerun_request(comments[:1], owners) is None
-    assert pr_ci_bot.latest_rerun_request(comments[:1], owners | {"someone"}) == (
+    assert ci_comments.latest_rerun_request(comments, owners) == (52, "duyiwei7w")
+    assert ci_comments.latest_rerun_request(comments[:1], owners) is None
+    assert ci_comments.latest_rerun_request(comments[:1], owners | {"someone"}) == (
         50,
         "someone",
     )
@@ -314,8 +317,8 @@ def test_rerun_newest_is_greatest_id_not_list_position():
     ]
     ascending = list(reversed(descending))
     owners = {"fusijie", "duyiwei7w"}
-    assert pr_ci_bot.latest_rerun_request(descending, owners) == (52, "duyiwei7w")
-    assert pr_ci_bot.latest_rerun_request(ascending, owners) == (52, "duyiwei7w")
+    assert ci_comments.latest_rerun_request(descending, owners) == (52, "duyiwei7w")
+    assert ci_comments.latest_rerun_request(ascending, owners) == (52, "duyiwei7w")
 
 
 def test_touches_gitcode():
@@ -324,24 +327,24 @@ def test_touches_gitcode():
         {"filename": ".gitcode/run_ci_checks.py"},
         {"filename": ".gitcode/hooks/run_clang_tidy.py"},
     ]
-    assert pr_ci_bot.touches_gitcode(files)
-    assert not pr_ci_bot.touches_gitcode(files[:1])
+    assert ci_comments.touches_gitcode(files)
+    assert not ci_comments.touches_gitcode(files[:1])
 
 
 # --- marker, freshness, suite ----------------------------------------------
 
 
 def test_marker_roundtrip_and_staleness():
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     own = [{"id": 1, "user": {"login": "bot"}, "body": body}]
-    assert pr_ci_bot.find_fresh_comment(own, "a" * 40, "b" * 64, 0, "ci")
-    assert not pr_ci_bot.find_fresh_comment(own, "d" * 40, "b" * 64, 0, "ci")
+    assert ci_comments.find_fresh_comment(own, "a" * 40, "b" * 64, 0, "ci")
+    assert not ci_comments.find_fresh_comment(own, "d" * 40, "b" * 64, 0, "ci")
     legacy = [
         {"id": 1, "user": {"login": "bot"}, "body": "old <!-- gvirt-ci-bot:abc:sha -->"}
     ]
-    assert not pr_ci_bot.find_fresh_comment(legacy, "a" * 40, "b" * 64, 0, "ci")
+    assert not ci_comments.find_fresh_comment(legacy, "a" * 40, "b" * 64, 0, "ci")
 
 
 def test_freshness_tradeoff_forged_markers_count():
@@ -349,25 +352,25 @@ def test_freshness_tradeoff_forged_markers_count():
     any account's comment for cross-instance convergence — so a forged
     marker suppresses the check. Deliberate tradeoff: a reviewer can see
     which account posted the verdict, and /rerun re-verifies on demand."""
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     forged = [{"id": 7, "user": {"login": "pr-author"}, "body": body}]
-    assert pr_ci_bot.find_fresh_comment(forged, "a" * 40, "b" * 64, 0, "ci")
+    assert ci_comments.find_fresh_comment(forged, "a" * 40, "b" * 64, 0, "ci")
 
 
 def test_marker_records_suite_and_all_covers_ci():
-    ci_body = pr_ci_bot.build_comment(
+    ci_body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
-    all_body = pr_ci_bot.build_comment(
+    all_body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "all"
     )
     assert ":ci -->" in ci_body and ":all -->" in all_body
     all_comment = [{"id": 1, "user": {"login": "bot"}, "body": all_body}]
-    assert pr_ci_bot.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "ci")
-    assert pr_ci_bot.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "all")
-    assert not pr_ci_bot.find_fresh_comment(
+    assert ci_comments.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "ci")
+    assert ci_comments.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "all")
+    assert not ci_comments.find_fresh_comment(
         [{"id": 1, "user": {"login": "bot"}, "body": ci_body}],
         "a" * 40,
         "b" * 64,
@@ -377,25 +380,25 @@ def test_marker_records_suite_and_all_covers_ci():
 
 
 def test_rerun_one_shot_semantics():
-    body_r0 = pr_ci_bot.build_comment(
+    body_r0 = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
-    body_r1 = pr_ci_bot.build_comment(
+    body_r1 = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 51, "ci"
     )
     cs0 = [{"id": 1, "user": {"login": "bot"}, "body": body_r0}]
     cs1 = [{"id": 1, "user": {"login": "bot"}, "body": body_r1}]
-    assert pr_ci_bot.find_fresh_comment(cs0, "a" * 40, "b" * 64, 0, "ci")
-    assert not pr_ci_bot.find_fresh_comment(cs0, "a" * 40, "b" * 64, 51, "ci")
-    assert pr_ci_bot.find_fresh_comment(cs1, "a" * 40, "b" * 64, 51, "ci")
-    assert not pr_ci_bot.find_fresh_comment(cs1, "a" * 40, "b" * 64, 52, "ci")
+    assert ci_comments.find_fresh_comment(cs0, "a" * 40, "b" * 64, 0, "ci")
+    assert not ci_comments.find_fresh_comment(cs0, "a" * 40, "b" * 64, 51, "ci")
+    assert ci_comments.find_fresh_comment(cs1, "a" * 40, "b" * 64, 51, "ci")
+    assert not ci_comments.find_fresh_comment(cs1, "a" * 40, "b" * 64, 52, "ci")
 
 
 # --- comment shaping, vetting, links ----------------------------------------
 
 
 def test_comment_layout():
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40,
         sample_checks(),
         "master `.gitcode` @ [11111111](u)",
@@ -405,7 +408,9 @@ def test_comment_layout():
         0,
         "ci",
     )
-    assert f"### CI results for [`{'a' * 8}`]({pr_ci_bot.COMMIT_URL}{'a' * 40})" in body
+    assert (
+        f"### CI results for [`{'a' * 8}`]({ci_comments.COMMIT_URL}{'a' * 40})" in body
+    )
     assert "comment `/rerun` to re-check" in body
     failed_pos, passed_pos = body.find("<details open>"), body.find("<summary>✅")
     assert 0 < failed_pos < passed_pos
@@ -416,17 +421,17 @@ def test_comment_layout():
 def test_comment_gitcode_note_uses_tree_link():
     note = (
         f"This PR updates `.gitcode`, but the checks ran the trusted master copy at "
-        f"{pr_ci_bot.tree_link('f' * 40)}. "
+        f"{ci_comments.tree_link('f' * 40)}. "
         "Ask a `.gitcode` owner to comment `/ci` to re-check with this PR's harness."
     )
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [note], "b" * 64, "c" * 40, 0, "ci"
     )
-    assert note in body and f"{pr_ci_bot.TREE_URL}{'f' * 40}/.gitcode" in body
+    assert note in body and f"{ci_comments.TREE_URL}{'f' * 40}/.gitcode" in body
 
 
 def test_vet_output_redactions():
-    vetted = pr_ci_bot.vet_output(
+    vetted = ci_comments.vet_output(
         "pip install x\n"
         "http_proxy=http://proxy.corp.example:8080\n"
         "MY_API_KEY=supersecret\n"
@@ -441,12 +446,12 @@ def test_vet_output_redactions():
 
 def test_tree_vs_commit_link_forms():
     assert (
-        pr_ci_bot.tree_link("d" * 40)
-        == f"[{'d' * 8}]({pr_ci_bot.TREE_URL}{'d' * 40}/.gitcode)"
+        ci_comments.tree_link("d" * 40)
+        == f"[{'d' * 8}]({ci_comments.TREE_URL}{'d' * 40}/.gitcode)"
     )
     assert (
-        pr_ci_bot.commit_link("e" * 40)
-        == f"[{'e' * 8}]({pr_ci_bot.COMMIT_URL}{'e' * 40})"
+        ci_comments.commit_link("e" * 40)
+        == f"[{'e' * 8}]({ci_comments.COMMIT_URL}{'e' * 40})"
     )
 
 
@@ -463,7 +468,7 @@ def test_ci_results_post_fresh_by_default():
     folded away in a long thread with no notification."""
     client = FakeClient()
     own = bot_comment(11, "bot", "<!-- gvirt-ci-bot:v:sha -->")
-    pr_ci_bot.post_comment(client, 653, [own], "RESULTS", "post", "a" * 40)
+    ci_comments.post_comment(client, 653, [own], "RESULTS", "post", "a" * 40)
     assert client.posted == [(653, "RESULTS")] and not client.patched
 
 
@@ -476,7 +481,7 @@ def test_replace_mode_edits_own_newest_comment_in_place():
     older = bot_comment(11, "bot", "<!-- gvirt-ci-bot:v:sha -->")
     newer = bot_comment(12, "bot", "<!-- gvirt-ci-bot:w:sha -->")
     alien = bot_comment(44, "svc-bot", "<!-- gvirt-ci-bot:x:sha -->")
-    pr_ci_bot.post_comment(
+    ci_comments.post_comment(
         client, 653, [newer, alien, older], "NEW", "replace", "a" * 40
     )
     assert client.patched == [(12, "NEW")] and not client.posted
@@ -485,7 +490,7 @@ def test_replace_mode_edits_own_newest_comment_in_place():
 def test_replace_mode_posts_when_account_owns_no_comment():
     client = FakeClient()
     alien = bot_comment(44, "svc-bot", "<!-- gvirt-ci-bot:x:sha -->")
-    pr_ci_bot.post_comment(client, 653, [alien], "NEW", "replace", "a" * 40)
+    ci_comments.post_comment(client, 653, [alien], "NEW", "replace", "a" * 40)
     assert client.posted == [(653, "NEW")] and not client.patched
 
 
@@ -495,7 +500,7 @@ def test_replace_mode_falls_back_to_posting_when_edit_fails():
     delivered, not lost."""
     client = FakeClient(patch_ok=False)
     own = bot_comment(11, "bot", "<!-- gvirt-ci-bot:v:sha -->")
-    pr_ci_bot.post_comment(client, 653, [own], "NEW", "replace", "a" * 40)
+    ci_comments.post_comment(client, 653, [own], "NEW", "replace", "a" * 40)
     assert client.posted == [(653, "NEW")]
 
 
@@ -508,7 +513,7 @@ def test_find_bot_comments_across_generations():
         11, "bot", "### CI results ...\n<!-- gvirt-ci-bot:oldver:oldsha -->"
     )
     newest = bot_comment(22, "bot", "<!-- gvirt-ci-bot:another:sha -->")
-    assert pr_ci_bot.find_bot_comments([plain, legacy, newest]) == [legacy, newest]
+    assert ci_comments.find_bot_comments([plain, legacy, newest]) == [legacy, newest]
 
 
 def test_instance_lock_admits_one_scan_at_a_time(tmp_path):
@@ -569,13 +574,15 @@ def test_base_is_stale(tmp_path):
         ["git", "init", "-q", "--bare", str(refs)], check=True, capture_output=True
     )
     for ref in ("old", "fresh"):
-        pr_ci_bot.fetch_ref(refs, str(fork), ref, f"refs/prbot/pr-{ref}", shallow=True)
+        ci_harness.fetch_ref(refs, str(fork), ref, f"refs/prbot/pr-{ref}", shallow=True)
     assert (
-        pr_ci_bot.base_is_stale(refs, str(fork), "old", "refs/prbot/pr-old", master_sha)
+        ci_harness.base_is_stale(
+            refs, str(fork), "old", "refs/prbot/pr-old", master_sha
+        )
         is True
     )
     assert (
-        pr_ci_bot.base_is_stale(
+        ci_harness.base_is_stale(
             refs, str(fork), "fresh", "refs/prbot/pr-fresh", master_sha
         )
         is False
@@ -586,33 +593,35 @@ def test_stale_reason_names_the_mismatched_marker_fields():
     """The re-check diagnostic: a same-head comment whose version differs
     (a new bot build re-verifying by design) must be named as such, not
     left to look like a fresh PR head."""
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     own = bot_comment(11, "bot", body)
-    version = pr_ci_bot.BOT_TAG_RE.search(body).group("version")
+    version = ci_comments.BOT_TAG_RE.search(body).group("version")
     assert version != "deadbeef1234"
-    reason = pr_ci_bot.stale_reason([own], "a" * 40, "deadbeef1234", "b" * 64, 0, "ci")
+    reason = ci_comments.stale_reason(
+        [own], "a" * 40, "deadbeef1234", "b" * 64, 0, "ci"
+    )
     assert reason and f"version {version}!=deadbeef1234" in reason
-    assert pr_ci_bot.stale_reason([own], "z" * 40, version, "b" * 64, 0, "ci") is None
-    assert pr_ci_bot.stale_reason([], "a" * 40, version, "b" * 64, 0, "ci") is None
+    assert ci_comments.stale_reason([own], "z" * 40, version, "b" * 64, 0, "ci") is None
+    assert ci_comments.stale_reason([], "a" * 40, version, "b" * 64, 0, "ci") is None
 
 
 def test_freshness_acknowledges_another_bot_account():
     """Cross-instance convergence: a fresh verdict posted by one bot account
     is acknowledged by any other instance, instead of every account
     re-checking and duplicating the results."""
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     other = bot_comment(11, "cibot1", body)
     assert (
-        pr_ci_bot.find_fresh_comment([other], "a" * 40, "b" * 64, 0, "ci") is not None
+        ci_comments.find_fresh_comment([other], "a" * 40, "b" * 64, 0, "ci") is not None
     )
     # A differing version still re-verifies: the other instance runs a
     # different build, and the marker records which one checked.
-    stale = bot_comment(12, "cibot1", body.replace(pr_ci_bot.BOT_VERSION, "a" * 12))
-    assert pr_ci_bot.find_fresh_comment([stale], "a" * 40, "b" * 64, 0, "ci") is None
+    stale = bot_comment(12, "cibot1", body.replace(ci_comments.BOT_VERSION, "a" * 12))
+    assert ci_comments.find_fresh_comment([stale], "a" * 40, "b" * 64, 0, "ci") is None
 
 
 def test_client_login_override_and_resolution_failure(monkeypatch):
@@ -621,16 +630,16 @@ def test_client_login_override_and_resolution_failure(monkeypatch):
     can tell the operator exactly what to fix instead of silently degrading
     replace mode."""
     monkeypatch.setattr(
-        pr_ci_bot.GitCodeClient, "get", lambda self, path: {"login": "from-api"}
+        ci_client.GitCodeClient, "get", lambda self, path: {"login": "from-api"}
     )
-    assert pr_ci_bot.GitCodeClient("t").login == "from-api"
-    assert pr_ci_bot.GitCodeClient("t", login="manual").login == "manual"
+    assert ci_client.GitCodeClient("t").login == "from-api"
+    assert ci_client.GitCodeClient("t", login="manual").login == "manual"
 
     def boom(self, path):
-        raise pr_ci_bot.requests.HTTPError("403 Forbidden")
+        raise ci_client.requests.HTTPError("403 Forbidden")
 
-    monkeypatch.setattr(pr_ci_bot.GitCodeClient, "get", boom)
-    failed = pr_ci_bot.GitCodeClient("t")
+    monkeypatch.setattr(ci_client.GitCodeClient, "get", boom)
+    failed = ci_client.GitCodeClient("t")
     assert failed.login is None and "403" in failed.login_error
 
 
@@ -647,10 +656,11 @@ def test_freshness_matches_the_recorded_715_marker(monkeypatch):
         "user": {"login": "lulina2"},
         "body": f"### CI results for [`{sha[:8]}`]\n<!-- gvirt-ci-bot:{marker} -->",
     }
-    monkeypatch.setattr(pr_ci_bot, "BOT_VERSION", "abffe439ca84")
-    assert pr_ci_bot.find_fresh_comment([comment], sha, digest, 0, "ci") is not None
+    monkeypatch.setattr(ci_comments, "BOT_VERSION", "abffe439ca84")
+    assert ci_comments.find_fresh_comment([comment], sha, digest, 0, "ci") is not None
     assert (
-        pr_ci_bot.stale_reason([comment], sha, "abffe439ca84", digest, 0, "ci") is None
+        ci_comments.stale_reason([comment], sha, "abffe439ca84", digest, 0, "ci")
+        is None
     )
 
 
@@ -880,7 +890,7 @@ def test_drift_planted_clang_format_alt_name_and_codespellignore_detected(tmp_pa
 
 
 def test_pagination_pulls_every_page_and_preserves_params():
-    client = pr_ci_bot.GitCodeClient.__new__(pr_ci_bot.GitCodeClient)
+    client = ci_client.GitCodeClient.__new__(ci_client.GitCodeClient)
     client.session = FakeSession([[{"n": 1}, {"n": 2}], [{"n": 3}]])
     paged = client.get_paged("/pulls", params={"state": "open"}, per_page=2)
     assert [g["n"] for g in paged] == [1, 2, 3]
@@ -912,14 +922,14 @@ def test_default_timeouts():
 
 def test_comment_note_vetted_and_single_line():
     checks = [
-        pr_ci_bot.Check(
+        ci_harness.Check(
             "xlite static checks",
             "failed",
             "",
             "failed hooks: `x` | piped\nGITCODE_TOKEN=leaked\nmore",
         ),
     ]
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, checks, "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     assert "leaked" not in body
@@ -930,8 +940,8 @@ def test_comment_note_vetted_and_single_line():
 
 
 def test_comment_unknown_status_fails_closed():
-    checks = [pr_ci_bot.Check("mystery", "corrupted-json-status", "out", "")]
-    body = pr_ci_bot.build_comment(
+    checks = [ci_harness.Check("mystery", "corrupted-json-status", "out", "")]
+    body = ci_comments.build_comment(
         "a" * 40, checks, "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     assert "❌ Failed" in body  # rendered as failed, no KeyError
@@ -939,7 +949,7 @@ def test_comment_unknown_status_fails_closed():
 
 
 def test_comment_carries_collapsed_ci_commands_reminder():
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
     )
     start = body.find("<summary>CI commands</summary>")
@@ -1124,12 +1134,22 @@ def test_tidy_findings_are_worktree_relative(monkeypatch, tmp_path):
 # --- process_pr integration -------------------------------------------------
 
 
+def patch_log(monkeypatch, sink=None) -> None:
+    """Point every module's log at the sink: the four bot modules each bind
+    log by from-import, so patching one module's name misses the other
+    modules' calls."""
+    if sink is None:
+        sink = lambda msg: None
+    for module in (ci_client, ci_comments, ci_harness, pr_ci_bot):
+        monkeypatch.setattr(module, "log", sink)
+
+
 def run_process_pr(monkeypatch, tmp_path, comments, checks, stale_base=False):
     """Drive process_pr end-to-end with every heavyweight collaborator
     faked — no git, no network, no harness — for an untrusted author so
     the master-copy path runs. Returns the captured log lines."""
     logs = []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: logs.append(msg))
+    patch_log(monkeypatch, logs.append)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -1171,7 +1191,7 @@ def test_process_pr_nudge_survives_check_objects(tmp_path, monkeypatch):
     evaluates on every run — green or failed — so a subscript crashed
     every entry pass after the harness completed, eating the results
     comment (the live !712 local-test crash)."""
-    checks = [pr_ci_bot.Check("xlite static checks", "failed", "boom")]
+    checks = [ci_harness.Check("xlite static checks", "failed", "boom")]
     logs = run_process_pr(monkeypatch, tmp_path, [], checks, stale_base=True)
     assert any("Rebase onto the latest master" in line for line in logs)
     assert any("dry run, comment would be:" in line for line in logs)
@@ -1183,7 +1203,7 @@ def test_process_pr_nudge_survives_check_objects(tmp_path, monkeypatch):
 def marker_comment(
     cid, request, sha, login="bot", created="2026-11-24T10:00:00+08:00", updated=None
 ):
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         sha, sample_checks(), "h", [], "d" * 64, "e" * 40, request, "ci"
     )
     return {
@@ -1196,11 +1216,11 @@ def marker_comment(
 
 
 def test_request_consumed_by_any_marker():
-    assert pr_ci_bot.request_consumed([], 0)
-    assert not pr_ci_bot.request_consumed([], 5)
+    assert ci_comments.request_consumed([], 0)
+    assert not ci_comments.request_consumed([], 5)
     served = [{"id": 1, "user": {}, "body": marker_comment(1, 5, "c" * 40)["body"]}]
-    assert pr_ci_bot.request_consumed(served, 5)
-    assert not pr_ci_bot.request_consumed(served, 6)
+    assert ci_comments.request_consumed(served, 5)
+    assert not ci_comments.request_consumed(served, 6)
     legacy = [
         {
             "id": 1,
@@ -1208,17 +1228,60 @@ def test_request_consumed_by_any_marker():
             "body": "### CI results\n<!-- gvirt-ci-bot:1bef49e286be:abcdef -->",
         }
     ]
-    assert not pr_ci_bot.request_consumed(legacy, 1)
+    assert not ci_comments.request_consumed(legacy, 1)
+
+
+def test_request_consumed_ignores_timeout_notices():
+    """An abandoned run is not an answer: the timeout notice carries the
+    request it was meant to serve, but only the retry's verdict consumes
+    it — the same rule fresh_ci_request already applies to /ci grants."""
+    notice = {
+        "id": 30,
+        "user": {"login": "bot"},
+        "body": ci_comments.build_timeout_comment("c" * 40, 20, "ci"),
+    }
+    assert not ci_comments.request_consumed([notice], 20)
+    verdict = [{"id": 31, "user": {}, "body": marker_comment(31, 20, "c" * 40)["body"]}]
+    assert ci_comments.request_consumed([notice, *verdict], 20)
+
+
+def test_find_fresh_comment_tolerates_a_null_body():
+    """A body of null (an emptied or placeholder comment) reads as no
+    marker — the search must not crash on None; every sibling site guards
+    with `or \"\"`."""
+    comment = {"id": 1, "user": {"login": "bot"}, "body": None}
+    assert (
+        ci_comments.find_fresh_comment([comment], "a" * 40, "d" * 64, 0, "ci") is None
+    )
+
+
+def test_fresh_ci_request_picks_the_greatest_id():
+    """The newest unconsumed /ci is the greatest comment id, never the
+    last in iteration order — the API's ordering is not relied upon, the
+    same rule as latest_rerun_request and find_sha_comment."""
+    later = {
+        "id": 20,
+        "user": {"login": "lulina1"},
+        "body": "/ci",
+        "created_at": "2026-12-01T10:30:00+08:00",
+    }
+    earlier = {
+        "id": 10,
+        "user": {"login": "lulina1"},
+        "body": "/ci",
+        "created_at": "2026-12-01T10:00:00+08:00",
+    }
+    assert ci_comments.fresh_ci_request([later, earlier], {"lulina1"}) == 20
 
 
 def test_command_label_classification():
-    assert pr_ci_bot.command_label("/ci all") == "/ci all"
-    assert pr_ci_bot.command_label("/ci all extra") == "/ci all"
-    assert pr_ci_bot.command_label("  /ci") == "/ci"
-    assert pr_ci_bot.command_label("/rerun") == "/rerun"
-    assert pr_ci_bot.command_label("/cider") is None
-    assert pr_ci_bot.command_label("✅ `/rerun` consumed") is None
-    assert pr_ci_bot.command_label("review comment") is None
+    assert ci_comments.command_label("/ci all") == "/ci all"
+    assert ci_comments.command_label("/ci all extra") == "/ci all"
+    assert ci_comments.command_label("  /ci") == "/ci"
+    assert ci_comments.command_label("/rerun") == "/rerun"
+    assert ci_comments.command_label("/cider") is None
+    assert ci_comments.command_label("✅ `/rerun` consumed") is None
+    assert ci_comments.command_label("review comment") is None
 
 
 def test_ack_commands_serves_only_consumed_authorized():
@@ -1231,7 +1294,7 @@ def test_ack_commands_serves_only_consumed_authorized():
         {"id": 5, "user": {"login": "someone"}, "body": "/rerun"},
         {"id": 6, "user": {"login": "author"}, "body": "/rerun"},
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author")
     assert len(client.posted) == 1
     pr, body = client.posted[0]
     assert pr == 700
@@ -1253,7 +1316,7 @@ def test_ack_commands_any_account_ack_counts():
         },
         marker_comment(5, 2, "c" * 40),
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author")
     assert client.posted == []
 
 
@@ -1264,7 +1327,7 @@ def test_ack_commands_posted_id_extends_anchor():
         marker_comment(3, 2, "c" * 40),
         {"id": 4, "user": {"login": "lulina1"}, "body": "/ci all"},
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author", 9)
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author", 9)
     assert [body for _, body in client.posted] == [
         "✅ `/rerun` (comment 2) consumed — CI results in [comment 9](https://atomgit.com/openeuler/GVirt/pull/700#tid-9).\n<!-- gvirt-ci-ack:2 -->",
         "✅ `/ci all` (comment 4) consumed — CI results in [comment 9](https://atomgit.com/openeuler/GVirt/pull/700#tid-9).\n<!-- gvirt-ci-ack:4 -->",
@@ -1277,19 +1340,19 @@ def test_ack_commands_dry_run_posts_nothing():
         {"id": 2, "user": {"login": "lulina1"}, "body": "/rerun"},
         marker_comment(3, 2, "c" * 40),
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author", dry_run=True)
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author", dry_run=True)
     assert client.posted == []
 
 
 def test_post_comment_returns_delivered_id():
     client = FakeClient()
-    assert pr_ci_bot.post_comment(client, 653, [], "RESULTS", "post", "a" * 40) == (
+    assert ci_comments.post_comment(client, 653, [], "RESULTS", "post", "a" * 40) == (
         901,
         False,
         "d901",
     )
     own = bot_comment(11, "bot", "<!-- gvirt-ci-bot:v:sha -->")
-    assert pr_ci_bot.post_comment(client, 653, [own], "NEW", "replace", "a" * 40) == (
+    assert ci_comments.post_comment(client, 653, [own], "NEW", "replace", "a" * 40) == (
         11,
         True,
         None,
@@ -1305,7 +1368,7 @@ def test_ack_link_uses_platform_comment_url_with_discussion():
     client = FakeClient()
     anchor = sha_marker_comment(3, "c" * 40)
     anchor["discussion_id"] = "d1"
-    pr_ci_bot.ack_commands(
+    ci_comments.ack_commands(
         client,
         700,
         [{"id": 2, "user": {"login": "lulina1"}, "body": "/rerun"}, anchor],
@@ -1317,7 +1380,7 @@ def test_ack_link_uses_platform_comment_url_with_discussion():
         "[comment 3](https://atomgit.com/openeuler/GVirt/pull/700?did=d1#tid-3)" in body
     )
     client = FakeClient()
-    pr_ci_bot.ack_commands(
+    ci_comments.ack_commands(
         client,
         700,
         [{"id": 2, "user": {"login": "lulina1"}, "body": "/rerun"}, anchor],
@@ -1396,7 +1459,7 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [marker_comment(10, 5, "c" * 40), rerun]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -1441,7 +1504,7 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
 
 
 def sha_marker_comment(cid, sha, login="bot", request=0):
-    body = pr_ci_bot.build_comment(
+    body = ci_comments.build_comment(
         sha, sample_checks(), "h", [], "d" * 64, "e" * 40, request, "ci"
     )
     return {"id": cid, "user": {"login": login}, "body": body}
@@ -1454,7 +1517,7 @@ def test_advance_overwrites_own_same_sha_comment():
     client = FakeClient()
     same = sha_marker_comment(11, "a" * 40)
     other = sha_marker_comment(12, "f" * 40)
-    assert pr_ci_bot.post_comment(
+    assert ci_comments.post_comment(
         client, 653, [same, other], "NEW", "advance", "a" * 40
     ) == (11, True, None)
     assert client.patched == [(11, "NEW")] and not client.posted
@@ -1463,7 +1526,9 @@ def test_advance_overwrites_own_same_sha_comment():
 def test_advance_posts_when_no_same_sha_comment():
     client = FakeClient()
     other = sha_marker_comment(12, "f" * 40)
-    assert pr_ci_bot.post_comment(client, 653, [other], "NEW", "advance", "a" * 40) == (
+    assert ci_comments.post_comment(
+        client, 653, [other], "NEW", "advance", "a" * 40
+    ) == (
         901,
         False,
         "d901",
@@ -1476,7 +1541,9 @@ def test_advance_cannot_edit_another_accounts_same_sha_comment():
     re-check of the same head falls back to posting."""
     client = FakeClient()
     alien = sha_marker_comment(11, "a" * 40, login="svc-bot")
-    assert pr_ci_bot.post_comment(client, 653, [alien], "NEW", "advance", "a" * 40) == (
+    assert ci_comments.post_comment(
+        client, 653, [alien], "NEW", "advance", "a" * 40
+    ) == (
         901,
         False,
         "d901",
@@ -1487,7 +1554,9 @@ def test_advance_cannot_edit_another_accounts_same_sha_comment():
 def test_advance_falls_back_to_posting_when_edit_fails():
     client = FakeClient(patch_ok=False)
     same = sha_marker_comment(11, "a" * 40)
-    assert pr_ci_bot.post_comment(client, 653, [same], "NEW", "advance", "a" * 40) == (
+    assert ci_comments.post_comment(
+        client, 653, [same], "NEW", "advance", "a" * 40
+    ) == (
         901,
         False,
         "d901",
@@ -1501,7 +1570,7 @@ def test_ack_commands_note_in_place_delivery():
         {"id": 2, "user": {"login": "lulina1"}, "body": "/rerun"},
         sha_marker_comment(3, "c" * 40),
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author", 9, True)
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author", 9, True)
     assert [body for _, body in client.posted] == [
         (
             "✅ `/rerun` (comment 2) consumed — CI results updated in place in "
@@ -1521,7 +1590,7 @@ def test_process_pr_rerun_updates_same_sha_comment_in_place(tmp_path, monkeypatc
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [rerun, same_sha]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -1591,7 +1660,7 @@ def test_newest_harness_commit(tmp_path):
     (repo / "README").write_text("x\n")
     sh("git", "add", ".", cwd=repo)
     sh("git", "commit", "-qm", "root", cwd=repo)
-    assert pr_ci_bot.newest_harness_commit(repo, "HEAD", []) is None
+    assert ci_harness.newest_harness_commit(repo, "HEAD", []) is None
     (repo / ".gitcode").mkdir()
     (repo / ".gitcode" / "CODEOWNERS").write_text("/.gitcode @x\n")
     sh("git", "add", ".", cwd=repo)
@@ -1599,12 +1668,12 @@ def test_newest_harness_commit(tmp_path):
     harness1 = rev(repo)
     (repo / "README").write_text("y\n")
     sh("git", "commit", "-qam", "doc", cwd=repo)
-    assert pr_ci_bot.newest_harness_commit(repo, "HEAD", []) == harness1
+    assert ci_harness.newest_harness_commit(repo, "HEAD", []) == harness1
     (repo / ".gitcode" / "ci.toml").write_text("[harness]\n")
     sh("git", "add", ".", cwd=repo)
     sh("git", "commit", "-qm", "harness2", cwd=repo)
     harness2 = rev(repo)
-    assert pr_ci_bot.newest_harness_commit(repo, "HEAD", []) == harness2
+    assert ci_harness.newest_harness_commit(repo, "HEAD", []) == harness2
 
 
 def test_fresh_ci_request_only_unconsumed_owner_commands():
@@ -1617,7 +1686,7 @@ def test_fresh_ci_request_only_unconsumed_owner_commands():
         },
         marker_comment(10, 0, "c" * 40),
     ]
-    assert pr_ci_bot.fresh_ci_request(served, {"lulina1"}) is None
+    assert ci_comments.fresh_ci_request(served, {"lulina1"}) is None
     fresh = [
         marker_comment(10, 0, "c" * 40),
         {
@@ -1627,7 +1696,7 @@ def test_fresh_ci_request_only_unconsumed_owner_commands():
             "created_at": "2026-11-24T10:30:00+08:00",
         },
     ]
-    assert pr_ci_bot.fresh_ci_request(fresh, {"lulina1"}) == 20
+    assert ci_comments.fresh_ci_request(fresh, {"lulina1"}) == 20
     alien = [
         {
             "id": 30,
@@ -1636,7 +1705,7 @@ def test_fresh_ci_request_only_unconsumed_owner_commands():
             "created_at": "2026-11-24T10:40:00+08:00",
         }
     ]
-    assert pr_ci_bot.fresh_ci_request([*fresh, *alien], {"lulina1"}) == 20
+    assert ci_comments.fresh_ci_request([*fresh, *alien], {"lulina1"}) == 20
 
 
 def test_fresh_ci_request_consumed_by_in_place_update():
@@ -1658,7 +1727,7 @@ def test_fresh_ci_request_consumed_by_in_place_update():
         "created_at": "2026-11-24T10:30:00+08:00",
     }
     assert (
-        pr_ci_bot.fresh_ci_request([patched, ci_after_post_before_patch], {"lulina1"})
+        ci_comments.fresh_ci_request([patched, ci_after_post_before_patch], {"lulina1"})
         is None
     )
 
@@ -1682,7 +1751,7 @@ def run_stacked_process_pr(
     (wt / ".gitcode" / "run_ci_checks.py").write_text("# pr harness\n")
     scripts = []
     logs = []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: logs.append(msg))
+    patch_log(monkeypatch, logs.append)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: wt)
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -1715,7 +1784,7 @@ def run_stacked_process_pr(
     }
     master = {
         "owners": {"lulina1"},
-        "digest": pr_ci_bot.gitcode_digest(wt, set(), []) if same_digest else "d" * 64,
+        "digest": ci_harness.gitcode_digest(wt, set(), []) if same_digest else "d" * 64,
         "harness_anchor": anchor,
         "script": tmp_path / "master-script.py",
         "sha": "e" * 40,
@@ -1857,27 +1926,27 @@ def test_ref_contains_states(tmp_path):
     sh("git", "push", "-q", "origin", "HEAD:refs/heads/side", cwd=src)
     refs = tmp_path / "refs.git"
     sh("git", "init", "-q", "--bare", str(refs))
-    pr_ci_bot.fetch_ref(
+    ci_harness.fetch_ref(
         refs, str(origin), "refs/heads/pr", "refs/prbot/pr-1", shallow=True
     )
-    pr_ci_bot.fetch_ref(
+    ci_harness.fetch_ref(
         refs, str(origin), "refs/heads/side", "refs/prbot/side", shallow=True
     )
     url = str(origin)
     assert (
-        pr_ci_bot.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", root)
+        ci_harness.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", root)
         is True
     )
     assert (
-        pr_ci_bot.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", tip)
+        ci_harness.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", tip)
         is True
     )
     assert (
-        pr_ci_bot.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", side)
+        ci_harness.ref_contains(refs, url, "refs/heads/pr", "refs/prbot/pr-1", side)
         is False
     )
     assert (
-        pr_ci_bot.ref_contains(
+        ci_harness.ref_contains(
             refs, f"{origin}-missing", "refs/heads/pr", "refs/prbot/pr-1", tip
         )
         is None
@@ -1897,7 +1966,7 @@ def test_process_pr_rerun_after_verdict_acked_on_in_place_update(tmp_path, monke
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [verdict, rerun]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -1948,7 +2017,7 @@ def test_back_fill_acks_rerun_served_by_in_place_update():
     client = FakeClient()
     rerun = {"id": 40, "user": {"login": "lulina1"}, "body": "/rerun"}
     patched = sha_marker_comment(30, "b" * 40, request=40)
-    pr_ci_bot.ack_commands(client, 700, [rerun, patched], {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, [rerun, patched], {"lulina1"}, "author")
     assert len(client.posted) == 1
     _, body = client.posted[0]
     assert (
@@ -1974,7 +2043,7 @@ def test_ack_replies_into_the_command_thread():
         },
         sha_marker_comment(3, "c" * 40),
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author")
     expected = (
         "✅ `/rerun` (comment 2) consumed — CI results in "
         "[comment 3](https://atomgit.com/openeuler/GVirt/pull/700#tid-3)."
@@ -1995,7 +2064,7 @@ def test_ack_falls_back_when_the_reply_fails():
         },
         sha_marker_comment(3, "c" * 40),
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author")
     assert len(client.posted) == 1 and not client.replies
     _, body = client.posted[0]
     assert "<!-- gvirt-ci-ack:2 -->" in body
@@ -2016,7 +2085,7 @@ def test_process_pr_acks_rerun_as_a_threaded_reply(tmp_path, monkeypatch):
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [verdict, rerun]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -2081,7 +2150,7 @@ def test_ack_marker_in_a_reply_stops_re_acking():
             "\n<!-- gvirt-ci-ack:2 -->",
         },
     ]
-    pr_ci_bot.ack_commands(client, 700, comments, {"lulina1"}, "author")
+    ci_comments.ack_commands(client, 700, comments, {"lulina1"}, "author")
     assert not client.replies and not client.posted
 
 
@@ -2093,15 +2162,15 @@ def test_timeout_comment_is_stale_and_overwritten():
     matches a real one, so the next scan always re-checks; its marker still
     names the head sha, so advance mode patches the eventual results into
     the same comment — one slot per head, no spam."""
-    body = pr_ci_bot.build_timeout_comment("b" * 40, 20, "ci")
+    body = ci_comments.build_timeout_comment("b" * 40, 20, "ci")
     assert "Timed out" in body
     notice = {"id": 30, "user": {"login": "bot"}, "body": body}
-    m = pr_ci_bot.BOT_TAG_RE.search(body)
+    m = ci_comments.BOT_TAG_RE.search(body)
     assert m and m.group("sha") == "b" * 40 and m.group("digest") == "0" * 64
-    assert not pr_ci_bot.find_fresh_comment([notice], "b" * 40, "d" * 64, 20, "ci")
-    assert pr_ci_bot.find_sha_comment([notice], "b" * 40, "bot")["id"] == 30
+    assert not ci_comments.find_fresh_comment([notice], "b" * 40, "d" * 64, 20, "ci")
+    assert ci_comments.find_sha_comment([notice], "b" * 40, "bot")["id"] == 30
     client = FakeClient()
-    pr_ci_bot.post_comment(client, 653, [notice], "NEW", "advance", "b" * 40)
+    ci_comments.post_comment(client, 653, [notice], "NEW", "advance", "b" * 40)
     assert client.patched == [(30, "NEW")] and not client.posted
 
 
@@ -2120,11 +2189,11 @@ def test_process_pr_timeout_posts_notice_and_moves_on(tmp_path, monkeypatch):
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [verdict, rerun]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(
         pr_ci_bot,
         "fetch_ref",
-        lambda *a, **k: (_ for _ in ()).throw(pr_ci_bot.PrTimeout()),
+        lambda *a, **k: (_ for _ in ()).throw(ci_harness.PrTimeout()),
     )
     args = argparse.Namespace(
         local_test=True,
@@ -2154,7 +2223,7 @@ def test_process_pr_timeout_posts_notice_and_moves_on(tmp_path, monkeypatch):
     ((pr_no, notice),) = client.posted
     assert pr_no == 712 and "Timed out" in notice
     assert (
-        f"<!-- gvirt-ci-bot:{pr_ci_bot.BOT_VERSION}:"
+        f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:"
         f"{'b' * 40}:{'0' * 64}:{'0' * 40}:40:ci -->" in notice
     )
     ((pr_no, discussion, ack_body),) = client.replies
@@ -2169,13 +2238,13 @@ def test_env_int_rejects_bad_values(monkeypatch):
     error, not its import (a malformed value), and never silently disarm
     (a zero would read as setitimer-cancel)."""
     monkeypatch.delenv("XLITE_CI_PER_PR_TIMEOUT", raising=False)
-    assert pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 600
+    assert ci_harness.env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 600
     monkeypatch.setenv("XLITE_CI_PER_PR_TIMEOUT", "120")
-    assert pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 120
+    assert ci_harness.env_int("XLITE_CI_PER_PR_TIMEOUT", 600) == 120
     for bad in ("10m", "", "0", "-5"):
         monkeypatch.setenv("XLITE_CI_PER_PR_TIMEOUT", bad)
         with pytest.raises(SystemExit):
-            pr_ci_bot._env_int("XLITE_CI_PER_PR_TIMEOUT", 600)
+            ci_harness.env_int("XLITE_CI_PER_PR_TIMEOUT", 600)
 
 
 def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
@@ -2191,7 +2260,7 @@ def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
         captured.append(signal.getitimer(signal.ITIMER_REAL)[0])
         return sample_checks()
 
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
@@ -2229,9 +2298,9 @@ def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
     pr_ci_bot.process_pr(client, pr, args, master)
     (window,) = captured
     assert (
-        pr_ci_bot.HARNESS_TIMEOUT
+        ci_harness.HARNESS_TIMEOUT
         < window
-        <= pr_ci_bot.PER_PR_TIMEOUT + pr_ci_bot.HARNESS_TIMEOUT
+        <= ci_harness.PER_PR_TIMEOUT + ci_harness.HARNESS_TIMEOUT
     )
     assert signal.getitimer(signal.ITIMER_REAL)[0] == 0.0
 
@@ -2250,11 +2319,11 @@ def test_fresh_ci_survives_a_timeout_notice():
     notice = {
         "id": 30,
         "user": {"login": "bot"},
-        "body": pr_ci_bot.build_timeout_comment("c" * 40, 0, "ci"),
+        "body": ci_comments.build_timeout_comment("c" * 40, 0, "ci"),
         "created_at": "2026-12-01T10:40:00+08:00",
         "updated_at": "2026-12-01T10:40:00+08:00",
     }
-    assert pr_ci_bot.fresh_ci_request([served, ci, notice], {"lulina1"}) == 20
+    assert ci_comments.fresh_ci_request([served, ci, notice], {"lulina1"}) == 20
 
 
 def test_timeout_notice_targets_the_verdict_slot_under_replace(tmp_path, monkeypatch):
@@ -2280,11 +2349,11 @@ def test_timeout_notice_targets_the_verdict_slot_under_replace(tmp_path, monkeyp
     client.get_pr_head = lambda n: {"sha": "b" * 40}
     client.get_pr_comments = lambda n: [rerun, verdict, ack]
     client.get_pr_files = lambda n: []
-    monkeypatch.setattr(pr_ci_bot, "log", lambda msg: None)
+    patch_log(monkeypatch)
     monkeypatch.setattr(
         pr_ci_bot,
         "fetch_ref",
-        lambda *a, **k: (_ for _ in ()).throw(pr_ci_bot.PrTimeout()),
+        lambda *a, **k: (_ for _ in ()).throw(ci_harness.PrTimeout()),
     )
     args = argparse.Namespace(
         local_test=True,
@@ -2323,11 +2392,11 @@ def test_run_cmd_kills_the_tree_on_watchdog_fire(tmp_path):
     from the group lingers after the raise."""
     import time as time_mod
 
-    signal.signal(signal.SIGALRM, pr_ci_bot._raise_pr_timeout)
+    signal.signal(signal.SIGALRM, ci_harness.raise_pr_timeout)
     signal.setitimer(signal.ITIMER_REAL, 0.5)
     try:
-        with pytest.raises(pr_ci_bot.PrTimeout):
-            pr_ci_bot.run_cmd(["sh", "-c", "sleep 30.5 & wait"], tmp_path, 60)
+        with pytest.raises(ci_harness.PrTimeout):
+            ci_harness.run_cmd(["sh", "-c", "sleep 30.5 & wait"], tmp_path, 60)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     time_mod.sleep(0.2)
@@ -2335,3 +2404,167 @@ def test_run_cmd_kills_the_tree_on_watchdog_fire(tmp_path):
         ["pgrep", "-f", "sleep 30.5"], capture_output=True, text=True, check=False
     )
     assert leftover.returncode != 0
+
+
+def test_ack_backfill_around_a_timeout_notice():
+    """Back-fill around an abandoned run: the /rerun that triggered the
+    notice is served (older than the notice — advance mode will overwrite
+    the notice's slot with the retry's verdict), while a /rerun whose id
+    the notice RECORDED stays un-acked: advance mode patches the notice
+    into an old comment while the recorded request is the new /rerun's
+    id, so the request can exceed the notice's own id — the max_request
+    stat must skip the notice's marker or that /rerun reads as served by
+    a run that never delivered a verdict."""
+    rerun = {
+        "id": 20,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d20",
+    }
+    notice = {
+        "id": 25,
+        "user": {"login": "bot"},
+        "body": ci_comments.build_timeout_comment("c" * 40, 30, "ci"),
+        "created_at": "2026-12-01T10:40:00+08:00",
+        "updated_at": "2026-12-01T10:40:00+08:00",
+    }
+    newer = {
+        "id": 30,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d30",
+    }
+    client = FakeClient()
+    ci_comments.ack_commands(
+        client, 712, [rerun, notice, newer], {"lulina1"}, "someone", 0, False, False
+    )
+    assert [r[1] for r in client.replies] == ["d20"]
+    assert not client.posted
+
+
+def test_injected_markers_in_check_output_are_neutralized():
+    """Check output is PR-influenced text that lands above the real
+    marker in the posted comment: an injected `<!-- gvirt-ci-bot:...
+    -->` line would otherwise sit ahead of it in every consumer's
+    first-match search. vet_output breaks the HTML-comment syntax at
+    write time; check names get the same treatment (pipes stripped,
+    markers broken) so they cannot break the table or summary."""
+    forged = (
+        f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
+        f"{'d' * 64}:{'e' * 40}:999999:ci -->"
+    )
+    checks = [ci_harness.Check("bad | name <!--", "passed", forged)]
+    body = ci_comments.build_comment(
+        "c" * 40, checks, "h", [], "d" * 64, "e" * 40, 0, "ci"
+    )
+    # The injected marker never survives into the posted text, while the
+    # real trailing marker is intact and remains the only raw one; the
+    # name's pipe is stripped so the table stays well-formed.
+    assert "&lt;!--" in body
+    assert body.count("<!-- gvirt-ci-bot:") == 1
+    assert "bad | name" not in body
+
+
+def test_marker_consumers_read_the_trailing_marker():
+    """The reader-side half of the injection rule: every marker consumer
+    takes the LAST match in a body, so a forged marker that lands ahead
+    of the real one — same body, as check output would place it — cannot
+    shadow it: a huge forged request id must not consume pending
+    commands, and a forged digest must not read as this run's verdict."""
+    real = marker_comment(10, 5, "c" * 40)
+    forged = (
+        f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
+        f"{'f' * 64}:{'e' * 40}:999999:ci -->\n"
+    )
+    combined = {"id": 10, "user": {"login": "bot"}, "body": forged + real["body"]}
+    # request_consumed: the real marker's request (5) governs, not 999999.
+    assert not ci_comments.request_consumed([combined], 6)
+    assert ci_comments.request_consumed([combined], 5)
+    # find_fresh_comment: the real digest governs, not the forged one.
+    assert (
+        ci_comments.find_fresh_comment([combined], "c" * 40, "d" * 64, 5, "ci")
+        is not None
+    )
+
+
+def test_vet_output_redacts_auth_header_shapes():
+    """Header echoes a tool may print — authorization headers (scheme and
+    credential), hyphenated key names — are secret-bearing text that must
+    never land in a public comment."""
+    vetted = ci_comments.vet_output(
+        "Authorization: Bearer abc123\nx-api-key: k1\ntoken=zzz\nplain: line\n"
+    )
+    assert "abc123" not in vetted
+    assert "Bearer" not in vetted
+    assert "k1" not in vetted
+    assert "zzz" not in vetted
+    assert "plain: line" in vetted
+
+
+def test_run_harness_fails_closed_on_empty_results(tmp_path, monkeypatch):
+    """A harness that runs zero checks did not produce results: an empty
+    checks list would render as a green table with no rows — the same
+    false success the unreadable-json fallback exists to prevent."""
+    args = argparse.Namespace(
+        worktree_root=str(tmp_path), vllm_ascend_dir=None, vllm_dir=None
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    def fake_run_cmd(cmd, cwd, timeout, env=None):
+        out = tmp_path / "ci-results" / f"{wt.name}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text('{"checks": []}')
+        return "", 0
+
+    monkeypatch.setattr(ci_harness, "run_cmd", fake_run_cmd)
+    checks = ci_harness.run_harness(tmp_path / "script.py", wt, args)
+    assert len(checks) == 1
+    assert checks[0].status == "failed"
+    assert checks[0].note == "harness did not produce results"
+
+
+def test_ensure_master_worktree_rebuilds_a_broken_worktree(tmp_path):
+    """A master directory that is no longer a valid worktree (a failed
+    add, an externally cleaned .git link) must heal via the rebuild
+    branch, not abort every scan with an escaping rev-parse error."""
+    import subprocess
+
+    def sh(*cmd, cwd=None):
+        subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    sh("git", "init", "-q", "-b", "master", str(seed))
+    sh("git", "config", "user.email", "t@t", cwd=seed)
+    sh("git", "config", "user.name", "t", cwd=seed)
+    (seed / "f").write_text("x\n")
+    sh("git", "add", ".", cwd=seed)
+    sh("git", "commit", "-q", "-m", "x", cwd=seed)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=seed,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    repo = tmp_path / "refs.git"
+    sh("git", "init", "-q", "--bare", str(repo))
+    sh("git", "push", "-q", str(repo), "HEAD:refs/heads/master", cwd=seed)
+    root = tmp_path / "root"
+    broken = root / "master"
+    broken.mkdir(parents=True)  # a plain directory: rev-parse fails on it
+    wt = ci_harness.ensure_master_worktree(repo, root, sha)
+    assert (wt / "f").read_text() == "x\n"
+
+
+def test_client_login_degrades_on_a_wrong_user_payload(monkeypatch):
+    """A /user response that is not the expected object degrades exactly
+    like a failed request: login None, the reason recorded — not an
+    AttributeError out of the constructor."""
+    monkeypatch.setattr(
+        ci_client.GitCodeClient, "get", lambda self, path: ["not", "a", "dict"]
+    )
+    degraded = ci_client.GitCodeClient("t")
+    assert degraded.login is None
+    assert degraded.login_error
