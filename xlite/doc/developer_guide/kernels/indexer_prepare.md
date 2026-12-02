@@ -53,7 +53,7 @@ indexer_prepare_<dtype>(GM_ADDR kw, GM_ADDR kNorm, GM_ADDR kNormBias, GM_ADDR fr
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |---|---|---|---|---|
-| kw | 输入/输出 | `[token_num, index_head_dim + index_n_heads]` | fp16 / bf16 | indexer K 投影。前 `index_head_dim` 列为 LN 输入;启用 cache 时 kw 只读,尾列在长序列路径下被原地缩放 |
+| kw | 输入/输出 | `[token_num, index_head_dim + index_n_heads]` | fp16 / bf16 | indexer K 投影。前 `index_head_dim` 列为 LN 输入;启用 cache 时 kw 只读,尾列在长序列路径下被原地缩放;行宽须为 16 元素(32B)倍数(见"行宽对齐约束") |
 | kNorm | 输入 | `[index_head_dim]` | fp32(或与 kw 同 dtype) | LayerNorm weight |
 | kNormBias | 输入 | `[index_head_dim]` | fp32(或与 kw 同 dtype) | LayerNorm bias |
 | freqs | 输入 | `[max_seq_len, rope_head_dim/2]` complex(即 `[max_seq_len, rope_head_dim]` float 交错 cos/sin) | fp32 | 预计算的 RoPE 频率表,按 token 绝对位置索引 |
@@ -67,6 +67,10 @@ indexer_prepare_<dtype>(GM_ADDR kw, GM_ADDR kNorm, GM_ADDR kNormBias, GM_ADDR fr
 | norm_in_fp32 | — | 标量 | bool | kNorm/kNormBias 是否为 fp32(host 侧由 dtype 推断) |
 | scale | — | 标量 | float | 长序列路径的头权重缩放系数(测试中为 `1/sqrt(n_heads*head_dim)`) |
 | top_k / is_long | — | 标量 | uint32 / bool | muls 门控阈值与长序列开关 |
+
+### 行宽对齐约束
+
+kw 行以 `n_cols = index_head_dim + index_n_heads` 定址,行装载为块对齐 `DataCopy`。行宽非 16 元素(32B)倍数时,行 GM 地址非 32B 对齐且按 32B 取整的装载越出行尾——设备以 507035 拒绝;host 侧 `XliteOpIndexerPrepare` 以 `%16` 校验 fail fast(见 `tests/kernels/test_indexer_prepare.py` 的 `test_indexer_prepare_unaligned_rows_rejected`)。C8 路径行装载为 `DataCopyPad`,支持 padded 行宽,无此约束。
 
 ## 支持的数据类型
 

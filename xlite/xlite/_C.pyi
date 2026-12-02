@@ -3150,7 +3150,8 @@ def indexer_prepare(
     Args:
         rt (Runtime): Native runtime handle.
         kw (torch.Tensor): ``[token_num, index_head_dim + index_n_heads]`` per token, fp16
-            or bf16 (norm/rope/muls slices written in place).
+            or bf16 (norm/rope/muls slices written in place). The row width must be
+            a multiple of 16 elements (32B); the host rejects otherwise.
         k_norm (torch.Tensor): LayerNorm weight ``[index_head_dim]``, model dtype or fp32.
         k_norm_bias (torch.Tensor): LayerNorm bias ``[index_head_dim]``, model dtype or fp32.
         freqs (torch.Tensor): Precomputed rotary freqs_cis (TTTWWW layout), shape
