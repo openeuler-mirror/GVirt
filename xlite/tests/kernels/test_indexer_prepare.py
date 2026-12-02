@@ -276,5 +276,61 @@ def test_indexer_prepare(runtime, model, work_cfg, topK):
     )
 
 
+# kw row widths (index_head_dim, index_n_heads) that are not 16-element
+# multiples: head tail misaligned, dim misaligned, and an odd width.
+UNALIGNED_DIMS = [(128, 30), (120, 32), (128, 1)]
+
+
+def _rejection_inputs(num_tokens, index_head_dim, index_n_heads, rope_head_dim, dtype):
+    """Minimal input set for a rejection test; the op throws before any launch."""
+    total_dim = index_head_dim + index_n_heads
+    with torch.device("npu"):
+        kw = torch.zeros(num_tokens, total_dim, dtype=dtype)
+        k_norm = torch.ones(index_head_dim, dtype=torch.float32)
+        k_norm_bias = torch.zeros(index_head_dim, dtype=torch.float32)
+        freqs_cis = precompute_freqs_cis(rope_head_dim, 8)
+        position = torch.arange(num_tokens, dtype=torch.int64)
+        index_k_cache = torch.zeros(1, BLOCK_SIZE, 1, index_head_dim, dtype=dtype)
+        slot_mapping = torch.arange(num_tokens, dtype=torch.int32)
+        q = torch.zeros(num_tokens, index_n_heads * index_head_dim, dtype=dtype)
+    return kw, k_norm, k_norm_bias, freqs_cis, position, index_k_cache, slot_mapping, q
+
+
+@pytest.mark.parametrize("dims", UNALIGNED_DIMS, ids=lambda d: f"h{d[0]}n{d[1]}")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+def test_indexer_prepare_unaligned_rows_rejected(runtime, dims, dtype):
+    """A kw row width not a multiple of 16 (32B) must be rejected by the host.
+
+    The float path stages whole rows through 32B-aligned DMA windows; a
+    non-multiple width misaligns the row addresses and reads past the row
+    end (device 507035).
+    """
+    index_head_dim, index_n_heads = dims
+    assert (index_head_dim + index_n_heads) % 16 != 0
+    kw, k_norm, k_norm_bias, freqs_cis, position, index_k_cache, slot_mapping, q = _rejection_inputs(
+        4, index_head_dim, index_n_heads, 64, dtype
+    )
+    with pytest.raises(RuntimeError, match="multiple of 16"):
+        indexer_prepare(
+            runtime,
+            kw,
+            k_norm,
+            k_norm_bias,
+            freqs_cis,
+            position,
+            index_head_dim,
+            index_n_heads,
+            64,
+            BLOCK_SIZE,
+            index_k_cache,
+            slot_mapping,
+            NORM_EPS,
+            q,
+            1.0,
+            2048,
+            False,
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

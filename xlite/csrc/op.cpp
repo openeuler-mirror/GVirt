@@ -2003,6 +2003,19 @@ void XliteOpIndexerPrepare(XRuntime &rt, XTensor &kw, const XTensor &kNorm,
         return;
     }
 
+    // The float path stages whole kw rows through 32B-aligned DMA windows
+    // addressed by indexHeadDim + indexNHeads: a width that is not a 32B
+    // multiple misaligns the row addresses and reads past the row end
+    // (device 507035). Reject here instead of letting the kernel die on the
+    // device. The C8 path needs no check: its row loads go through DataCopyPad
+    // with a byte-granular row gap.
+    if ((indexHeadDim + indexNHeads) % 16 != 0) {  // 32B / 2B dtype = 16 elements
+        throw std::runtime_error(std::string(__func__) +
+                                 ": kw row width (indexHeadDim + indexNHeads) must be a "
+                                 "multiple of 16 (32B) for fp16/bf16 rows, got " +
+                                 std::to_string(indexHeadDim + indexNHeads));
+    }
+
     KERNEL_PTR_TYPE(indexer_prepare) * launchKernel;
     if (kw.dtype == FP16 &&
         (EachXDtype(FP16, kNorm, kNormBias) || EachXDtype(FP32, kNorm, kNormBias))) {
