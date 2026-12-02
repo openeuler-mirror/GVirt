@@ -73,11 +73,12 @@ public:
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-            // Raw UB dereference (legacy *val): GetValue carries the
-            // __inout_pipe__("S") attribute, so the compiler inserts implicit
-            // per-read pipe-dependency handling into this spin loop. The
-            // ordering is already fully covered by the MTE2_S flag pair above.
-        } while (*reinterpret_cast<__ubuf__ int32_t *>(val.GetPhyAddr()) < waitPrevGeneration);
+            // Experiment R1: GetValue restored in the generation-poll loop.
+            // The raw UB deref saved the __inout_pipe__(S) per-read handling but
+            // msprof shows allrea avg +24.5% on the fixed side; the implicit
+            // pipe semantics appear to matter for how fast this loop observes
+            // the peer's update.
+        } while (val.GetValue(0) < waitPrevGeneration);
         waitPrevGeneration++;
     }
 

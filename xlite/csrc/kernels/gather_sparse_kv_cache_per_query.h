@@ -116,7 +116,10 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
                 SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
                 WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
             }
-            cachedLen = groupCachedLensUb.GetValue(query - queryWindowBegin);
+            // Raw UB deref (GetValue's __inout_pipe__(S) drops out): the
+            // MTE2_S pair above orders the window DMA into groupCachedLensUb.
+            cachedLen = *(reinterpret_cast<__ubuf__ int32_t *>(groupCachedLensUb.GetPhyAddr()) +
+                          (query - queryWindowBegin));
             lastQuery = query;
         }
         // Metadata already includes preceding tokens within this query's request.
@@ -124,6 +127,8 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         bool denseRow = numCandidates <= topK;
         int32_t chunkLen =
             MAX(0, MIN(CNT_ONE_LOOP, MIN(numCandidates, (int32_t)topK) - (int32_t)offsetInTopk));
+        // GM-side reads keep GetValue: the raw-deref form showed a real
+        // regression in the round-2 bench (gather_sparse_kv_cache avg +26%).
         uint32_t request = groupRequestIdsGm.GetValue(query);
         GlobalTensor<int32_t> blkTbGm = blockTablesGm[uint64_t(blockTableStride) * request];
         if (denseRow && chunkLen > 0) {
@@ -149,7 +154,12 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
             for (int i = 0; i < chunkLen; i++) {
-                uint32_t tokPos = topkIndicesUb[curr].GetValue(i);
+                // Raw UB deref (GetValue's __inout_pipe__(S) drops out): the
+                // MTE2_S pair above orders topkIndicesUb[curr]; the block table
+                // stays on GetValue (GM-side reads keep the pipe handling).
+                uint32_t tokPos =
+                    *(reinterpret_cast<__ubuf__ uint32_t *>(topkIndicesUb[curr].GetPhyAddr()) +
+                      (uint32_t)i);
                 physBlock[i] =
                     blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
                 physInBlockOffset[i] = tokPos % blockSize;

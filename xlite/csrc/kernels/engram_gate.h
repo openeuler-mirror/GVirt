@@ -262,8 +262,9 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float hh = calcH.GetValue(0);
-        float kk = calcKey.GetValue(0);
+        // Raw UB derefs: the V_S pair above orders the ReduceSum results.
+        float hh = *(reinterpret_cast<__ubuf__ float *>(calcH.GetPhyAddr()));
+        float kk = *(reinterpret_cast<__ubuf__ float *>(calcKey.GetPhyAddr()));
         // Ack the scalar reads before V reuses calcH/calcKey (Cast below).
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
@@ -286,7 +287,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float hk = calcH.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the ReduceSum result.
+        float hk = *(reinterpret_cast<__ubuf__ float *>(calcH.GetPhyAddr()));
         // Ack the scalar read before V reuses calcH/calcKey (Cast below).
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
@@ -318,8 +320,9 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float rstdH = 1.0f / scalarRstdH.GetValue(0);
-        float rstdK = 1.0f / scalarRstdK.GetValue(0);
+        // Raw UB derefs: the V_S pair above orders the Sqrt results.
+        float rstdH = 1.0f / *(reinterpret_cast<__ubuf__ float *>(scalarRstdH.GetPhyAddr()));
+        float rstdK = 1.0f / *(reinterpret_cast<__ubuf__ float *>(scalarRstdK.GetPhyAddr()));
         float rstd = rstdH * rstdK;
 
         // dot = hk * rstd * DIM^-0.5; mag = sqrt(max(|dot|, 1e-6)).
@@ -333,7 +336,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float mag = scalarMag.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the Sqrt result.
+        float mag = *(reinterpret_cast<__ubuf__ float *>(scalarMag.GetPhyAddr()));
 
         // copysign(mag, dot): negate mag when dot's sign bit is set.
         union {
@@ -355,7 +359,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float gate = 1.0f / scalarGate.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the Exp/Adds result.
+        float gate = 1.0f / *(reinterpret_cast<__ubuf__ float *>(scalarGate.GetPhyAddr()));
         ResetMask();
 
         // mask: gate = mask[t] ? gate : 0 (host-written GM; GetValue kept).

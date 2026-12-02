@@ -26,7 +26,9 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     if (pnum_tokens) {
         GlobalTensor<uint32_t> pnumTokensGm;
         pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnum_tokens);
-        uint32_t pnum_tokens_val = pnumTokensGm.GetValue(0);
+        // Raw GM deref: host-written token count, no intra-kernel producer;
+        // drops only GetValue's __inout_pipe__(S) overhead.
+        uint32_t pnum_tokens_val = *(pnumTokensGm.GetPhyAddr(0));
         num_tokens = pnum_tokens_val < num_tokens ? pnum_tokens_val : num_tokens;
     }
 

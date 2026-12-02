@@ -76,7 +76,9 @@ public:
         if (pnumTokens != nullptr) {
             GlobalTensor<uint32_t> pnumTokensGm;
             pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnumTokens);
-            uint32_t pnumTokensValue = pnumTokensGm.GetValue(0);
+            // Raw GM deref: host-written token count, no intra-kernel producer;
+            // drops only GetValue's __inout_pipe__(S) overhead.
+            uint32_t pnumTokensValue = *(pnumTokensGm.GetPhyAddr(0));
             this->m = pnumTokensValue < m ? pnumTokensValue : m;
         }
         // fusion operator need AIC_tilecount:AIV_tilecount=1:2
@@ -186,8 +188,10 @@ public:
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + eventId);
 
                 if (this->hasScale) {
+                    // Raw GM deref: host-written scale rows, no intra-kernel
+                    // producer; drops only GetValue's __inout_pipe__(S) overhead.
                     for (uint32_t row = 0; row < r; row++) {
-                        scaleValue = tileScaleGm.GetValue(base + row);
+                        scaleValue = *(tileScaleGm.GetPhyAddr((uint64_t)base + row));
                         SetFlag<HardEvent::S_V>(EVENT_ID0);
                         WaitFlag<HardEvent::S_V>(EVENT_ID0);
                         // Per-row scaling: isSetMask=false reads the entry

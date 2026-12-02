@@ -199,7 +199,9 @@ public:
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float result = scalarF.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the Exp result.
+        float result = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         return result;
@@ -227,7 +229,9 @@ public:
         SigmoidLane(scalarF, 1);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float beta = scalarF.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the SigmoidLane result.
+        float beta = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         return beta;
@@ -295,7 +299,9 @@ public:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float rstd = scalarF.GetValue(0) * scaleMul;
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the Div result.
+        float rstd = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr())) * scaleMul;
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         Muls(buf, buf, rstd, (int32_t)(DIV_ROUND_UP(kDim, 64) * 64));

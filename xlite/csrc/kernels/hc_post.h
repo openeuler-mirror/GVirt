@@ -145,12 +145,16 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                 WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
             }
             for (uint32_t k = 0; k < hcMult; k++) {
-                float postK = postU.GetValue(k);
+                // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+                // pipe handling; the MTE2_S fence above (d == 0 tile) orders the
+                // table loads, and the tables stay resident for the token.
+                float postK = *(reinterpret_cast<__ubuf__ float *>(postU.GetPhyAddr()) + k);
                 Muls<float, false>(outFp32, xFp32, postK, fullMask, rep,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
                 for (uint32_t h = 0; h < hcMult; h++) {
-                    float combHK = combU.GetValue(h * hcMult + k);
+                    float combHK =
+                        *(reinterpret_cast<__ubuf__ float *>(combU.GetPhyAddr()) + h * hcMult + k);
                     Axpy<float, float, false>(outFp32, residualFp32[h * dTile], combHK, fullMask,
                                               rep, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();

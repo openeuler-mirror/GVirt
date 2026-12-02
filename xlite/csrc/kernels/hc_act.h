@@ -362,7 +362,10 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             SetFlag<HardEvent::V_S>(EVENT_ID4);
             WaitFlag<HardEvent::V_S>(EVENT_ID4);
             for (uint32_t h = 0; h < hcMult; h++) {
-                float preH = calcUb.GetValue(h);
+                // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
+                // per-read pipe handling; the V_S pair above orders the
+                // sigmoid-chain results this reads.
+                float preH = *(reinterpret_cast<__ubuf__ float *>(calcUb.GetPhyAddr()) + h);
                 Axpy(yCalc, xFp32[h * hidden], preH, (int32_t)(vecRep * calcPad));
                 PipeBarrier<PIPE_V>();
             }

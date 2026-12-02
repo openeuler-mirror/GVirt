@@ -112,16 +112,19 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
                                      (uint8_t)8);
         for (uint32_t i = experts_start_idx; i < experts_end_idx; i++) {
             if (bitmapTest(routingBits, i)) {
-                uint32_t start = startsGm.GetValue(i);
+                // Raw deref (GetValue's __inout_pipe__(S) drops out): starts/
+                // unp_idx/weights f32 map are host-written GM; wFloatUb is
+                // ordered by the V_S pair after the Cast above.
+                uint32_t start = *(startsGm.GetPhyAddr(i));
                 uint32_t off_T = i * n_tokens * sizeof(uint32_t) + curr_token * sizeof(uint32_t);
                 // off_T == 0 skips the read: unp_idx[0] holds permutation2's psum,
                 // not a token offset.
-                uint32_t j = off_T == 0 ? 0 : unpIdxGm.GetValue(off_T / sizeof(uint32_t));
+                uint32_t j = off_T == 0 ? 0 : *(unpIdxGm.GetPhyAddr(off_T / sizeof(uint32_t)));
                 float w;
                 if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    w = wFloatUb.GetValue(i);
+                    w = *(reinterpret_cast<__ubuf__ float *>(wFloatUb.GetPhyAddr()) + i);
                 } else {
-                    w = wF32Gm.GetValue(curr_token * n_routed_experts + i);
+                    w = *(wF32Gm.GetPhyAddr((uint64_t)curr_token * n_routed_experts + i));
                 }
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);

@@ -125,7 +125,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
         CopyGmToUbufAligned(slotBuf[curr], slotsGm[row], sizeof(int32_t));
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        int32_t slot = slotBuf[curr].GetValue(0);
+        // Raw UB deref: the MTE2_S pair above orders the slot load this reads.
+        int32_t slot = *(reinterpret_cast<__ubuf__ int32_t *>(slotBuf[curr].GetPhyAddr()));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -149,7 +150,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             ReduceMax(absValues, absValues, dim);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            float absmax = absValues.GetValue(0);
+            // Raw UB deref: the V_S pair above orders the ReduceMax result.
+            float absmax = *(reinterpret_cast<__ubuf__ float *>(absValues.GetPhyAddr()));
             // zero row -> factor 0: int8 zeros, scale 0
             float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
 

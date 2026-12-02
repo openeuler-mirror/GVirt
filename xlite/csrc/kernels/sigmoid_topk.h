@@ -330,7 +330,11 @@ public:
 
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            groupScoresUb.SetValue(gIdx, sortTmpUb.GetValue(0) + sortTmpUb.GetValue(2));
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S pair above orders the Sort32 result.
+            groupScoresUb.SetValue(
+                gIdx, *(reinterpret_cast<__ubuf__ float *>(sortTmpUb.GetPhyAddr())) +
+                          *(reinterpret_cast<__ubuf__ float *>(sortTmpUb.GetPhyAddr()) + 2));
             SetFlag<HardEvent::S_V>(EVENT_ID0);
         }
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
@@ -361,7 +365,10 @@ public:
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < nTopkGroup; i++) {
-            uint32_t gIdx = groupIndicesUb.GetValue(i);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S pair above orders the GatherMask result.
+            uint32_t gIdx =
+                *(reinterpret_cast<__ubuf__ uint32_t *>(groupIndicesUb.GetPhyAddr()) + (uint32_t)i);
             DataCopy(scoresUb[i * nExpertsPerGroup], calcUb[gIdx * nExpertsPerGroup],
                      DataCopyParams(1, (uint16_t)block, 0, 0));
             DataCopy(indicesUb[i * nExpertsPerGroup], indicesInUb[gIdx * nExpertsPerGroup],
@@ -478,11 +485,16 @@ public:
     __aicore__ inline void FillOutMap()
     {
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above (set by SelectTopK) orders the
+        // GatherMask/Div results both loops read.
         for (int i = 0; i < topK; ++i) {
-            uint32_t idx = indicesTopKUb.GetValue(i);
+            uint32_t idx =
+                *(reinterpret_cast<__ubuf__ uint32_t *>(indicesTopKUb.GetPhyAddr()) + (uint32_t)i);
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set).
             bitmapSet((__ubuf__ uint64_t *)routingMapOutUb.GetPhyAddr(), idx);
-            weightsOutUb.SetValue(idx, weightsTopKUb.GetValue(i));
+            weightsOutUb.SetValue(
+                idx, *(reinterpret_cast<__ubuf__ float *>(weightsTopKUb.GetPhyAddr()) + i));
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             SetFlag<HardEvent::S_V>(EVENT_ID0);

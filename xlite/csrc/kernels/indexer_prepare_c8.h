@@ -210,8 +210,10 @@ public:
         // isSetMask=false calls below read the register — restore the full
         // window first.
         ResetMask();
+        // Raw UB deref: the V_S pair above orders the Gather result.
+        __ubuf__ float *statsPtr = reinterpret_cast<__ubuf__ float *>(statsUb.GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
-            Adds<float, false>(xUb[r * dim], xUb[r * dim], -statsUb.GetValue(r), fullMask,
+            Adds<float, false>(xUb[r * dim], xUb[r * dim], -statsPtr[r], fullMask,
                                (uint8_t)norm_repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
@@ -241,9 +243,12 @@ public:
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // Raw UB deref: the V_S pair above orders the Div result.
+        __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
-            Muls<float, false>(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), fullMask,
-                               (uint8_t)norm_repeat, UnaryRepeatParams(1, 1, 8, 8));
+            float factor = factorPtr[r];
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)norm_repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
@@ -327,7 +332,8 @@ public:
                       UnaryRepeatParams(0, 1, 0, 8));
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        uint64_t nonzero = roundedU64Ub.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the CompareScalar bitmap.
+        uint64_t nonzero = *(reinterpret_cast<__ubuf__ uint64_t *>(roundedU64Ub.GetPhyAddr()));
         nonzero &= (1ull << count) - 1;
         if (nonzero) {
             // Runtime bitmap window -> Level-0 Div with the bit mask (non-contiguous,
@@ -345,9 +351,12 @@ public:
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // Raw UB deref: the V_S pair above orders the runtime-mask Div result.
+        __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
-            Muls<float, false>(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), fullMask,
-                               (uint8_t)calc_repeat, UnaryRepeatParams(1, 1, 8, 8));
+            float factor = factorPtr[r];
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)calc_repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Preserve direct FP32 -> nearest INT32 rounding before INT8 packing.
@@ -452,11 +461,15 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     }
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    // Raw UB derefs: the MTE2_S pair above orders the position/slot loads
+    // (CopyGmToUbufAligned earlier in this tile).
+    __ubuf__ int64_t *posPtr =
+        reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
+    __ubuf__ int32_t *slotPtr = reinterpret_cast<__ubuf__ int32_t *>(ub.slotUb[curr].GetPhyAddr());
     for (uint32_t r = 0; r < trigRows; ++r) {
-        int64_t pos = ub.positionUb[curr].GetValue(r);
-        bool valid = isKey
-                         ? indexer_c8_valid(pos, ub.slotUb[curr].GetValue(r), maxPosition, capacity)
-                         : pos >= 0 && static_cast<uint64_t>(pos) < maxPosition;
+        int64_t pos = posPtr[r];
+        bool valid = isKey ? indexer_c8_valid(pos, slotPtr[r], maxPosition, capacity)
+                           : pos >= 0 && static_cast<uint64_t>(pos) < maxPosition;
         if (!valid) {
             continue;
         }
@@ -515,9 +528,14 @@ __aicore__ inline void indexer_c8_store_tile(
         first = (task - keyTiles) % qChunks * INDEXER_C8_TILE_ROWS + rowOffset;
         count = first < heads ? MIN(ub.rows, heads - first) : 0;
     }
+    // Raw UB deref of the query path's position guard: the position row was
+    // loaded (MTE2) and fenced to S by prepare_tile's MTE2_S pair, and nothing
+    // has rewritten it since (the next prepare_tile for this slot runs after
+    // store_tile returns).
+    __ubuf__ int64_t *posPtr =
+        reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
     if (count == 0 ||
-        (!isKey && (ub.positionUb[curr].GetValue(0) < 0 ||
-                    static_cast<uint64_t>(ub.positionUb[curr].GetValue(0)) >= maxPosition))) {
+        (!isKey && (posPtr[0] < 0 || static_cast<uint64_t>(posPtr[0]) >= maxPosition))) {
         return;
     }
     GlobalTensor<bfloat16_t> rotatedGm;
@@ -564,9 +582,15 @@ __aicore__ inline void indexer_c8_store_tile(
         kCacheGm.SetGlobalBuffer((__gm__ int8_t *)kCache);
         kScaleCacheGm.SetGlobalBuffer((__gm__ half *)kScaleCache);
         // dest is a flat slot (block * blockSize + offsetInBlock).
+        // Raw UB derefs: prepare_tile's MTE2_S pair fenced the position/slot
+        // loads; nothing has rewritten the rows since.
+        __ubuf__ int32_t *slotPtr =
+            reinterpret_cast<__ubuf__ int32_t *>(ub.slotUb[curr].GetPhyAddr());
+        __ubuf__ int64_t *posPtr2 =
+            reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
-            int32_t dest = ub.slotUb[curr].GetValue(r);
-            if (!indexer_c8_valid(ub.positionUb[curr].GetValue(r), dest, maxPosition, capacity)) {
+            int32_t dest = slotPtr[r];
+            if (!indexer_c8_valid(posPtr2[r], dest, maxPosition, capacity)) {
                 continue;
             }
             uint32_t block = static_cast<uint32_t>(dest) / blockSize;

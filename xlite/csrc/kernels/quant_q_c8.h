@@ -150,7 +150,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         ReduceMax(absValuesUb, absValuesUb, dim);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float absmax = absValuesUb.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the ReduceMax result.
+        float absmax = *(reinterpret_cast<__ubuf__ float *>(absValuesUb.GetPhyAddr()));
         // zero row -> factor 0: int8 zeros, scaledWeights 0
         float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
         // round_nearest via the int32r round-trip (see indexer_prepare_c8);

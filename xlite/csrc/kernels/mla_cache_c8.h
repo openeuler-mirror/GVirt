@@ -26,7 +26,8 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     ReduceMax(amax, tmp, groupSize);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
-    float amaxVal = amax.GetValue(0);
+    // Raw UB deref: the V_S pair above orders the ReduceMax result this reads.
+    float amaxVal = *(reinterpret_cast<__ubuf__ float *>(amax.GetPhyAddr()));
     scale.SetValue(0, amaxVal * (1.0f / 127.0f));
     float factorVal = 0.0f;
     if (amaxVal != 0.0f) {
@@ -45,7 +46,8 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        factorVal = factor.GetValue(0);
+        // Raw UB deref: the V_S pair above orders the chain result this reads.
+        factorVal = *(reinterpret_cast<__ubuf__ float *>(factor.GetPhyAddr()));
     }
     SetFlag<HardEvent::S_V>(EVENT_ID0);
     WaitFlag<HardEvent::S_V>(EVENT_ID0);

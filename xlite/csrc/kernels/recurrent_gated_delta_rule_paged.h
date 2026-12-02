@@ -238,8 +238,10 @@ public:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        decay = decayRow.GetValue(0);
-        beta = betaRow.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the Exp result.
+        decay = *(reinterpret_cast<__ubuf__ float *>(decayRow.GetPhyAddr()));
+        beta = *(reinterpret_cast<__ubuf__ float *>(betaRow.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
     }
@@ -591,8 +593,13 @@ public:
                     uint64_t vo = ((uint64_t)t * vHeads + h) * vDim + row;
                     Muls(q, q, scale, (int32_t)(DIV_ROUND_UP(kDim, 64) * 64));
                     PipeBarrier<PIPE_V>();
-                    float decay = decayRow.GetValue(i * vHeads + h);
-                    float beta = betaRow.GetValue(i * vHeads + h);
+                    // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
+                    // per-read pipe handling; LoadGates' chunk-level V_S fence
+                    // orders the Exp results these read.
+                    float decay = *(reinterpret_cast<__ubuf__ float *>(decayRow.GetPhyAddr()) +
+                                    i * vHeads + h);
+                    float beta = *(reinterpret_cast<__ubuf__ float *>(betaRow.GetPhyAddr()) +
+                                   i * vHeads + h);
                     Muls(stateF, stateF, decay, (int32_t)(kDim * 64));
                     PipeBarrier<PIPE_V>();
                     MatVec(stateF, k, delta);

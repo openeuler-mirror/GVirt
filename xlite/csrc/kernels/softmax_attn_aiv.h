@@ -1075,8 +1075,10 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // PIPE_S. Sync V->S before the read and S->V after it.
             SetFlag<HardEvent::V_S>(EVENT_ID6);
             WaitFlag<HardEvent::V_S>(EVENT_ID6);
-            // First element of the vbrcb broadcast above.
-            float newSumScalar = newSumOutLt[curr].GetValue(0);
+            // First element of the vbrcb broadcast above. GetPhyAddr deref instead
+            // of GetValue: same UB scalar load without the __inout_pipe__(S)
+            // implicit sync; the V_S/S_V pair around the read orders it.
+            float newSumScalar = *(__ubuf__ float *)newSumOutLt[curr].GetPhyAddr();
             bool zeroSum = (newSumScalar == 0.0f) || (newSumScalar != newSumScalar);
             SetFlag<HardEvent::S_V>(EVENT_ID6);
             WaitFlag<HardEvent::S_V>(EVENT_ID6);
@@ -1368,8 +1370,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (subBlockNum > 1) {
                 SetFlag<HardEvent::V_S>(EVENT_ID2);
                 WaitFlag<HardEvent::V_S>(EVENT_ID2);
-                curMaxVal = calcDstLt.GetValue(0);
-                totalMaxVal = totalMaxLt.GetValue(0);
+                // GetPhyAddr derefs (GetValue's __inout_pipe__(S) implicit sync is
+                // redundant under the explicit V_S pair above).
+                curMaxVal = *(__ubuf__ float *)calcDstLt.GetPhyAddr();
+                totalMaxVal = *(__ubuf__ float *)totalMaxLt.GetPhyAddr();
                 LocalTensor<float> curMaxLt = maxLt[block * calcPad];
                 if (curMaxVal > totalMaxVal) {
                     for (int i = 0; i < block; i++) {

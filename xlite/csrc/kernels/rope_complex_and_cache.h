@@ -283,7 +283,10 @@ __aicore__ __inline__ void rope_complex_and_cache(
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
             baseTokenIdx = token_idx;
         }
-        uint64_t pos_per_row = positionUb.GetValue(token_idx - baseTokenIdx);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the MTE2_S pair above orders the position/slot loads.
+        uint64_t pos_per_row = *(reinterpret_cast<__ubuf__ uint64_t *>(positionUb.GetPhyAddr()) +
+                                 (uint32_t)(token_idx - baseTokenIdx));
         if (pos_per_row < minPosition) {  // skip rope computation for positions below minPosition
             continue;
         }
@@ -522,7 +525,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // output when given); the non-cache path writes the separate output. The input
         // is never written back.
         if (need_v_cache) {
-            uint32_t slot_idx = slotMappingUb.GetValue(token_idx - baseTokenIdx);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the MTE2_S pair above orders the slot-mapping
+            // window load.
+            uint32_t slot_idx =
+                *(reinterpret_cast<__ubuf__ uint32_t *>(slotMappingUb.GetPhyAddr()) +
+                  (uint32_t)(token_idx - baseTokenIdx));
             // vllm fills dummy slots (execute_dummy_batch / uniform-decode) with -1 = "skip KV
             // write" sentinel. 0xFFFFFFFF would OOB the pointer arithmetic (vector-core 507035),
             // so skip the paged write; the event/curr pingpong still advances. No-op on real path.

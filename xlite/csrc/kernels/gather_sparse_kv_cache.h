@@ -51,6 +51,9 @@ __aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
             input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
                 .ReinterpretCast<float>();
         for (uint32_t group = 0; group < groupNum; ++group) {
+            // Experiment R3: GetValue restored on this UB read too — the R12
+            // msprof run still showed gather avg +26% with only the GM side
+            // reverted, so the UB raw derefs are now under test.
             float s = scalesUb.GetValue(group);
             uint32_t valueOffset = i * kvLoraRank + group * groupSize;
             // One group is 128 contiguous fp32 lanes (2 full repeats); the
@@ -232,6 +235,8 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
             SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         }
+        // Experiment R3: GetValue restored on the batch-window UB reads (the
+        // MTE2_S pair above keeps the ordering).
         queryStart = queryStartLocUb.GetValue(curBatch - batchStart);
         queryLen = queryLensUb.GetValue(curBatch - batchStart);
         cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
@@ -269,6 +274,11 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
                 // Identity template: a dense row's topk result is [0, pos] + dummies, so
                 // slot i maps to token offsetInTopk + i; topkIndices is not read, and
                 // blockSize % CNT_ONE_LOOP keeps the whole chunk in one physical block.
+                // Experiment R2: GetValue restored on the GM block-table read.
+                // The raw GM deref saved the __inout_pipe__(S) handling but
+                // msprof shows gather avg +26% on the fixed side; the implicit
+                // pipe semantics appear to change the GM read path (DCache /
+                // visibility) in the per-token loop.
                 uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
                 uint32_t base = offsetInTopk % blockSize;
                 for (int i = 0; i < cnt; i++) {
@@ -293,9 +303,12 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
                     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
                 }
                 for (int i = 0; i < cnt; i++) {
+                    // Experiment R3: GetValue restored on the topks UB read as
+                    // well (MTE2_S pair above keeps the ordering); GM side was
+                    // already reverted in R2.
                     uint32_t tokPos = denseRow ? offsetInTopk + i : topks[curr].GetValue(i);
-                    physBlock[i] =
-                        blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
+                    // DCache reduces duplicate reads
+                    physBlock[i] = blkTbGm.GetValue(tokPos / blockSize);
                     physInBlockOffset[i] = tokPos % blockSize;
                 }
                 if constexpr (!std::is_same<Dtype, int8_t>::value) {
