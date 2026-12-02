@@ -76,14 +76,22 @@ BOT_TAG_RE = re.compile(
 )
 
 # What check logs must never post: URL credentials (proxies, mirrors,
-# private indexes) and secret-shaped or proxy variable assignments.
+# private indexes), secret-shaped or proxy variable assignments, and the
+# auth header shapes a tool may echo (authorization, bearer, cookie —
+# hyphenated key names included, e.g. x-api-key).
 URL_USERINFO_RE = re.compile(
     r"([a-z][a-z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@", re.IGNORECASE
 )
 ASSIGNMENT_RE = re.compile(
-    r"\b((?:https?|all|no)_proxy|proxy|[a-z0-9_]*(?:token|secret|password|passwd|credential|api_?key)[a-z0-9_]*)\s*[:=]\s*\S+",
+    r"\b((?:https?|all|no)_proxy|proxy|authorization|bearer|cookie"
+    r"|[a-z0-9_-]*(?:token|secret|password|passwd|credential|api[-_]?key)[a-z0-9_-]*)"
+    r"\s*[:=]\s*\S+",
     re.IGNORECASE,
 )
+# An auth header's value is a scheme plus the credential ("Bearer xyz",
+# "Basic xyz") — the assignment form would only redact the scheme word,
+# so the whole value goes instead.
+AUTH_HEADER_RE = re.compile(r"\b((?:proxy-)?authorization)\s*:\s*\S.*", re.IGNORECASE)
 
 CI_REQUEST_RE = re.compile(r"/ci\b")
 ACK_TAG_RE = re.compile(r"<!-- gvirt-ci-ack:(?P<id>\d+) -->")
@@ -102,9 +110,25 @@ def tree_link(sha: str, path: str = ".gitcode") -> str:
 
 def vet_output(text: str) -> str:
     """Redact proxy settings, URL credentials, and secret-shaped variable
-    assignments from check output before it lands in a posted comment."""
+    assignments from check output before it lands in a posted comment,
+    and break HTML-comment syntax: the output is PR-influenced text that
+    lands above the real marker, and an injected `<!-- gvirt-ci-bot:...
+    -->` line would otherwise sit ahead of it in every marker
+    consumer's first-match search."""
     text = URL_USERINFO_RE.sub(r"\1***:***@", text)
-    return ASSIGNMENT_RE.sub(r"\1=***", text)
+    text = AUTH_HEADER_RE.sub(r"\1: ***", text)
+    text = ASSIGNMENT_RE.sub(r"\1=***", text)
+    return text.replace("<!--", "&lt;!--")
+
+
+def bot_marker(body: str):
+    """The comment's own marker — the LAST match in the body, never the
+    first: check output precedes the marker in a posted comment, and
+    PR-influenced output must never shadow it (vet_output breaks the
+    syntax at write time; this is the reader-side half of the same
+    rule)."""
+    matches = list(BOT_TAG_RE.finditer(body))
+    return matches[-1] if matches else None
 
 
 def tail(text: str, max_lines: int = COMMENT_MAX_LINES) -> str:
@@ -158,14 +182,16 @@ def build_comment(
         "| --- | --- |",
     ]
     for check in checks:
-        # Notes come from harness output (pre-commit hook names included),
-        # so they are vetted like any other posted text, flattened to one
-        # line, and stripped of pipes to keep the table well-formed.
+        # Notes and names come from harness output (pre-commit hook names
+        # included), so they are vetted like any other posted text,
+        # flattened to one line, and stripped of pipes to keep the table
+        # well-formed.
         result = f"{STATUS_EMOJI[check.status]} {check.status.capitalize()}"
         if check.note:
             note = " ".join(vet_output(check.note).replace("|", " ").split())
             result += f" — {note}"
-        lines.append(f"| {check.name} | {result} |")
+        name = " ".join(vet_output(check.name).replace("|", " ").split())
+        lines.append(f"| {name} | {result} |")
     lines.append("")
     lines.append(f"Check harness: {harness}")
     # Standing reminder of what the bot reacts to, collapsed to stay out of
@@ -201,7 +227,10 @@ def build_comment(
         longest_run = max((len(m.group(0)) for m in re.finditer(r"`+", out)), default=0)
         fence = "`" * max(3, longest_run + 1)
         open_attr = " open" if check.status == "failed" else ""
-        summary = f"{STATUS_EMOJI[check.status]} {check.name}"
+        summary = (
+            f"{STATUS_EMOJI[check.status]} "
+            f"{' '.join(vet_output(check.name).replace('|', ' ').split())}"
+        )
         body += f"\n\n<details{open_attr}>\n<summary>{summary}</summary>\n\n{fence}text\n{out}\n{fence}\n\n</details>"
 
     body += f"\n\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{digest}:{source}:{request}:{suite} -->\n*Posted automatically by the GVirt CI bot; it reruns on every new commit, bot update, CI harness update, or a `/rerun` comment from a codeowner or the PR author.*\n"
@@ -229,7 +258,10 @@ def find_fresh_comment(
     a marker without the newer fields) never match, so the next check
     posts a new comment rather than treating them as current."""
     for comment in comments:
-        m = BOT_TAG_RE.search(comment.get("body", ""))
+        # `or ""`: a body of null (an emptied or placeholder comment) must
+        # read as no marker, not crash the search — the same guard every
+        # sibling site uses.
+        m = bot_marker(comment.get("body") or "")
         if (
             m
             and m.group("version") == BOT_VERSION
@@ -249,7 +281,7 @@ def find_sha_comment(comments: list, sha: str, login: str):
     it, so a re-check by a second account falls back to posting."""
     own = []
     for c in comments:
-        m = BOT_TAG_RE.search(c.get("body") or "")
+        m = bot_marker(c.get("body") or "")
         if m and m.group("sha") == sha and (c.get("user") or {}).get("login") == login:
             own.append(c)
     return max(own, key=lambda c: c["id"]) if own else None
@@ -282,8 +314,12 @@ def request_consumed(comments: list, request: int) -> bool:
     later run."""
     consumed = 0
     for c in comments:
-        m = BOT_TAG_RE.search(c.get("body") or "")
-        if m:
+        m = bot_marker(c.get("body") or "")
+        # An abandoned run is not an answer: a timeout notice carries the
+        # request it was meant to serve, but that command was not served —
+        # the retry's verdict is what consumes it (same rule as
+        # fresh_ci_request).
+        if m and m.group("digest") != TIMEOUT_DIGEST:
             consumed = max(consumed, int(m.group("request")))
     return request <= consumed
 
@@ -314,7 +350,7 @@ def fresh_ci_request(comments: list, owners: set[str]) -> int | None:
     Comments without parsable times never count as fresh."""
     last_delivery = None
     for c in find_bot_comments(comments):
-        m = BOT_TAG_RE.search(c.get("body") or "")
+        m = bot_marker(c.get("body") or "")
         if m and m.group("digest") == TIMEOUT_DIGEST:
             # An abandoned run is not an answer: the /ci it was meant to
             # trigger never happened, so the notice must not consume it.
@@ -332,7 +368,10 @@ def fresh_ci_request(comments: list, owners: set[str]) -> int | None:
             and posted is not None
             and (last_delivery is None or posted > last_delivery)
         ):
-            latest = c["id"]
+            # The greatest comment id, never the last in iteration order —
+            # the API's ordering is not relied upon (same rule as
+            # latest_rerun_request and find_sha_comment).
+            latest = c["id"] if latest is None else max(latest, c["id"])
     return latest
 
 
@@ -389,7 +428,7 @@ def stale_reason(
     update, a differing request a fresh /rerun."""
     newest = None
     for c in comments:
-        m = BOT_TAG_RE.search(c.get("body") or "")
+        m = bot_marker(c.get("body") or "")
         if (
             m
             and m.group("sha") == sha
@@ -513,8 +552,11 @@ def ack_commands(
         return
     max_request = 0
     for c in comments:
-        m = BOT_TAG_RE.search(c.get("body") or "")
-        if m:
+        m = bot_marker(c.get("body") or "")
+        # Timeout notices record the request they were meant to serve but
+        # never served it — the retry's verdict does; only that counts
+        # here (same rule as fresh_ci_request and request_consumed).
+        if m and m.group("digest") != TIMEOUT_DIGEST:
             max_request = max(max_request, int(m.group("request")))
     acked = set()
     for c in comments:

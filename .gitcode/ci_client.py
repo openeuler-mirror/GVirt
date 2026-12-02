@@ -39,8 +39,10 @@ class GitCodeClient:
             self.login = login
             return
         try:
-            self.login = self.get("/user").get("login")
-        except requests.RequestException as e:
+            # Not every /user payload is the expected object; a wrong
+            # shape degrades exactly like a failed request.
+            self.login = (self.get("/user") or {}).get("login")
+        except (requests.RequestException, ValueError, AttributeError) as e:
             self.login = None
             self.login_error = str(e)
 
@@ -95,6 +97,11 @@ class GitCodeClient:
         )
 
     def get_pr_head(self, pr_number: int) -> dict | None:
+        # The first entry of the commits listing is the newest commit —
+        # the endpoint's documented order, and the basis for the head
+        # pre-checks. (Not the only source of truth: the scan re-fetches
+        # the head sha via git before any real work, so a listing that
+        # lags a just-pushed commit only delays the check by one scan.)
         commits = self.get(f"/repos/{REPO_OWNER}/{REPO_NAME}/pulls/{pr_number}/commits")
         if isinstance(commits, list) and commits:
             return commits[0]

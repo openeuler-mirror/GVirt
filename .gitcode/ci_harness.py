@@ -316,17 +316,25 @@ def remove_worktree(repo_dir: Path, wt: Path) -> None:
 
 def ensure_master_worktree(repo_dir: Path, worktree_root: Path, sha: str) -> Path:
     """Persistent worktree at the latest master head: the trusted source of
-    the harness and of CODEOWNERS."""
+    the harness and of CODEOWNERS. A probe that fails — the directory
+    exists but is no longer a valid worktree — falls into the same
+    remove-and-rebuild branch as a failed checkout, so a broken worktree
+    heals instead of aborting every scan."""
     wt = worktree_root / "master"
     if not wt.exists():
         worktree_root.mkdir(parents=True, exist_ok=True)
         git(repo_dir, ["worktree", "add", "--detach", str(wt), sha])
-    elif git(wt, ["rev-parse", "HEAD"]) != sha:
+    else:
         try:
-            git(wt, ["checkout", "--detach", sha])
+            stale = git(wt, ["rev-parse", "HEAD"]) != sha
         except RuntimeError:
-            remove_worktree(repo_dir, wt)
-            git(repo_dir, ["worktree", "add", "--detach", str(wt), sha])
+            stale = True
+        if stale:
+            try:
+                git(wt, ["checkout", "--detach", sha])
+            except RuntimeError:
+                remove_worktree(repo_dir, wt)
+                git(repo_dir, ["worktree", "add", "--detach", str(wt), sha])
     return wt
 
 
@@ -354,8 +362,14 @@ def run_harness(script: Path, wt: Path, args: argparse.Namespace) -> list[Check]
         cmd += ["--vllm-dir", args.vllm_dir]
     cmd += ["--json-out", str(json_out)]
     output, returncode = run_cmd(cmd, wt, HARNESS_TIMEOUT)
-    with contextlib.suppress(OSError, json.JSONDecodeError, KeyError, TypeError):
+    with contextlib.suppress(
+        OSError, json.JSONDecodeError, KeyError, TypeError, ValueError
+    ):
         results = json.loads(json_out.read_text())["checks"]
+        if not results:
+            # A harness that ran zero checks did not produce results —
+            # an empty checks list would render as a green table.
+            raise ValueError("harness produced no checks")
         json_out.unlink(missing_ok=True)  # consumed; don't accumulate per-sha files
         return [
             Check(c["name"], c["status"], c.get("output", ""), c.get("note", ""))

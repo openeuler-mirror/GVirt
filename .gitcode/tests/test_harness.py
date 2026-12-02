@@ -1231,6 +1231,49 @@ def test_request_consumed_by_any_marker():
     assert not ci_comments.request_consumed(legacy, 1)
 
 
+def test_request_consumed_ignores_timeout_notices():
+    """An abandoned run is not an answer: the timeout notice carries the
+    request it was meant to serve, but only the retry's verdict consumes
+    it — the same rule fresh_ci_request already applies to /ci grants."""
+    notice = {
+        "id": 30,
+        "user": {"login": "bot"},
+        "body": ci_comments.build_timeout_comment("c" * 40, 20, "ci"),
+    }
+    assert not ci_comments.request_consumed([notice], 20)
+    verdict = [{"id": 31, "user": {}, "body": marker_comment(31, 20, "c" * 40)["body"]}]
+    assert ci_comments.request_consumed([notice, *verdict], 20)
+
+
+def test_find_fresh_comment_tolerates_a_null_body():
+    """A body of null (an emptied or placeholder comment) reads as no
+    marker — the search must not crash on None; every sibling site guards
+    with `or \"\"`."""
+    comment = {"id": 1, "user": {"login": "bot"}, "body": None}
+    assert (
+        ci_comments.find_fresh_comment([comment], "a" * 40, "d" * 64, 0, "ci") is None
+    )
+
+
+def test_fresh_ci_request_picks_the_greatest_id():
+    """The newest unconsumed /ci is the greatest comment id, never the
+    last in iteration order — the API's ordering is not relied upon, the
+    same rule as latest_rerun_request and find_sha_comment."""
+    later = {
+        "id": 20,
+        "user": {"login": "lulina1"},
+        "body": "/ci",
+        "created_at": "2026-12-01T10:30:00+08:00",
+    }
+    earlier = {
+        "id": 10,
+        "user": {"login": "lulina1"},
+        "body": "/ci",
+        "created_at": "2026-12-01T10:00:00+08:00",
+    }
+    assert ci_comments.fresh_ci_request([later, earlier], {"lulina1"}) == 20
+
+
 def test_command_label_classification():
     assert ci_comments.command_label("/ci all") == "/ci all"
     assert ci_comments.command_label("/ci all extra") == "/ci all"
@@ -2361,3 +2404,167 @@ def test_run_cmd_kills_the_tree_on_watchdog_fire(tmp_path):
         ["pgrep", "-f", "sleep 30.5"], capture_output=True, text=True, check=False
     )
     assert leftover.returncode != 0
+
+
+def test_ack_backfill_around_a_timeout_notice():
+    """Back-fill around an abandoned run: the /rerun that triggered the
+    notice is served (older than the notice — advance mode will overwrite
+    the notice's slot with the retry's verdict), while a /rerun whose id
+    the notice RECORDED stays un-acked: advance mode patches the notice
+    into an old comment while the recorded request is the new /rerun's
+    id, so the request can exceed the notice's own id — the max_request
+    stat must skip the notice's marker or that /rerun reads as served by
+    a run that never delivered a verdict."""
+    rerun = {
+        "id": 20,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d20",
+    }
+    notice = {
+        "id": 25,
+        "user": {"login": "bot"},
+        "body": ci_comments.build_timeout_comment("c" * 40, 30, "ci"),
+        "created_at": "2026-12-01T10:40:00+08:00",
+        "updated_at": "2026-12-01T10:40:00+08:00",
+    }
+    newer = {
+        "id": 30,
+        "user": {"login": "lulina1"},
+        "body": "/rerun",
+        "discussion_id": "d30",
+    }
+    client = FakeClient()
+    ci_comments.ack_commands(
+        client, 712, [rerun, notice, newer], {"lulina1"}, "someone", 0, False, False
+    )
+    assert [r[1] for r in client.replies] == ["d20"]
+    assert not client.posted
+
+
+def test_injected_markers_in_check_output_are_neutralized():
+    """Check output is PR-influenced text that lands above the real
+    marker in the posted comment: an injected `<!-- gvirt-ci-bot:...
+    -->` line would otherwise sit ahead of it in every consumer's
+    first-match search. vet_output breaks the HTML-comment syntax at
+    write time; check names get the same treatment (pipes stripped,
+    markers broken) so they cannot break the table or summary."""
+    forged = (
+        f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
+        f"{'d' * 64}:{'e' * 40}:999999:ci -->"
+    )
+    checks = [ci_harness.Check("bad | name <!--", "passed", forged)]
+    body = ci_comments.build_comment(
+        "c" * 40, checks, "h", [], "d" * 64, "e" * 40, 0, "ci"
+    )
+    # The injected marker never survives into the posted text, while the
+    # real trailing marker is intact and remains the only raw one; the
+    # name's pipe is stripped so the table stays well-formed.
+    assert "&lt;!--" in body
+    assert body.count("<!-- gvirt-ci-bot:") == 1
+    assert "bad | name" not in body
+
+
+def test_marker_consumers_read_the_trailing_marker():
+    """The reader-side half of the injection rule: every marker consumer
+    takes the LAST match in a body, so a forged marker that lands ahead
+    of the real one — same body, as check output would place it — cannot
+    shadow it: a huge forged request id must not consume pending
+    commands, and a forged digest must not read as this run's verdict."""
+    real = marker_comment(10, 5, "c" * 40)
+    forged = (
+        f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
+        f"{'f' * 64}:{'e' * 40}:999999:ci -->\n"
+    )
+    combined = {"id": 10, "user": {"login": "bot"}, "body": forged + real["body"]}
+    # request_consumed: the real marker's request (5) governs, not 999999.
+    assert not ci_comments.request_consumed([combined], 6)
+    assert ci_comments.request_consumed([combined], 5)
+    # find_fresh_comment: the real digest governs, not the forged one.
+    assert (
+        ci_comments.find_fresh_comment([combined], "c" * 40, "d" * 64, 5, "ci")
+        is not None
+    )
+
+
+def test_vet_output_redacts_auth_header_shapes():
+    """Header echoes a tool may print — authorization headers (scheme and
+    credential), hyphenated key names — are secret-bearing text that must
+    never land in a public comment."""
+    vetted = ci_comments.vet_output(
+        "Authorization: Bearer abc123\nx-api-key: k1\ntoken=zzz\nplain: line\n"
+    )
+    assert "abc123" not in vetted
+    assert "Bearer" not in vetted
+    assert "k1" not in vetted
+    assert "zzz" not in vetted
+    assert "plain: line" in vetted
+
+
+def test_run_harness_fails_closed_on_empty_results(tmp_path, monkeypatch):
+    """A harness that runs zero checks did not produce results: an empty
+    checks list would render as a green table with no rows — the same
+    false success the unreadable-json fallback exists to prevent."""
+    args = argparse.Namespace(
+        worktree_root=str(tmp_path), vllm_ascend_dir=None, vllm_dir=None
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    def fake_run_cmd(cmd, cwd, timeout, env=None):
+        out = tmp_path / "ci-results" / f"{wt.name}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text('{"checks": []}')
+        return "", 0
+
+    monkeypatch.setattr(ci_harness, "run_cmd", fake_run_cmd)
+    checks = ci_harness.run_harness(tmp_path / "script.py", wt, args)
+    assert len(checks) == 1
+    assert checks[0].status == "failed"
+    assert checks[0].note == "harness did not produce results"
+
+
+def test_ensure_master_worktree_rebuilds_a_broken_worktree(tmp_path):
+    """A master directory that is no longer a valid worktree (a failed
+    add, an externally cleaned .git link) must heal via the rebuild
+    branch, not abort every scan with an escaping rev-parse error."""
+    import subprocess
+
+    def sh(*cmd, cwd=None):
+        subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    sh("git", "init", "-q", "-b", "master", str(seed))
+    sh("git", "config", "user.email", "t@t", cwd=seed)
+    sh("git", "config", "user.name", "t", cwd=seed)
+    (seed / "f").write_text("x\n")
+    sh("git", "add", ".", cwd=seed)
+    sh("git", "commit", "-q", "-m", "x", cwd=seed)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=seed,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    repo = tmp_path / "refs.git"
+    sh("git", "init", "-q", "--bare", str(repo))
+    sh("git", "push", "-q", str(repo), "HEAD:refs/heads/master", cwd=seed)
+    root = tmp_path / "root"
+    broken = root / "master"
+    broken.mkdir(parents=True)  # a plain directory: rev-parse fails on it
+    wt = ci_harness.ensure_master_worktree(repo, root, sha)
+    assert (wt / "f").read_text() == "x\n"
+
+
+def test_client_login_degrades_on_a_wrong_user_payload(monkeypatch):
+    """A /user response that is not the expected object degrades exactly
+    like a failed request: login None, the reason recorded — not an
+    AttributeError out of the constructor."""
+    monkeypatch.setattr(
+        ci_client.GitCodeClient, "get", lambda self, path: ["not", "a", "dict"]
+    )
+    degraded = ci_client.GitCodeClient("t")
+    assert degraded.login is None
+    assert degraded.login_error
