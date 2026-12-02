@@ -459,8 +459,9 @@ public:
         // Level-2 would normalize the stride and change behavior, so pass
         // Level-0 with the original strides.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Muls(sortMrgTmpUb.ReinterpretCast<int32_t>(), indicesTopKUb.ReinterpretCast<int32_t>(),
-             (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
+        Muls<int32_t, false>(sortMrgTmpUb.ReinterpretCast<int32_t>(),
+                             indicesTopKUb.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,
+                             UnaryRepeatParams(1, 0, 0, 0));
         PipeBarrier<PIPE_V>();
         // Gather Level-0: src binds the u32 view of calc_unbiased at the same
         // address; the mask counts elements (64 = full-mask repeat=1);
@@ -483,11 +484,12 @@ public:
         // src1 stride (0, 0) broadcasts reduceTmp[0..7] per 32B block; Level-0
         // keeps the non-canonical stride (same rationale as the vmuls above).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        // Both calls read the pinned full window instead of re-emitting it:
+        // nothing between the entry pin (or GatherMask's explicit restore)
+        // and here re-programs the mask register.
+        Div<float, false>(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
-        // Level-0 isSetMask=false: count 64 is one full repeat, so the pinned
-        // full mask covers the identical lanes.
         Muls<float, false>(weightsTopKUb, weightsTopKUb, scale, (uint64_t)-1, 1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();

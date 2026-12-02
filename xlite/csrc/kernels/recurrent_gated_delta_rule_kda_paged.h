@@ -193,8 +193,11 @@ public:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (exponent) {
-            // 64-lane envelope.
-            Exp(scalarF, scalarF, (int32_t)64);
+            // 64-lane envelope; Level-0 under the ambient full window instead of
+            // the count form's per-call mask dance.
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            Exp<float, false>(scalarF, scalarF, fullMask, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -210,15 +213,19 @@ public:
     // Sigmoid in fp32 on a contiguous lane buffer: 1 / (1 + exp(-x)).
     __aicore__ inline void SigmoidLane(const LocalTensor<float> &lane, uint32_t repeats)
     {
-        // Level-2 counts keep the 64-lane-per-repeat envelope (repeats * 64).
-        int32_t lanes = (int32_t)(repeats * 64);
-        Muls(lane, lane, (float)-1.0, lanes);
+        // Level-0 under the ambient full window: the count forms re-emitted the
+        // mask dance per call (envelope = repeats * 64 lanes).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Muls<float, false>(lane, lane, (float)-1.0, fullMask, (uint8_t)repeats,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp(lane, lane, lanes);
+        Exp<float, false>(lane, lane, fullMask, (uint8_t)repeats, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(lane, lane, (float)1.0, lanes);
+        Adds<float, false>(lane, lane, (float)1.0, fullMask, (uint8_t)repeats,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div(lane, onesF, lane, lanes);
+        Div<float, false>(lane, onesF, lane, fullMask, (uint8_t)repeats,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 
@@ -252,15 +259,20 @@ public:
     {
         LoadVector(gF, gateGm[index], kDim);
         uint32_t repeats = DIV_ROUND_UP(kDim, 64);
-        int32_t lanes = (int32_t)(repeats * 64);
-        Add(gF, gF, dtBiasF, lanes);
+        // Level-0 under the ambient full window: the count forms re-emitted the
+        // mask dance per call (envelope = repeats * 64 lanes).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Add<float, false>(gF, gF, dtBiasF, fullMask, (uint8_t)repeats,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls(gF, gF, decayHead, lanes);
+        Muls<float, false>(gF, gF, decayHead, fullMask, (uint8_t)repeats,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         SigmoidLane(gF, repeats);
-        Muls(gF, gF, lowerBound, lanes);
+        Muls<float, false>(gF, gF, lowerBound, fullMask, (uint8_t)repeats,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp(gF, gF, lanes);
+        Exp<float, false>(gF, gF, fullMask, (uint8_t)repeats, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 
@@ -268,34 +280,78 @@ public:
     __aicore__ inline void ApplyDecay()
     {
         uint32_t rowStride = kDim / 8;
-        for (uint32_t col = 0; col < kDim; col += 64) {
-            uint64_t maskArr[2];
-            KdaMask(MIN(64u, kDim - col), maskArr);
-            // Level-0: src1 repeat stride 0 broadcasts the gF[col] chunk
-            // across all 64 state rows (mask[] carries the low-word window).
-            Mul(stateF[col], stateF[col], gF[col], maskArr, (uint8_t)64,
+        // One pin covers every full 64-col chunk (KdaMask(64) = {full, 0}); the
+        // calls below read it (isSetMask=false) instead of each re-emitting
+        // set_vector_mask. An odd-kDim tail chunk pins its own window and
+        // restores the full window after (partial low word would clip
+        // downstream ambient readers).
+        uint64_t maskArr[2] = {(uint64_t)-1, 0};
+        uint32_t fullEnd = kDim & ~(64u - 1);
+        if (fullEnd > 0) {
+            set_vector_mask(maskArr[1], maskArr[0]);
+            for (uint32_t col = 0; col < fullEnd; col += 64) {
+                // Level-0: src1 repeat stride 0 broadcasts the gF[col] chunk
+                // across all 64 state rows (mask[] carries the low-word window).
+                Mul<float, false>(
+                    stateF[col], stateF[col], gF[col], maskArr, (uint8_t)64,
+                    BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        if (fullEnd < kDim) {
+            uint64_t tailArr[2];
+            KdaMask(kDim - fullEnd, tailArr);
+            set_vector_mask(tailArr[1], tailArr[0]);
+            Mul<float, false>(
+                stateF[fullEnd], stateF[fullEnd], gF[fullEnd], tailArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
         }
     }
 
     // In-kernel L2 norm: rstd = rsqrt(sum(x^2) + eps); q additionally scaled.
     __aicore__ inline void L2Norm(const LocalTensor<float> &buf, float scaleMul)
     {
-        for (uint32_t col = 0; col < kDim; col += 64) {
-            // Only the first MIN(64, kDim - col) lanes compute (count-masked).
-            Mul(product[col], buf[col], buf[col], (int32_t)MIN(64u, kDim - col));
+        // Level-0 forms under the ambient full window: the count forms re-emitted
+        // the mask dance per call. The square loop runs the KdaMask window per
+        // 64-lane chunk (full chunks share one {full, 0} pin; an odd-kDim tail
+        // chunk pins its own window and restores the full window after).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        uint32_t fullEnd = kDim & ~(64u - 1);
+        if (fullEnd > 0) {
+            uint64_t maskArr[2] = {(uint64_t)-1, 0};
+            set_vector_mask(maskArr[1], maskArr[0]);
+            for (uint32_t col = 0; col < fullEnd; col += 64) {
+                // Only the first MIN(64, kDim - col) lanes compute (window-masked).
+                Mul<float, false>(product[col], buf[col], buf[col], maskArr, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        if (fullEnd < kDim) {
+            uint64_t tailArr[2];
+            KdaMask(kDim - fullEnd, tailArr);
+            set_vector_mask(tailArr[1], tailArr[0]);
+            Mul<float, false>(product[fullEnd], buf[fullEnd], buf[fullEnd], tailArr, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
+            // Partial low word: restore full for the ambient readers below
+            // (ReduceSum manages its own masks and leaves the full window).
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
         }
         // Shared tree reduction.
         ReduceSum<float>(scalarF, product, kDim);
-        Adds(scalarF, scalarF, normEps, (int32_t)64);
+        // count=64 single-repeat eps add.
+        Adds<float, false>(scalarF, scalarF, normEps, fullMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // vrsqrt is a fast approximate instruction (~5e-4 relative error); use the
         // exact sqrt+div pair instead so fp32 state matches the reference bit-closely.
-        Sqrt(scalarF, scalarF, (int32_t)64);
+        Sqrt<float, false>(scalarF, scalarF, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div(scalarF, onesF, scalarF, (int32_t)64);
+        Div<float, false>(scalarF, onesF, scalarF, fullMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -304,7 +360,9 @@ public:
         float rstd = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr())) * scaleMul;
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
-        Muls(buf, buf, rstd, (int32_t)(DIV_ROUND_UP(kDim, 64) * 64));
+        // Full-mask repeat envelope: DIV_ROUND_UP(kDim, 64) x 64 lanes.
+        Muls<float, false>(buf, buf, rstd, fullMask, (uint8_t)DIV_ROUND_UP(kDim, 64),
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 
@@ -357,36 +415,63 @@ public:
     __aicore__ inline void MatVec(const LocalTensor<float> &vec, const LocalTensor<float> &dst)
     {
         uint32_t rowStride = kDim / 8;
-        for (uint32_t col = 0; col < kDim; col += 64) {
-            uint64_t maskArr[2];
-            KdaMask(MIN(64u, kDim - col), maskArr);
-            // Level-0: vec[col] broadcasts across the 64 state rows (src1
-            // repeat stride 0), rows advance by rowStride blocks per repeat.
-            Mul(product[col], stateF[col], vec[col], maskArr, (uint8_t)64,
+        // One {full, 0} pin covers the col loop and, for kDim == 128, the fold
+        // Add and ReduceSum below; the calls read it (isSetMask=false) instead
+        // of each re-emitting set_vector_mask. Non-64-multiple shapes pin their
+        // own windows and restore the full window after (a partial low word
+        // would clip downstream ambient readers).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        uint64_t maskArr[2] = {(uint64_t)-1, 0};
+        uint32_t fullEnd = kDim & ~(64u - 1);
+        if (fullEnd > 0) {
+            set_vector_mask(maskArr[1], maskArr[0]);
+            for (uint32_t col = 0; col < fullEnd; col += 64) {
+                // Level-0: vec[col] broadcasts across the 64 state rows (src1
+                // repeat stride 0), rows advance by rowStride blocks per repeat.
+                Mul<float, false>(
+                    product[col], stateF[col], vec[col], maskArr, (uint8_t)64,
+                    BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        if (fullEnd < kDim) {
+            uint64_t tailArr[2];
+            KdaMask(kDim - fullEnd, tailArr);
+            set_vector_mask(tailArr[1], tailArr[0]);
+            Mul<float, false>(
+                product[fullEnd], stateF[fullEnd], vec[fullEnd], tailArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
         }
         if (kDim == 128) {
             // Fold into the upper half to avoid multi-repeat src0/dst overlap.
             // mask[] gates the 64 low lanes.
-            uint64_t maskArr[2];
-            KdaMask(64, maskArr);
-            Add(product[64], product, product[64], maskArr, (uint8_t)64,
-                BinaryRepeatParams(1, 1, 1, 16, 16, 16));
+            Add<float, false>(product[64], product, product[64], maskArr, (uint8_t)64,
+                              BinaryRepeatParams(1, 1, 1, 16, 16, 16));
             PipeBarrier<PIPE_V>();
-            WholeReduceSum(dst, product[64], maskArr, (int32_t)64, 1, 1, 16);
+            WholeReduceSum<float, false>(dst, product[64], maskArr, (int32_t)64, 1, 1, 16);
         } else {
-            uint64_t maskArr[2];
-            KdaMask(MIN(64u, kDim), maskArr);
-            WholeReduceSum(dst, product, maskArr, (int32_t)64, 1, 1, (int32_t)rowStride);
+            uint64_t headArr[2];
+            KdaMask(MIN(64u, kDim), headArr);
+            set_vector_mask(headArr[1], headArr[0]);
+            WholeReduceSum<float, false>(dst, product, headArr, (int32_t)64, 1, 1,
+                                         (int32_t)rowStride);
             if (kDim > 64) {
                 PipeBarrier<PIPE_V>();
                 uint64_t tailArr[2];
                 KdaMask(kDim - 64, tailArr);
-                WholeReduceSum(reduceTail, product[64], tailArr, (int32_t)64, 1, 1,
-                               (int32_t)rowStride);
+                set_vector_mask(tailArr[1], tailArr[0]);
+                WholeReduceSum<float, false>(reduceTail, product[64], tailArr, (int32_t)64, 1, 1,
+                                             (int32_t)rowStride);
+                // Partial-tail window: restore full for the count=64 fold Add.
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 PipeBarrier<PIPE_V>();
-                Add(dst, dst, reduceTail, (int32_t)64);
+                Add<float, false>(dst, dst, reduceTail, fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            } else if (kDim < 64) {
+                // Partial head window: restore full for downstream readers.
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
             }
         }
         PipeBarrier<PIPE_V>();
@@ -400,8 +485,11 @@ public:
         if (page <= 0 || (uint32_t)page >= numPages) {
             // Page zero is vLLM's null block; never dereference or update it.
             assert(page <= 0 || (uint32_t)page < numPages);
-            // vDim is a multiple of 64, so the envelope equals vDim.
-            Duplicate(outF, 0.0f, (int32_t)vDim);
+            // vDim is a multiple of 64, so the envelope equals vDim. Level-0
+            // under the ambient full window (count form's mask dance dropped).
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            Duplicate<float, false>(outF, 0.0f, fullMask, (uint8_t)(vDim / 64), (uint16_t)1,
+                                    (uint8_t)8);
             PipeBarrier<PIPE_V>();
             StoreVector(outGm[vo], outF, vDim);
             return;
@@ -418,33 +506,59 @@ public:
         float beta = LoadBeta((uint64_t)b * vHeads + h);
         LoadDecayVec(((uint64_t)b * kHeads + kh) * kDim, decayHead);
         uint64_t headOffset = (uint64_t)page * pageStride + (uint64_t)h * vDim * kDim;
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         for (uint32_t row = 0; row < vDim; row += 64) {
             uint64_t offset = headOffset + (uint64_t)row * kDim;
             LoadState(offset);
             ApplyDecay();
             MatVec(kF, delta);
-            Sub(delta, vF[row], delta, (int32_t)64);
+            // count=64 single-repeat ops; Level-0 under the low-word-full
+            // window MatVec left ({full, 0} and {full, full} gate a 64-lane
+            // fp32 repeat identically).
+            Sub<float, false>(delta, vF[row], delta, fullMask, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Muls(delta, delta, beta, (int32_t)64);
+            Muls<float, false>(delta, delta, beta, fullMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             // Each delta scalar becomes one 32B block, reused across K blocks;
             // the u32 LocalTensor views bind the same fp32 addresses.
             Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8));
             PipeBarrier<PIPE_V>();
             uint32_t rowStride = kDim / 8;
-            for (uint32_t col = 0; col < kDim; col += 64) {
-                uint64_t maskArr[2];
-                KdaMask(MIN(64u, kDim - col), maskArr);
-                // Separate multiply/add avoids the A2 vmadd broadcast hazard.
-                // Level-0 keeps the deltaBlocks block broadcast (src0 block
-                // stride 0, src1 repeat stride 0) and the row strides.
-                Mul(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
-                    BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
+            // One {full, 0} pin covers every full 64-col chunk; the calls read
+            // it instead of each re-emitting set_vector_mask. An odd-kDim tail
+            // chunk pins its own window and restores the full window after.
+            uint64_t maskArr[2] = {(uint64_t)-1, 0};
+            uint32_t fullEnd = kDim & ~(64u - 1);
+            if (fullEnd > 0) {
+                set_vector_mask(maskArr[1], maskArr[0]);
+                for (uint32_t col = 0; col < fullEnd; col += 64) {
+                    // Separate multiply/add avoids the A2 vmadd broadcast hazard.
+                    // Level-0 keeps the deltaBlocks block broadcast (src0 block
+                    // stride 0, src1 repeat stride 0) and the row strides.
+                    Mul<float, false>(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
+                                      BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
+                    PipeBarrier<PIPE_V>();
+                    Add<float, false>(stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
+                                      BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride,
+                                                         (uint8_t)rowStride, (uint8_t)rowStride));
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            if (fullEnd < kDim) {
+                uint64_t tailArr[2];
+                KdaMask(kDim - fullEnd, tailArr);
+                set_vector_mask(tailArr[1], tailArr[0]);
+                Mul<float, false>(product[fullEnd], deltaBlocks, kF[fullEnd], tailArr, (uint8_t)64,
+                                  BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
                 PipeBarrier<PIPE_V>();
-                Add(stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
-                    BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride,
-                                       (uint8_t)rowStride));
+                Add<float, false>(stateF[fullEnd], stateF[fullEnd], product[fullEnd], tailArr,
+                                  (uint8_t)64,
+                                  BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride,
+                                                     (uint8_t)rowStride, (uint8_t)rowStride));
                 PipeBarrier<PIPE_V>();
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
             }
             MatVec(qF, outF[row]);
             StoreState(offset);
@@ -478,7 +592,8 @@ public:
             int32_t page = indicesTableGm.GetValue((uint64_t)b * tableRowStride);
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
-                Duplicate(outF, 0.0f, (int32_t)64);
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Duplicate<float, false>(outF, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
                 for (int32_t t = start; t < end; ++t) {
                     StoreVector(outGm[((uint64_t)t * vHeads + h) * vDim + row], outF, 64);
@@ -493,9 +608,12 @@ public:
                 LoadState(offset);
             } else {
                 // The kDim*64 envelope covers the whole 64-row state tile.
-                Duplicate(stateF, 0.0f, (int32_t)(kDim * 64));
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Duplicate<float, false>(stateF, 0.0f, fullMask, (uint8_t)kDim, (uint16_t)1,
+                                        (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
             for (int32_t t = start; t < end; ++t) {
                 uint64_t qo = ((uint64_t)t * kHeads + kh) * kDim;
                 uint64_t vo = ((uint64_t)t * vHeads + h) * vDim + row;
@@ -508,23 +626,50 @@ public:
                 LoadDecayVec(((uint64_t)t * kHeads + kh) * kDim, decayHead);
                 ApplyDecay();
                 MatVec(kF, delta);
-                Sub(delta, vF, delta, (int32_t)64);
+                // count=64 single-repeat ops; Level-0 under the low-word-full
+                // window MatVec left (identical gating for a 64-lane repeat).
+                Sub<float, false>(delta, vF, delta, fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Muls(delta, delta, beta, (int32_t)64);
+                Muls<float, false>(delta, delta, beta, fullMask, (uint8_t)1,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
                 Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
                 uint32_t rowStride = kDim / 8;
-                for (uint32_t col = 0; col < kDim; col += 64) {
-                    uint64_t maskArr[2];
-                    KdaMask(MIN(64u, kDim - col), maskArr);
-                    Mul(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
-                        BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
+                // One {full, 0} pin covers every full 64-col chunk; the calls
+                // read it instead of each re-emitting set_vector_mask. An
+                // odd-kDim tail chunk pins its own window and restores the
+                // full window after.
+                uint64_t maskArr[2] = {(uint64_t)-1, 0};
+                uint32_t fullEnd = kDim & ~(64u - 1);
+                if (fullEnd > 0) {
+                    set_vector_mask(maskArr[1], maskArr[0]);
+                    for (uint32_t col = 0; col < fullEnd; col += 64) {
+                        Mul<float, false>(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
+                                          BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
+                        PipeBarrier<PIPE_V>();
+                        Add<float, false>(
+                            stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
+                            BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride,
+                                               (uint8_t)rowStride));
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+                if (fullEnd < kDim) {
+                    uint64_t tailArr[2];
+                    KdaMask(kDim - fullEnd, tailArr);
+                    set_vector_mask(tailArr[1], tailArr[0]);
+                    Mul<float, false>(product[fullEnd], deltaBlocks, kF[fullEnd], tailArr,
+                                      (uint8_t)64,
+                                      BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
                     PipeBarrier<PIPE_V>();
-                    Add(stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
-                        BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride,
-                                           (uint8_t)rowStride));
+                    Add<float, false>(stateF[fullEnd], stateF[fullEnd], product[fullEnd], tailArr,
+                                      (uint8_t)64,
+                                      BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride,
+                                                         (uint8_t)rowStride, (uint8_t)rowStride));
                     PipeBarrier<PIPE_V>();
+                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 }
                 MatVec(qF, outF);
                 StoreVector(outGm[vo], outF, 64);

@@ -414,9 +414,11 @@ __aicore__ inline void compressor_decode_token_state(
 // out = sum_k softmax(score[k] (+ ape[k])) * kv[k] over mergeSize rows of
 // rowStride; ape may be null (no +ape term). May alias kv (Mul consumes kv
 // before out is written). dCur > 0 (tiled): only the first dCur channels are
-// live; 0 = all lanes. Every instruction runs under the explicit maskArr (for
-// fp32, masks take the low 64 bits, applied per repeat); there is no trailing
-// mask restore — the register keeps the last maskArr for the caller.
+// live; 0 = all lanes. The maskArr window is pinned into the register once at
+// entry (for fp32, masks take the low 64 bits, applied per repeat) and every
+// instruction below runs isSetMask=false reading it — the former
+// isSetMask=true calls re-emitted the identical window per call. There is no
+// trailing mask restore — the register keeps maskArr for the caller.
 __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<float> &score,
                                             LocalTensor<float> *ape, LocalTensor<float> &out,
                                             LocalTensor<float> &tmp, LocalTensor<float> &mx,
@@ -429,56 +431,58 @@ __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<
         maskArr[0] = ((uint64_t)1 << dCur) - 1;  // only the low dCur lanes compute
         maskArr[1] = 0;
     }
+    set_vector_mask(maskArr[1], maskArr[0]);
     const uint32_t totalRepeat = repeat * mergeSize;                                // <=255
     const uint32_t unitStride = (rowStride / repeat) * sizeof(float) / BLOCK_SIZE;  // blocks
     // 1) score += ape
     if (ape != nullptr) {
-        Add(score, score, *ape, maskArr, (uint8_t)totalRepeat,
-            BinaryRepeatParams(1, 1, 1, (uint8_t)unitStride, (uint8_t)unitStride,
-                               (uint8_t)unitStride));
+        Add<float, false>(score, score, *ape, maskArr, (uint8_t)totalRepeat,
+                          BinaryRepeatParams(1, 1, 1, (uint8_t)unitStride, (uint8_t)unitStride,
+                                             (uint8_t)unitStride));
         PipeBarrier<PIPE_V>();
     }
     // 2) mx = max_k score[k]
-    Duplicate(mx, negInf, maskArr, (uint8_t)repeat, 1, 8);
-    Duplicate(sm, 0.0f, maskArr, (uint8_t)repeat, 1, 8);
+    Duplicate<float, false>(mx, negInf, maskArr, (uint8_t)repeat, (uint16_t)1, (uint8_t)8);
+    Duplicate<float, false>(sm, 0.0f, maskArr, (uint8_t)repeat, (uint16_t)1, (uint8_t)8);
     PipeBarrier<PIPE_V>();
     for (uint32_t k = 0; k < mergeSize; k++) {
-        Max(mx, mx, score[k * rowStride], maskArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Max<float, false>(mx, mx, score[k * rowStride], maskArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
     }
     // 3) tmp = score - mx
     for (uint32_t k = 0; k < mergeSize; k++) {
-        Sub(tmp[k * rowStride], score[k * rowStride], mx, maskArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Sub<float, false>(tmp[k * rowStride], score[k * rowStride], mx, maskArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     }
     PipeBarrier<PIPE_V>();
     // 4) score = exp(tmp)
-    Exp(score, tmp, maskArr, (uint8_t)totalRepeat,
-        UnaryRepeatParams(1, 1, (uint8_t)unitStride, (uint8_t)unitStride));
+    Exp<float, false>(score, tmp, maskArr, (uint8_t)totalRepeat,
+                      UnaryRepeatParams(1, 1, (uint8_t)unitStride, (uint8_t)unitStride));
     PipeBarrier<PIPE_V>();
     // 5) sm = sum_k score[k]
     for (uint32_t k = 0; k < mergeSize; k++) {
-        Add(sm, sm, score[k * rowStride], maskArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Add<float, false>(sm, sm, score[k * rowStride], maskArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
     }
     // 6) score /= sm
     for (uint32_t k = 0; k < mergeSize; k++) {
-        Div(score[k * rowStride], score[k * rowStride], sm, maskArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Div<float, false>(score[k * rowStride], score[k * rowStride], sm, maskArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     }
     PipeBarrier<PIPE_V>();
     // 7) tmp = score * kv
-    Mul(tmp, score, kv, maskArr, (uint8_t)totalRepeat,
+    Mul<float, false>(
+        tmp, score, kv, maskArr, (uint8_t)totalRepeat,
         BinaryRepeatParams(1, 1, 1, (uint8_t)unitStride, (uint8_t)unitStride, (uint8_t)unitStride));
     PipeBarrier<PIPE_V>();
     // 8) out = sum_k tmp[k]
-    Duplicate(out, 0.0f, maskArr, (uint8_t)repeat, 1, 8);
+    Duplicate<float, false>(out, 0.0f, maskArr, (uint8_t)repeat, (uint16_t)1, (uint8_t)8);
     PipeBarrier<PIPE_V>();
     for (uint32_t k = 0; k < mergeSize; k++) {
-        Add(out, out, tmp[k * rowStride], maskArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Add<float, false>(out, out, tmp[k * rowStride], maskArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 }
@@ -624,9 +628,10 @@ __aicore__ inline void compressor_blocks_weighted_sum(
         const uint32_t blkPerRow = head_dim * sizeof(float) / BLOCK_SIZE;            // 32B units
         const uint32_t srcGap = (full_dim - head_dim) * sizeof(float) / BLOCK_SIZE;  // overlap only
         const uint32_t dstGap = (paddedHeadDim - head_dim) * sizeof(float) / BLOCK_SIZE;
-        // Level-0 env for the block-loop Adds below: the dCur==0 non-tiled
-        // softmax_weighted_sum leaves the full window in the register, which
-        // these full-envelope Adds and the trailing ConvertOutput both read.
+        // Level-0 env for the block-loop Adds below (softmax_weighted_sum pins
+        // its own maskArr window internally and restores nothing — the dCur==0
+        // non-tiled calls leave the full window, which these full-envelope Adds
+        // and the trailing ConvertOutput both read).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
         // GM bases: ape/kv/score/weightedSum are base+element-offset addressable;
@@ -857,8 +862,12 @@ __aicore__ inline void compressor_blocks_weighted_sum(
             uint32_t dstGapSlice = (slice - dCur) * sizeof(float) / BLOCK_SIZE;
             // Only the low dCur lanes of each 32-float slice row are live (tail
             // slice of head_dim); fp32 masks take the low 64 bits, applied per
-            // repeat.
+            // repeat. Pin the window once per slice: the Level-0
+            // isSetMask=false Add below and softmax_weighted_sum's internal
+            // calls read it instead of re-emitting it per call
+            // (softmax_weighted_sum's entry pin programs the same value).
             uint64_t dcurMask[2] = {((uint64_t)1 << dCur) - 1, 0};
+            set_vector_mask(dcurMask[1], dcurMask[0]);
             if (ape != nullptr) {
                 DataCopy(apeUb, apeGm[c0],
                          DataCopyParams((uint16_t)mergeSize, (uint16_t)blkPerRowSlice,
@@ -915,7 +924,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                         if (firstGm < mergeSize) {  // has gmKv rows (suffix)
                             uint32_t off = firstGm * slice;
                             uint32_t nGm = mergeSize - firstGm;
-                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off], dcurMask,
+                            Add<float, false>(
+                                scoreCalcUb[off], scoreCalcUb[off], apeUb[off], dcurMask,
                                 (uint8_t)nGm,
                                 BinaryRepeatParams(
                                     1, 1, 1, (uint8_t)(slice / (BLOCK_SIZE / sizeof(float))),

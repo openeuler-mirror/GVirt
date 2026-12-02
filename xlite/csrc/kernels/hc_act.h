@@ -20,21 +20,25 @@ __aicore__ inline void hc_col_normalize(LocalTensor<float> &comb, LocalTensor<fl
     // colSum = Σ_r row_r (cross-row same-column add), +eps, then comb[r][c] /= colSum[c].
     // The legacy SetMask(hcMult) bit-mask rides the Level-0 mask[] operand of each call
     // (mask[0]=lo=(1<<hcMult)-1, mask[1]=0); the mask mode stays norm for the whole kernel
-    // (pinned at entry).
+    // (pinned at entry). Every call in this helper shares that one mask value, so it is
+    // pinned once at entry and all calls read it (isSetMask=false) instead of each
+    // re-emitting set_vector_mask.
     uint64_t maskArr[2] = {(1ULL << hcMult) - 1, 0};
     DataCopy(colBuf, comb, DataCopyParams(1, 1, 0, 0));  // colSum = row0
     PipeBarrier<PIPE_V>();
+    set_vector_mask(maskArr[1], maskArr[0]);
     for (uint32_t r = 1; r < hcMult; r++) {
-        Add(colBuf, colBuf, comb[r * combRowStride], maskArr, (uint8_t)1,
-            BinaryRepeatParams(1, 1, 1, (uint8_t)combRowStride, (uint8_t)combRowStride,
-                               (uint8_t)combRowStride));
+        Add<float, false>(colBuf, colBuf, comb[r * combRowStride], maskArr, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, (uint8_t)combRowStride,
+                                             (uint8_t)combRowStride, (uint8_t)combRowStride));
         PipeBarrier<PIPE_V>();
     }
-    Adds(colBuf, colBuf, eps, maskArr, (uint8_t)1,
-         UnaryRepeatParams(1, 1, (uint8_t)combRowStride, (uint8_t)combRowStride));
+    Adds<float, false>(colBuf, colBuf, eps, maskArr, (uint8_t)1,
+                       UnaryRepeatParams(1, 1, (uint8_t)combRowStride, (uint8_t)combRowStride));
     // denom = colSum + eps
     PipeBarrier<PIPE_V>();
-    Div(comb, comb, colBuf, maskArr, (uint8_t)hcMult, BinaryRepeatParams(1, 1, 0, 1, 1, 0));
+    Div<float, false>(comb, comb, colBuf, maskArr, (uint8_t)hcMult,
+                      BinaryRepeatParams(1, 1, 0, 1, 1, 0));
     PipeBarrier<PIPE_V>();
 }
 
@@ -43,15 +47,21 @@ __aicore__ inline void hc_row_normalize(LocalTensor<float> &comb, LocalTensor<fl
                                         uint32_t combRowStride, int combRep, float eps)
 {
     // rowSum = Σ_c comb[r][c], +eps, broadcast per row, then comb /= rowSum.
+    // The whole-reduce keeps its own lane mask emission (hcMult-lane window,
+    // mutually exclusive with the full-window chain below); the count-form
+    // Adds/Div convert to Level-0 under a full window pinned right after it.
     uint64_t maskArr[2] = {(1ULL << hcMult) - 1, 0};
-    const int combCount = combRep * (VECTOR_MAX_BYTESIZE / sizeof(float));
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     WholeReduceSum(scalarBuf, comb, maskArr, (int32_t)hcMult, 1, 1, 1);
     PipeBarrier<PIPE_V>();
-    Adds(scalarBuf, scalarBuf, eps, (int32_t)combCount);  // denom = rowSum + eps
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    Adds<float, false>(scalarBuf, scalarBuf, eps, fullMask, (uint8_t)combRep,
+                       UnaryRepeatParams(1, 1, 8, 8));  // denom = rowSum + eps
     PipeBarrier<PIPE_V>();
     Brcb(brcbBuf, scalarBuf, (uint8_t)1, BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
-    Div(comb, comb, brcbBuf, (int32_t)combCount);
+    Div<float, false>(comb, comb, brcbBuf, fullMask, (uint8_t)combRep,
+                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     PipeBarrier<PIPE_V>();
 }
 
@@ -60,24 +70,32 @@ __aicore__ inline void hc_softmax_rows(LocalTensor<float> &comb, LocalTensor<flo
                                        uint32_t combRowStride, int combRep, float eps)
 {
     // softmax over rows: rowMax → -= max → exp → rowSum → /= sum, +eps.
+    // The whole-reduces keep their own hcMult-lane mask emissions (mutually
+    // exclusive with the full windows); the count-form Sub/Exp/Div/Adds
+    // convert to Level-0 under full windows pinned after each reduce.
     uint64_t maskArr[2] = {(1ULL << hcMult) - 1, 0};
-    const int combCount = combRep * (VECTOR_MAX_BYTESIZE / sizeof(float));
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     WholeReduceMax(scalarBuf, comb, maskArr, (int32_t)hcMult, 1, 1, 1,
                    ReduceOrder::ORDER_ONLY_VALUE);
     PipeBarrier<PIPE_V>();
     Brcb(brcbBuf, scalarBuf, (uint8_t)1, BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
-    Sub(comb, comb, brcbBuf, (int32_t)combCount);
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    Sub<float, false>(comb, comb, brcbBuf, fullMask, (uint8_t)combRep,
+                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     PipeBarrier<PIPE_V>();
-    Exp(comb, comb, (int32_t)combCount);
+    Exp<float, false>(comb, comb, fullMask, (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
     WholeReduceSum(scalarBuf, comb, maskArr, (int32_t)hcMult, 1, 1, 1);
     PipeBarrier<PIPE_V>();
     Brcb(brcbBuf, scalarBuf, (uint8_t)1, BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
-    Div(comb, comb, brcbBuf, (int32_t)combCount);
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    Div<float, false>(comb, comb, brcbBuf, fullMask, (uint8_t)combRep,
+                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     PipeBarrier<PIPE_V>();
-    Adds(comb, comb, eps, (int32_t)combCount);  // softmax + eps
+    Adds<float, false>(comb, comb, eps, fullMask, (uint8_t)combRep,
+                       UnaryRepeatParams(1, 1, 8, 8));  // softmax + eps
     PipeBarrier<PIPE_V>();
 }
 
@@ -323,7 +341,11 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                 ConvertInput(xFp32[chunk * calcPad], inDtypeArr[curr][chunk * calcPad],
                              (uint16_t)rep);
             }
-            Duplicate(yCalc, 0.0f, (int32_t)(vecRep * calcPad));
+            // Level-0 under the full window restored above (count = vecRep x
+            // 64-lane envelope).
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            Duplicate<float, false>(yCalc, 0.0f, fullMask, (uint8_t)vecRep, (uint16_t)1,
+                                    (uint8_t)8);
         }
         PipeBarrier<PIPE_V>();  // Muls(calcUb<-mixesUb) must drain before MTE2 reuses mixesUb
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
@@ -333,14 +355,20 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // sigmoid chain runs only on pre+post lanes (comb is not sigmoided).
-        Muls(calcUb, calcUb, -1.0f, maskPrePostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+        // The 4-call chain shares maskPrePostArr, so it is pinned once instead
+        // of every call re-emitting it (maskPrePost doc stays).
+        set_vector_mask(maskPrePostArr[1], maskPrePostArr[0]);
+        Muls<float, false>(calcUb, calcUb, -1.0f, maskPrePostArr, (uint8_t)repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp(calcUb, calcUb, maskPrePostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+        Exp<float, false>(calcUb, calcUb, maskPrePostArr, (uint8_t)repeat,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(calcUb, calcUb, 1.0f, maskPrePostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+        Adds<float, false>(calcUb, calcUb, 1.0f, maskPrePostArr, (uint8_t)repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div(calcUb, onesUb, calcUb, maskPrePostArr, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Div<float, false>(calcUb, onesUb, calcUb, maskPrePostArr, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // pre = sigmoid + eps (maskPre, always); post = 2*sigmoid, no eps (maskPost,
         // headOnly skips it).
@@ -361,12 +389,18 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             // y = Σ_h pre[h]*x[h,hidden]
             SetFlag<HardEvent::V_S>(EVENT_ID4);
             WaitFlag<HardEvent::V_S>(EVENT_ID4);
+            // The chain above leaves a partial window in the register (the
+            // gather count residue in merge mode, the post-sigmoid lane mask
+            // in head mode); pin the full window the Level-0 Axpy reads.
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
             for (uint32_t h = 0; h < hcMult; h++) {
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
                 // per-read pipe handling; the V_S pair above orders the
                 // sigmoid-chain results this reads.
                 float preH = *(reinterpret_cast<__ubuf__ float *>(calcUb.GetPhyAddr()) + h);
-                Axpy(yCalc, xFp32[h * hidden], preH, (int32_t)(vecRep * calcPad));
+                Axpy<float, float, false>(yCalc, xFp32[h * hidden], preH, fullMask, (uint8_t)vecRep,
+                                          UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
         } else {

@@ -1090,16 +1090,22 @@ public:
             LocalTensor<float> dTail = dUb[(uint32_t)(fullRepeat * calcPad)];
             LocalTensor<float> isOutTail = isOutUb[(uint32_t)(fullRepeat * calcPad)];
             // Level-0 bit-mask form (mask[0] = the low remain lanes; the
-            // BinaryRepeatParams carry the contiguous strides). The restore line
-            // stays.
+            // BinaryRepeatParams carry the contiguous strides). The four calls
+            // share the window, so pin it once instead of each call re-emitting
+            // set_vector_mask (set_vector_mask takes (high, low), the reverse of
+            // the mask array order); the trailing full-mask restore line stays.
             uint64_t remainMask[2] = {((uint64_t)1 << (uint64_t)remain) - 1, 0};
-            Duplicate(dTail, negHuge, remainMask, 1, 1, 8);
+            set_vector_mask(remainMask[1], remainMask[0]);
+            Duplicate<float, false>(dTail, negHuge, remainMask, 1, 1, 8);
             PipeBarrier<PIPE_V>();
-            Sub(dTail, dTail, scoresTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Sub<float, false>(dTail, dTail, scoresTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Mul(dTail, dTail, isOutTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Mul<float, false>(dTail, dTail, isOutTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(scoresTail, scoresTail, dTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Add<float, false>(scoresTail, scoresTail, dTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             PipeBarrier<PIPE_V>();
         }

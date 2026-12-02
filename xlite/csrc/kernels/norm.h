@@ -24,13 +24,17 @@ __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, u
     if (norm_dim == 128) {
         uint64_t fullMask[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
         // half[i] += half[i+1] per 128-float segment (rep stride 16 = 512B).
-        Add(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
-            BinaryRepeatParams(1, 1, 1, 16, 16, 16));
+        // isSetMask=false reads the caller's full ambient mask - the same
+        // contract duplicate_item already relies on (every caller arrives with
+        // the register in (norm, full) state) - and leaves it unchanged,
+        // instead of re-emitting the window per call.
+        Add<float, false>(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
+                          BinaryRepeatParams(1, 1, 1, 16, 16, 16));
         PipeBarrier<PIPE_V>();
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
             LocalTensor<float> buf_norm = bufL[norm_idx * norm_dim];
             // Single-instruction vcadd under the explicit full mask.
-            WholeReduceSum(buf_norm, buf_norm, fullMask, 1, 1, 1, 8);
+            WholeReduceSum<float, false>(buf_norm, buf_norm, fullMask, 1, 1, 1, 8);
         }
     } else {
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
@@ -573,19 +577,24 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
 
         if (useNorm) {
             // Level-0 bit-mask calls (mask[0]=lo=0x1, mask[1]=hi=0): lane 0 of
-            // every norm segment only. The bit-mask writes linger in the
-            // register; the set_vector_mask below restores the full ambient
-            // mask for the isSetMask=false Duplicate/Div chain that follows, so
-            // the kernel exits with the mask in (norm, full) state.
+            // every norm segment only. The lane-0 window is pinned once for the
+            // Adds/Sqrt pair (each used to re-emit the same window per call -
+            // fba7670c's pair-math pin pattern); the set_vector_mask below
+            // restores the full ambient mask for the isSetMask=false
+            // Duplicate/Div chain that follows, so the kernel exits with the
+            // mask in (norm, full) state.
             uint64_t lane0Mask[2] = {0x1, 0x0};
+            set_vector_mask(lane0Mask[1], lane0Mask[0]);
             // sum(x ^ 2) + eps
-            Adds(calc1, calc1, norm_eps, lane0Mask, (uint8_t)cnt_per_token,
-                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+            Adds<float, false>(
+                calc1, calc1, norm_eps, lane0Mask, (uint8_t)cnt_per_token,
+                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
 
             // sqrt(sum(x ^ 2) + eps)
-            Sqrt(calc1, calc1, lane0Mask, (uint8_t)cnt_per_token,
-                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+            Sqrt<float, false>(
+                calc1, calc1, lane0Mask, (uint8_t)cnt_per_token,
+                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
             // Restore the full ambient mask for the isSetMask=false chain below
             // (the legacy chain reset right after vsqrt; the count forms used to

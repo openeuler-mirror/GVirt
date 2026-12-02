@@ -235,12 +235,11 @@ public:
         // reduceTmp block 0 = max from the Brcb window); Level-2 would
         // normalize the stride and read outside it, so pass Level-0 with the
         // original strides.
-        Sub(calcUb, socresInUb, reduceTmpUb, fullMask, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        Sub<float, false>(calcUb, socresInUb, reduceTmpUb, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         // EXP = exp(socres_i - max_socres)
-        // Level-0 isSetMask=false: repeat*64 is an exact full repeat envelope.
         Exp<float, false>(calcUb, calcUb, (uint64_t)-1, (uint8_t)repeat,
                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -251,8 +250,8 @@ public:
              BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // EXP/SUM
-        Div(calcUb, calcUb, reduceTmpUb, fullMask, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        Div<float, false>(calcUb, calcUb, reduceTmpUb, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
     }
 
@@ -301,8 +300,8 @@ public:
             // src1BlkStride=0 keeps the per-32B-block broadcast (same
             // rationale as CalcSoftmax).
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-            Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);

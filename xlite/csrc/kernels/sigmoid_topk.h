@@ -451,10 +451,12 @@ public:
         // srcBlkStride=0 keeps the non-canonical stride: the 8 source blocks of
         // the repeat re-read the same 32B block (indices repeat every 8 lanes);
         // Level-2 would normalize the stride and change behavior, so pass
-        // Level-0 with the original strides.
+        // Level-0 with the original strides. isSetMask=false reads the full
+        // window the mandatory GatherMask restore above left in the register.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Muls(sortMrgTmpUb.ReinterpretCast<int32_t>(), indicesTopKUb.ReinterpretCast<int32_t>(),
-             (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
+        Muls<int32_t, false>(sortMrgTmpUb.ReinterpretCast<int32_t>(),
+                             indicesTopKUb.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,
+                             UnaryRepeatParams(1, 0, 0, 0));
         PipeBarrier<PIPE_V>();
         // Gather Level-0: src binds the ReinterpretCast u32 view of calcUnbiasedUb
         // at the same address; the mask counts elements (64 = full-mask
@@ -472,9 +474,10 @@ public:
         if (normTopKProb) {
             // src1 stride (0, 0) broadcasts reduceTmpUb[0..7] per 32B block;
             // Level-0 keeps the non-canonical stride (same rationale as the
-            // vmuls above).
-            Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            // vmuls above). isSetMask=false reads the full window the Brcb
+            // above leaves (its impl tail is a ResetMask).
+            Div<float, false>(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
         }
         Muls<float, false>(weightsTopKUb, weightsTopKUb, scale, (uint64_t)-1, (uint8_t)1,

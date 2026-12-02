@@ -591,12 +591,13 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             // QK - max (temp is a vbrcb-broadcast block: src1Blk=0/src1Rep=0
-            // repeat broadcast stays Level-0)
-            Sub(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            // repeat broadcast stays Level-0; isSetMask=false reads the pinned
+            // full-window register instead of re-emitting maskFull per call)
+            Sub<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             if (attnSink.GetPhyAddr() != nullptr) {
-                Sub(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Sub<float, false>(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             }
             PipeBarrier<PIPE_V>();
 
@@ -614,8 +615,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             PipeBarrier<PIPE_V>();
 
             if (attnSink.GetPhyAddr() != nullptr) {
-                Add(tempLt, tempLt, sinkLt, maskFull, (uint8_t)1,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Add<float, false>(tempLt, tempLt, sinkLt, maskFull, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -628,8 +629,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             Brcb(tempU32, tempU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
 
-            Div(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
 
             ConvertOutput(softmaxOutLt, calLt, (uint16_t)repeat);
@@ -1046,20 +1047,21 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             Brcb(scalePrevU32, scalePrevU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             Brcb(scaleCurrU32, scaleCurrU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
-            // vbrcb-broadcast operands (src1Blk=0/src1Rep=0) stay Level-0
-            Mul(svPrevFloatLt, svPrevFloatLt, sumPrevCalLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-            Mul(svCurrFloatLt, svCurrFloatLt, sumCurrCalLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            // vbrcb-broadcast operands (src1Blk=0/src1Rep=0) stay Level-0;
+            // isSetMask=false reads the pinned full-window register
+            Mul<float, false>(svPrevFloatLt, svPrevFloatLt, sumPrevCalLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svCurrFloatLt, svCurrFloatLt, sumCurrCalLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             Brcb(newSumU32, newSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
 
             // Step 8: Apply scale factors to sv values
             // sv_prev *= scale_prev, sv_curr *= scale_curr
-            Mul(svPrevFloatLt, svPrevFloatLt, scalePrevLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-            Mul(svCurrFloatLt, svCurrFloatLt, scaleCurrLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svPrevFloatLt, svPrevFloatLt, scalePrevLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svCurrFloatLt, svCurrFloatLt, scaleCurrLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
 
             // Step 9: Merge scaled values: sv_out = sv_prev + sv_curr
@@ -1092,8 +1094,8 @@ inline __aicore__ void RunAivSoftmaxUpdate(
                                         (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             } else {
-                Div(svOutFloatLt, svOutFloatLt, newSumOutLt[curr], maskFull, (uint8_t)repeat,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Div<float, false>(svOutFloatLt, svOutFloatLt, newSumOutLt[curr], maskFull,
+                                  (uint8_t)repeat, BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -1388,8 +1390,8 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
             }
 
-            Sub(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Sub<float, false>(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             Exp<float, false>(calcLt, calcLt, (uint64_t)-1, (uint8_t)curRepeat,
                               UnaryRepeatParams(1, 1, 8, 8));
@@ -1447,14 +1449,14 @@ inline __aicore__ void RunAivSoftmaxLong(
         // scalar across iterations and inflate the denominator, corrupting
         // rows where subBlockNum > 1.
         if (attnSink.GetPhyAddr() != nullptr) {
-            Sub(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Sub<float, false>(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(totalSumLt, totalSumLt, sinkLt, maskFull, (uint8_t)1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Add<float, false>(totalSumLt, totalSumLt, sinkLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             Brcb(totalSumU32, totalSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
@@ -1489,14 +1491,14 @@ inline __aicore__ void RunAivSoftmaxLong(
                     Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
                                       UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Mul(calcLt, calcLt, calcTempLt, maskFull, (uint8_t)curRepeat,
-                        BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                    Mul<float, false>(calcLt, calcLt, calcTempLt, maskFull, (uint8_t)curRepeat,
+                                      BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                     PipeBarrier<PIPE_V>();
                 }
             }
 
-            Div(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
             ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);

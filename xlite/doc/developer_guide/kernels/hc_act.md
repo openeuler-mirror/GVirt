@@ -85,16 +85,16 @@ UB 共享前缀(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `mixesUb0`/`calcU
 
 1. MTE2 载入 `mixesUb[curr]`(mixHc 个 fp32);`preSum=1` 时同时载入 `inDtypeArr[curr]`(K×hidden bf16 残差,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `CopyGmToUbufAligned(inDtypeArr[curr][h * hidden]`);
 2. `Muls` 按掩码分别乘 `scalePre/scalePost/scaleComb`(Level-0 位掩码形态,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Muls(calcUb, mixesUb[curr], scalePre`);
-3. `preSum=1` 时 bf16 残差整块升精度转 fp32(`ConvertInput` 直调用,升精度固定 CAST_NONE,按 `VECTOR_MAX_REPEAT`(255)次 repeat 分块,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `ConvertInput(xFp32[chunk * calcPad]`、`VECTOR_MAX_REPEAT`),并 `Duplicate(yCalc, 0)` 清零累加器;
+3. `preSum=1` 时 bf16 残差整块升精度转 fp32(`ConvertInput` 直调用,升精度固定 CAST_NONE,按 `VECTOR_MAX_REPEAT`(255)次 repeat 分块,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `ConvertInput(xFp32[chunk * calcPad]`、`VECTOR_MAX_REPEAT`),并 `Duplicate<float, false>(yCalc, 0.0f, fullMask, vecRep)` 清零累加器(读入口钉满窗);
 4. **`PipeBarrier<PIPE_V>()`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Muls(calcUb<-mixesUb) must drain` 注释处的 `PipeBarrier<PIPE_V>()`)在 `if(preSum)` 之外**:保证 `Muls(calcUb <- mixesUb[curr])` 排空后,MTE2 才能在下一轮同 `curr` 迭代重写 `mixesUb`。这条屏障对 `preSum=0` 的正确性至关重要(此前它误置于 `if(preSum)` 块内,导致拆分路径在多核、多 token 下 `mixesUb` 被提前覆盖,post/comb 出现非确定性误差);随后 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0+curr)`(紧随该 `PipeBarrier` 之后);
 5. 掩码 `maskAll` 下 `Add baseUb` 一次性给三段加偏置(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Add(calcUb, calcUb, baseUb`);
-6. 掩码 `maskPrePost` 下算 sigmoid 链:`×(-1) → Exp → +1 → Div(1/x)`,即 `sigmoid(x) = 1/(1+e^{-x})`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Muls(calcUb, calcUb, -1.0f)` sigmoid 链);
+6. 掩码 `maskPrePost` 下算 sigmoid 链:`×(-1) → Exp → +1 → Div(1/x)`,即 `sigmoid(x) = 1/(1+e^{-x})`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Muls<float, false>(calcUb, calcUb, -1.0f)` sigmoid 链;四条调用共用该掩码,链前钉一次、调用全 `<float,false>`);
 7. `maskPre` 下 `+eps` 得 pre;`maskPost` 下 `×2` 得 post(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Adds(calcUb, calcUb, eps` 与 `Muls(calcUb, calcUb, 2.0f`);
 8. comb 段(`calcUb` 中偏移 `2K` 起,按行排布)用 `Gather` + offRamp 斜坡逐行搬运到 `combAlign` 对齐布局(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Gather(combAlign[r * hcMultAlign]`);post 段同理 gather 出 `postOut[curr]`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Gather(postOut[curr]`)。
 
 ### pre sum / pre 写回(按 preSum 分支)
 
-`preSum=1`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `if (preSum)` 的 `Axpy(yCalc, xFp32[h * hidden], preH` 分支):标量核从 `calcUb.GetValue(h)` 逐个读出 `preH`(经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见),对 fp32 残差做 `Axpy(yCalc, xFp32[h*hidden], preH, ...)` 累加 K 次,得 `y = Σ_h pre[h]*x[:, h, :]`;结果经 `ConvertOutput` 转 bf16 后 MTE3 写 `yRow`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `ConvertOutput(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yOutGm[yRow]`)。
+`preSum=1`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `if (preSum)` 的 `Axpy(yCalc, xFp32[h * hidden], preH` 分支):标量核从 `calcUb` 的 `__ubuf__` 裸指针解引用逐个读出 `preH`(经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见;先钉满窗),对 fp32 残差做 `Axpy<float, false>(yCalc, xFp32[h*hidden], preH, fullMask, vecRep)` 累加 K 次,得 `y = Σ_h pre[h]*x[:, h, :]`;结果经 `ConvertOutput` 转 bf16 后 MTE3 写 `yRow`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `ConvertOutput(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yOutGm[yRow]`)。
 
 `preSum=0`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `Gather(yCalc, calcUb, offRamp, 0` pre gather 分支):用 `Gather` 把 `calcUb` 中的 pre 段 gather 到 `yCalc`,经 `DataCopy` 中转到 `preOut[curr]`,MTE3 写回 GM 的 `pre[process*K]`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `DataCopy(preOut[curr], yCalc` 与 `CopyUbufToGmAligned(preGm[process * hcMult`);pre sum 不在本算子内,由 [`hc_pre`](hc_pre.md) 消费这条 `pre`。`postOut[curr]` 同步写回 GM(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `CopyUbufToGmAligned(postGm[process * hcMult]`)。因此融合路径下 `pre` 完全不经过 GM,省一次读写往返;拆分路径下 `pre` 显式落盘以解耦门控与 pre sum。
 
@@ -102,9 +102,9 @@ UB 共享前缀(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `mixesUb0`/`calcU
 
 head 模式跳过整段。普通模式下(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `// for comb` 分支),在 `combAlign` 上依次调用三个 UB 辅助函数(形参均已 AscendC 化为 `LocalTensor<float>&`):
 
-- `hc_softmax_rows`(`csrc/kernels/hc_act.h` 的 `hc_softmax_rows`):逐行 softmax——`ReduceRepeat<ReduceType::MAX>` 取行最大(ORDER_ONLY_VALUE)、`Brcb` 广播、减 max(`Sub`)、`Exp`、`ReduceRepeat<ReduceType::SUM>` 行求和、广播、`Div`、最后 `+eps`(`Adds`);
-- `hc_col_normalize`(`csrc/kernels/hc_act.h` 的 `hc_col_normalize`):列归一——跨行同列 `Add`(Level-0 位掩码形态)累加出 `colSum`,`Adds +eps` 作分母,`Div`(Level-0,src1BlkStride=0/src1RepStride=0 广播分母)逐列除;先执行一次;
-- `hc_row_normalize`(`csrc/kernels/hc_act.h` 的 `hc_row_normalize`):行归一——`ReduceRepeat<ReduceType::SUM>` 行求和、`Adds +eps`、`Brcb` 广播、`Div` 逐行除。
+- `hc_softmax_rows`(`csrc/kernels/hc_act.h` 的 `hc_softmax_rows`):逐行 softmax——`ReduceRepeat<ReduceType::MAX>` 取行最大(ORDER_ONLY_VALUE)、`Brcb` 广播、减 max(`Sub`)、`Exp`、`ReduceRepeat<ReduceType::SUM>` 行求和、广播、`Div`、最后 `+eps`(`Adds`);两个 whole-reduce 保留自发射的 hcMult-lane 掩码,其余四条为 Level-0 `<float,false>` 全窗(reduce 后钉满窗);
+- `hc_col_normalize`(`csrc/kernels/hc_act.h` 的 `hc_col_normalize`):列归一——跨行同列 `Add`(Level-0 位掩码形态)累加出 `colSum`,`Adds +eps` 作分母,`Div`(Level-0,src1BlkStride=0/src1RepStride=0 广播分母)逐列除;helper 内三条共用 hcMult-lane 掩码,入口钉一次、调用全 `<float,false>`;先执行一次;
+- `hc_row_normalize`(`csrc/kernels/hc_act.h` 的 `hc_row_normalize`):行归一——`ReduceRepeat<ReduceType::SUM>` 行求和、`Adds +eps`、`Brcb` 广播、`Div` 逐行除;`Adds`/`Div` 为 Level-0 `<float,false>` 全窗(reduce 后钉满窗)。
 
 迭代结构为:softmax → 1 次列归一 → `(行归一, 列归一) × (sinkhornIters-1)`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `hc_col_normalize(combAlign, colBuf` 与 `for (uint32_t it = 0; it + 1 < sinkhornIters`),与参考实现 `tests/kernels/hc_split_sinkhorn.py` 的 `hc_split_sinkhorn_ref` 逐步一致,使 comb 收敛到近似双随机矩阵。结果从 `combAlign` 经 `combOut[curr]` 双缓冲逐行写回 GM 的 `comb[process*K*K]`(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `DataCopy(combOut[curr], combAlign` 与 `CopyUbufToGmAligned(combGm[process * combElems`)。
 
@@ -185,11 +185,12 @@ hc_act 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 | `vgather(yCalc, …, preAddr)`/`vgather(postOut[curr], …)` 同上 | 同上(pre:srcBaseOffset=0;post:`hcMult*sizeof(float)`) |
 | `convert_input`(升精度 vconv,chunk 分块) | `ConvertInput(xFp32[chunk*calcPad], inDtypeArr[curr][chunk*calcPad], rep)` 直调用(升精度固定 CAST_NONE;fullRepeat 为 8 位故保留 chunk 分块;hc_mean_collapse 同款) |
 | `convert_output` | `ConvertOutput(outDtypeArr[curr], yCalc, vecRep)` 直调用(舍入模式由 helper 按 dtype 分派:fp16 `CAST_NONE`/bf16 `CAST_RINT`——数值同义均为就近舍入,分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 指令实现) |
-| `vaxpy(yCalc, xFp32 + h*hidden, preH, vecRep, ...)`(全掩码) | `Axpy(yCalc, xFp32[h*hidden], preH, (int32_t)(vecRep*calcPad))`(Level-2,包络计数) |
-| `vector_dup(onesUb, 1.0f, repeat, ...)`/`vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate(…, (int32_t)(repeat/vecRep * calcPad))`(包络计数) |
+| `vaxpy(yCalc, xFp32 + h*hidden, preH, vecRep, ...)`(全掩码) | `Axpy<float, false>(yCalc, xFp32[h*hidden], preH, fullMask, vecRep)`(Level-0 读入口钉满窗,包络 repeat) |
+| `vector_dup(onesUb, 1.0f, repeat, ...)` | `Duplicate(onesUb, 1.0f, (int32_t)(repeat * calcPad))` | 每 kernel 一次,保留 count 形态 |
+| `vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate<float, false>(yCalc, 0.0f, fullMask, vecRep)` | 热路径,Level-0 读入口钉满窗 |
 | `copy_ubuf_to_ubuf(preOut[curr], yCalc, 0, 1, preBlocks, 0, 0)` | `DataCopy(preOut[curr], yCalc, DataCopyParams(1, preBlocks, 0, 0))` |
 | `copy_ubuf_to_ubuf(combOut[curr], combAlign, 0, hcMult, 1, 0, 0)` | `DataCopy(combOut[curr], combAlign, DataCopyParams(hcMult, 1, 0, 0))` |
-| `scaleUb[0..2]`/`calcUb[h]` 标量读、`offRamp[p] = …` 标量写 | `scaleUb.GetValue(i)`/`calcUb.GetValue(h)`/`offRamp.SetValue(p, …)`(S 管道同一 `__ubuf__` 解引用;UB 标量写为 hc_act 首例) |
+| `scaleUb[0..2]`/`calcUb[h]` 标量读、`offRamp[p] = …` 标量写 | `scaleUb.GetValue(i)`(冷路径,每 kernel 3 读,保留)/`calcUb` 的 `__ubuf__` 裸指针解引用(热路径,V_S 事件对保序)/`offRamp.SetValue(p, …)`(S 管道同一 `__ubuf__` 解引用;UB 标量写为 hc_act 首例) |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::V_MTE2/MTE2_V/V_S/MTE2_S/V_MTE3/MTE3_V>`、`PipeBarrier<PIPE_V>()`(逐条平移,事件 ID 与编排不变) |
 | `set_atomic_none()` | `SetAtomicNone()` |
 | `block_idx`/`block_num` | `GetBlockIdx()`/`GetBlockNum()` |
@@ -198,7 +199,7 @@ hc_act 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 
 ### 包络计数
 
-原 repeat 型全掩码指令(`vaxpy`/`vector_dup`,repeat=vecRep、每 repeat 64 个 fp32 lane)覆盖到 repeat 取整包络;`vconv` 走 `ConvertInput`/`ConvertOutput` 的 repeat 形态(同一包络),`vaxpy`/`vector_dup` 迁移后 Level-2 count 统一取 `vecRep * calcPad` 包络计数,尾部 lane 的 UB 残留行为与迁移前一致。GM 写回只写精确字节(DataCopy 块计数或 DataCopyPad 字节粒度),尾部 lane 不外泄。Sinkhorn 段的全掩码 `vsub`/`vexp`/`vdiv`/`vadds`(repeat=combRep=1)同样取 `combRep * calcPad` 包络。
+原 repeat 型全掩码指令(`vaxpy`/`vector_dup`,repeat=vecRep、每 repeat 64 个 fp32 lane)覆盖到 repeat 取整包络;`vconv` 走 `ConvertInput`/`ConvertOutput` 的 repeat 形态(同一包络),`vaxpy`/`vector_dup`(热路径)迁移后为 Level-0 isSetMask=false 形态(repeat=vecRep 全掩码、读入口钉满窗),覆盖同一 `vecRep * calcPad` 包络,尾部 lane 的 UB 残留行为与迁移前一致。GM 写回只写精确字节(DataCopy 块计数或 DataCopyPad 字节粒度),尾部 lane 不外泄。Sinkhorn 段的全掩码 `vsub`/`vexp`/`vdiv`/`vadds`(repeat=combRep=1)同样取 `combRep * calcPad` 包络。
 
 ### 验证结果(NPU 实测,910B3,2026-11-26)
 
