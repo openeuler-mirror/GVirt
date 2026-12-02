@@ -132,6 +132,12 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     const uint32_t gmTokStride = full_dim * sizeof(float) / BLOCK_SIZE - kvBlk;
     const uint32_t ubHalfStride = rowStride * sizeof(float) / BLOCK_SIZE - kvBlk;
     const uint32_t gmStateGap = stateRowFloats * sizeof(float) / BLOCK_SIZE - kvBlk;
+    // Level-0 env for the run-loop Add below: the tiled compress pass may have
+    // left a partial slice window in the register, so pin the full mask here
+    // (the count form this Add replaces washed it per call).
+    set_mask_norm();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     // GM bases: one SetGlobalBuffer each; state rows re-bind per store (the
     // block-table lookup makes their addresses dynamic). ape may be a null base —
@@ -234,8 +240,10 @@ __aicore__ inline void compressor_spill_prefill_to_state(
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             if (ape != nullptr) {
-                Add(calcUb, scoreUb[curr], apeUb[curr],
-                    (int32_t)(rows * repeat * VECTOR_MAX_NUM_OF_FP32));
+                // Full envelope (rows*repeat*64 fp32 lanes); isSetMask=false reads
+                // the entry-pinned full mask.
+                Add<float, false>(calcUb, scoreUb[curr], apeUb[curr], fullMask,
+                                  (uint8_t)(rows * repeat), BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             } else {
                 DataCopy(calcUb, scoreUb[curr],
                          DataCopyParams((uint16_t)rows, (uint16_t)kvBlk, (uint16_t)ubHalfStride,
@@ -287,6 +295,12 @@ __aicore__ inline void compressor_decode_token_state(
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t repeat = DIV_ROUND_UP(full_dim, calcPad);
     const uint32_t tokBlk = full_dim * sizeof(float) / BLOCK_SIZE;
+    // Level-0 env for the request-loop Add below: the tiled compress pass may
+    // have left a partial slice window in the register, so pin the full mask
+    // here (the count form this Add replaces washed it per call).
+    set_mask_norm();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     uint64_t off = 0;
     LocalTensor<float> kvUb0(TPosition::VECCALC, (uint32_t)off, full_dim);
@@ -365,8 +379,10 @@ __aicore__ inline void compressor_decode_token_state(
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         if (ape != nullptr) {
-            Add(calcUb[curr], scoreUb[curr], apeUb[curr],
-                (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+            // Full envelope (repeat*64 fp32 lanes); isSetMask=false reads the
+            // entry-pinned full mask.
+            Add<float, false>(calcUb[curr], scoreUb[curr], apeUb[curr], fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         } else {
             DataCopy(calcUb[curr], scoreUb[curr], DataCopyParams(1, (uint16_t)tokBlk, 0, 0));
         }
@@ -608,6 +624,10 @@ __aicore__ inline void compressor_blocks_weighted_sum(
         const uint32_t blkPerRow = head_dim * sizeof(float) / BLOCK_SIZE;            // 32B units
         const uint32_t srcGap = (full_dim - head_dim) * sizeof(float) / BLOCK_SIZE;  // overlap only
         const uint32_t dstGap = (paddedHeadDim - head_dim) * sizeof(float) / BLOCK_SIZE;
+        // Level-0 env for the block-loop Adds below: the dCur==0 non-tiled
+        // softmax_weighted_sum leaves the full window in the register, which
+        // these full-envelope Adds and the trailing ConvertOutput both read.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
         // GM bases: ape/kv/score/weightedSum are base+element-offset addressable;
         // ape may be a null base — only dereferenced under its null guard.
@@ -731,8 +751,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                         if (firstGmBack < ratio) {  // has gmKv rows in back half
                             uint32_t off = (ratio + firstGmBack) * paddedHeadDim;
                             uint32_t rows = ratio - firstGmBack;
-                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
-                                (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                            Add<float, false>(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                              fullMask, (uint8_t)(repeat * rows),
+                                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                             PipeBarrier<PIPE_V>();
                         }
                         // Front half [0, ratio): row k -> abs = frontBase + k. noPredecessor skips
@@ -744,8 +765,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                             if (firstGmFront < ratio) {  // has gmKv rows in front half
                                 uint32_t off = firstGmFront * paddedHeadDim;
                                 uint32_t rows = ratio - firstGmFront;
-                                Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
-                                    (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                                Add<float, false>(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                                  fullMask, (uint8_t)(repeat * rows),
+                                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                                 PipeBarrier<PIPE_V>();
                             }
                         }
@@ -755,8 +777,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                         if (firstGm < ratio) {  // has gmKv rows (suffix)
                             uint32_t off = firstGm * paddedHeadDim;
                             uint32_t rows = ratio - firstGm;
-                            Add(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
-                                (int32_t)(repeat * rows * VECTOR_MAX_NUM_OF_FP32));
+                            Add<float, false>(scoreCalcUb[off], scoreCalcUb[off], apeUb[off],
+                                              fullMask, (uint8_t)(repeat * rows),
+                                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                             PipeBarrier<PIPE_V>();
                         }
                     }

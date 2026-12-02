@@ -29,11 +29,12 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     SetAtomicNone();
     // The mask pair is required: ConvertInput (isSetMask=false) and the
     // ReduceMax tree helper issue bare vconv/vcmax that read the caller's
-    // global mask state; the other vector ops are Level-2 count APIs that set
-    // and restore their own masks. Without these two lines the first
+    // global mask state; the other vector ops are Level-0 isSetMask=false
+    // calls reading the same register. Without these two lines the first
     // ConvertInput would inherit an undefined mask.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     uint32_t calcRepeat = dim / VECTOR_MAX_NUM_OF_FP32;
     uint32_t quantRepeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP16);
@@ -143,7 +144,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // load slot free two rows ahead
 
         // absmax of the un-rotated row
-        Abs(absValuesUb, qRowF32Ub, (int32_t)dim);
+        Abs<float, false>(absValuesUb, qRowF32Ub, fullMask, (uint8_t)calcRepeat,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         ReduceMax(absValuesUb, absValuesUb, dim);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -151,14 +153,20 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         float absmax = absValuesUb.GetValue(0);
         // zero row -> factor 0: int8 zeros, scaledWeights 0
         float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
-        // round_nearest via the int32r round-trip (see indexer_prepare_c8)
-        Muls(scaleF32Ub, absValuesUb, descale, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-        Muls(qRowF32Ub, qRowF32Ub, factor, (int32_t)dim);
+        // round_nearest via the int32r round-trip (see indexer_prepare_c8);
+        // dim % 64 == 0 (host-checked) keeps the counts exact repeat envelopes.
+        Muls<float, false>(scaleF32Ub, absValuesUb, descale, fullMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        Muls<float, false>(qRowF32Ub, qRowF32Ub, factor, fullMask, (uint8_t)calcRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Mul(scaledWeightsF32Ub, scaleF32Ub, headWeightF32Ub, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-        Cast(roundedUb, qRowF32Ub, RoundMode::CAST_RINT, dim);
+        Mul<float, false>(scaledWeightsF32Ub, scaleF32Ub, headWeightF32Ub, fullMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Cast<int32_t, float, false>(roundedUb, qRowF32Ub, RoundMode::CAST_RINT, fullMask,
+                                    (uint8_t)calcRepeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(qRowF32Ub, roundedUb, RoundMode::CAST_NONE, dim);
+        Cast<float, int32_t, false>(qRowF32Ub, roundedUb, RoundMode::CAST_NONE, fullMask,
+                                    (uint8_t)calcRepeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         ConvertOutput(halfValuesUb, qRowF32Ub, calcRepeat);
         PipeBarrier<PIPE_V>();
@@ -168,8 +176,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         // Envelope quantRepeat * 128: tail lanes in [dim, ROUND_UP(dim, 128))
         // read halfValues residue and write quant residue but never leave UB
         // (the store writes only dim bytes).
-        Cast(quantUb[curr], halfValuesUb, RoundMode::CAST_NONE,
-             quantRepeat * VECTOR_MAX_NUM_OF_FP16);
+        Cast<int8_t, half, false>(quantUb[curr], halfValuesUb, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)quantRepeat, UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
 
         // dense stores: the q8 row is 32B-aligned (dim % 64 == 0); the fp16

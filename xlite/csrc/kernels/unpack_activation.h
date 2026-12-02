@@ -60,23 +60,32 @@ __aicore__ inline void unpack_compute(LocalTensor<int16_t> *in_i16_bufs,
                                       uint32_t fp16_rep, uint32_t int16_rep, uint32_t eid)
 {
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + eid);
-    uint32_t f16Count = fp16_rep * VECTOR_MAX_NUM_OF_FP16;
-    int32_t i16Count = (int32_t)(int16_rep * VECTOR_MAX_NUM_OF_INT16);
-    And(low_and_i16, in_i16_bufs[eid], vand_mask, i16Count);
-    Cast(fp16_buf, in_bufs[eid], RoundMode::CAST_NONE, f16Count);
+    // Counts are exact repeat envelopes (fp16_rep x 128 f16 lanes,
+    // int16_rep x 128 i16 lanes); isSetMask=false reads the entry-pinned full
+    // mask instead of the count form's per-call mask dance.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    And<int16_t, false>(low_and_i16, in_i16_bufs[eid], vand_mask, fullMask, (uint8_t)int16_rep,
+                        BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+    Cast<half, int8_t, false>(fp16_buf, in_bufs[eid], RoundMode::CAST_NONE, fullMask,
+                              (uint8_t)fp16_rep, UnaryRepeatParams(1, 1, 8, 4));
     PipeBarrier<PIPE_V>();
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + eid);
 
-    Cast(work_fp16, low_and_s8, RoundMode::CAST_NONE, f16Count);
-    Muls(fp16_buf, fp16_buf, (half)0.0625, (int32_t)f16Count);
+    Cast<half, int8_t, false>(work_fp16, low_and_s8, RoundMode::CAST_NONE, fullMask,
+                              (uint8_t)fp16_rep, UnaryRepeatParams(1, 1, 8, 4));
+    Muls<half, false>(fp16_buf, fp16_buf, (half)0.0625, fullMask, (uint8_t)fp16_rep,
+                      UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
 
-    Adds(work_fp16, work_fp16, (half)-8.0, (int32_t)f16Count);
+    Adds<half, false>(work_fp16, work_fp16, (half)-8.0, fullMask, (uint8_t)fp16_rep,
+                      UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
 
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + eid);
-    Cast(out_low_bufs[eid], work_fp16, RoundMode::CAST_NONE, f16Count);
-    Cast(out_high_bufs[eid], fp16_buf, RoundMode::CAST_FLOOR, f16Count);
+    Cast<int4b_t, half, false>(out_low_bufs[eid], work_fp16, RoundMode::CAST_NONE, fullMask,
+                               (uint8_t)fp16_rep, UnaryRepeatParams(1, 1, 2, 8));
+    Cast<int4b_t, half, false>(out_high_bufs[eid], fp16_buf, RoundMode::CAST_FLOOR, fullMask,
+                               (uint8_t)fp16_rep, UnaryRepeatParams(1, 1, 2, 8));
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
 }
 

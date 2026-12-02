@@ -30,12 +30,15 @@ __aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
     // Strided row conversion (dst row pitch = kvLoraRank halves in 32B blocks,
     // src byte pitch = inputStride): Level-2 auto strides cannot express it, so
     // keep the Level-0 Cast with explicit repeat strides under a full mask.
-    const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    // isSetMask=false reads the caller's pinned full mask instead of re-emitting
+    // set_vector_mask on every group iteration.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     for (uint32_t group = 0; group < groupNum; ++group) {
-        Cast(halfValues[group * groupSize], input[group * groupSize], RoundMode::CAST_NONE,
-             fullMask, (uint8_t)count,
-             UnaryRepeatParams{1, 1, (uint8_t)(kvLoraRank * sizeof(half) / BLOCK_SIZE),
-                               (uint8_t)(inputStride / BLOCK_SIZE)});
+        Cast<half, int8_t, false>(
+            halfValues[group * groupSize], input[group * groupSize], RoundMode::CAST_NONE, fullMask,
+            (uint8_t)count,
+            UnaryRepeatParams{1, 1, (uint8_t)(kvLoraRank * sizeof(half) / BLOCK_SIZE),
+                              (uint8_t)(inputStride / BLOCK_SIZE)});
     }
     PipeBarrier<PIPE_V>();
     uint32_t repeats = count * kvLoraRank / VECTOR_MAX_NUM_OF_FP32;
@@ -50,8 +53,13 @@ __aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
         for (uint32_t group = 0; group < groupNum; ++group) {
             float s = scalesUb.GetValue(group);
             uint32_t valueOffset = i * kvLoraRank + group * groupSize;
-            // One group is 128 contiguous fp32 lanes.
-            Muls(x[valueOffset], x[valueOffset], s, (int32_t)groupSize);
+            // One group is 128 contiguous fp32 lanes (2 full repeats); the
+            // legacy vmuls ran repeat=2 with strides 1/1/8/8, and
+            // isSetMask=false reads the pinned full mask instead of re-emitting
+            // the count-mode mask dance per group.
+            Muls<float, false>(x[valueOffset], x[valueOffset], s, fullMask,
+                               (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
+                               UnaryRepeatParams(1, 1, 8, 8));
         }
     }
     PipeBarrier<PIPE_V>();

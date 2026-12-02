@@ -126,8 +126,8 @@ public:
         SetAtomicNone();
         // Mask state: the retained raw vreducev2-based GatherMask and the
         // kernel_macro.h SetMask/ReduceSum helpers do not self-manage the mask
-        // register (the Level-0 Muls/Div below also depend on the pinned full
-        // mask), so the global mask init stays.
+        // register (the Level-0 isSetMask=false calls below also read the pinned
+        // full mask), so the global mask init stays.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         DataCopyPad(indicesInUb, indicesGm,
@@ -150,7 +150,8 @@ public:
             // CalcGroupScores() stay exact no-ops instead of DMA'ing an invalid GM address.
             // The count envelope (calcRepeat*64 lanes) covers the whole biasIn buffer
             // exactly (calcRepeat*64*4 == pad).
-            Duplicate(biasInUb, float(0), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Duplicate<float, false>(biasInUb, float(0), (uint64_t)-1, (uint8_t)calcRepeat,
+                                    (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
         }
         InitSortTail();
@@ -224,12 +225,14 @@ public:
     __aicore__ inline void InitOutBuf()
     {
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Duplicate(routingMapOutUb, uint32_t(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        Duplicate<uint32_t, false>(routingMapOutUb, uint32_t(0), (uint64_t)-1, (uint8_t)1,
+                                   (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         DumpBuffer((__ubuf__ uint32_t *)routingMapOutUb.GetPhyAddr(), "routingMapOut [clean]", 5, 1,
                    0, true);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        Duplicate(weightsOutUb, float(0), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(weightsOutUb, float(0), (uint64_t)-1, (uint8_t)calcRepeat,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -263,26 +266,37 @@ public:
         }
 
         // 0 - x
-        Duplicate(calcUb, float(0), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        // Level-0 isSetMask=false forms (calcRepeat*64 is an exact number of
+        // full repeats, so the full mask + repeat is bit-equivalent to the count
+        // form): the count forms re-emit set_mask_count + a dynamic
+        // set_vector_mask plus a full-mask restore per call; these read the
+        // pinned full mask instead.
+        Duplicate<float, false>(calcUb, float(0), (uint64_t)-1, (uint8_t)calcRepeat, (uint16_t)1,
+                                (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sub(calcUb, calcUb, scoresInUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Sub<float, false>(calcUb, calcUb, scoresInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // Release the MTE2 track early so the next token's copy-in overlaps
         // with the exp/div computation below.
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
-        Exp(calcUb, calcUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Exp<float, false>(calcUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 + exp(-x). NB: the duplicate's dstRepStride was fixed from 0 to 8 here.
-        Duplicate(reduceTmpUb, float(1), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(reduceTmpUb, float(1), (uint64_t)-1, (uint8_t)calcRepeat,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Add(calcUb, reduceTmpUb, calcUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Add<float, false>(calcUb, reduceTmpUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 / (1 + exp(-x)) — reduceTmpUb still holds 1, no need to refill it.
-        Div(calcUnbiasedUb, reduceTmpUb, calcUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+        Div<float, false>(calcUnbiasedUb, reduceTmpUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         DumpBuffer((__ubuf__ float *)calcUnbiasedUb.GetPhyAddr(), "calc_unbiased", 160, 1, 0,
@@ -293,15 +307,18 @@ public:
     {
         if (nGroup == 1) {
             // Add bias
-            Add(scoresUb, calcUnbiasedUb, biasInUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Add<float, false>(scoresUb, calcUnbiasedUb, biasInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             DumpBuffer((__ubuf__ float *)scoresUb.GetPhyAddr(), "scores", 160, 1, 0, false);
             return;
         }
         float min = -3.4028235e+38;
         // Add bias
-        Add(calcUb, calcUnbiasedUb, biasInUb, (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
-        Duplicate(groupScoresUb, min, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        Add<float, false>(calcUb, calcUnbiasedUb, biasInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Duplicate<float, false>(groupScoresUb, min, (uint64_t)-1, (uint8_t)1, (uint16_t)1,
+                                (uint8_t)8);
         PipeBarrier<PIPE_V>();
 
         SetFlag<HardEvent::S_V>(EVENT_ID0);
@@ -453,7 +470,8 @@ public:
                 BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
         }
-        Muls(weightsTopKUb, weightsTopKUb, scale, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        Muls<float, false>(weightsTopKUb, weightsTopKUb, scale, (uint64_t)-1, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         SetFlag<HardEvent::V_S>(EVENT_ID0);
     }
 

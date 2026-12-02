@@ -103,10 +103,15 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
         PipeBarrier<PIPE_V>();
 
         // V: yCalc = 0, then yCalc = Σ_h invHcMult * xFp32[h]  ==  mean over hcMult streams.
-        Duplicate(yCalc, 0.0f, (int32_t)(vecRep * calcPad));
+        // Level-0 under the ambient full window (Init pins it; ConvertInput above
+        // also reads it): count = vecRep x 64-lane envelope (host guarantees
+        // hidden % 64 == 0, so the envelope equals the exact count).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<float, false>(yCalc, 0.0f, fullMask, (uint8_t)vecRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (uint32_t h = 0; h < hcMult; h++) {
-            Axpy(yCalc, xFp32[h * hidden], invHcMult, (int32_t)(vecRep * calcPad));
+            Axpy<float, float, false>(yCalc, xFp32[h * hidden], invHcMult, fullMask,
+                                      (uint8_t)vecRep, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 

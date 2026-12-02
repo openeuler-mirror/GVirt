@@ -15,9 +15,13 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
                                           const LocalTensor<float> &factor,
                                           const LocalTensor<float> &scale, uint32_t groupSize)
 {
-    // Counts cover full fp32 repeats (groupSize / 64 repeats x 64 lanes).
-    int32_t vecCount = (int32_t)(groupSize / VECTOR_MAX_NUM_OF_FP32) * VECTOR_MAX_NUM_OF_FP32;
-    Abs(tmp, x, vecCount);
+    // groupSize spans full fp32 repeats (groupSize / 64 repeats x 64 lanes):
+    // the full-window calls run isSetMask=false under the caller's pinned full
+    // ambient mask instead of the count form's per-call mask dance.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    uint64_t laneMask[2] = {0x1, 0x0};
+    uint32_t vecRepeat = groupSize / VECTOR_MAX_NUM_OF_FP32;
+    Abs<float, false>(tmp, x, fullMask, (uint8_t)vecRepeat, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
     ReduceMax(amax, tmp, groupSize);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -26,20 +30,27 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     scale.SetValue(0, amaxVal * (1.0f / 127.0f));
     float factorVal = 0.0f;
     if (amaxVal != 0.0f) {
-        // Scalar lane-0 chain: count=1 means only lane 0 participates, and each
-        // count API restores its own mask.
-        Duplicate(factor, 1.0f, 1);
+        // Scalar lane-0 chain: pin the lane-0 window once (SetMask(1)) instead
+        // of the per-call count-mask dance. The vector Div/Muls stay — the
+        // npu_dynamic_block_quant reference matches vdiv's rounding bit for
+        // bit, a C++ scalar division does not.
+        SetMask(1);
+        Duplicate<float, false>(factor, 1.0f, laneMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Div(factor, factor, amax, 1);
+        Div<float, false>(factor, factor, amax, laneMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls(factor, factor, 127.0f, 1);
+        Muls<float, false>(factor, factor, 127.0f, laneMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         factorVal = factor.GetValue(0);
     }
     SetFlag<HardEvent::S_V>(EVENT_ID0);
     WaitFlag<HardEvent::S_V>(EVENT_ID0);
-    Muls(x, x, factorVal, vecCount);
+    Muls<float, false>(x, x, factorVal, fullMask, (uint8_t)vecRepeat,
+                       UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
 }
 
@@ -55,6 +66,9 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Level-0 mask for the row casts below: doc value of the entry-pinned full
+    // register (isSetMask=false reads the register, not this argument).
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     GlobalTensor<Dtype> latentGm;
     GlobalTensor<Dtype> peGm;
@@ -136,8 +150,14 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + eid);
 
         // V: convert entire row BF16 -> FP32 once (upcasts only support CAST_NONE).
+        // latentDim % 128 == 0 (host-checked) keeps the count an exact repeat
+        // envelope; isSetMask=false reads the entry-pinned full mask.
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + eid);
-        Cast(xUb[eid], inputsUb[eid], RoundMode::CAST_NONE, latentDim);
+        Cast<float, Dtype, false>(
+            xUb[eid], inputsUb[eid], RoundMode::CAST_NONE, fullMask,
+            (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32),
+            UnaryRepeatParams(1, 1, 8,
+                              (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
         PipeBarrier<PIPE_V>();
 
         // V: per-group quantization (abs -> ReduceMax -> scale factor -> multiply)
@@ -148,9 +168,13 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
 
         // V: convert entire row FP32 -> FP16 (ODD) -> INT8 (RINT) once; the
         // two-step path avoids double rounding.
-        Cast(halfUb[eid], xUb[eid], RoundMode::CAST_ODD, latentDim);
+        Cast<half, float, false>(halfUb[eid], xUb[eid], RoundMode::CAST_ODD, fullMask,
+                                 (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32),
+                                 UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
-        Cast(packedUb[eid], halfUb[eid], RoundMode::CAST_RINT, latentDim);
+        Cast<int8_t, half, false>(packedUb[eid], halfUb[eid], RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP16),
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
 

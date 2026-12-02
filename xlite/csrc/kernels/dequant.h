@@ -143,6 +143,7 @@ public:
                (this->n - localCols) % (BLOCK_SIZE / sizeof(dtype)) == 0);
         constexpr uint32_t colAlign = VECTOR_MAX_BYTESIZE / sizeof(dtype);
         float scaleValue;
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         uint32_t colOff = 0;
         while (colOff < localCols) {
             uint32_t colRemain = localCols - colOff;
@@ -189,9 +190,13 @@ public:
                         scaleValue = tileScaleGm.GetValue(base + row);
                         SetFlag<HardEvent::S_V>(EVENT_ID0);
                         WaitFlag<HardEvent::S_V>(EVENT_ID0);
-                        Muls(this->tmpUbBuf[eventId][row * colsPad],
-                             this->tmpUbBuf[eventId][row * colsPad], scaleValue,
-                             static_cast<int32_t>(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+                        // Per-row scaling: isSetMask=false reads the entry
+                        // full mask pin instead of re-emitting the count dance
+                        // on every row.
+                        Muls<float, false>(this->tmpUbBuf[eventId][row * colsPad],
+                                           this->tmpUbBuf[eventId][row * colsPad], scaleValue,
+                                           fullMask, (uint8_t)kRepeats,
+                                           UnaryRepeatParams(1, 1, 8, 8));
                     }
                     PipeBarrier<PIPE_V>();
                 }

@@ -73,7 +73,11 @@ public:
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        } while (val.GetValue(0) < waitPrevGeneration);
+            // Raw UB dereference (legacy *val): GetValue carries the
+            // __inout_pipe__("S") attribute, so the compiler inserts implicit
+            // per-read pipe-dependency handling into this spin loop. The
+            // ordering is already fully covered by the MTE2_S flag pair above.
+        } while (*reinterpret_cast<__ubuf__ int32_t *>(val.GetPhyAddr()) < waitPrevGeneration);
         waitPrevGeneration++;
     }
 

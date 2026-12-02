@@ -53,9 +53,9 @@ host 校验 `xResid`/`yOut` 为 BF16、`pre` 为 FP32(`csrc/op.cpp` 的 `XliteOp
 
 1. MTE2 载入 `preStage[curr]`(K 个 fp32)与 `inDtypeArr[curr]`(K×hidden bf16 残差,逐 h 载入;`CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `CopyGmToUbufAligned(preStage[curr]`);
 2. `DataCopy(preCalc, preStage[curr], DataCopyParams(...))` 把 pre 中转到标量可读区(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `DataCopy(preCalc, preStage[curr]`);
-3. bf16 残差逐行升精度转 fp32(`ConvertInput(xFp32[xfp], inDtypeArr[curr][h*hidden], vecRep)` 直调用,升精度固定 CAST_NONE,repeat 包络,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertInput(xFp32[xfp]`),`Duplicate(yCalc, 0.0f, vecCount)` 清零累加器;
+3. bf16 残差逐行升精度转 fp32(`ConvertInput(xFp32[xfp], inDtypeArr[curr][h*hidden], vecRep)` 直调用,升精度固定 CAST_NONE,repeat 包络,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertInput(xFp32[xfp]`),`Duplicate<float, false>(yCalc, 0.0f, fullMask, vecRep)` 清零累加器(Level-0 读入口钉满窗);
 4. `PipeBarrier<PIPE_V>()` 排空上述 V 操作,随后 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0+curr)` 释放 `inDtypeArr[curr]` 给下一轮 MTE2(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `PipeBarrier<PIPE_V>()` 与紧随其后的 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)`);
-5. 经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`),标量核从 `preCalc.GetValue(h)` 逐个读出 `preH`,对 fp32 残差做 `Axpy(yCalc, xFp32[xfp], preH, vecCount)` 累加 K 次(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Axpy(yCalc, xFp32[xfp], preH`);
+5. 经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`),标量核从 `preCalc` 的 `__ubuf__` 裸指针解引用逐个读出 `preH`,对 fp32 残差做 `Axpy<float, false>(yCalc, xFp32[xfp], preH, fullMask, vecRep)` 累加 K 次(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Axpy<float, false>(yCalc, xFp32[xfp]`);
 6. `ConvertOutput(outDtypeArr[curr], yCalc, vecRep)` 直调用(bf16 舍入 round-to-nearest-even,由 helper 按 dtype 选 `CAST_RINT`)把 `yCalc` 转 bf16,MTE3 写 `yRow`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertOutput(outDtypeArr[curr], yCalc` 与 `CopyUbufToGmAligned(yRow`)。
 
 ### 流水线同步
@@ -117,17 +117,17 @@ hc_pre 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 | `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(raw 指针形态) | 同名张量化共享 helper 直调用(helper 内部按 32B 对齐性分派块计数 `DataCopy` 与字节粒度 `DataCopyPad`;pre(fp32)/x(y,bf16)字节数恒偶,b8 分支不可达) |
 | `copy_ubuf_to_ubuf(preCalc, preStage[curr], 0, 1, preBlocks, 0, 0)` | `DataCopy(preCalc, preStage[curr], DataCopyParams(1, preBlocks, 0, 0))`(底层同一条 `copy_ubuf_to_ubuf` 指令,块参数逐字段相同) |
 | `convert_input`(升精度 vconv) | `ConvertInput(xFp32[xfp], inDtypeArr[curr][h*hidden], vecRep)` 直调用(升精度固定 CAST_NONE,dtype 由 LocalTensor 模板参数携带) |
-| `vaxpy(yCalc, xFp32[xfp], preH, vecRep, ...)` | `Axpy(yCalc, xFp32[xfp], preH, (int32_t)vecCount)`(Level-2,底层同一条 `vaxpy` 指令) |
+| `vaxpy(yCalc, xFp32[xfp], preH, vecRep, ...)` | `Axpy<float, float, false>(yCalc, xFp32[xfp], preH, fullMask, vecRep)`(Level-0 读入口钉满窗,底层同一条 `vaxpy` 指令) |
 | `convert_output`(`vconv_f322bf16r`) | `ConvertOutput(outDtypeArr[curr], yCalc, vecRep)` 直调用(bf16 为 `CAST_RINT`,round-to-nearest-even,由 helper 按 dtype 分派) |
-| `vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate(yCalc, 0.0f, (int32_t)vecCount)` |
-| `preCalc[h]` 标量读 | `preCalc.GetValue(h)`(实现即同一 `__ubuf__` 解引用,S 管道) |
+| `vector_dup(yCalc, 0.0f, vecRep, ...)` | `Duplicate<float, false>(yCalc, 0.0f, fullMask, vecRep)` |
+| `preCalc[h]` 标量读 | `*(reinterpret_cast<__ubuf__ float *>(preCalc.GetPhyAddr()) + h)` 裸解引用(同一 `__ubuf__` 解引用,S 管道;去掉 `GetValue` 的隐式管道处理,V_S 事件对保序) |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`(V_MTE2/MTE2_V/V_MTE3/MTE3_V/V_S)、`PipeBarrier<PIPE_V>()`(逐条平移,事件 ID 与编排不变) |
 | `set_atomic_none()` | `SetAtomicNone()`;入口 `set_mask_norm`/`set_vector_mask(-1,-1)` 两行按 r11 检视恢复 legacy 形式(紧跟 `SetAtomicNone()`,防前序 kernel 残留掩码模式) |
 | `block_idx`/`block_num` | `GetBlockIdx()`/`GetBlockNum()` |
 
 ### 包络计数
 
-原 repeat 型指令(`vaxpy`/`vector_dup`,repeat=`vecRep = DIV_ROUND_UP(hidden, 64)`、全 mask、每 repeat 64 个 fp32 lane)覆盖到 repeat 取整包络;`vconv` 走 `ConvertInput`/`ConvertOutput` 的 repeat 形态(同一包络),`vaxpy`/`vector_dup` 迁移后 Level-2 count 统一取 `vecCount = vecRep * calcPad` 包络计数,尾部 lane 的 UB 残留行为与迁移前一致。GM 写回只写精确 `hidden * sizeof(Dtype)` 字节(DataCopy 块计数或 DataCopyPad 字节粒度),尾部 lane 不外泄,GM 可见结果逐位一致。
+原 repeat 型指令(`vaxpy`/`vector_dup`,repeat=`vecRep = DIV_ROUND_UP(hidden, 64)`、全 mask、每 repeat 64 个 fp32 lane)覆盖到 repeat 取整包络;`vconv` 走 `ConvertInput`/`ConvertOutput` 的 repeat 形态(同一包络),`vaxpy`/`vector_dup` 迁移后为 Level-0 isSetMask=false 形态(repeat=vecRep 全掩码、读入口钉满窗),覆盖同一 `vecRep * calcPad` 包络,尾部 lane 的 UB 残留行为与迁移前一致。GM 写回只写精确 `hidden * sizeof(Dtype)` 字节(DataCopy 块计数或 DataCopyPad 字节粒度),尾部 lane 不外泄,GM 可见结果逐位一致。
 
 ### 验证结果(NPU 实测,910B3)
 

@@ -94,6 +94,11 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                (uint32_t)(f32Len / sizeof(float)));
     off += f32Len;
     LocalTensor<float> ones(TPosition::VECCALC, (uint32_t)off, (uint32_t)(f32Len / sizeof(float)));
+    // Doc mask for the Level-0 full-window calls below: every vector op in
+    // this kernel runs under the entry-pinned full window (no op re-programs
+    // the register), so isSetMask=false reads it instead of re-emitting the
+    // count-form mask dance per call.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     Duplicate(ones, float(1), tile);
     PipeBarrier<PIPE_V>();
 
@@ -135,15 +140,22 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
             CopyGmToUbufAligned(gateIn[curr], gateGm[token], sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, (uint32_t)calcPad);
+            // count=64 single repeat per call; Level-0 under the ambient full
+            // window.
+            Cast<float, Dtype, false>(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, fullMask,
+                                      (uint8_t)1, UnaryRepeatParams(1, 1, 8, 4));
             PipeBarrier<PIPE_V>();
-            Muls(gateF[curr], gateF[curr], (float)-1.0, calcPad);
+            Muls<float, false>(gateF[curr], gateF[curr], (float)-1.0, fullMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Exp(gateF[curr], gateF[curr], calcPad);
+            Exp<float, false>(gateF[curr], gateF[curr], fullMask, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Adds(gateF[curr], gateF[curr], (float)1.0, calcPad);
+            Adds<float, false>(gateF[curr], gateF[curr], (float)1.0, fullMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Div(gateF[curr], ones, gateF[curr], calcPad);
+            Div<float, false>(gateF[curr], ones, gateF[curr], fullMask, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID2);
             WaitFlag<HardEvent::V_S>(EVENT_ID2);
@@ -184,52 +196,66 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             if (!attnFp32) {
-                Cast(attnF[curr], attnIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+                Cast<float, Dtype, false>(attnF[curr], attnIn[curr], RoundMode::CAST_NONE, fullMask,
+                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 4));
             }
             if (!broadcast) {
-                Cast(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+                Cast<float, Dtype, false>(gateF[curr], gateIn[curr], RoundMode::CAST_NONE, fullMask,
+                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 4));
             }
             if (add != nullptr) {
-                Cast(addF[curr], addBuf[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+                Cast<float, Dtype, false>(addF[curr], addBuf[curr], RoundMode::CAST_NONE, fullMask,
+                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 4));
             }
             if (attnFp32) {
-                Adds(attnF[curr], attnInF[curr], 0.0f, vecCount);
+                Adds<float, false>(attnF[curr], attnInF[curr], 0.0f, fullMask, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
             }
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             if (broadcast) {
-                Muls(attnF[curr], attnF[curr], sig, vecCount);
+                Muls<float, false>(attnF[curr], attnF[curr], sig, fullMask, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
             } else {
                 if (siluGate) {
-                    Adds(rawGate, gateF[curr], 0.0f, vecCount);
+                    Adds<float, false>(rawGate, gateF[curr], 0.0f, fullMask, (uint8_t)repeat,
+                                       UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
                 // sigmoid(gate) = 1 / (1 + exp(-gate))
-                Muls(gateF[curr], gateF[curr], (float)-1.0, vecCount);
+                Muls<float, false>(gateF[curr], gateF[curr], (float)-1.0, fullMask, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Exp(gateF[curr], gateF[curr], vecCount);
+                Exp<float, false>(gateF[curr], gateF[curr], fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Adds(gateF[curr], gateF[curr], (float)1.0, vecCount);
+                Adds<float, false>(gateF[curr], gateF[curr], (float)1.0, fullMask, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Div(gateF[curr], ones, gateF[curr], vecCount);
+                Div<float, false>(gateF[curr], ones, gateF[curr], fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
                 if (siluGate) {
-                    Mul(gateF[curr], gateF[curr], rawGate, vecCount);
+                    Mul<float, false>(gateF[curr], gateF[curr], rawGate, fullMask, (uint8_t)repeat,
+                                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
                 // Keep the gate activation and attention multiply in FP32.
-                Mul(attnF[curr], attnF[curr], gateF[curr], vecCount);
+                Mul<float, false>(attnF[curr], attnF[curr], gateF[curr], fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
             PipeBarrier<PIPE_V>();
 
             if (add != nullptr) {
-                Add(attnF[curr], attnF[curr], addF[curr], vecCount);
+                Add<float, false>(attnF[curr], attnF[curr], addF[curr], fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
-            Cast(outBuf[curr], attnF[curr], RoundMode::CAST_RINT, (uint32_t)vecCount);
+            Cast<Dtype, float, false>(outBuf[curr], attnF[curr], RoundMode::CAST_RINT, fullMask,
+                                      (uint8_t)repeat, UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

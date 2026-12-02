@@ -85,7 +85,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 1. **MTE2 载入**:逐 h 把 `hcMult` 路残差行从 GM 拷入 `inDtype`(`CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,每段 `hidden*sizeof(Dtype)` 字节),`PipeBarrier<PIPE_MTE2>` 后 `SetFlag/WaitFlag<HardEvent::MTE2_V>(EVENT_ID0)` 交接给 V;
 2. **Dtype→fp32 转换**:`ConvertInput(xFp32[chunk*calcPad], inDtype[chunk*calcPad], rep)` 直调用分块执行——以 `calcPad = VECTOR_MAX_BYTESIZE / sizeof(float)`(每满向量 fp32 元素数)为单元,`totalRep = hcMult * vecRep`(`vecRep = DIV_ROUND_UP(hidden, calcPad)`)个 repeat 按 `VECTOR_MAX_REPEAT` 上限切 chunk,写入 `xFp32`;
-3. **fp32 均值累加**:`Duplicate(yCalc, 0.0f, vecRep*calcPad)` 清零累加器,随后对每路 h 执行 `Axpy(yCalc, xFp32[h*hidden], invHcMult, vecRep*calcPad)`——即 `yCalc += invHcMult * xFp32[h]`,`1/hcMult` 的缩放被折叠进 Axpy 系数,K 次 Axpy 后 `yCalc` 即均值,无需独立 Muls 遍;
+3. **fp32 均值累加**:`Duplicate<float, false>(yCalc, 0.0f, fullMask, vecRep)` 清零累加器(读入口钉满窗),随后对每路 h 执行 `Axpy<float, false>(yCalc, xFp32[h*hidden], invHcMult, fullMask, vecRep)`——即 `yCalc += invHcMult * xFp32[h]`,`1/hcMult` 的缩放被折叠进 Axpy 系数,K 次 Axpy 后 `yCalc` 即均值,无需独立 Muls 遍;
 4. **fp32→Dtype 转换与写回**:`ConvertOutput(outDtype, yCalc, vecRep)` 直调用转回 Dtype(舍入模式由 helper 按 dtype 分派:fp16 `CAST_NONE`/bf16 `CAST_RINT`——数值同义均为就近舍入,分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 实现),`SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` 后 `CopyUbufToGmAligned` 把 `outDtype` 存入 GM 输出行 `yRow`。
 
 ### 流水线同步(自排空,免尾排)

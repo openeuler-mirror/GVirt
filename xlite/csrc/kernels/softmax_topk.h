@@ -178,13 +178,18 @@ public:
     {
         // init routingMap
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Duplicate(routingMapOutUb, uint32_t(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        // Level-0 isSetMask=false: both counts are exact full-repeat envelopes
+        // (64 u32 / repeat x 64 fp32), so the entry-pinned full mask covers the
+        // identical lanes without the count form's per-call mask dance.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<uint32_t, false>(routingMapOutUb, uint32_t(0), fullMask, 1, (uint16_t)1,
+                                   (uint8_t)8);
         PipeBarrier<PIPE_V>();
         // init weights
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        Duplicate(weightsOutUb, float(0),
-                  (int32_t)(DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32) *
-                            VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(weightsOutUb, float(0), fullMask,
+                                (uint8_t)DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32),
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -235,7 +240,9 @@ public:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         // EXP = exp(socres_i - max_socres)
-        Exp(calcUb, calcUb, (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+        // Level-0 isSetMask=false: repeat*64 is an exact full repeat envelope.
+        Exp<float, false>(calcUb, calcUb, (uint64_t)-1, (uint8_t)repeat,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // SUM = sum(exp(socres_i - max_socres))
         ReduceSum(reduceTmpUb, calcUb, nRoutedExperts);
