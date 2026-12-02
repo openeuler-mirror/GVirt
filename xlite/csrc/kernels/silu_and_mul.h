@@ -7,8 +7,9 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
-#define MAX_HIDDENSIZE_PER_PIECE \
-    38912  // MAX_HIDDENSIZE_PER_PIECE = UB_SIZE(196608) / buffer_num(5)
+// ~= UB_SIZE(196608) / buffer_num(5); aliases the host-checked
+// SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (kernel_param.h).
+#define MAX_HIDDENSIZE_PER_PIECE SILU_AND_MUL_MAX_HIDDENSIZE_BYTES
 
 // Contributed by the Xiaoyi team; see "XY-Serve: End-to-End Versatile Production
 // Serving for Dynamic LLM Workloads" [ASPLOS 2026].
