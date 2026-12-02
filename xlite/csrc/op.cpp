@@ -995,6 +995,21 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
         std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(out);
         throw std::runtime_error(err_str + "not supported!");
     }
+    // The templated fp16/fp32 kernels stage a whole hidden slice (dim *
+    // sizeof(CalType) bytes) in one UB piece; a wider slice zeroes
+    // tokens_per_tile and hangs the tile loop (issue #40), so fail fast here
+    // (XliteOpAdd precedent). The bf16 variant splits wide rows, exempt.
+    if ((in.dtype == FP16 || in.dtype == FP32) &&
+        out.shape[1] * (XDtypeBit(in.dtype) / 8) > SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) {
+        throw std::runtime_error(
+            std::string(__func__) + ": hidden size (out.shape[1]=" + std::to_string(out.shape[1]) +
+            ") * sizeof(" + XDtypeStr(in.dtype) +
+            ") must be <= " + std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) +
+            " bytes for the fp16/fp32 silu_and_mul "
+            "kernel (dim <= " +
+            std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / (XDtypeBit(in.dtype) / 8)) +
+            "); a wider hidden slice hangs the tile loop (tokens_per_tile == 0, issue #40)");
+    }
     launchKernel(rt.aivNum, rt.stream, in.ptr, out.ptr, num.ptr, in.shape[0], out.shape[1],
                  swigluLimit);
 }

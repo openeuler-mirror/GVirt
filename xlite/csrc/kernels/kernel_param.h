@@ -118,6 +118,13 @@ enum class NormKind {
 // muls
 #define MAX_MULS_CALC_NUM 16320
 
+// silu_and_mul
+// Hidden-size (dim * sizeof(CalType)) byte budget of one UB piece for the
+// templated fp16/fp32 kernel (MAX_HIDDENSIZE_PER_PIECE aliases it): a wider
+// hidden slice zeroes tokens_per_tile and hangs the tile loop (issue #40), so
+// XliteOpSiluAndMul rejects it at the host; bf16 splits wide rows, exempt.
+#define SILU_AND_MUL_MAX_HIDDENSIZE_BYTES 38912
+
 // bench micro-benchmark op selector. Each merged bench_<ct> kernel (bench_aic
 // / bench_aiv / bench_mix) takes a uint32_t op and dispatches on it; only the
 // ops valid for that core type appear in the kernel's switch. Host (op.cpp) and

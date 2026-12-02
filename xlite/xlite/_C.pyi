@@ -2380,6 +2380,13 @@ def silu_and_mul(
 
     Returns:
         None: `out` is written in place.
+
+    Raises:
+        RuntimeError: fp16/fp32 ``n`` beyond the kernel's hidden-size byte
+            budget (``n * dtype_size > 38912`` bytes, i.e. ``n > 19456`` fp16 /
+            ``n > 9728`` fp32): a wider hidden slice would hang the kernel
+            (issue #40), so the host rejects it. bf16 has no ``n`` bound
+            (the kernel splits wide rows).
     """
     ...
 

@@ -17,7 +17,7 @@ SwiGLU 激活：输入 x 按最后一维分成两半 gate 和 up，输出 `y = s
 | dim | 标量 | - | uint32_t | 输出列宽，host 侧传 `out.shape[1]`（`csrc/op.cpp` 的 `XliteOpSiluAndMul`，关键字 `out.shape[1]`） |
 | swiglu_limit | 标量 | - | float | 截断阈值 L，<= 0 表示不启用 clamp |
 
-Python 调用方式（`tests/kernels/silu_and_mul.py` 的主循环，关键字 `silu_and_mul(rt, input, output)`）：`silu_and_mul(rt, input, output)`，带 clamp 时 `silu_and_mul(rt, input, output, swiglu_limit=L)`。
+Python 调用方式（`tests/kernels/test_silu_and_mul.py` 的用例，关键字 `silu_and_mul(rt, input, output)`）：`silu_and_mul(rt, input, output)`，带 clamp 时 `silu_and_mul(rt, input, output, swiglu_limit=L)`。
 
 ## 支持的数据类型
 
@@ -76,7 +76,7 @@ ping-pong 双缓冲 + 2 个 event id（`csrc/kernels/silu_and_mul.h` 的 `silu_a
 
 - 最后一个 tile 的 token 数不足 tokens_per_tile 时，就地缩小两份拷贝参数的对应字段：`token_copy_config.blockCount = to_copy`、`out_copy_config.blockLen = DIV_ROUND_UP(to_copy * token_len, BLOCK_SIZE)`（32B 块向上取整）（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (copied + to_copy > tokens_to_copy)`），避免多搬多写；
 - token 数小于本 block 分段起点时直接 return；
-- dim 上限：单行（2*dim 个 CalType）需放入 2 个子缓冲，即 `dim * sizeof(CalType) <= 38912` 字节量级。
+- dim 上限：单个 hidden 半区（dim 个 CalType，即输出列宽）需放入一个子缓冲，即 `dim * sizeof(CalType) <= SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`（`csrc/kernels/kernel_param.h`，38912 字节，模板内 `MAX_HIDDENSIZE_PER_PIECE` 别名同值）。超限时 `tokens_per_tile = 38912 / (dim * sizeof(CalType))` 整除为 0，tile 循环推进条件永不成立、kernel 挂起不返回（fp32 dim≥9729、fp16 dim≥19457 触发，issue #40）；因此 host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`）对 fp16/fp32 超限 hidden 宽直接抛异常 fail fast（bf16 变体在 kernel 内按行拆段，不受此限）。回归测试见 `tests/kernels/test_silu_and_mul.py`。
 
 ## 实现原理（bf16 变体，`csrc/kernels/silu_and_mul_bfloat16_t.cpp`）
 
@@ -90,7 +90,7 @@ bf16 采用不同的切分与布局：
 
 ### 片上缓冲分配与占用汇总
 
-两套实现各自静态划分 UB:fp16/float 通用模板(`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul`)把 UB 按字节五等分,槽位即字节偏移、无对齐垫片;bf16 独立实现(`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t`)按 `padded_dim = ROUND_UP(dim_split,64)` 动态排布,dim 超过 max_dim 时对半 split 缩减 dim_split。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE=196608`)。dtype 记法:`CalType` 为模板计算类型(fp16 实例 2B、float 实例 4B,但槽位按字节等分,占用与 CalType 无关);bf16 路径片内升 fp32 计算。典型配置同取测试上限用例 dim=6400(`tests/kernels/silu_and_mul.py`):fp16 模板 tokens_per_tile=38912/(6400×2)=3、float 模板 tokens_per_tile=1;bf16 变体 6400 ≤ max_dim=6554,split=1、padded_dim=6400。
+两套实现各自静态划分 UB:fp16/float 通用模板(`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul`)把 UB 按字节五等分,槽位即字节偏移、无对齐垫片;bf16 独立实现(`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t`)按 `padded_dim = ROUND_UP(dim_split,64)` 动态排布,dim 超过 max_dim 时对半 split 缩减 dim_split。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE=196608`)。dtype 记法:`CalType` 为模板计算类型(fp16 实例 2B、float 实例 4B,但槽位按字节等分,占用与 CalType 无关);bf16 路径片内升 fp32 计算。典型配置同取测试上限用例 dim=6400(`tests/kernels/test_silu_and_mul.py`):fp16 模板 tokens_per_tile=38912/(6400×2)=3、float 模板 tokens_per_tile=1;bf16 变体 6400 ≤ max_dim=6554,split=1、padded_dim=6400。
 
 **UB(fp16/float 模板,预算 `UB_SIZE=192KB`;五等分与 dim、dtype 无关)**
 
@@ -119,7 +119,7 @@ bf16 采用不同的切分与布局：
 
 要点:
 
-- **两套实现同时逼近 UB 顶格**(99.0% 与 97.7%):模板五等分后仅余 2048 B,bf16 变体在 dim=6400 时距上限余 4608 B;两套实现均无 host 侧 dim 校验、亦无 kernel 断言,容量约束完全隐含在划分常数中。
+- **两套实现同时逼近 UB 顶格**(99.0% 与 97.7%):模板五等分后仅余 2048 B,bf16 变体在 dim=6400 时距上限余 4608 B;fp16/float 模板已有 host 侧 dim 上限校验(XliteOpSiluAndMul,fp16 dim≤19456、float dim≤9728,超限抛错),bf16 变体无校验,kernel 内亦无断言,容量约束隐含在划分常数与 host 校验中。
 - **模板的单行硬上限是 `dim*sizeof(CalType) ≤ 38912` B**(fp16 dim ≤ 19456、float dim ≤ 9728),否则 tokens_per_tile 归零;bf16 变体按每元素 30B(`5*sizeof(float)+5*sizeof(bfloat16_t)`)预算推导 max_dim=`DIV_ROUND_UP(UB_SIZE,30)`=6554,dim 超限时对半 split 自动兜底,dim_split 减半后布局线性缩小。
 - **bf16 路径的大头是 `x32` 双缓冲**(102400 B,53%):升精度到 fp32 计算是 bf16 的数值要求,占走近半 UB;fp16 模板则把预算均匀摊给 IO 双缓冲与中间量。
 
@@ -149,5 +149,6 @@ bf16 采用不同的切分与布局：
 - 模板:当 `dim*sizeof(CalType)` 非 32B 整倍数(fp16 dim%16、float dim%8),按 token 多 burst 搬运的相邻 burst 实际间隔是 ceil32(token_len) > token_len,burst 逐行漂移越过行边界,读到错位数据;同一形状下 GM 写回的块取整也会越过输出行尾。DataCopyParams 以同值平移,行为与迁移前一致。
 - 模板:`tokens_per_tile` 因整除截断后,尾 tile 的向量包络会处理到上一轮残留的 UB 内容(包络计数保持该行为)。
 - bf16:`max_dim = DIV_ROUND_UP(UB_SIZE, 30) = 6554`,而 `padded_dim = ROUND_UP(dim_split, 64)`,当 `dim_split ∈ (6528, 6554]`(如 dim=6554)时 padded_dim=6592,总布局 30×6592=197760B 超出 UB_SIZE(196608)达 1152B,存在越界写隐患;原实现同样如此。
+- bf16:split 对半整除只覆盖 `split × dim_split` 列,`dim % split != 0` 时(如 dim=19457 → 4×4864=19456)尾部 `dim % split` 列既不读也不写,输出为未初始化垃圾(2026-12 修 issue #40 时发现,静默错误结果、非挂起);测试用例因此取对齐安全宽度 19520(=4×4880,段边界 32B 对齐)。另注:`dim_split × 2B` 非 32B 整倍数时,段边界 DataCopy 块取整会越段写 16B,相邻段跨 block 并发存在竞争,同样要求 dim_split 为 16 的倍数。
 
-**验证**:`tests/kernels/silu_and_mul.py` 18 场景(fp32/fp16/bf16 × dim 2304/6400 × 无 clamp/limit=2/limit=10)迁移前后均 PASS;另以固定 seed 做了 24 例基线 vs 迁移后输出 md5 对拍(上述 18 例 + 6 个小 token 数尾 tile 情形),全部**逐位一致**。
+**验证**:`tests/kernels/silu_and_mul.py` 18 场景(fp32/fp16/bf16 × dim 2304/6400 × 无 clamp/limit=2/limit=10)迁移前后均 PASS;另以固定 seed 做了 24 例基线 vs 迁移后输出 md5 对拍(上述 18 例 + 6 个小 token 数尾 tile 情形),全部**逐位一致**。 该 18 场景现已随脚本迁移进 `tests/kernels/test_silu_and_mul.py`(pytest 稳定集,另含 issue #40 行宽回归)。
