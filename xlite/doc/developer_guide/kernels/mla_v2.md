@@ -18,7 +18,7 @@ oAbsorb = softmax_causal(QK) · kCache
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/mla.py` 的 `mla_v2(rt, qWithQr_xlite, ...)` 调用点,关键字 `mla_v2(`;dense 用例在同文件的 `mla_v2 dense` 分支):
+Python 侧调用(`tests/kernels/test_mla.py` 的 `mla_v2(rt, qWithQr_xlite, ...)` 调用点,关键字 `mla_v2(`;dense 用例在同文件的 `mla_v2 dense` 分支):
 
 ```python
 mla_v2(
@@ -149,7 +149,7 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 - **`set_padding(0)` / `set_nd_para(1)`**：CUBE 侧 matmul 配置原语，CANN 9.1.0 无 AscendC 等价。
 - **`RunAiv` 入口 `set_mask_norm()+set_vector_mask(-1,-1)`**：保守保留（判据）——被调 softmax 函数混用 Level-0 掩码调用与树归约 helper（`ReduceMaxV2`/`ReduceSumV2`），后者按当前掩码寄存器值运行。
 
-验证（固定 seed）：`tests/kernels/mla.py` 全量 28 work × 4 models——主路径 112 场景与 sparse-topk 260 场景走 flash_mla_v2（不受本轮影响、作对照），dense 184 场景与 `--dsa-cp` 12 场景走本算子（`XliteOpMLAV2` dense 分支 / `XliteOpDsaCpGatherMLA`）。迁移前后执行/跳过场景集合逐行一致（556 executed / 76 skipped / 0 FAIL，日志仅时间戳不同），`--dsa-cp` 亦 12/12 PASS。该测试存在预存在的 bf16 近平局 flakiness（随 seed 漂移、非回归，前轮已备案）；本轮固定 seed 下迁移前后 flaky 集合均为空。日志 `agent_log_scripts/ascendc_migration/mla_v2/`。
+验证（固定 seed）：`tests/kernels/test_mla.py` 全量 28 work × 4 models——主路径 112 场景与 sparse-topk 260 场景走 flash_mla_v2（不受本轮影响、作对照），dense 184 场景与 `test_dsa_cp_gather_mla` 12 场景走本算子（`XliteOpMLAV2` dense 分支 / `XliteOpDsaCpGatherMLA`）。迁移前后执行/跳过场景集合逐行一致（556 executed / 76 skipped / 0 FAIL，日志仅时间戳不同），`test_dsa_cp_gather_mla` 亦 12/12 PASS。该测试存在预存在的 bf16 近平局 flakiness（随 seed 漂移、非回归，前轮已备案）；本轮固定 seed 下迁移前后 flaky 集合均为空。日志 `agent_log_scripts/ascendc_migration/mla_v2/`。
 
 ### 关键代码位置
 
@@ -163,7 +163,7 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 
 AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`)手动排布:QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上从偏移 0 累进 `bufferAddr`,L0 三级物理独立、各自从偏移 0 重新起排;**QK 组与 SV 组复用同一物理空间**——`RunAicQK` 收尾等待 `FIX_M`/`M_MTE1`/`MTE1_MTE2` 全部排空后才切换 `RunAicSV`,两相位在核内严格串行,各存储级物理占用按两相位取 max;`Init` 还用 host 提供的 `zeroGm` 把两份 `aktl1bBuf` 预填零(见上文 nan bug 修复)。AIV 侧 UB 由 softmax 函数在每次调用入口自偏移 0 现场排布,topK=0(全量 `RunAivSoftmaxLong`)与 topK>0(`RunAivSoftmaxPingPong`)两条路径互斥,占用亦取 max。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
 
-dtype 记法:mla_v2 仅 BF16 单路径(`csrc/kernels/mla_v2_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B);几何常量(`MlaAicHelper::Init`)为 `qkk0=256/sizeof(Dtype)=128`、`qkn0=dense?MAX_N0:blockSize`、`svn0=256`、`svk0=64`。典型配置取 DeepSeek-V3 档(`tests/kernels/mla.py` 的 `models` 表):nHeads=16、kvLoraRank=512、ropeHeadDim=64、blockSize=128——AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim,与 nHeads 无关(dense 时 qkn0=MAX_N0=128,与 blockSize=128 同值);AIV 侧按短序列路径上限 maxSeqLen=8192(`tile_size_of_cached_kv` 默认值,超过即路由 flash_mla_v2)与 DSA topK=2048 代入(kpool 行宽补齐到 2176,见末尾要点),下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布)。
+dtype 记法:mla_v2 仅 BF16 单路径(`csrc/kernels/mla_v2_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B);几何常量(`MlaAicHelper::Init`)为 `qkk0=256/sizeof(Dtype)=128`、`qkn0=dense?MAX_N0:blockSize`、`svn0=256`、`svk0=64`。典型配置取 DeepSeek-V3 档(`tests/kernels/test_mla.py` 的 `MODELS` 表):nHeads=16、kvLoraRank=512、ropeHeadDim=64、blockSize=128——AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim,与 nHeads 无关(dense 时 qkn0=MAX_N0=128,与 blockSize=128 同值);AIV 侧按短序列路径上限 maxSeqLen=8192(`tile_size_of_cached_kv` 默认值,超过即路由 flash_mla_v2)与 DSA topK=2048 代入(kpool 行宽补齐到 2176,见末尾要点),下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布)。
 
 **AIC L1(A1,容量 512KB;QK/SV 两相位自偏移 0 复用)**
 

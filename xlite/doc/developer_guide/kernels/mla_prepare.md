@@ -6,7 +6,7 @@ MLA 注意力的前置准备算子(单 AIV 融合 kernel):浮点路径对 `mlaQK
 
 ## 输入输出参数
 
-Python 侧调用(见 `tests/kernels/mla_prepare.py`,关键字 `mla_prepare(rt,`):
+Python 侧调用(见 `tests/kernels/test_mla_prepare.py`,关键字 `mla_prepare(rt,`):
 
 ```python
 mla_prepare(
@@ -92,7 +92,7 @@ SFA-C8 的 Q 阶段复用 `norm`，KV 阶段在同一核内完成 RMSNorm、RoPE
 
 mla_prepare 为纯 AIV 融合 kernel,自身不做缓冲排布,片上存储全部来自子函数:每个子函数在入口自 UB 偏移 0 顺序累进 `__ubuf__` 指针并在尾部 `assert(off <= UB_SIZE)` 收口;浮点路径三个阶段(两次 `norm`、一次 `rope_complex_and_cache`)在同一核上**串行复用同一 UB**,任一时刻占用即当前阶段布局大小,峰值取最大阶段;C8 路径(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`)的 Q 阶段复用 `norm`,KV/RoPE/量化阶段为自有布局,与 Q 阶段串行。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每核一份。
 
-dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kernels/mla_prepare_float16_t.cpp` / `mla_prepare_bfloat16_t.cpp`),均为 2B,**UB 布局与 dtype 无关**,占用单列。典型配置取测试 `tests/kernels/mla_prepare.py` 的 `test_cases`:qLoraRank=2048、kvLoraRank=512、ropeHeadDim=64、token_num=80、blockSize=128;C8 路径同值(latentDim=kvLoraRank=512、ropeDim=64,`groupSize=128、groupNum=4`)。
+dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kernels/mla_prepare_float16_t.cpp` / `mla_prepare_bfloat16_t.cpp`),均为 2B,**UB 布局与 dtype 无关**,占用单列。典型配置取测试 `tests/kernels/test_mla_prepare.py` 的 `test_cases`:qLoraRank=2048、kvLoraRank=512、ropeHeadDim=64、token_num=80、blockSize=128;C8 路径同值(latentDim=kvLoraRank=512、ropeDim=64,`groupSize=128、groupNum=4`)。
 
 **阶段 1:q_lora 段 RMSNorm(`csrc/kernels/norm.h` 的 `norm`,norm_dim=qLoraRank=2048;浮点/C8 两路径共用)**
 

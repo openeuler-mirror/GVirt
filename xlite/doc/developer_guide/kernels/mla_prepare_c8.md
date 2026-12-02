@@ -61,7 +61,7 @@ UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 1
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表，qLoraRank=2048 时 48 KiB 为峰值）；下表为 KV/RoPE/量化阶段布局（与 Q 阶段串行复用同一 UB）。dtype 记法：`Dtype=bfloat16_t`(2B)，典型配置 `latentDim=512、ropeDim=64`（`tests/kernels/mla_cache_c8.py` 的 `test_prepare` 默认），`groupSize=128、groupNum=4`，打包行 `cacheBytes = latentDim + 2*ropeDim + 4*groupNum = 656` B。所有段偏移均 ROUND_UP 到 256B，天然满足 bank group 行对齐。
+Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表，qLoraRank=2048 时 48 KiB 为峰值）；下表为 KV/RoPE/量化阶段布局（与 Q 阶段串行复用同一 UB）。dtype 记法：`Dtype=bfloat16_t`(2B)，典型配置 `latentDim=512、ropeDim=64`（`tests/kernels/test_mla_cache_c8.py` 的 `test_prepare` 默认），`groupSize=128、groupNum=4`，打包行 `cacheBytes = latentDim + 2*ropeDim + 4*groupNum = 656` B。所有段偏移均 ROUND_UP 到 256B，天然满足 bank group 行对齐。
 
 | 变量 | shape(每套) | dtype | 乒乓套数 | 单套大小 | 占用(B) |
 |---|---|---|---|---|---|
@@ -101,7 +101,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 
 计数语义：全部 count 取原 repeat 包络（KV 侧包络=精确，RoPE 升精度侧包络可能大于 ropeDim——与迁移前的 repeat 取整行为一致，超出部分被后续 count 掩码截断，不产生可见差异）；写回路径恒为字节精确。迁移前后 GM 字节逐位一致。
 
-验证：`tests/kernels/mla_cache_c8.py` 的 `test_prepare` 9 个场景（tokens∈{1,17,129}×dims{512/64、128/32、256/64、384/64、512/128、128/144}、eps/bias 变体，每场景 2 次 C8 launch，且以非 C8 `mla_prepare` 的 q/k norm 输出作逐位对照）+ `tests/kernels/mla_prepare.py` 6 个场景（浮点路径回归，验证共享 norm 子函数无扰动）迁移前基线与迁移后均 PASS（NPU 实测；cache 断言 `rtol=0, atol=0` 逐位比对；日志 `agent_log_scripts/ascendc_migration/mla_prepare_c8/test_baseline_*.log` / `test_after_*.log`，测试结果行逐行一致）。
+验证：`tests/kernels/test_mla_cache_c8.py` 的 `test_prepare` 9 个场景（tokens∈{1,17,129}×dims{512/64、128/32、256/64、384/64、512/128、128/144}、eps/bias 变体，每场景 2 次 C8 launch，且以非 C8 `mla_prepare` 的 q/k norm 输出作逐位对照）+ `tests/kernels/test_mla_prepare.py` 6 个场景（浮点路径回归，验证共享 norm 子函数无扰动）迁移前基线与迁移后均 PASS（NPU 实测；cache 断言 `rtol=0, atol=0` 逐位比对；日志 `agent_log_scripts/ascendc_migration/mla_prepare_c8/test_baseline_*.log` / `test_after_*.log`，测试结果行逐行一致）。
 
 ### 预存在特性（迁移前后行为一致，未顺手修，备案）
 

@@ -173,7 +173,7 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 
 计数语义:Level-2 count(Add/Mul/Muls/Sub/Div/Duplicate/Sqrt 等)取原 repeat 包络(repeat×64,可达维度上包络=精确;超出精确长度的包络 lane 刷新的是与迁移前相同的陈旧 UB lane,GM 写回恒为字节精确);dtype 转换经 `ConvertInput`/`ConvertOutput` 走 repeat 形态,写入范围与包络一致(repeat 上界受 `assert(off <= UB_SIZE)` 的 UB 布局约束,2B dtype 下 total_dim≤8192 即 repeat≤128)。GM 侧 `Local`/`Global` 双视图:同一 output 基址按实际写出 dtype 绑 `GlobalTensor<Dtype>`(cast 路径)与 `GlobalTensor<float>`(outFp32/variance-only)两个张量。
 
-验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`layernorm.py`(2)、`l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`rmsnorm_full.py`(2:variance-only + apply,torchrun 单卡)、下游组合 `mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(日志 `agent_log_scripts/ascendc_migration/norm/test_baseline_*.log` / `test_after_*.log`;clang-format 定稿后又全量重跑一遍 `test_final_*.log`,全过)。
+验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`layernorm.py`(2)、`l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`rmsnorm_full.py`(2:variance-only + apply,torchrun 单卡)、下游组合 `test_mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(日志 `agent_log_scripts/ascendc_migration/norm/test_baseline_*.log` / `test_after_*.log`;clang-format 定稿后又全量重跑一遍 `test_final_*.log`,全过)。
 
 ## 多组 FP32 输出
 

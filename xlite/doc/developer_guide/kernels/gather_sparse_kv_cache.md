@@ -201,4 +201,4 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 - cachedLens 窗口续载分支(EVENT_ID4)需 `groupLen` 超过窗口容量(glm5 形状下 30656 行)才可达,而 `groupLen <= 2 * aicNum`,现网不可达,仅作 UB 余量自适应的防御路径平移保留;
 - `assert(off + BLOCK_SIZE <= UB_SIZE && ...)` 仅 debug 构建生效,release 由 host 形参契约保证(与主内核一致)。
 
-验证:`tests/kernels/mla.py --dsa-cp` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache_per_query/`。
+验证:`tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache_per_query/`。

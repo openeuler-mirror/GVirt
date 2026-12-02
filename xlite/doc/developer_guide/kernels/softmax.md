@@ -11,9 +11,9 @@
 | x | 输入/输出（原地） | [m, n] | float16 / bfloat16 | 每行 n 个元素，m 为行数；host 侧传 `x.shape[0]`=m、`x.shape[1]`=n（`csrc/op.cpp` 的 `XliteOpSoftmax` / `XliteOpSoftmaxLong`，关键字 `launchKernel(1,`） |
 | expBuf | 中间缓冲（仅 long） | [1, n] | float32 | 分段子块 exp(x-max) 的 GM 暂存；Python 侧由 runtime tensor pool 分配（`csrc/_C.cpp` 的 `Softmax` wrapper，关键字 `rt.GetTensor({1, _x.shape[1]}, FP32`） |
 | calcLen (contextLen) | 标量 | - | uint32_t | 每行实际参与 softmax 的基础长度；行 i 的有效长度为 calcLen（+可选 mask 偏移），超出部分写 0 |
-| isLong | 标量（Python 参数） | - | bool | 选择 `softmax`（False）或 `softmax_long`（True）入口（`tests/kernels/softmax.py` 的 `softmax(rt, y, size, ...)` 调用段） |
+| isLong | 标量（Python 参数） | - | bool | 选择 `softmax`（False）或 `softmax_long`（True）入口（`tests/kernels/test_softmax.py` 的 `softmax(rt, y, size, ...)` 调用段） |
 
-Python 调用方式（`tests/kernels/softmax.py` 的 `softmax(rt, y, size, ...)` 调用段）：`softmax(rt, y, size, False)` / `softmax(rt, y, size, True)`。测试中行尾用 `-inf` 填充并与 `torch.nn.functional.softmax` 对比。
+Python 调用方式（`tests/kernels/test_softmax.py` 的 `softmax(rt, y, size, ...)` 调用段）：`softmax(rt, y, size, False)` / `softmax(rt, y, size, True)`。测试中行尾用 `-inf` 填充并与 `torch.nn.functional.softmax` 对比。
 
 注意：入口固定单 block launch（`launchKernel(1, ...)`，`csrc/op.cpp` 的 `XliteOpSoftmax` / `XliteOpSoftmaxLong`），行间串行；行内由向量指令并行。
 
@@ -53,7 +53,7 @@ UB 布局：`in[2]`/`out[2]`（乒乓）+ FP32 计算缓冲 `cal`/`temp` + 可�
 - **stage 1（max & 部分和）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `ReduceMaxV2` / `totalMaxLt` / `totalSumLt` 的 stage1 段）：逐子块搬入→升精度→`ReduceMaxV2/ReduceMax` 求块内 max；多子块时维护 `maxLt[]`/`sumLt[]` 数组与全局 `totalMaxLt`/`totalSumLt`，新块 max 超过历史 max 时用 `exp(lastMax-totalMax)` 修正历史部分和（在线 softmax 合并），每块的 `exp(x-max)` 写入 GM `expBuf` 暂存（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `expBuf` 写入段）；
 - **stage 2（归一化）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `maxFlag` / `Div(calcLt` 的 stage2 段）：逐子块从 expBuf 读回 fp32，`maxFlag[block]` 标记的块乘 `exp(curMax-totalMax)` 修正，`Div` 除以 `totalSumLt`，转回 dtype 写回原行；末尾子块的尾零与未覆盖子块的整块清零处理（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `Duplicate(outLt` 尾零/整块清零段）。
 
-UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`calcDst` + 每子块 max/sum 槽 + 可选 sink 槽（attnSink 非空时才分配，见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `sink`）；stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `EVENT_ID0` / `EVENT_ID1` / `EVENT_ID3` / `EVENT_ID4` / `EVENT_ID5` 握手段）。测试覆盖至行长 2064512（`tests/kernels/softmax.py` 的 2064512 长行测试用例），与头文件注释的上限一致（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong` 上方注释，关键字 `subBlockNum <= 127` / `n <= 2064512`；启用 attnSink 的 cxa 路径少一个 sink 槽的余量，上界收紧为 126 / 2048256）。
+UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`calcDst` + 每子块 max/sum 槽 + 可选 sink 槽（attnSink 非空时才分配，见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `sink`）；stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `EVENT_ID0` / `EVENT_ID1` / `EVENT_ID3` / `EVENT_ID4` / `EVENT_ID5` 握手段）。测试覆盖至行长 2064512（`tests/kernels/test_softmax.py` 的 2064512 长行测试用例），与头文件注释的上限一致（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong` 上方注释，关键字 `subBlockNum <= 127` / `n <= 2064512`；启用 attnSink 的 cxa 路径少一个 sink 槽的余量，上界收紧为 126 / 2048256）。
 
 ### 复用扩展（本入口未启用）
 
@@ -117,5 +117,5 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 
 ### 验证（NPU 7，CANN 9.1.0）
 
-- `tests/kernels/softmax.py`（fp16/bf16 × pingpong 5 行长 + long 12 行长至 2064512，共 34 场景）：迁移前后逐行一致，全部通过（`agent_log_scripts/ascendc_migration/softmax_attn_aiv/` 的 `test_baseline.log` vs `test_after.log`）；
-- 组合冒烟（已迁 softmax_attn_aiv + CCE wrapper）：`tests/kernels/attention.py` 156 场景、`tests/kernels/cxa.py` 236 场景（覆盖 attnSink/SWA 掩码窗/topK gather-scatter/compressRatio 及 MIX_AIC_1_2 VEC 通道内联复用）迁移前后日志逐行一致，全部通过。
+- `tests/kernels/test_softmax.py`（fp16/bf16 × pingpong 5 行长 + long 12 行长至 2064512，共 34 场景）：迁移前后逐行一致，全部通过（`agent_log_scripts/ascendc_migration/softmax_attn_aiv/` 的 `test_baseline.log` vs `test_after.log`）；
+- 组合冒烟（已迁 softmax_attn_aiv + CCE wrapper）：`tests/kernels/test_attention.py` 156 场景、`tests/kernels/cxa.py` 236 场景（覆盖 attnSink/SWA 掩码窗/topK gather-scatter/compressRatio 及 MIX_AIC_1_2 VEC 通道内联复用）迁移前后日志逐行一致，全部通过。

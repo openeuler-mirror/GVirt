@@ -83,7 +83,7 @@ XLITE_DEBUG_ON=all cmake -B build && cmake --build build -j "${MAX_JOBS:-128}"
 
 ## 内核单元测试（pytest 稳定集）
 
-`tests/kernels/` 中以 `test_*.py` 命名的文件由 pytest 收集，构成"稳定集"；其余为旧式循环脚本（`python tests/kernels/<op>.py` 直接运行），按文件逐个迁移。进入稳定集的标准：单卡可跑、随机输入有种子（失败可复现）、且在 CI 容器上连续多次运行（建议 5 次浸泡）零失败。分布式（torchrun 多卡）用例与存在误报/已知失败的用例不进稳定集，迁移后以 `multi_npu` / `flaky` / `broken` 标记排除在默认运行之外。
+`tests/kernels/` 中以 `test_*.py` 命名的文件由 pytest 收集，构成"稳定集"；其余为旧式循环脚本（`python tests/kernels/<op>.py` 直接运行），按文件逐个迁移。进入稳定集的标准：单卡可跑、随机输入有种子（失败可复现）、且在 CI 容器上连续多次运行（建议 5 次浸泡）零失败。分布式（torchrun 多卡）用例与存在误报/已知失败的用例不进稳定集，迁移后以 `multi_npu` / `flaky` / `broken` 标记排除在默认运行之外；单卡但运行时间很长的用例以 `slow` 标记排除，显式用 `pytest -m slow` 运行。
 
 ```bash
 pytest tests/kernels                 # 运行稳定集（默认排除上述三类标记；卡选择同 run.sh，用 ASCEND_RT_VISIBLE_DEVICES）

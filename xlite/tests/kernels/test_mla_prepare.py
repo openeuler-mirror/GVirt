@@ -12,17 +12,18 @@ mla_prepare (rmsnorm + rope + paged cache scatter) regression test.
 Geometries cover both the original contiguous prefill layout and the GLM5
 decode layout: per-token absolute positions reused as slot ids, so tokens
 scatter across blocks with non-aligned block-interior offsets.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_mla_prepare.py``.
 """
 
-import logging
 import sys
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import Runtime, mla_prepare
-
-logging.getLogger().setLevel(logging.INFO)
+from xlite._C import mla_prepare
 
 # Norm refs can't be bit-matched: FP32 reduction order differs from torch,
 # so 1-ULP flips are inherent.
@@ -34,9 +35,6 @@ ATOL_RTOL = {
 ROPE_THETA = 10000.0
 BLOCK_SIZE = 128
 NORM_EPS = 1e-6
-
-rt = Runtime(0, size=500)
-torch.npu.set_device(0)
 
 # (name, batch, seq_len, positions). positions=None: prefill (arange per
 # batch, contiguous slots); a list: one absolute position per token, reused
@@ -54,9 +52,9 @@ TEST_CASES = [
 ]
 
 
-def check_close(ref: torch.Tensor, actual: torch.Tensor, dtype: torch.dtype) -> None:
+def check_close(ref: torch.Tensor, actual: torch.Tensor, dtype: torch.dtype, name: str) -> None:
     atol, rtol = ATOL_RTOL[dtype]
-    torch.testing.assert_close(ref, actual, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ref, actual, atol=atol, rtol=rtol, msg=name)
 
 
 def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0):
@@ -90,10 +88,9 @@ def stand_rmsnorm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps
     return x.to(input_dtype)
 
 
-def run_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, kv_lora_rank, rope_head_dim):
-    """Runs one (geometry, dtype) combination; returns a list of failure names."""
+def check_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, kv_lora_rank, rope_head_dim, runtime):
+    """Runs one (geometry, dtype) combination."""
     tag = f"{geom_name}/{test_dtype}"
-    failures = []
     num_tokens = batch_size * seq_len
     total_dim = q_lora_rank + kv_lora_rank + rope_head_dim
 
@@ -106,27 +103,23 @@ def run_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, 
     max_pos = int(max(position.max().item(), slot_mapping.max().item())) + 1
     block_num = max_pos // BLOCK_SIZE + 1
 
-    torch.set_default_dtype(test_dtype)
-    with torch.device("npu"):
-        # Bind to the NPU, otherwise the kernel receives host pointers.
-        position = position.npu()
-        slot_mapping = slot_mapping.npu()
-        attn_qkvc = torch.randn(num_tokens, total_dim) / 10
-        attn_qkvc_ref = attn_qkvc.clone()
+    # Bind to the NPU, otherwise the kernel receives host pointers.
+    attn_qkvc = torch.randn(num_tokens, total_dim, dtype=test_dtype) / 10
+    attn_qkvc_ref = attn_qkvc.clone()
 
-        q_norm = torch.randn(q_lora_rank) / 10
-        q_norm_bias = torch.randn(q_lora_rank) / 10
-        kv_norm = torch.randn(kv_lora_rank) / 10
-        kv_norm_bias = torch.randn(kv_lora_rank) / 10
+    q_norm = torch.randn(q_lora_rank, dtype=test_dtype) / 10
+    q_norm_bias = torch.randn(q_lora_rank, dtype=test_dtype) / 10
+    kv_norm = torch.randn(kv_lora_rank, dtype=test_dtype) / 10
+    kv_norm_bias = torch.randn(kv_lora_rank, dtype=test_dtype) / 10
 
-        attn_norm_qc = torch.zeros(num_tokens, q_lora_rank, dtype=test_dtype)
-        attn_norm_kvc = torch.zeros(num_tokens, kv_lora_rank, dtype=test_dtype)
+    attn_norm_qc = torch.zeros(num_tokens, q_lora_rank, dtype=test_dtype)
+    attn_norm_kvc = torch.zeros(num_tokens, kv_lora_rank, dtype=test_dtype)
 
-        # Freqs cache must cover every position row the kernel reads.
-        freqs_cis = precompute_freqs_cis(rope_head_dim, max_pos, ROPE_THETA)
+    # Freqs cache must cover every position row the kernel reads.
+    freqs_cis = precompute_freqs_cis(rope_head_dim, max_pos, ROPE_THETA)
 
-        k_cache = torch.zeros(block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
-        pe_cache = torch.zeros(block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+    k_cache = torch.zeros(block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
+    pe_cache = torch.zeros(block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
 
     # ---- reference ----
     q_slice = attn_qkvc_ref[:, :q_lora_rank]
@@ -141,8 +134,8 @@ def run_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, 
     fc = torch.view_as_complex(torch.view_as_real(freqs_cis)[position].view(batch_size, seq_len, -1, 2))
     pe_rot = apply_rotary_emb(pe_slice.view(batch_size, seq_len, rope_head_dim), fc)
     pe_rot = pe_rot.view(num_tokens, rope_head_dim)
-    k_cache_ref = torch.zeros(block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype, device="npu")
-    pe_cache_ref = torch.zeros(block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype, device="npu")
+    k_cache_ref = torch.zeros(block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
+    pe_cache_ref = torch.zeros(block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
     for i in range(num_tokens):
         slot = int(slot_mapping[i].item())
         b = slot // BLOCK_SIZE
@@ -153,7 +146,7 @@ def run_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, 
     # ---- xlite ----
     torch.npu.synchronize()
     mla_prepare(
-        rt,
+        runtime,
         attn_qkvc,
         q_norm,
         q_norm_bias,
@@ -173,46 +166,36 @@ def run_case(geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, 
         NORM_EPS,
     )
     torch.npu.synchronize()
-    logging.info(f"mla_prepare {tag} (q={q_lora_rank}, kv={kv_lora_rank}, rope={rope_head_dim}) executed!")
 
     # attn_qkvc is read-only (rotated pe goes to pe_cache only): must stay
     # bit-identical.
-    checks = [
-        ("attn_norm_qc", lambda: check_close(attn_norm_qc_ref, attn_norm_qc, test_dtype)),
-        ("attn_norm_kvc", lambda: check_close(attn_norm_kvc_ref, attn_norm_kvc, test_dtype)),
-        ("k_cache", lambda: check_close(k_cache_ref, k_cache, test_dtype)),
-        ("pe_cache", lambda: check_close(pe_cache_ref, pe_cache, test_dtype)),
-        (
-            "attn_qkvc read-only",
-            lambda: (
-                torch.equal(attn_qkvc, attn_qkvc_ref)
-                or (_ for _ in ()).throw(AssertionError("attn_qkvc modified by kernel"))
-            ),
-        ),
-    ]
-    for name, check in checks:
-        try:
-            check()
-        except AssertionError as e:
-            logging.error(f"{tag}: {name} FAILED: {e}")
-            failures.append(f"{tag}:{name}")
-    return failures
+    check_close(attn_norm_qc_ref, attn_norm_qc, test_dtype, f"{tag}: attn_norm_qc")
+    check_close(attn_norm_kvc_ref, attn_norm_kvc, test_dtype, f"{tag}: attn_norm_kvc")
+    check_close(k_cache_ref, k_cache, test_dtype, f"{tag}: k_cache")
+    check_close(pe_cache_ref, pe_cache, test_dtype, f"{tag}: pe_cache")
+    assert torch.equal(attn_qkvc, attn_qkvc_ref), f"{tag}: attn_qkvc modified by kernel"
 
 
-def main():
-    failures = []
-    for geom_name, batch_size, seq_len, pos_spec in GEOMS:
-        for test_dtype, q_lora_rank, kv_lora_rank, rope_head_dim in TEST_CASES:
-            failures += run_case(
-                geom_name, batch_size, seq_len, pos_spec, test_dtype, q_lora_rank, kv_lora_rank, rope_head_dim
-            )
-    logging.info("==== SUMMARY ====")
-    if failures:
-        for f in failures:
-            logging.error("FAILED: %s", f)
-        sys.exit(1)
-    logging.info("ALL PASS")
+@pytest.mark.parametrize(
+    "dtype,q_lora_rank,kv_lora_rank,rope_head_dim",
+    TEST_CASES,
+    ids=[f"{str(dtype).removeprefix('torch.')}-q{q}-kv{kv}-rope{r}" for dtype, q, kv, r in TEST_CASES],
+)
+@pytest.mark.parametrize("geom", GEOMS, ids=[g[0] for g in GEOMS])
+def test_mla_prepare(runtime, geom, dtype, q_lora_rank, kv_lora_rank, rope_head_dim):
+    geom_name, batch_size, seq_len, pos_spec = geom
+    check_case(
+        geom_name,
+        batch_size,
+        seq_len,
+        pos_spec,
+        dtype,
+        q_lora_rank,
+        kv_lora_rank,
+        rope_head_dim,
+        runtime,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

@@ -107,7 +107,7 @@ Python 接口(cache 形式):`rope_complex_and_cache(rt, n_local_heads, step_dim,
 
 - [tests/kernels/rope_complex.py](../../../tests/kernels/rope_complex.py):非 cache 路径(n_local_heads=64,inverse × interleaved × (rope_dim, q_dim) 组合,含 doRotate+`muls` 组合的 rotate_activation 对拍),与 torch `view_as_complex` 复数乘对比;
 - [tests/kernels/rope_complex_and_cache.py](../../../tests/kernels/rope_complex_and_cache.py):cache 路径(CXA `[remain|rope]` head_dim 512/128 与 MLA rope-only 64,n_local_heads=1,交错/半分 × doRotate),校验 vCache 逐 slot 与参考一致;另含 slot=-1 哨兵(跳过 paged 写)回归;
-- 组合回归:[tests/kernels/mla_prepare.py](../../../tests/kernels/mla_prepare.py)(norm + 本内核 pe-cache 路径)、[tests/kernels/test_indexer_prepare.py](../../../tests/kernels/test_indexer_prepare.py)(长序列 `is_long` 走已迁 indexer_prepare + 本内核多头扁平 Gather 路径,含 `minPosition=top_k` 跳行)。
+- 组合回归:[tests/kernels/test_mla_prepare.py](../../../tests/kernels/test_mla_prepare.py)(norm + 本内核 pe-cache 路径)、[tests/kernels/test_indexer_prepare.py](../../../tests/kernels/test_indexer_prepare.py)(长序列 `is_long` 走已迁 indexer_prepare + 本内核多头扁平 Gather 路径,含 `minPosition=top_k` 跳行)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

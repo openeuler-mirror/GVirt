@@ -31,7 +31,7 @@ Python/模型侧无单独绑定,由 `XliteOpQkRmsNorm`(`csrc/op.cpp` 的 `XliteO
 | qVariance / kVariance | 输入/输出 | `[token_num, 1]` | float32 | apply 阶段作输入(预归约方差),variance-only 阶段作输出 |
 | tpSize | 标量 | - | uint32_t | 张量并行规模 |
 
-测试:无独立测试文件;行为由 [tests/kernels/rmsnorm_full.py](../../../tests/kernels/rmsnorm_full.py) 覆盖的同一 norm 语义及 [tests/kernels/attention.py](../../../tests/kernels/attention.py) 端到端覆盖。
+测试:无独立测试文件;行为由 [tests/kernels/rmsnorm_full.py](../../../tests/kernels/rmsnorm_full.py) 覆盖的同一 norm 语义及 [tests/kernels/test_attention.py](../../../tests/kernels/test_attention.py) 端到端覆盖。
 
 ## 支持的数据类型
 
