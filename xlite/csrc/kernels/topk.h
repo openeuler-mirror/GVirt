@@ -294,10 +294,18 @@ public:
         // bf16 case), so the masked Level-0 form is mandatory here.
         uint64_t tailMask[2] = {bottom, top};
         Duplicate(scoresDtypeUb[(uint32_t)(chunk * vbatch)], min, tailMask, 1, 1, 8);
+        // The masked window leaves tailMask in the register; restore the full
+        // window before the Level-0 call below (the old count form's dance used
+        // to reset the register implicitly; ConvertInput after PadInputs also
+        // reads the full window).
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
         // Remaining full vbatch windows up to CHUNK_SIZE: 256B-aligned base, so
-        // the count form covers exactly the same range.
-        Duplicate(scoresDtypeUb[(uint32_t)((chunk + 1) * vbatch)], min, (int32_t)(repeat * vbatch));
+        // the count form's repeat x vbatch envelope converts to the Level-0 full
+        // mask form (reads the entry-pinned full window).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<Dtype, false>(scoresDtypeUb[(uint32_t)((chunk + 1) * vbatch)], min, fullMask,
+                                (uint8_t)repeat, (uint16_t)1, (uint8_t)8);
 
         (void)base;
     }
