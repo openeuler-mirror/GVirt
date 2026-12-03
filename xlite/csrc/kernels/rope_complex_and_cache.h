@@ -75,6 +75,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     // first arg and mask[0] as its second, so the elements mirror SetMask's argument
     // order bit for bit (rope_and_cache's rotMask is the same convention).
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    // 64-lane window (ropeDim <= 64): norm-mode bit form of the legacy
+    // set_vector_mask(0x0, ropeDim) count window used by the per-head cast loop.
+    uint64_t halfMask64[2] = {0xFFFFFFFFFFFFFFFFULL, 0x0ULL};
     uint32_t halfLen = ropeDim / 2;
     uint64_t halfMask[2] = {
         halfLen >= VECTOR_MAX_NUM_OF_FP32 ? (uint64_t)-1 : (((uint64_t)1 << (halfLen % 64)) - 1),
@@ -227,9 +230,15 @@ __aicore__ __inline__ void rope_complex_and_cache(
             SetFlag<HardEvent::S_V>(EVENT_ID4);
             WaitFlag<HardEvent::S_V>(EVENT_ID4);
             for (uint32_t h = 1; h < nLocalHeads; h++) {
-                // Level-2 Adds, count = ropeDim (one full int32 repeat).
-                Adds(vgatherIndicesI32Ub[h * ropeDim], vgatherIndicesI32Ub,
-                     int32_t(h * ropeDim * sizeof(float)), (int32_t)ropeDim);
+                // Level-0 under the entry-pinned full mask (set_mask_norm +
+                // set_vector_mask(-1, -1) above; the SetValue fills in between
+                // are scalar stores that leave the register alone): the count
+                // form's ropeDim = 64 int32 elements (flatGather implies
+                // ropeDim == calcPad) is exactly one full repeat, so one
+                // full-mask repeat covers the identical lanes.
+                Adds<int32_t, false>(vgatherIndicesI32Ub[h * ropeDim], vgatherIndicesI32Ub,
+                                     int32_t(h * ropeDim * sizeof(float)), fullMask, (uint8_t)1,
+                                     UnaryRepeatParams(1, 1, 8, 8));
             }
             PipeBarrier<PIPE_V>();
         } else {
@@ -303,10 +312,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         // Upcast to fp32: both dtype branches are no-rounding upcasts, so one
         // CAST_NONE covers both. Level-0 keeps the multi-head repeat strides
-        // (rope-region dst pitch vs input row pitch) and the full-mask ambient
-        // state.
-        Cast(inOutUb, ropeIn, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
-             UnaryRepeatParams{1, 1, (uint8_t)rope_blocks, (uint8_t)input_blocks});
+        // (rope-region dst pitch vs input row pitch); isSetMask=false reads the
+        // full ambient mask (entry pin on the first token, the pair-math
+        // restore / full-mask sets on later ones - no vector op between the
+        // loop top and here re-programs the register).
+        Cast<float, Dtype, false>(
+            inOutUb, ropeIn, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
+            UnaryRepeatParams{1, 1, (uint8_t)rope_blocks, (uint8_t)input_blocks});
         // stash remain (rope-after when offset!=0, rope-before when offset==0) for writeback.
         if (fullHeadLoad) {
             if (offset == 0) {
@@ -352,41 +364,60 @@ __aicore__ __inline__ void rope_complex_and_cache(
                                        (__ubuf__ uint32_t *)inOutFP32, (uint16_t)totalRepeat);
 #endif
         PipeBarrier<PIPE_V>();
+        // The pair-math chain below runs entirely isSetMask=false: the half
+        // window is pinned once here per token instead of every call
+        // re-emitting set_vector_mask(halfMask[1], halfMask[0]) (the value its
+        // halfMask argument still documents). SetMask(ropeDim) above stays
+        // because it clears the (0, mask) count-mode residue the GatherMask
+        // impl leaves behind (its trailing SetMaskNorm already restored norm
+        // mode); the pin overwrites the register value after it.
+        // set_vector_mask takes (high, low) while the Level-0 mask array is
+        // {low, high}, so the two arguments swap. The set_vector_mask(-1, -1)
+        // after the chain restores the full window for the doRotate Muls.
+        set_vector_mask(halfMask[1], halfMask[0]);
 
         // The half-rotation lane window (SetMask(ropeDim/2) value) folds into
         // the Level-0 mask params; the cos/sin repeat-broadcast (src1RepStride=0)
         // and the row-pitch strides are not expressible with Level-2 canonical
         // strides.
         // x[0::2] * cos
-        Mul(xEvenCosUb, xEvenUb, cosUb, halfMask, (uint8_t)nLocalHeads,
+        Mul<float, false>(
+            xEvenCosUb, xEvenUb, cosUb, halfMask, (uint8_t)nLocalHeads,
             BinaryRepeatParams{1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0});
         // x[1::2] * sin
-        Mul(xOddSinUb, xOddUb, sinUb, halfMask, (uint8_t)nLocalHeads,
+        Mul<float, false>(
+            xOddSinUb, xOddUb, sinUb, halfMask, (uint8_t)nLocalHeads,
             BinaryRepeatParams{1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0});
         // x[0::2] * sin
-        Mul(xEvenSinUb, xEvenUb, sinUb, halfMask, (uint8_t)nLocalHeads,
+        Mul<float, false>(
+            xEvenSinUb, xEvenUb, sinUb, halfMask, (uint8_t)nLocalHeads,
             BinaryRepeatParams{1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0});
         // x[1::2] * cos
-        Mul(xOddCosUb, xOddUb, cosUb, halfMask, (uint8_t)nLocalHeads,
+        Mul<float, false>(
+            xOddCosUb, xOddUb, cosUb, halfMask, (uint8_t)nLocalHeads,
             BinaryRepeatParams{1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0});
         PipeBarrier<PIPE_V>();
 
         if (inverse) {
             // real : x[0::2] * cos + x[1::2] * sin  (rotates by -theta)
-            Add(inOutUb, xEvenCosUb, xOddSinUb, halfMask, (uint8_t)nLocalHeads,
+            Add<float, false>(
+                inOutUb, xEvenCosUb, xOddSinUb, halfMask, (uint8_t)nLocalHeads,
                 BinaryRepeatParams{1, 1, 1, (uint8_t)rope_blocks, (uint8_t)half_rope_blocks,
                                    (uint8_t)half_rope_blocks});
             // img : -x[0::2] * sin + x[1::2] * cos
-            Sub(inOutUb[ropeDim / 2], xOddCosUb, xEvenSinUb, halfMask, (uint8_t)nLocalHeads,
+            Sub<float, false>(
+                inOutUb[ropeDim / 2], xOddCosUb, xEvenSinUb, halfMask, (uint8_t)nLocalHeads,
                 BinaryRepeatParams{1, 1, 1, (uint8_t)rope_blocks, (uint8_t)half_rope_blocks,
                                    (uint8_t)half_rope_blocks});
         } else {
             // real : x[0::2] * cos - x[1::2] * sin
-            Sub(inOutUb, xEvenCosUb, xOddSinUb, halfMask, (uint8_t)nLocalHeads,
+            Sub<float, false>(
+                inOutUb, xEvenCosUb, xOddSinUb, halfMask, (uint8_t)nLocalHeads,
                 BinaryRepeatParams{1, 1, 1, (uint8_t)rope_blocks, (uint8_t)half_rope_blocks,
                                    (uint8_t)half_rope_blocks});
             // img : x[0::2] * sin + x[1::2] * cos
-            Add(inOutUb[ropeDim / 2], xEvenSinUb, xOddCosUb, halfMask, (uint8_t)nLocalHeads,
+            Add<float, false>(
+                inOutUb[ropeDim / 2], xEvenSinUb, xOddCosUb, halfMask, (uint8_t)nLocalHeads,
                 BinaryRepeatParams{1, 1, 1, (uint8_t)rope_blocks, (uint8_t)half_rope_blocks,
                                    (uint8_t)half_rope_blocks});
         }
@@ -397,9 +428,10 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // The nope region is scaled by the caller via muls. Cache path scales the whole head
         // below (fullHeadLoad), so guard with !need_v_cache to avoid double-scaling.
         if (doRotate && !need_v_cache) {
-            // Level-2 Muls with the repeat envelope (repeat *
-            // VECTOR_MAX_NUM_OF_FP32 lanes).
-            Muls(inOutUb, inOutUb, rotateScale, (int32_t)(totalRepeat * VECTOR_MAX_NUM_OF_FP32));
+            // Level-0 Muls, repeat envelope: reads the full ambient mask left
+            // by the set_vector_mask(-1, -1) after the half-window pair-math.
+            Muls<float, false>(inOutUb, inOutUb, rotateScale, fullMask, (uint8_t)totalRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
@@ -412,44 +444,64 @@ __aicore__ __inline__ void rope_complex_and_cache(
             if (flatGather) {
                 // Level-0 Gather under the full mask; the absolute source base is
                 // carried by inOutU32 (srcBaseOffset = 0 - the impl adds the
-                // tensor base to the table entries).
+                // tensor base to the table entries). The Casts below run
+                // isSetMask=false: the register still holds the full window the
+                // pair-math restore left (the Gather's own full-mask set keeps
+                // it live), which the doRotate Muls also read.
                 Gather(interleavedU32, inOutU32, vgatherIndicesUb, 0, fullMask,
                        (uint8_t)totalRepeat, 8);
                 PipeBarrier<PIPE_V>();
                 if constexpr (std::is_same_v<Dtype, float16_t>) {
-                    Cast(ropeOut, interleavedUb, RoundMode::CAST_NONE, fullMask,
-                         (uint8_t)totalRepeat,
-                         UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+                    Cast<Dtype, float, false>(
+                        ropeOut, interleavedUb, RoundMode::CAST_NONE, fullMask,
+                        (uint8_t)totalRepeat,
+                        UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
                 } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                    Cast(ropeOut, interleavedUb, RoundMode::CAST_RINT, fullMask,
-                         (uint8_t)totalRepeat,
-                         UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+                    Cast<Dtype, float, false>(
+                        ropeOut, interleavedUb, RoundMode::CAST_RINT, fullMask,
+                        (uint8_t)totalRepeat,
+                        UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
                 }
             } else {
-                // Per-head gather + cast with per-call masks (element-count
-                // Gather mask, Level-2 count Cast) instead of a count-mask
-                // window. ropeDim <= 64 keeps the lowered bit mask identical to
-                // the count window (a single register covers both).
+                // Per-head gather + cast under one explicit lane window: the
+                // legacy count-mode window (set_mask_count +
+                // set_vector_mask(0x0, ropeDim)) becomes a norm-mode bit mask
+                // (low 64 lanes full, ropeDim <= 64) programmed once outside
+                // the head loop; the Casts read it with isSetMask=false instead
+                // of paying the count dance per call. set_vector_mask takes
+                // (high, low): high=0, low=full keeps the low-64-lane window.
                 assert(ropeDim <= 64);
+                set_vector_mask(0x0ULL, 0xFFFFFFFFFFFFFFFFULL);
                 for (uint32_t h = 0; h < nLocalHeads; h++) {
                     Gather(interleavedU32, inOutU32[h * ropeDim], vgatherIndicesUb, 0,
                            (uint64_t)ropeDim, 1, 0);
                     PipeBarrier<PIPE_V>();
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
-                        Cast(ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_NONE, ropeDim);
+                        Cast<Dtype, float, false>(
+                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_NONE, halfMask64,
+                            (uint8_t)1,
+                            UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                        Cast(ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_RINT, ropeDim);
+                        Cast<Dtype, float, false>(
+                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_RINT, halfMask64,
+                            (uint8_t)1,
+                            UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     }
                     PipeBarrier<PIPE_V>();
                 }
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
             }
         } else {
+            // Same writeback Casts with the full ambient mask the pair-math
+            // restore left (the doRotate Muls above read and keep it).
             if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast(ropeOut, inOutUb, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
-                     UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+                Cast<Dtype, float, false>(
+                    ropeOut, inOutUb, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
+                    UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
             } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                Cast(ropeOut, inOutUb, RoundMode::CAST_RINT, fullMask, (uint8_t)nLocalHeads,
-                     UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+                Cast<Dtype, float, false>(
+                    ropeOut, inOutUb, RoundMode::CAST_RINT, fullMask, (uint8_t)nLocalHeads,
+                    UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
             }
         }
         if (fullHeadLoad) {
@@ -468,23 +520,26 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // cache-path rotate: scale the whole head by 1/sqrt(vdim) after rope, before the cache
         // write. fullHeadLoad => cache path (nLocalHeads==1), so rotateRepeat <= VECTOR_MAX_REPEAT.
         if (doRotate && fullHeadLoad) {
-            // Upcast: both dtypes are no-rounding == one CAST_NONE; Level-2
-            // keeps the repeat envelope (canonical strides, repeat * 64 lanes).
-            Cast(rotateFp32Ub, outUb[curr], RoundMode::CAST_NONE,
-                 (uint32_t)(rotateRepeat * VECTOR_MAX_NUM_OF_FP32));
+            // Upcast: both dtypes are no-rounding == one CAST_NONE; Level-0
+            // with the repeat envelope (canonical strides, repeat * 64 lanes)
+            // reads the full ambient mask (every writeback path above leaves
+            // the full window: the flat Gather's full-mask set, the per-head
+            // loop's restore, or the pair-math reset).
+            Cast<float, Dtype, false>(rotateFp32Ub, outUb[curr], RoundMode::CAST_NONE, fullMask,
+                                      (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 4));
             PipeBarrier<PIPE_V>();
-            Muls(rotateFp32Ub, rotateFp32Ub, rotateScale,
-                 (int32_t)(rotateRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Muls<float, false>(rotateFp32Ub, rotateFp32Ub, rotateScale, fullMask,
+                               (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             // Downcast: fp32->fp16 CAST_NONE, fp32->bf16 CAST_RINT - the same
             // round-to-nearest-even; the split exists because dav_c220
             // implements CAST_NONE only for the f32->fp16 pair.
             if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                Cast(outUb[curr], rotateFp32Ub, RoundMode::CAST_RINT,
-                     (uint32_t)(rotateRepeat * VECTOR_MAX_NUM_OF_FP32));
+                Cast<Dtype, float, false>(outUb[curr], rotateFp32Ub, RoundMode::CAST_RINT, fullMask,
+                                          (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 4, 8));
             } else if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast(outUb[curr], rotateFp32Ub, RoundMode::CAST_NONE,
-                     (uint32_t)(rotateRepeat * VECTOR_MAX_NUM_OF_FP32));
+                Cast<Dtype, float, false>(outUb[curr], rotateFp32Ub, RoundMode::CAST_NONE, fullMask,
+                                          (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 4, 8));
             }
             PipeBarrier<PIPE_V>();
         }

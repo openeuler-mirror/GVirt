@@ -166,17 +166,22 @@ public:
     // lanes per chunk, same limit as the other conv kernels). Upcasts only
     // support CAST_NONE; call sites pass nElem that is a multiple of 64, so
     // the Level-2 count covers the same lanes as the full-mask repeats.
+    // Level-0 under the ambient full window (Init pins it; no vector op in
+    // this kernel re-programs the register at f32 granularity): drops the
+    // count form's per-call mask dance.
     __aicore__ inline void ConvUbToFloat(const LocalTensor<Dtype> &src, int nElem,
                                          const LocalTensor<float> &dstF)
     {
         constexpr int kChunk = 64 * kBlock;  // 4096
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         int done = 0;
         while (done < nElem) {
             int take = nElem - done;
             if (take > kChunk) {
                 take = kChunk;
             }
-            Cast(dstF[done], src[done], RoundMode::CAST_NONE, (uint32_t)take);
+            Cast<float, Dtype, false>(dstF[done], src[done], RoundMode::CAST_NONE, fullMask,
+                                      (uint8_t)(take / kBlock), UnaryRepeatParams(1, 1, 8, 4));
             PipeBarrier<PIPE_V>();
             done += take;
         }
@@ -205,16 +210,23 @@ public:
                 XLITE_V_FENCE();
             }
         }
-        Muls(calc_buf, out_f, (float)-1.0, (int32_t)kBlock);
+        // Level-0 under the ambient full window: the count forms re-emitted the
+        // mask dance per call (count=64 = one full 64-lane repeat).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Muls<float, false>(calc_buf, out_f, (float)-1.0, fullMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp(calc_buf, calc_buf, (int32_t)kBlock);
+        Exp<float, false>(calc_buf, calc_buf, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(calc_buf, calc_buf, (float)1.0, (int32_t)kBlock);
+        Adds<float, false>(calc_buf, calc_buf, (float)1.0, fullMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         if constexpr (std::is_same<Dtype, float>::value) {
-            Div(out_buf, out_f, calc_buf, (int32_t)kBlock);
+            Div<float, false>(out_buf, out_f, calc_buf, fullMask, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         } else {
-            Div(calc_buf, out_f, calc_buf, (int32_t)kBlock);
+            Div<float, false>(calc_buf, out_f, calc_buf, fullMask, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             // f32->Dtype downcast: CAST_NONE and CAST_RINT both denote
             // round-to-nearest-even (CANN RoundMode doc), but dav_c220 implements
@@ -222,7 +234,8 @@ public:
             // CAST_RINT spelling.
             constexpr RoundMode kRound =
                 std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
-            Cast(out_buf, calc_buf, kRound, (uint32_t)kBlock);
+            Cast<Dtype, float, false>(out_buf, calc_buf, kRound, fullMask, (uint8_t)1,
+                                      UnaryRepeatParams(1, 1, 4, 8));
         }
         PipeBarrier<PIPE_V>();
         // vconv UB writeback is not covered by pipe_barrier alone (this part's
@@ -310,8 +323,10 @@ public:
 
         if (page <= 0 || (uint32_t)page >= numPages) {
             assert(page <= 0 || (uint32_t)page < numPages);
-            // Null/corrupt page: zero output, never touch cache storage.
-            Duplicate(out_f, 0.0f, (int32_t)kBlock);
+            // Null/corrupt page: zero output, never touch cache storage. Level-0
+            // under the ambient full window (count=64 = one full repeat).
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
             SiLU64();
             CopyUbufToGmAligned(outputGm[(uint64_t)b * channels + c0], out_buf,
@@ -328,14 +343,19 @@ public:
             XLITE_V_FENCE();
         }
 
-        // acc[c] = sum_j sf[j*64 + c] * win_f[j*64 + c]
+        // acc[c] = sum_j sf[j*64 + c] * win_f[j*64 + c]. Level-0 under the
+        // ambient full window (count=64 = one full repeat per tap).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         for (int j = 0; j < K; ++j) {
             if (j == 0) {
-                Mul(out_f, sf, win_f, (int32_t)kBlock);
+                Mul<float, false>(out_f, sf, win_f, fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             } else {
-                Mul(calc_buf, sf[j * kBlock], win_f[j * kBlock], (int32_t)kBlock);
+                Mul<float, false>(calc_buf, sf[j * kBlock], win_f[j * kBlock], fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Add(out_f, out_f, calc_buf, (int32_t)kBlock);
+                Add<float, false>(out_f, out_f, calc_buf, fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
             PipeBarrier<PIPE_V>();
         }
@@ -355,10 +375,13 @@ public:
             } else {
                 // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
                 // only for f32->f16; f32->bf16 must take the CAST_RINT spelling.
+                // Level-0 under the ambient full window (count = rows x 64-lane
+                // envelope).
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast(st_stage, sf[kChanTile], kRound, (uint32_t)(rows * kChanTile));
+                Cast<Dtype, float, false>(st_stage, sf[kChanTile], kRound, fullMask, (uint8_t)rows,
+                                          UnaryRepeatParams(1, 1, 4, 8));
                 XLITE_V_FENCE();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -470,7 +493,9 @@ public:
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
                 // Null rows are exactly zero, independent of prior tile contents.
-                Duplicate(out_f, 0.0f, (int32_t)kBlock);
+                // Level-0 under the ambient full window (count=64 = one repeat).
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
                 XLITE_V_FENCE();
                 if constexpr (!std::is_same<Dtype, float>::value) {
                     // f32->Dtype downcast: dav_c220 implements the CAST_NONE
@@ -478,7 +503,8 @@ public:
                     constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                      ? RoundMode::CAST_NONE
                                                      : RoundMode::CAST_RINT;
-                    Cast(out_buf, out_f, kRound, (uint32_t)kBlock);
+                    Cast<Dtype, float, false>(out_buf, out_f, kRound, fullMask, (uint8_t)1,
+                                              UnaryRepeatParams(1, 1, 4, 8));
                 }
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -522,7 +548,11 @@ public:
                     XLITE_V_FENCE();
                 }
             } else {
-                Duplicate(y_f, 0.0f, (int32_t)(rows * kChanTile));
+                // Level-0 under the ambient full window (count = rows x 64-lane
+                // envelope).
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Duplicate<float, false>(y_f, 0.0f, fullMask, (uint8_t)rows, (uint16_t)1,
+                                        (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
 
@@ -564,18 +594,20 @@ public:
                 // broadcast across the T tokens (src1 repeat stride 0). The
                 // repeat-dimension broadcast needs the Level-0 positional form;
                 // the Level-2 count API cannot express it (auto canonical
-                // strides), and mask[0]=lo/mask[1]=hi.
+                // strides), and mask[0]=lo/mask[1]=hi. isSetMask=false: the
+                // ambient full window (Init pin; no vector op re-programs the
+                // register) replaces every call's redundant re-emission.
                 uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
                 for (uint32_t j = 0; j < K; ++j) {
                     if (j == 0) {
-                        Mul(pre_acc, y_f, win_f, maskFull, (uint8_t)T,
-                            BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                        Mul<float, false>(pre_acc, y_f, win_f, maskFull, (uint8_t)T,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                     } else {
-                        Mul(pre_calc, y_f[j * kChanTile], win_f[j * kBlock], maskFull, (uint8_t)T,
-                            BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                        Mul<float, false>(pre_calc, y_f[j * kChanTile], win_f[j * kBlock], maskFull,
+                                          (uint8_t)T, BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                         PipeBarrier<PIPE_V>();
-                        Add(pre_acc, pre_acc, pre_calc, maskFull, (uint8_t)T,
-                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        Add<float, false>(pre_acc, pre_acc, pre_calc, maskFull, (uint8_t)T,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     }
                     PipeBarrier<PIPE_V>();
                 }
@@ -590,14 +622,19 @@ public:
                 }
 
                 // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
-                // over the T*kChanTile lane envelope.
-                Muls(pre_calc, pre_acc, (float)-1.0, (int32_t)(T * kChanTile));
+                // over the T*kChanTile lane envelope. Level-0 under the ambient
+                // full window (T repeats x 64 lanes; one repeat per token row).
+                Muls<float, false>(pre_calc, pre_acc, (float)-1.0, maskFull, (uint8_t)T,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Exp(pre_calc, pre_calc, (int32_t)(T * kChanTile));
+                Exp<float, false>(pre_calc, pre_calc, maskFull, (uint8_t)T,
+                                  UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Adds(pre_calc, pre_calc, (float)1.0, (int32_t)(T * kChanTile));
+                Adds<float, false>(pre_calc, pre_calc, (float)1.0, maskFull, (uint8_t)T,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Div(pre_acc, pre_acc, pre_calc, (int32_t)(T * kChanTile));
+                Div<float, false>(pre_acc, pre_acc, pre_calc, maskFull, (uint8_t)T,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
 
                 // Store the T outputs.
@@ -649,10 +686,11 @@ public:
                 }
 
                 // Carry the tail as the next block's history:
-                // y_f[0..rows-1] = y_f[T .. T+rows-1].
+                // y_f[0..rows-1] = y_f[T .. T+rows-1]. Level-0 under the ambient
+                // full window (count=64 = one full repeat).
                 for (uint32_t r = 0; r < rows; ++r) {
-                    Adds(y_f[r * kChanTile], y_f[((uint32_t)T + r) * kChanTile], 0.0f,
-                         (int32_t)kBlock);
+                    Adds<float, false>(y_f[r * kChanTile], y_f[((uint32_t)T + r) * kChanTile], 0.0f,
+                                       maskFull, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
             }
@@ -664,10 +702,14 @@ public:
             if constexpr (!std::is_same<Dtype, float>::value) {
                 // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
                 // only for f32->f16; f32->bf16 must take the CAST_RINT spelling.
+                // Level-0 under the ambient full window (count = rows x 64-lane
+                // envelope).
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast(st_stage, y_f, kRound, (uint32_t)(rows * kChanTile));
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Cast<Dtype, float, false>(st_stage, y_f, kRound, fullMask, (uint8_t)rows,
+                                          UnaryRepeatParams(1, 1, 4, 8));
                 XLITE_V_FENCE();
             }
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

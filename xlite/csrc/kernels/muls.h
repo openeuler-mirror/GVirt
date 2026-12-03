@@ -64,15 +64,24 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        Cast(calc, in[curr], RoundMode::CAST_NONE, calcNum);
+        // Level-0 isSetMask=false forms under the entry-pinned full mask:
+        // every segment is 256B-rounded (see the layout above), so the
+        // ceil(calcNum/64)-repeat envelope stays inside its own segment and
+        // covers the count-form lanes.
+        const uint32_t calcRep = DIV_ROUND_UP(calcNum, VECTOR_MAX_NUM_OF_FP32);
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Cast<float, Dtype, false>(calc, in[curr], RoundMode::CAST_NONE, fullMask, (uint8_t)calcRep,
+                                  UnaryRepeatParams(1, 1, 8, 4));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
-        Muls(calc, calc, scale, (int32_t)calcNum);
+        Muls<float, false>(calc, calc, scale, fullMask, (uint8_t)calcRep,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
-        Cast(out[curr], calc, RoundMode::CAST_RINT, calcNum);
+        Cast<Dtype, float, false>(out[curr], calc, RoundMode::CAST_RINT, fullMask, (uint8_t)calcRep,
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
 
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
