@@ -46,6 +46,11 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         return;
     }
 
+    // mask-mode pin: the Level-0 isSetMask=false calls in the row loop read
+    // the mask register env instead of carrying their own masks.
+    set_mask_norm();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+
     float inv_norm_dim = 1.0f / norm_dim;
     uint32_t calc_dim = norm_dim + scale_dim;
     uint32_t col_size = n_cols * sizeof(Dtype);
@@ -190,16 +195,16 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     uint32_t calc_repeat = DIV_ROUND_UP(calc_dim, VECTOR_REPEAT_BYTESIZE / sizeof(float));
     uint32_t norm_repeat = DIV_ROUND_UP(norm_dim, VECTOR_REPEAT_BYTESIZE / sizeof(float));
     uint32_t rope_blocks = DIV_ROUND_UP(rope_dim, BLOCK_SIZE / sizeof(float));
+    uint32_t half_rope_blocks = DIV_ROUND_UP(rope_dim, BLOCK_SIZE * 2 / sizeof(float));
     uint32_t scale_repeat = DIV_ROUND_UP(scale_dim, VECTOR_REPEAT_BYTESIZE / sizeof(float));
     // assert(scale_dim == 0 || scale != 1.0f);
-    // Repeat envelopes: one repeat covers VECTOR_MAX_NUM_OF_FP32 lanes, so Level-2
-    // counts take repeat * lanes (block-rounded) to keep the tail-lane UB refresh of
-    // the full-mask repeat form.
-    int32_t calc_count = (int32_t)(calc_repeat * VECTOR_MAX_NUM_OF_FP32);
-    int32_t norm_count = (int32_t)(norm_repeat * VECTOR_MAX_NUM_OF_FP32);
-    int32_t scale_count = (int32_t)(scale_repeat * VECTOR_MAX_NUM_OF_FP32);
-    // RoPE pair math runs on the masked [0, rope_dim / 2) window (SetMask window).
-    int32_t rope_count = (int32_t)(rope_dim / 2);
+    // Level-0 masks: one repeat covers VECTOR_MAX_NUM_OF_FP32 fp32 lanes, so the
+    // norm/scale segments run full-mask repeats (they keep the tail-lane UB
+    // refresh of the old Level-2 envelope counts), and the RoPE pair math runs
+    // on the [0, rope_dim / 2) lane window — SetMask programs the register and
+    // rope_mask is that window's doc value (rope_dim <= 64 asserted at the
+    // vgather below keeps it inside the low mask register).
+    uint64_t rope_mask = ((uint64_t)1 << (rope_dim / 2)) - 1;
 
     GlobalTensor<Dtype> kwGm;
     GlobalTensor<float> weightFp32Gm;
@@ -354,13 +359,18 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         bool need_muls = scale_repeat > 0 && ipos >= top_k;
         if (need_muls) {
             // scale: multiply by scale factor
-            Muls(outFloatUb[norm_dim], inFloatUb[norm_dim], scale, scale_count);
+            Muls<float, false>(outFloatUb[norm_dim], inFloatUb[norm_dim], scale, (uint64_t)-1,
+                               (uint8_t)scale_repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         // DONE: muls
 
         // BEGIN: norm
-        // x / n
-        Muls(calcFloatUb, inFloatUb, inv_norm_dim, norm_count);
+        // x / n. Level-0 forms with isSetMask=false: the calls read the loop's
+        // full-mask register env instead of paying the per-call count-mask
+        // dance (set_mask_count + dynamic set_vector_mask + full-mask restore)
+        // of the Level-2 count form.
+        Muls<float, false>(calcFloatUb, inFloatUb, inv_norm_dim, (uint64_t)-1, (uint8_t)norm_repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // mean = sum (x / n)
         reduce_sum(calc_float, 1, norm_dim);
@@ -371,40 +381,53 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         duplicate_item(calc_float, 1, norm_repeat, norm_dim);
         PipeBarrier<PIPE_V>();
         // x - mean
-        Sub(outFloatUb, inFloatUb, calcFloatUb, norm_count);
+        Sub<float, false>(outFloatUb, inFloatUb, calcFloatUb, (uint64_t)-1, (uint8_t)norm_repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // (x - mean)^2
-        Mul(calcFloatUb, outFloatUb, outFloatUb, norm_count);
+        Mul<float, false>(calcFloatUb, outFloatUb, outFloatUb, (uint64_t)-1, (uint8_t)norm_repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // (x - mean)^2 / n
-        Muls(inFloatUb, calcFloatUb, inv_norm_dim, norm_count);
+        Muls<float, false>(inFloatUb, calcFloatUb, inv_norm_dim, (uint64_t)-1, (uint8_t)norm_repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // sum ((x - mean)^2 / n)
         reduce_sum(in_float, 1, norm_dim);
         PipeBarrier<PIPE_V>();
         // sum ((x - mean)^2 / n) + eps
-        // count=1 ops: each Level-2 call sets and restores its own mask (lane 0 only).
-        Adds(inFloatUb, inFloatUb, norm_eps, 1);
+        // count=1 ops under the SetMask(1) lane-0 window: the Level-0 calls
+        // read the register window; ResetMask restores the full-mask env (the
+        // CCE original's set_vector_mask(-1, -1) restore, which the Level-2
+        // self-restore had been masking).
+        SetMask(1);
+        Adds<float, false>(inFloatUb, inFloatUb, norm_eps, (uint64_t)0x1, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 0, 0));
         PipeBarrier<PIPE_V>();
         // sqrt(sum ((x - mean)^2 / n) + eps)
-        Sqrt(inFloatUb, inFloatUb, 1);
+        Sqrt<float, false>(inFloatUb, inFloatUb, (uint64_t)0x1, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 0, 0));
         PipeBarrier<PIPE_V>();
+        ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // duplicate sqrt(sum ((x - mean)^2 / n) + eps)
         duplicate_item(in_float, 1, norm_repeat, norm_dim);
         PipeBarrier<PIPE_V>();
         // (x - mean) / sqrt(sum ((x - mean)^2 / n) + eps)
-        Div(calcFloatUb, outFloatUb, inFloatUb, norm_count);
+        Div<float, false>(calcFloatUb, outFloatUb, inFloatUb, (uint64_t)-1, (uint8_t)norm_repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // (x - mean) / sqrt(sum ((x - mean)^2 / n) + eps) * weight
         if (weight) {
-            Mul(bias ? inFloatUb : outFloatUb, calcFloatUb, weightUb, norm_count);
+            Mul<float, false>(bias ? inFloatUb : outFloatUb, calcFloatUb, weightUb, (uint64_t)-1,
+                              (uint8_t)norm_repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         // (x - mean) / sqrt(sum ((x - mean)^2 / n) + eps) * weight + bias
         if (bias) {
-            Add(outFloatUb, weight ? inFloatUb : calcFloatUb, biasUb, norm_count);
+            Add<float, false>(outFloatUb, weight ? inFloatUb : calcFloatUb, biasUb, (uint64_t)-1,
+                              (uint8_t)norm_repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         // END: norm
@@ -417,6 +440,7 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // own masks, so no trailing restore is needed.
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);  // rope_fim must not be 0
+        // [x0, x2, x4, ...]
         KmGatherMask(inEvenU32, outFloatU32, (uint8_t)1,
                      GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
         // [x1, x3, x5, ...]
@@ -428,21 +452,36 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
             (__ubuf__ uint32_t *)outFloatU32.GetPhyAddr(), (uint16_t)rope_repeat);
 #endif
         PipeBarrier<PIPE_V>();
-        // Only [0, rope_dim / 2) lanes participate; each Level-2 call restores the
-        // full mask itself.
+        // Only [0, rope_dim / 2) lanes participate: program the pair window the
+        // Level-0 isSetMask=false calls below read (rope_mask is its doc value),
+        // as in the CCE original.
+        SetMask(rope_dim / 2);
         // x[0::2] * cos
-        Mul(calcEvenCosUb, cosFloatUb, inEvenUb, rope_count);
+        Mul<float, false>(
+            calcEvenCosUb, cosFloatUb, inEvenUb, rope_mask, (uint8_t)1,
+            BinaryRepeatParams(1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0));
         // x[0::2] * sin
-        Mul(calcEvenSinUb, sinFloatUb, inEvenUb, rope_count);
+        Mul<float, false>(
+            calcEvenSinUb, sinFloatUb, inEvenUb, rope_mask, (uint8_t)1,
+            BinaryRepeatParams(1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0));
         // x[1::2] * sin
-        Mul(calcOddSinUb, sinFloatUb, inOddUb, rope_count);
+        Mul<float, false>(
+            calcOddSinUb, sinFloatUb, inOddUb, rope_mask, (uint8_t)1,
+            BinaryRepeatParams(1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0));
         // x[1::2] * cos
-        Mul(calcOddCosUb, cosFloatUb, inOddUb, rope_count);
+        Mul<float, false>(
+            calcOddCosUb, cosFloatUb, inOddUb, rope_mask, (uint8_t)1,
+            BinaryRepeatParams(1, 1, 1, (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks, 0));
         PipeBarrier<PIPE_V>();
         // real : x[0::2] * cos - x[1::2] * sin
-        Sub(ropeScratchUb, calcEvenCosUb, calcOddSinUb, rope_count);
+        Sub<float, false>(ropeScratchUb, calcEvenCosUb, calcOddSinUb, rope_mask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, (uint8_t)rope_blocks,
+                                             (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks));
         // img : x[0::2] * sin + x[1::2] * cos
-        Add(ropeScratchUb[rope_dim / 2], calcEvenSinUb, calcOddCosUb, rope_count);
+        Add<float, false>(ropeScratchUb[rope_dim / 2], calcEvenSinUb, calcOddCosUb, rope_mask,
+                          (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, (uint8_t)rope_blocks,
+                                             (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks));
         PipeBarrier<PIPE_V>();
         // Interleave the half-split rope [real|imag] -> [r0,i0,r1,i1,...]: Gather with
         // an element-count mask (srcBaseOffset folds into the ropeScratchU32 base).

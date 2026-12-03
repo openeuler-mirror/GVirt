@@ -165,12 +165,29 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
             // SV may read aligned padding. Keep it finite without clearing
             // the full expanded KV buffer before every group. The Level-2 count
             // covers the whole padded buffer in elements (perKBytes is a 32B
-            // multiple, so the envelope is exact); a repeat-form call would
-            // truncate for repeat >= 256 (kvLoraRank >= 1024).
+            // multiple, so the envelope is exact). The clear below runs as
+            // Level-0 isSetMask=false full repeats under the entry-pinned
+            // mask, chunked to <= VECTOR_MAX_REPEAT per call (the whole span
+            // reaches past 255 repeats once kvLoraRank >= 512 in fp32); the
+            // 32B-multiple perKBytes/perPeBytes make each element count an
+            // exact number of full repeats, so the covered lanes match the
+            // old count form bit-for-bit.
             SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
-            Duplicate(kBufs[curr], Dtype(0), (int32_t)(kHeadBytesPad / sizeof(Dtype)));
-            Duplicate(peBufs[curr], Dtype(0), (int32_t)(peHeadBytesPad / sizeof(Dtype)));
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            constexpr uint32_t lanePad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+            const uint32_t kElems = kHeadBytesPad / sizeof(Dtype);
+            const uint32_t peElems = peHeadBytesPad / sizeof(Dtype);
+            for (uint32_t eoff = 0; eoff < kElems; eoff += VECTOR_MAX_REPEAT * lanePad) {
+                Duplicate<Dtype, false>(kBufs[curr][eoff], Dtype(0), fullMask,
+                                        (uint8_t)MIN(VECTOR_MAX_REPEAT, (kElems - eoff) / lanePad),
+                                        (uint16_t)1, (uint8_t)8);
+            }
+            for (uint32_t eoff = 0; eoff < peElems; eoff += VECTOR_MAX_REPEAT * lanePad) {
+                Duplicate<Dtype, false>(peBufs[curr][eoff], Dtype(0), fullMask,
+                                        (uint8_t)MIN(VECTOR_MAX_REPEAT, (peElems - eoff) / lanePad),
+                                        (uint16_t)1, (uint8_t)8);
+            }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
         }
