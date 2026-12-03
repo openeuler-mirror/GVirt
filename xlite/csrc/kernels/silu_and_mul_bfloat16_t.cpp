@@ -6,6 +6,29 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
+// UB capacity contract of the bf16 variant (issue #39): the six staging
+// buffers hold 5 fp32 views (x32 double buffer 2x2, tmp 1) plus 5 bf16 views
+// (output 1, bf16 double buffer 2x2) per column, and every offset/size in the
+// in-function layout is a multiple of padded_dim = ROUND_UP(dim_split,
+// SILU_AND_MUL_BF16_CALC_PAD) columns, so the layout is exactly
+// SILU_AND_MUL_BF16_BYTES_PER_COL * padded_dim bytes. dim_split must satisfy
+// 30 * ROUND_UP(dim_split, 64) <= UB_SIZE; the raw-column budget
+// DIV_ROUND_UP(UB_SIZE, 30) = 6554 ignores the ROUND_UP padding and let
+// dim_split in (6528, 6554] build a 30 * 6592 = 197760B layout, 1152B past
+// the 196608B UB (C220; 3510 overflows the same way). The bound below is the
+// tightest dim_split whose padded layout still fits; wider rows just halve
+// into more segments, so bf16 keeps its no-host-bound wide-row support.
+constexpr int SILU_AND_MUL_BF16_BYTES_PER_COL = 5 * sizeof(float) + 5 * sizeof(bfloat16_t);
+constexpr int SILU_AND_MUL_BF16_CALC_PAD = VECTOR_MAX_BYTESIZE / sizeof(float);
+constexpr int SILU_AND_MUL_BF16_MAX_SPLIT_DIM =
+    ROUND_DOWN(UB_SIZE / SILU_AND_MUL_BF16_BYTES_PER_COL, SILU_AND_MUL_BF16_CALC_PAD);
+static_assert(SILU_AND_MUL_BF16_BYTES_PER_COL * SILU_AND_MUL_BF16_MAX_SPLIT_DIM <= UB_SIZE,
+              "bf16 silu_and_mul: max split width must keep the 30B/column padded layout in UB");
+static_assert(SILU_AND_MUL_BF16_BYTES_PER_COL *
+                      ROUND_UP(SILU_AND_MUL_BF16_MAX_SPLIT_DIM + 1, SILU_AND_MUL_BF16_CALC_PAD) >
+                  UB_SIZE,
+              "bf16 silu_and_mul: max split width must be tight (one column past it overflows UB)");
+
 extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR y, GM_ADDR pm,
                                                               uint32_t n_tokens, uint32_t dim,
                                                               float swiglu_limit)
@@ -20,10 +43,10 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
         uint32_t pm_val = pmGm.GetValue(0);
         n_tokens = pm_val < n_tokens ? pm_val : n_tokens;
     }
-    int calc_pad = VECTOR_MAX_BYTESIZE / sizeof(float);
+    int calc_pad = SILU_AND_MUL_BF16_CALC_PAD;
     int step = dim * 2;
     int dim_split = dim;
-    int max_dim = DIV_ROUND_UP(UB_SIZE, 5 * sizeof(float) + 5 * sizeof(bfloat16_t));
+    int max_dim = SILU_AND_MUL_BF16_MAX_SPLIT_DIM;
     int split = 1;
     while (dim_split > max_dim) {
         dim_split = dim_split / 2;
@@ -48,7 +71,6 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     LocalTensor<bfloat16_t> x32_ub1_bf16(TPosition::VECCALC, 26 * padded_dim, 2 * padded_dim);
 
     int burst_copy = DIV_ROUND_UP(dim_split * sizeof(bfloat16_t), BLOCK_SIZE);
-    int repeat_cal = DIV_ROUND_UP(dim_split, calc_pad);
 
     int vec_count = padded_dim;
     DataCopyParams burst_copy_config(1, burst_copy, 0, 0);
