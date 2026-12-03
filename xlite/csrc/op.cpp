@@ -4071,6 +4071,10 @@ uint32_t XliteOpBenchCube(XRuntime &rt, const std::string &variant, const XTenso
                                  "bench_cube expects matching dtypes");
     }
     uint64_t dtypeSize = XDtypeBit(a.dtype) / 8;
+    // Double-buffered L0/L1 staging, same value as kernels/kernel_macro.h's PINGPONG_BUF_NUM.
+    // That header is device-only (it pulls kernel_operator.h and uses namespace AscendC), so the
+    // host build keeps its own copy rather than including it.
+    constexpr uint64_t PINGPONG_BUF_NUM = 2;
     // L0/L1 budget (derived from Matmul::Init for Matmul<half,float,half>;
     // cube_mmad_body passes the bench k0 to Matmul::Init unchanged as its k0
     // and runs the GEMM with the same k0 (kLoop=1, a single Mmad), so the
