@@ -75,9 +75,11 @@ __aicore__ __inline__ void rope_complex_and_cache(
     // first arg and mask[0] as its second, so the elements mirror SetMask's argument
     // order bit for bit (rope_and_cache's rotMask is the same convention).
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-    // 64-lane window (ropeDim <= 64): norm-mode bit form of the legacy
-    // set_vector_mask(0x0, ropeDim) count window used by the per-head cast loop.
-    uint64_t halfMask64[2] = {0xFFFFFFFFFFFFFFFFULL, 0x0ULL};
+    // Per-head cast window (ropeDim <= 64): norm-mode bit form of the legacy
+    // set_vector_mask(0x0, ropeDim) count window - exactly the first ropeDim
+    // lanes, so sub-64 rope dims keep the count window's lane set (a fixed
+    // 64-lane window would over-cover them).
+    uint64_t headMask[2] = {ropeDim >= 64 ? (uint64_t)-1 : (((uint64_t)1) << ropeDim) - 1, 0x0ULL};
     uint32_t halfLen = ropeDim / 2;
     uint64_t halfMask[2] = {
         halfLen >= VECTOR_MAX_NUM_OF_FP32 ? (uint64_t)-1 : (((uint64_t)1 << (halfLen % 64)) - 1),
@@ -466,24 +468,24 @@ __aicore__ __inline__ void rope_complex_and_cache(
                 // Per-head gather + cast under one explicit lane window: the
                 // legacy count-mode window (set_mask_count +
                 // set_vector_mask(0x0, ropeDim)) becomes a norm-mode bit mask
-                // (low 64 lanes full, ropeDim <= 64) programmed once outside
-                // the head loop; the Casts read it with isSetMask=false instead
-                // of paying the count dance per call. set_vector_mask takes
-                // (high, low): high=0, low=full keeps the low-64-lane window.
+                // of exactly the first ropeDim lanes (ropeDim <= 64)
+                // programmed once outside the head loop; the Casts read it
+                // with isSetMask=false instead of paying the count dance per
+                // call. set_vector_mask takes (high, low): high=0, low=window.
                 assert(ropeDim <= 64);
-                set_vector_mask(0x0ULL, 0xFFFFFFFFFFFFFFFFULL);
+                set_vector_mask(0x0ULL, headMask[0]);
                 for (uint32_t h = 0; h < nLocalHeads; h++) {
                     Gather(interleavedU32, inOutU32[h * ropeDim], vgatherIndicesUb, 0,
                            (uint64_t)ropeDim, 1, 0);
                     PipeBarrier<PIPE_V>();
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
                         Cast<Dtype, float, false>(
-                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_NONE, halfMask64,
+                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_NONE, headMask,
                             (uint8_t)1,
                             UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
                         Cast<Dtype, float, false>(
-                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_RINT, halfMask64,
+                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_RINT, headMask,
                             (uint8_t)1,
                             UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     }
