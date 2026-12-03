@@ -24,13 +24,17 @@ __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, u
     if (norm_dim == 128) {
         uint64_t fullMask[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
         // half[i] += half[i+1] per 128-float segment (rep stride 16 = 512B).
-        Add(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
-            BinaryRepeatParams(1, 1, 1, 16, 16, 16));
+        // isSetMask=false reads the caller's full ambient mask - the same
+        // contract duplicate_item relies on below (every caller arrives with
+        // the register in (norm, full) state) - and leaves it unchanged,
+        // instead of re-emitting the window per call.
+        Add<float, false>(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
+                          BinaryRepeatParams(1, 1, 1, 16, 16, 16));
         PipeBarrier<PIPE_V>();
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
             LocalTensor<float> buf_norm = bufL[norm_idx * norm_dim];
             // Single-instruction vcadd under the explicit full mask.
-            WholeReduceSum(buf_norm, buf_norm, fullMask, 1, 1, 1, 8);
+            WholeReduceSum<float, false>(buf_norm, buf_norm, fullMask, 1, 1, 1, 8);
         }
     } else {
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
@@ -45,14 +49,18 @@ __aicore__ inline void duplicate_item(__ubuf__ float *buf, uint32_t cnt_per_toke
 {
     LocalTensor<float> bufL(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(buf),
                             cnt_per_token * norm_dim);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
         LocalTensor<float> calc_norm = bufL[norm_idx * norm_dim];
         float dupnum = calc_norm.GetValue(0);
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         // Duplicate envelope: repeat repeats x 64 fp32 lanes each (the
-        // hardware dup ignores the src-side stride).
-        Duplicate(calc_norm, dupnum, (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+        // hardware dup ignores the src-side stride). isSetMask=false reads the
+        // caller's full ambient mask; the Level-2 count form would re-emit the
+        // mask dance on every norm segment.
+        Duplicate<float, false>(calc_norm, dupnum, fullMask, (uint8_t)repeat, (uint16_t)1,
+                                (uint8_t)8);
     }
 }
 
@@ -72,6 +80,8 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    uint64_t laneMask[2] = {0x1, 0x0};
     // Two-pass scan over tileDim chunks (re-reads GM in pass 2; one row ~32KB).
     // IO ping-pong (in/out dual slot) + single compute buffer: x and x^2/√ never
     // coexist across the two passes, so one calc suffices (unlike single-pass
@@ -165,7 +175,8 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             // CALC: x^2 -> in-place reduce to calc[0] -> S-pipe gather.
-            Mul(calc, calc, calc, (int32_t)calcCount);
+            Mul<float, false>(calc, calc, calc, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             ReduceSum(calc, calc, dCur);
             PipeBarrier<PIPE_V>();
@@ -179,10 +190,16 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
         // Duplicate, Sqrt one element, read back through S pipe. vrec is
         // low-precision, so invert as scalar 1.0f/x. count=1 keeps the single
         // fp32 write within the 32B scalar slot.
-        Duplicate(scalar, sum_sq * inv_n + norm_eps, (int32_t)1);
+        // Lane-0 window (SetMask(1)) pinned once for the pair instead of the
+        // Level-2 per-call count-mask dance; ResetMask restores the full
+        // ambient window the pass-2 vector calls below read.
+        SetMask(1);
+        Duplicate<float, false>(scalar, sum_sq * inv_n + norm_eps, laneMask, (uint8_t)1,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sqrt(scalar, scalar, (int32_t)1);
+        Sqrt<float, false>(scalar, scalar, laneMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
+        ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         float sqrt_val = scalar.GetValue(0);
@@ -209,7 +226,8 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             // CALC + OUT: x*rsqrt -> cast -> store.
-            Muls(calc, calc, rsqrt, (int32_t)calcCount);
+            Muls<float, false>(calc, calc, rsqrt, fullMask, (uint8_t)repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (outFp32) {
@@ -292,6 +310,9 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     uint32_t calc_count = (uint32_t)(repeat * VECTOR_MAX_NUM_OF_FP32);
     uint32_t copy_count = (uint32_t)(len_burst * BLOCK_SIZE / sizeof(Dtype));
     uint32_t copy_count_per_norm = (uint32_t)(len_burst_per_norm * BLOCK_SIZE / sizeof(Dtype));
+    // Level-0 forms below read this full ambient mask (entry pin) instead of
+    // re-emitting the Level-2 count dance per call.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     // Each UB section binds a LocalTensor at its integer window offset; calc1
     // also keeps a raw __ubuf__ view for the raw-pointer reduce_sum /
@@ -473,7 +494,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
             inCurr = 1 - inCurr;
-            Add(calc0, calc1, calc0, (int32_t)calc_count);
+            Add<float, false>(calc0, calc1, calc0, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
             ConvertOutput(out[outCurr], calc0, (uint16_t)repeat);
@@ -491,7 +513,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         // Compute (x - mean) if LayerNorm
         if (normKind == NormKind::Layer) {
             // x / n
-            Muls(calc1, calc0, inv_n, (int32_t)calc_count);
+            Muls<float, false>(calc1, calc0, inv_n, fullMask, (uint8_t)repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // mean = sum(x / n)
@@ -506,7 +529,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             PipeBarrier<PIPE_V>();
 
             // x - mean
-            Sub(calc0, calc0, calc1, (int32_t)calc_count);
+            Sub<float, false>(calc0, calc0, calc1, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
@@ -520,17 +544,20 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             // count = one 64-lane fp32 vector.
-            Muls(calc1, in_variance_float[inCurr], divTpSize, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Muls<float, false>(calc1, in_variance_float[inCurr], divTpSize, fullMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
         } else {
             // x ^ 2
-            Mul(calc1, calc0, calc0, (int32_t)calc_count);
+            Mul<float, false>(calc1, calc0, calc0, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (normKind != NormKind::L2) {
                 // x ^ 2 / n
-                Muls(calc1, calc1, inv_n, (int32_t)calc_count);
+                Muls<float, false>(calc1, calc1, inv_n, fullMask, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -541,19 +568,28 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
 
         if (useNorm) {
             // Level-0 bit-mask calls (mask[0]=lo=0x1, mask[1]=hi=0): lane 0 of
-            // every norm segment only. Every later call carries its own mask,
-            // and duplicate_item's Level-2 Duplicate leaves the full norm mask
-            // behind, so the kernel exits with the mask in (norm, full) state.
+            // every norm segment only. The lane-0 window is pinned once for the
+            // Adds/Sqrt pair; the set_vector_mask below restores the full
+            // ambient mask for the isSetMask=false Duplicate/Div chain that
+            // follows (duplicate_item reads the register), so the kernel exits
+            // with the mask in (norm, full) state.
             uint64_t lane0Mask[2] = {0x1, 0x0};
+            set_vector_mask(lane0Mask[1], lane0Mask[0]);
             // sum(x ^ 2) + eps
-            Adds(calc1, calc1, norm_eps, lane0Mask, (uint8_t)cnt_per_token,
-                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+            Adds<float, false>(
+                calc1, calc1, norm_eps, lane0Mask, (uint8_t)cnt_per_token,
+                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
 
             // sqrt(sum(x ^ 2) + eps)
-            Sqrt(calc1, calc1, lane0Mask, (uint8_t)cnt_per_token,
-                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+            Sqrt<float, false>(
+                calc1, calc1, lane0Mask, (uint8_t)cnt_per_token,
+                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
+            // Restore the full ambient mask for the isSetMask=false chain below
+            // (the count forms used to do it as a hidden side effect of their
+            // per-call mask dance).
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -563,18 +599,21 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             PipeBarrier<PIPE_V>();
 
             // x / sqrt(sum(x ^ 2) + eps)
-            Div(calc1, calc0, calc1, (int32_t)calc_count);
+            Div<float, false>(calc1, calc0, calc1, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // x / sqrt(sum(x ^ 2) + eps) * weight
             if (weight) {
-                Mul(calc1, weight_calc, calc1, (int32_t)calc_count);
+                Mul<float, false>(calc1, weight_calc, calc1, fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
             // x / sqrt(sum(x ^ 2) + eps) * weight + bias
             if (bias) {
-                Add(calc1, bias_calc, calc1, (int32_t)calc_count);
+                Add<float, false>(calc1, bias_calc, calc1, fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 

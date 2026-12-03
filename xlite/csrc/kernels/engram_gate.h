@@ -56,14 +56,23 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    // Doc value of the lane-0 window the scalar chains pin via SetMask(1).
+    uint64_t laneMask[2] = {0x1, 0x0};
 
     constexpr int calcPad = VECTOR_MAX_NUM_OF_FP32;  // fp32 elems per full vector repeat
     const int repeat = DIV_ROUND_UP(static_cast<int>(dim), calcPad);
     const uint64_t dtypeLen = ROUND_UP(dim * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
     const uint64_t f32Len = ROUND_UP(dim * sizeof(float), UB_BUF_ALIGN_SIZE);
     // The host validates dim % 64 == 0 (XliteOpEngramGate), so the repeat envelope
-    // is exact: vecCount == dim and the count APIs touch exactly the row's lanes.
-    const int vecCount = repeat * calcPad;
+    // is exact: the Level-0 repeats below touch exactly the row's lanes
+    // (repeat x 64 fp32 lanes == dim).
+    // Level-0 Cast repeat strides: the fp32 side advances 8 x 32B blocks per
+    // repeat, the Dtype side calcPad * sizeof(Dtype) / 32 blocks.
+    constexpr uint8_t dtypeRepStride =
+        (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE);
 
     // UB layout (DIM=5120: bf16 row=10KB, fp32=20KB; ~190KB < 196KB A3).
     // Ping-pong in/out buffers separated so MTE2 load and MTE3 store never
@@ -169,11 +178,15 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     const uint32_t kvStrideT = (hcMult + 1) * dim;  // kv row stride in elements
     const float invDim = (float)1.0 / dim;
     // Precompute dim^-0.5 via Sqrt on the scalar landing word (AIV has no
-    // scalar sqrtf); the count=1 forms set and restore their own masks.
-    Duplicate(scalarRstdH, 1.0f / dim, 1);
+    // scalar sqrtf); the lane-0 pair runs under one pinned window (the CCE
+    // form) instead of the Level-2 count-form mask dance per call.
+    SetMask(1);
+    Duplicate<float, false>(scalarRstdH, 1.0f / dim, laneMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
     PipeBarrier<PIPE_V>();
-    Sqrt(scalarRstdH, scalarRstdH, 1);
+    Sqrt<float, false>(scalarRstdH, scalarRstdH, laneMask, (uint8_t)1,
+                       UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     const float invSqrtDim = scalarRstdH.GetValue(0);
@@ -215,12 +228,15 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
 
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
-        Cast(qwF, qwIn, RoundMode::CAST_NONE, (uint32_t)vecCount);
-        Cast(calcKey, kwIn, RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast<float, Dtype, false>(qwF, qwIn, RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 8, dtypeRepStride));
+        Cast<float, Dtype, false>(calcKey, kwIn, RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 8, dtypeRepStride));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
 
-        Mul(qwF, qwF, calcKey, vecCount);
+        Mul<float, false>(qwF, qwF, calcKey, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // --- Load h/key (ID0+curr) and val/res (ID5+curr). ---
@@ -236,11 +252,15 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // hh = Σ h², kk = Σ key².
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-        Cast(calcH, hIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
-        Cast(calcKey, keyIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast<float, Dtype, false>(calcH, hIn[curr], RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 8, dtypeRepStride));
+        Cast<float, Dtype, false>(calcKey, keyIn[curr], RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, dtypeRepStride));
         PipeBarrier<PIPE_V>();
-        Mul(calcH, calcH, calcH, vecCount);
-        Mul(calcKey, calcKey, calcKey, vecCount);
+        Mul<float, false>(calcH, calcH, calcH, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Mul<float, false>(calcKey, calcKey, calcKey, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // CCE tree-reduction helper.
         ReduceSum(calcH, calcH, dim);
@@ -256,13 +276,17 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // hk = Σ (h · (qw·kw) · key). Reconvert h/key from UB (overwrite the
         // reduce scalars). h/key slot curr's last V read.
-        Cast(calcH, hIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
-        Cast(calcKey, keyIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast<float, Dtype, false>(calcH, hIn[curr], RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 8, dtypeRepStride));
+        Cast<float, Dtype, false>(calcKey, keyIn[curr], RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, dtypeRepStride));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release h/key slot curr
-        Mul(calcH, calcH, qwF, vecCount);
+        Mul<float, false>(calcH, calcH, qwF, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Mul(calcH, calcH, calcKey, vecCount);
+        Mul<float, false>(calcH, calcH, calcKey, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         ReduceSum(calcH, calcH, dim);
         PipeBarrier<PIPE_V>();
@@ -275,17 +299,27 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // Convert res/value into calcH/calcKey (reused scratch — holding res/value).
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID5 + curr);
-        Cast(calcH, resIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
-        Cast(calcKey, valIn[curr], RoundMode::CAST_NONE, (uint32_t)vecCount);
+        Cast<float, Dtype, false>(calcH, resIn[curr], RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, dtypeRepStride));
+        Cast<float, Dtype, false>(calcKey, valIn[curr], RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, dtypeRepStride));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
 
         // --- Derive gate (scalar math). ---
-        Duplicate(scalarRstdH, hh * invDim + eps, 1);
-        Duplicate(scalarRstdK, kk * invDim + eps, 1);
+        // The lane-0 chain (count=1 forms): pin the lane-0 window once per work
+        // item instead of each call re-running the count-mask dance; the full
+        // window is restored before the FMA vector section below.
+        SetMask(1);
+        Duplicate<float, false>(scalarRstdH, hh * invDim + eps, laneMask, (uint8_t)1, (uint16_t)1,
+                                (uint8_t)8);
+        Duplicate<float, false>(scalarRstdK, kk * invDim + eps, laneMask, (uint8_t)1, (uint16_t)1,
+                                (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sqrt(scalarRstdH, scalarRstdH, 1);
-        Sqrt(scalarRstdK, scalarRstdK, 1);
+        Sqrt<float, false>(scalarRstdH, scalarRstdH, laneMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        Sqrt<float, false>(scalarRstdK, scalarRstdK, laneMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -297,9 +331,10 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         float dot = hk * rstd * invSqrtDim;
         float absDot = dot < 0.0f ? -dot : dot;
         float magSrc = absDot > 1e-6f ? absDot : 1e-6f;
-        Duplicate(scalarMag, magSrc, 1);
+        Duplicate<float, false>(scalarMag, magSrc, laneMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sqrt(scalarMag, scalarMag, 1);
+        Sqrt<float, false>(scalarMag, scalarMag, laneMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -314,15 +349,19 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         float signedMag = (u.i & 0x80000000) ? -mag : mag;
         // gate = sigmoid(signedMag) = 1/(1+exp(-signedMag)). Reciprocal via
         // scalar divide (not vdiv/vrec).
-        Duplicate(scalarGate, -signedMag, 1);
+        Duplicate<float, false>(scalarGate, -signedMag, laneMask, (uint8_t)1, (uint16_t)1,
+                                (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Exp(scalarGate, scalarGate, 1);
+        Exp<float, false>(scalarGate, scalarGate, laneMask, (uint8_t)1,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(scalarGate, scalarGate, 1.0f, 1);
+        Adds<float, false>(scalarGate, scalarGate, 1.0f, laneMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         float gate = 1.0f / scalarGate.GetValue(0);
+        ResetMask();
 
         // mask: gate = mask[t] ? gate : 0
         if (maskGm.GetValue(token) == 0) {
@@ -330,9 +369,11 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         }
 
         // --- FMA + store: out = res + gate·value. ---
-        Muls(calcKey, calcKey, gate, vecCount);
+        Muls<float, false>(calcKey, calcKey, gate, fullMask, (uint8_t)repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Add(calcH, calcH, calcKey, vecCount);
+        Add<float, false>(calcH, calcH, calcKey, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
@@ -340,10 +381,11 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         // lossy f32->f16/bf16 conversions; the per-dtype pick exists because
         // dav_c220 implements the CAST_NONE spelling only for f32->f16 (the
         // f32->bf16 CAST_NONE case hits an unsupported-mode assert and emits no
-        // instruction). count = fullRepeat envelope (dim % 64 == 0).
+        // instruction). repeat = fullRepeat envelope (dim % 64 == 0).
         constexpr RoundMode kRound =
             std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
-        Cast(outIn[curr], calcH, kRound, (uint32_t)vecCount);
+        Cast<Dtype, float, false>(outIn[curr], calcH, kRound, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, dtypeRepStride, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
