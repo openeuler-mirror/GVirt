@@ -335,7 +335,9 @@ public:
         PipeBarrier<PIPE_V>();
         Muls<float, false>(scaleUb, statsUb, 1.0f / quant_max, countMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
-        ResetMask();
+        // No ResetMask here: the interim consumers (CompareScalar below is
+        // mask-agnostic, then scalar reads) never read the register, and the
+        // next window programmer overwrites it.
         // CompareScalar (NE): the API mask argument is discarded by the impl
         // (mask-agnostic bitmap), repeat/strides unchanged.
         CompareScalar(roundedU8Ub, statsUb, 0.0f, CMPMODE::NE, (uint64_t)-1, 1,

@@ -77,58 +77,40 @@ private:
         LocalTensor<T> xLocal = queInX.DeQue<T>();
         LocalTensor<T> zLocal = queOutZ.AllocTensor<T>();
 
-        // Level-0 isSetMask=false forms under the pinned full mask: yNumel splits
-        // into full 64-lane repeats plus an optional sub-64 tail. The full part
-        // chunks at VECTOR_MAX_REPEAT (repeatTimes is a uint8_t instruction
-        // field, so a single call would silently truncate for yNumel >
-        // 255 * 64); the tail keeps the count form (exact tail lanes; its dance
-        // restores the full mask), so no lane is written past yNumel into the
+        // Level-0 isSetMask=false forms under the pinned full mask: yNumel
+        // splits into full 64-lane repeats plus an optional sub-64 tail. One
+        // call per pass with repeat = fullRep (repeatTimes is a uint8_t
+        // instruction field: the assert fails loudly if a future shape ever
+        // exceeds VECTOR_MAX_REPEAT repeats instead of silently truncating);
+        // the tail keeps the count form (exact tail lanes; its dance restores
+        // the full mask), so no lane is written past yNumel into the
         // neighboring queue slots even when yNumel is not 64-aligned.
         const uint32_t fullRep = yNumel / VECTOR_MAX_NUM_OF_FP32;
         const uint32_t tail = yNumel % VECTOR_MAX_NUM_OF_FP32;
         const uint32_t tailOff = fullRep * VECTOR_MAX_NUM_OF_FP32;
+        assert(fullRep <= VECTOR_MAX_REPEAT);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         if constexpr (std::is_same<T, float>::value) {
-            for (uint32_t done = 0, remain = fullRep; remain > 0;) {
-                uint32_t rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-                Add<float, false>(zLocal[done], xLocal[done], yFp32Local[done], fullMask,
-                                  (uint8_t)rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-                done += rep * VECTOR_MAX_NUM_OF_FP32;
-                remain -= rep;
-            }
+            Add<float, false>(zLocal, xLocal, yFp32Local, fullMask, (uint8_t)fullRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             if (tail > 0) {
                 Add(zLocal[tailOff], xLocal[tailOff], yFp32Local[tailOff], (int32_t)tail);
             }
         } else {
             LocalTensor<float> xFp32Local = xFp32Buf.Get<float>();
             LocalTensor<float> zFp32Local = zFp32Buf.Get<float>();
-            for (uint32_t done = 0, remain = fullRep; remain > 0;) {
-                uint32_t rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-                Cast<float, T, false>(xFp32Local[done], xLocal[done], RoundMode::CAST_NONE,
-                                      fullMask, (uint8_t)rep, UnaryRepeatParams(1, 1, 8, 4));
-                done += rep * VECTOR_MAX_NUM_OF_FP32;
-                remain -= rep;
-            }
+            Cast<float, T, false>(xFp32Local, xLocal, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)fullRep, UnaryRepeatParams(1, 1, 8, 4));
             if (tail > 0) {
                 Cast(xFp32Local[tailOff], xLocal[tailOff], RoundMode::CAST_NONE, (int32_t)tail);
             }
-            for (uint32_t done = 0, remain = fullRep; remain > 0;) {
-                uint32_t rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-                Add<float, false>(zFp32Local[done], xFp32Local[done], yFp32Local[done], fullMask,
-                                  (uint8_t)rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-                done += rep * VECTOR_MAX_NUM_OF_FP32;
-                remain -= rep;
-            }
+            Add<float, false>(zFp32Local, xFp32Local, yFp32Local, fullMask, (uint8_t)fullRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             if (tail > 0) {
                 Add(zFp32Local[tailOff], xFp32Local[tailOff], yFp32Local[tailOff], (int32_t)tail);
             }
-            for (uint32_t done = 0, remain = fullRep; remain > 0;) {
-                uint32_t rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-                Cast<T, float, false>(zLocal[done], zFp32Local[done], RoundMode::CAST_RINT,
-                                      fullMask, (uint8_t)rep, UnaryRepeatParams(1, 1, 4, 8));
-                done += rep * VECTOR_MAX_NUM_OF_FP32;
-                remain -= rep;
-            }
+            Cast<T, float, false>(zLocal, zFp32Local, RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)fullRep, UnaryRepeatParams(1, 1, 4, 8));
             if (tail > 0) {
                 Cast(zLocal[tailOff], zFp32Local[tailOff], RoundMode::CAST_RINT, (int32_t)tail);
             }

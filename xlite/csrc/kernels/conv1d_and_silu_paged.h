@@ -162,29 +162,20 @@ public:
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
     }
 
-    // Convert nElem contiguous UB Dtype src to float dst (repeat cap 4096
-    // lanes per chunk, same limit as the other conv kernels). Upcasts only
-    // support CAST_NONE; call sites pass nElem that is a multiple of 64, so
-    // the Level-2 count covers the same lanes as the full-mask repeats.
+    // Convert nElem contiguous UB Dtype src to float dst. Upcasts only support
+    // CAST_NONE; call sites pass nElem that is a multiple of 64 and at most
+    // kPrefillT * kChanTile = 4096 lanes, so one repeat-bounded call covers
+    // the whole conversion (repeat = nElem / 64 <= 64).
     // Level-0 under the ambient full window (Init pins it; no vector op in
     // this kernel re-programs the register at f32 granularity): drops the
     // count form's per-call mask dance.
     __aicore__ inline void ConvUbToFloat(const LocalTensor<Dtype> &src, int nElem,
                                          const LocalTensor<float> &dstF)
     {
-        constexpr int kChunk = 64 * kBlock;  // 4096
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        int done = 0;
-        while (done < nElem) {
-            int take = nElem - done;
-            if (take > kChunk) {
-                take = kChunk;
-            }
-            Cast<float, Dtype, false>(dstF[done], src[done], RoundMode::CAST_NONE, fullMask,
-                                      (uint8_t)(take / kBlock), UnaryRepeatParams(1, 1, 8, 4));
-            PipeBarrier<PIPE_V>();
-            done += take;
-        }
+        Cast<float, Dtype, false>(dstF, src, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)(nElem / kBlock), UnaryRepeatParams(1, 1, 8, 4));
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void FinishStore()
@@ -200,6 +191,7 @@ public:
     // silu(out_f) -> 64 Dtype lanes at out_buf (out_f/calc_buf are 64-lane fp32).
     __aicore__ inline void SiLU64(bool roundConv = false)
     {
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         if constexpr (!std::is_same<Dtype, float>::value) {
             if (roundConv) {
                 // Native Prefill uses conv1d followed by SiLU: the conv output
@@ -212,7 +204,6 @@ public:
         }
         // Level-0 under the ambient full window: the count forms re-emitted the
         // mask dance per call (count=64 = one full 64-lane repeat).
-        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<float, false>(calc_buf, out_f, (float)-1.0, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -313,6 +304,7 @@ public:
     // end so the b+2 prefetch can reuse it.
     __aicore__ inline void ComputeWindow(uint32_t b, int buf, int32_t page, uint64_t c0)
     {
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         int K = (int)kernelDim;
         int rows = K - 1;
         int id = buf == 0 ? EVENT_ID3 : EVENT_ID4;
@@ -325,7 +317,6 @@ public:
             assert(page <= 0 || (uint32_t)page < numPages);
             // Null/corrupt page: zero output, never touch cache storage. Level-0
             // under the ambient full window (count=64 = one full repeat).
-            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
             Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
             SiLU64();
@@ -345,7 +336,6 @@ public:
 
         // acc[c] = sum_j sf[j*64 + c] * win_f[j*64 + c]. Level-0 under the
         // ambient full window (count=64 = one full repeat per tap).
-        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         for (int j = 0; j < K; ++j) {
             if (j == 0) {
                 Mul<float, false>(out_f, sf, win_f, fullMask, (uint8_t)1,
@@ -457,6 +447,7 @@ public:
     // This avoids racing a final-state writer against readers of initial history.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         GlobalTensor<int32_t> boundsGm;
         GlobalTensor<int32_t> hasInitialGm;
         boundsGm.SetGlobalBuffer((__gm__ int32_t *)starts);
@@ -494,7 +485,6 @@ public:
                 assert(page <= 0 || (uint32_t)page < numPages);
                 // Null rows are exactly zero, independent of prior tile contents.
                 // Level-0 under the ambient full window (count=64 = one repeat).
-                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
                 Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
                 XLITE_V_FENCE();
                 if constexpr (!std::is_same<Dtype, float>::value) {
@@ -550,7 +540,6 @@ public:
             } else {
                 // Level-0 under the ambient full window (count = rows x 64-lane
                 // envelope).
-                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
                 Duplicate<float, false>(y_f, 0.0f, fullMask, (uint8_t)rows, (uint16_t)1,
                                         (uint8_t)8);
                 PipeBarrier<PIPE_V>();
@@ -707,7 +696,6 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
                 Cast<Dtype, float, false>(st_stage, y_f, kRound, fullMask, (uint8_t)rows,
                                           UnaryRepeatParams(1, 1, 4, 8));
                 XLITE_V_FENCE();

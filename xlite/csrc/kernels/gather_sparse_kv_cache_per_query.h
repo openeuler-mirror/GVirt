@@ -178,16 +178,15 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
             constexpr uint32_t lanePad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
             const uint32_t kElems = kHeadBytesPad / sizeof(Dtype);
             const uint32_t peElems = peHeadBytesPad / sizeof(Dtype);
-            for (uint32_t eoff = 0; eoff < kElems; eoff += VECTOR_MAX_REPEAT * lanePad) {
-                Duplicate<Dtype, false>(kBufs[curr][eoff], Dtype(0), fullMask,
-                                        (uint8_t)MIN(VECTOR_MAX_REPEAT, (kElems - eoff) / lanePad),
-                                        (uint16_t)1, (uint8_t)8);
-            }
-            for (uint32_t eoff = 0; eoff < peElems; eoff += VECTOR_MAX_REPEAT * lanePad) {
-                Duplicate<Dtype, false>(peBufs[curr][eoff], Dtype(0), fullMask,
-                                        (uint8_t)MIN(VECTOR_MAX_REPEAT, (peElems - eoff) / lanePad),
-                                        (uint16_t)1, (uint8_t)8);
-            }
+            // One repeat-bounded Duplicate zeroes each padded head row: the
+            // padded headDim keeps repeat far below VECTOR_MAX_REPEAT (the
+            // assert fails loudly if that bound ever changes instead of
+            // silently truncating).
+            assert(kElems / lanePad <= VECTOR_MAX_REPEAT && peElems / lanePad <= VECTOR_MAX_REPEAT);
+            Duplicate<Dtype, false>(kBufs[curr], Dtype(0), fullMask, (uint8_t)(kElems / lanePad),
+                                    (uint16_t)1, (uint8_t)8);
+            Duplicate<Dtype, false>(peBufs[curr], Dtype(0), fullMask, (uint8_t)(peElems / lanePad),
+                                    (uint16_t)1, (uint8_t)8);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
         }

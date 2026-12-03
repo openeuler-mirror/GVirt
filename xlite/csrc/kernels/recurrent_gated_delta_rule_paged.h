@@ -37,34 +37,23 @@ public:
     // staging bytes); upcasts support CAST_NONE only; float is a no-op.
     // Kept as a member instead of the shared ConvertInput helper: the shared
     // form issues a bare vconv reading the caller's mask register, while
-    // several call sites here run right after Level-0 partial-mask ops; the
-    // Level-2 count form sets and restores its own mask.
+    // Thin adapters over the kernel_macro.h shared ConvertInput/ConvertOutput:
+    // this kernel passes element counts, the shared helpers take the
+    // fullRepeat/tailLen split. MatVec restores the full window on exit, so
+    // the shared helpers' isSetMask=false full-part casts read a full ambient
+    // at every call site.
     __aicore__ inline void ConvertInput(const LocalTensor<float> &dst,
                                         const LocalTensor<Dtype> &src, uint32_t count)
     {
-        if constexpr (!std::is_same<Dtype, float>::value) {
-            // Whitelisted on the count form: the self-contained mask cycle is
-            // load-bearing (fp16/bf16 dst spans 128 mask lanes, which an
-            // ambient {full, 0} window left by MatVec would clip).
-            Cast(dst, src, RoundMode::CAST_NONE, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
-        }
+        ::ConvertInput<Dtype>(dst, src, (uint16_t)(count / VECTOR_MAX_NUM_OF_FP32),
+                              (uint16_t)(count % VECTOR_MAX_NUM_OF_FP32));
     }
 
-    // f32->Dtype downcast over the rounded-up 64-lane envelope; float is a
-    // no-op. CAST_NONE and CAST_RINT both denote round-to-nearest-even (CANN
-    // RoundMode doc), but dav_c220 implements the CAST_NONE spelling only for
-    // f32->f16; f32->bf16 must take the CAST_RINT spelling. Kept as a member
-    // for the same mask-state reason as ConvertInput above.
     __aicore__ inline void ConvertOutput(const LocalTensor<Dtype> &dst,
                                          const LocalTensor<float> &src, uint32_t count)
     {
-        if constexpr (std::is_same<Dtype, float16_t>::value) {
-            // Whitelisted on the count form (see ConvertInput).
-            Cast(dst, src, RoundMode::CAST_NONE, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
-        } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            // Whitelisted on the count form (see ConvertInput).
-            Cast(dst, src, RoundMode::CAST_RINT, (uint32_t)(DIV_ROUND_UP(count, 64) * 64));
-        }
+        ::ConvertOutput<Dtype>(dst, src, (uint16_t)(count / VECTOR_MAX_NUM_OF_FP32),
+                               (uint16_t)(count % VECTOR_MAX_NUM_OF_FP32));
     }
 
     __aicore__ inline void Init(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR beta, GM_ADDR g,
@@ -436,9 +425,10 @@ public:
         uint32_t rowStride = kDim / 8;
         // One {full, 0} pin covers the col loop and, for kDim == 128, the fold
         // Add and ReduceSum below; the calls read it (isSetMask=false) instead
-        // of each re-emitting set_vector_mask. Non-64-multiple shapes pin their
-        // own windows and restore the full window after (a partial low word
-        // would clip downstream ambient readers).
+        // of each re-emitting set_vector_mask. The end-of-call restore returns
+        // the full window on every exit path: the shared ConvertInput/
+        // ConvertOutput adapters and the post-MatVec Level-0 readers all read
+        // a full ambient.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         uint64_t maskArr[2] = {(uint64_t)-1, 0};
         uint32_t fullEnd = kDim & ~(64u - 1);
@@ -484,11 +474,15 @@ public:
                 PipeBarrier<PIPE_V>();
                 Add<float, false>(dst, dst, reduceTail, fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            } else if (kDim < 64) {
-                // Partial head window: restore full for downstream readers.
-                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            } else {
+                // kDim < 64: the head window above is partial; restored by the
+                // common exit below.
             }
         }
+        // End-of-call contract: leave the full window. The 64-multiple paths
+        // would otherwise keep the {full, 0} pin, which clips mixed-dtype
+        // casts whose dst spans 128 mask lanes.
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
     }
 
@@ -543,9 +537,8 @@ public:
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             MatVec(sf, kF, delta);
-            // count=64 single-repeat ops; Level-0 under the low-word-full
-            // window MatVec left ({full, 0} and {full, full} gate a 64-lane
-            // fp32 repeat identically).
+            // count=64 single-repeat ops; Level-0 under the full window
+            // MatVec restores on exit.
             Sub<float, false>(delta, vF[row], delta, fullMaskHead, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
@@ -586,8 +579,10 @@ public:
                 Add<float, false>(sf[fullEnd], sf[fullEnd], product[fullEnd], tailArr, (uint8_t)64,
                                   BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                 PipeBarrier<PIPE_V>();
-                set_vector_mask((uint64_t)-1, (uint64_t)-1);
             }
+            // Restore the full window unconditionally before MatVec (the
+            // col-loop window is {full, 0}, the tail window partial).
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
             MatVec(sf, qF, outF[row]);
             StoreStateIssue(headOffset + (uint64_t)row * kDim, cur);
         }
@@ -721,8 +716,10 @@ public:
                             (uint8_t)64,
                             BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                         PipeBarrier<PIPE_V>();
-                        set_vector_mask((uint64_t)-1, (uint64_t)-1);
                     }
+                    // Restore the full window unconditionally before MatVec
+                    // (the col-loop window is {full, 0}, the tail partial).
+                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
                     MatVec(stateF, q, outF);
                     StoreVector(outGm[vo], outF, 64);
                     // MTP widened table: token t of span [start, end) snapshots

@@ -453,8 +453,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 #endif
         PipeBarrier<PIPE_V>();
         // Only [0, rope_dim / 2) lanes participate: program the pair window the
-        // Level-0 isSetMask=false calls below read (rope_mask is its doc value),
-        // as in the CCE original.
+        // Level-0 isSetMask=false calls below read (rope_mask is its doc value)
+        // - it also clears the GatherMask (0, mask) count-mode residue. The
+        // intermediate SetMask(rope_dim) the pair-math used to carry is dead
+        // here: this pin overwrites it before any reader.
         SetMask(rope_dim / 2);
         // x[0::2] * cos
         Mul<float, false>(

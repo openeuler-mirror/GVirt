@@ -132,26 +132,21 @@ public:
     __aicore__ inline void ConvFloatToHalf(const LocalTensor<Dtype> &dst,
                                            const LocalTensor<float> &src, int repeat)
     {
-        uint32_t done = 0;
-        int remain = repeat;
-        // Level-0 under the ambient full window (Init pins it; no vector op in
-        // this kernel re-programs the register): drops the count form's
-        // per-call mask dance.
+        // One repeat-bounded call covers the whole row (repeat = headDim / 64
+        // <= VECTOR_MAX_REPEAT for the host-accepted headDim; the assert fails
+        // loudly if that bound ever changes). Rounds to nearest even for both
+        // fp16 and bf16 outputs (legacy f322f16r / f322bf16r), so one
+        // CAST_RINT Cast serves both dtypes. Level-0 under the ambient full
+        // window (Init pins it; no vector op in this kernel re-programs the
+        // register): drops the count form's per-call mask dance. Kept local
+        // rather than ConvertOutput: its fp16 spelling is CAST_NONE - the same
+        // rounding on dav_c220, but the explicit CAST_RINT states the rounding
+        // uniformly for both dtypes.
+        assert(repeat <= VECTOR_MAX_REPEAT);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        while (remain > 0) {
-            int rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
-            // Rounds to nearest even for both fp16 and bf16 outputs (legacy
-            // f322f16r / f322bf16r), so one CAST_RINT Cast serves both dtypes
-            // with the per-chunk repeat envelope (rep x 64 fp32 lanes). Kept
-            // local rather than ConvertOutput: its fp16 spelling is CAST_NONE —
-            // the same rounding on dav_c220, but the explicit CAST_RINT states
-            // the rounding uniformly for both dtypes.
-            Cast<Dtype, float, false>(dst[done], src[done], RoundMode::CAST_RINT, fullMask,
-                                      (uint8_t)rep, UnaryRepeatParams(1, 1, 4, 8));
-            PipeBarrier<PIPE_V>();
-            done += static_cast<uint32_t>(rep) * VECTOR_MAX_NUM_OF_FP32;
-            remain -= rep;
-        }
+        Cast<Dtype, float, false>(dst, src, RoundMode::CAST_RINT, fullMask, (uint8_t)repeat,
+                                  UnaryRepeatParams(1, 1, 4, 8));
+        PipeBarrier<PIPE_V>();
     }
 
     // Single-burst GM->UB copy in the DataCopyParams block form (nBurst=1,
@@ -182,6 +177,7 @@ public:
     __aicore__ inline void GatherWindow(int32_t pos, int32_t reqStart, int32_t seqLen,
                                         int32_t prevEnd, uint32_t reqId)
     {
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
         int32_t physical = tailBlockTable.GetValue(reqId);
         for (uint32_t p = 0; p < kpool; ++p) {
@@ -209,7 +205,6 @@ public:
                 } else {
                     // Level-0 under the ambient full window (count form's mask
                     // dance dropped; count = headRepeat x 64-lane envelope).
-                    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
                     Duplicate<float, false>(kF[p * headDim], float(0), fullMask,
                                             (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                     PipeBarrier<PIPE_V>();
@@ -219,7 +214,6 @@ public:
                 }
             } else {
                 // Before position 0: masked load -> 0.
-                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
                 Duplicate<float, false>(kF[p * headDim], float(0), fullMask, (uint8_t)headRepeat,
                                         (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();

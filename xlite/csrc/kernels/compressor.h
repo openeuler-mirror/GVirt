@@ -417,8 +417,11 @@ __aicore__ inline void compressor_decode_token_state(
 // live; 0 = all lanes. The maskArr window is pinned into the register once at
 // entry (for fp32, masks take the low 64 bits, applied per repeat) and every
 // instruction below runs isSetMask=false reading it — the former
-// isSetMask=true calls re-emitted the identical window per call. There is no
-// trailing mask restore — the register keeps maskArr for the caller.
+// Entry contract: the caller pins the maskArr window before calling (the
+// tiled caller programs its per-slice dcurMask; the dCur==0 caller runs under
+// the ambient full window) - the helpers below read it isSetMask=false, so an
+// internal re-pin would only duplicate the caller's programming. There is no
+// trailing mask restore: the register keeps the caller's window on exit.
 __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<float> &score,
                                             LocalTensor<float> *ape, LocalTensor<float> &out,
                                             LocalTensor<float> &tmp, LocalTensor<float> &mx,
@@ -431,7 +434,6 @@ __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<
         maskArr[0] = ((uint64_t)1 << dCur) - 1;  // only the low dCur lanes compute
         maskArr[1] = 0;
     }
-    set_vector_mask(maskArr[1], maskArr[0]);
     const uint32_t totalRepeat = repeat * mergeSize;                                // <=255
     const uint32_t unitStride = (rowStride / repeat) * sizeof(float) / BLOCK_SIZE;  // blocks
     // 1) score += ape

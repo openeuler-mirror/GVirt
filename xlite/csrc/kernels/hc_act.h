@@ -373,10 +373,17 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // pre = sigmoid + eps (maskPre, always); post = 2*sigmoid, no eps (maskPost,
-        // headOnly skips it).
-        Adds(calcUb, calcUb, eps, maskPreArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+        // headOnly skips it). Pin each sub window once and run the calls
+        // isSetMask=false reading it.
+        set_vector_mask(maskPreArr[1], maskPreArr[0]);
+        Adds<float, false>(calcUb, calcUb, eps, maskPreArr, (uint8_t)repeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        PipeBarrier<PIPE_V>();
         if (!headOnly) {
-            Muls(calcUb, calcUb, 2.0f, maskPostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+            set_vector_mask(maskPostArr[1], maskPostArr[0]);
+            Muls<float, false>(calcUb, calcUb, 2.0f, maskPostArr, (uint8_t)repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
+            PipeBarrier<PIPE_V>();
             // Gather Level-2 with count=hcMult (<64) lowers to the same bit-masked vgather
             // (dstRepStride=8, repeat=1); the source is addressed as base tensor + byte
             // offset.

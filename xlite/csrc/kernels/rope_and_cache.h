@@ -82,17 +82,17 @@ __aicore__ inline void calc_cossin_cast(
                           BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
+        // The UB->UB DataCopy lowers to copy_ubuf_to_ubuf on the vector pipe,
+        // which reads the mask register: restore the full window before the
+        // shift copies (the CCE original pinned full around them) so no lane
+        // is dropped, and leave it full for the pair-math chain below.
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
         DataCopy(sin_fp32_buf[embed_dim], sin_fp32_buf,
                  DataCopyParams(1, DIV_ROUND_UP(embed_dim * sizeof(float), BLOCK_SIZE), 1, 1));
         DataCopy(cos_fp32_buf[embed_dim], cos_fp32_buf,
                  DataCopyParams(1, DIV_ROUND_UP(embed_dim * sizeof(float), BLOCK_SIZE), 1, 1));
         PipeBarrier<PIPE_V>();
     }
-
-    // Restore the full window for the pair-math chain below: the mrope branch
-    // left its maskW pin in the register, and the chain's isSetMask=false Muls
-    // read the register instead of re-programming it.
-    set_vector_mask((uint64_t)-1, (uint64_t)-1);
     if (rot_dim == HEAD_SIZE_128) {
         // q * sin (q : numHeads * headDim  sin: 1 * headDim (headDim = 128)).
         // In fp32 the sin operand is headDim(128) * 4 B = 512 B, twice
@@ -232,6 +232,10 @@ __aicore__ inline void calc_cossin(
                           BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
+        // copy_ubuf_to_ubuf reads the mask register: restore the full window
+        // before the shift copies (CCE original pinned full around them) and
+        // leave it full on exit for the caller's next vector op.
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
         DataCopy(sin_buf[embed_dim], sin_buf,
                  DataCopyParams(1, DIV_ROUND_UP(embed_dim * sizeof(Dtype), BLOCK_SIZE), 1, 1));
         DataCopy(cos_buf[embed_dim], cos_buf,
