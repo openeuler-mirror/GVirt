@@ -311,7 +311,7 @@ private:
         // repeat strides (no row pitch), so a single Level-0 Cast under a full
         // mask covers the chunk -- Init asserts count * groupNum fits one
         // call's uint8_t repeatTimes.
-        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast(halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),
              UnaryRepeatParams{1, 1, (uint8_t)(groupSize * sizeof(half) / BLOCK_SIZE),
                                (uint8_t)(groupSize / (BLOCK_SIZE / sizeof(int8_t)))});
@@ -328,8 +328,13 @@ private:
             for (uint32_t group = 0; group < groupNum; ++group) {
                 float s = scalesUb.GetValue(group);
                 uint32_t valueOffset = i * kvLoraRank + group * groupSize;
-                // One group is 128 contiguous fp32 lanes.
-                Muls(x[valueOffset], x[valueOffset], s, (int32_t)groupSize);
+                // One group is 128 contiguous fp32 lanes (2 full repeats); the
+                // legacy vmuls ran repeat=2 with strides 1/1/8/8, and
+                // isSetMask=false reads the Init-pinned full mask instead of
+                // re-emitting the count-mode mask dance per group.
+                Muls<float, false>(x[valueOffset], x[valueOffset], s, fullMask,
+                                   (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
+                                   UnaryRepeatParams(1, 1, 8, 8));
             }
         }
         PipeBarrier<PIPE_V>();

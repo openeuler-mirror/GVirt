@@ -134,16 +134,20 @@ public:
     {
         uint32_t done = 0;
         int remain = repeat;
+        // Level-0 under the ambient full window (Init pins it; no vector op in
+        // this kernel re-programs the register): drops the count form's
+        // per-call mask dance.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         while (remain > 0) {
             int rep = remain > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : remain;
             // Rounds to nearest even for both fp16 and bf16 outputs (legacy
             // f322f16r / f322bf16r), so one CAST_RINT Cast serves both dtypes
-            // with the per-chunk count envelope (rep x 64 fp32 lanes). Kept
+            // with the per-chunk repeat envelope (rep x 64 fp32 lanes). Kept
             // local rather than ConvertOutput: its fp16 spelling is CAST_NONE —
             // the same rounding on dav_c220, but the explicit CAST_RINT states
             // the rounding uniformly for both dtypes.
-            Cast(dst[done], src[done], RoundMode::CAST_RINT,
-                 static_cast<uint32_t>(rep) * VECTOR_MAX_NUM_OF_FP32);
+            Cast<Dtype, float, false>(dst[done], src[done], RoundMode::CAST_RINT, fullMask,
+                                      (uint8_t)rep, UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
             done += static_cast<uint32_t>(rep) * VECTOR_MAX_NUM_OF_FP32;
             remain -= rep;
@@ -203,16 +207,24 @@ public:
                     LoadRowF32(kF[p * headDim], tailCache[histBase]);
                     LoadRowF32(gF[p * headDim], tailCache[histBase + headDim]);
                 } else {
-                    Duplicate(kF[p * headDim], float(0), calcCount);
+                    // Level-0 under the ambient full window (count form's mask
+                    // dance dropped; count = headRepeat x 64-lane envelope).
+                    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                    Duplicate<float, false>(kF[p * headDim], float(0), fullMask,
+                                            (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                     PipeBarrier<PIPE_V>();
-                    Duplicate(gF[p * headDim], float(0), calcCount);
+                    Duplicate<float, false>(gF[p * headDim], float(0), fullMask,
+                                            (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                     PipeBarrier<PIPE_V>();
                 }
             } else {
                 // Before position 0: masked load -> 0.
-                Duplicate(kF[p * headDim], float(0), calcCount);
+                uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+                Duplicate<float, false>(kF[p * headDim], float(0), fullMask, (uint8_t)headRepeat,
+                                        (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
-                Duplicate(gF[p * headDim], float(0), calcCount);
+                Duplicate<float, false>(gF[p * headDim], float(0), fullMask, (uint8_t)headRepeat,
+                                        (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -222,40 +234,51 @@ public:
     // Expects kF/gF already gathered ([kpool, headDim] FP32 each) and apeF loaded.
     __aicore__ inline void CompressAndStore(int64_t slot)
     {
-        // Level-2 count envelope: headRepeat x 64 fp32 lanes (== headDim; the
-        // host validates headDim % 64 == 0, so the envelope is exact).
-        const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
+        // Repeat envelope: headRepeat x 64 fp32 lanes (== headDim; the host
+        // validates headDim % 64 == 0, so the envelope is exact). Level-0
+        // isSetMask=false forms under the ambient full window (Init pins it;
+        // no vector op in this kernel re-programs the register): the count
+        // forms re-emitted the mask dance per call.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        const uint8_t rep = (uint8_t)headRepeat;
         for (uint32_t p = 0; p < kpool; ++p) {
-            Add(gF[p * headDim], gF[p * headDim], apeF[p * headDim], calcCount);
+            Add<float, false>(gF[p * headDim], gF[p * headDim], apeF[p * headDim], fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Max(maxF, gF, gF, calcCount);
+        Max<float, false>(maxF, gF, gF, fullMask, rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 1; p < kpool; ++p) {
-            Max(maxF, maxF, gF[p * headDim], calcCount);
+            Max<float, false>(maxF, maxF, gF[p * headDim], fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         for (uint32_t p = 0; p < kpool; ++p) {
-            Sub(gF[p * headDim], gF[p * headDim], maxF, calcCount);
+            Sub<float, false>(gF[p * headDim], gF[p * headDim], maxF, fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Exp(gF[p * headDim], gF[p * headDim], calcCount);
+            Exp<float, false>(gF[p * headDim], gF[p * headDim], fullMask, rep,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Duplicate(sumF, float(0), calcCount);
+        Duplicate<float, false>(sumF, float(0), fullMask, rep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            Add(sumF, sumF, gF[p * headDim], calcCount);
+            Add<float, false>(sumF, sumF, gF[p * headDim], fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Duplicate(accF, float(0), calcCount);
+        Duplicate<float, false>(accF, float(0), fullMask, rep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            Mul(tmpF, kF[p * headDim], gF[p * headDim], calcCount);
+            Mul<float, false>(tmpF, kF[p * headDim], gF[p * headDim], fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(accF, accF, tmpF, calcCount);
+            Add<float, false>(accF, accF, tmpF, fullMask, rep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Div(accF, accF, sumF, calcCount);
+        Div<float, false>(accF, accF, sumF, fullMask, rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // Store into the paged indexer cache: slot -> (block, offset).
