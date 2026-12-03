@@ -103,6 +103,30 @@ enum class NormKind {
 // Python layer (tests/kernels/cxa.py max_row), flash_mla_v2 / mla_v2 /
 // flash_attention check the tile / maxSeqLen at the host.
 #define MAX_SOFTMAX_PINGPONG_LEN 10496
+// RunAivSoftmaxLong (softmax_attn_aiv.h) row capacity, shared by the host
+// guard (XliteOpCXA) and the kernel assert: without the
+// conditional sink slot the UB layout is exactly full at 127 sub-blocks
+// (n <= 2064512); the sink slot leaves no room at 127, capping the sink path
+// at 126 sub-blocks / n <= 2048256 (C220). 254 = VECTOR_MAX_REPEAT - 1
+// (kernel_macro.h; pinned by a static_assert in softmax_attn_aiv.h).
+#define SOFTMAX_LONG_SUB_CONTEXT_SIZE (254 * (VECTOR_MAX_BYTESIZE / 4))
+// Arch-independent long-path row cap: RunAivSoftmaxLong's stage1/stage2
+// sub-block merge flags (maxFlag[]) hold one slot per sub-block, so no row may
+// span more sub-blocks than this on any arch, whatever the UB headroom —
+// C310's 256KB UB would otherwise derive 254 sink sub-blocks that the fixed
+// flag array cannot index. The sink bound below clamps to it (kernel_macro.h
+// MIN() is unreachable here: it includes kernel_param.h).
+#define SOFTMAX_LONG_MAX_SUB_BLOCK_NUM 128
+#define SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM_UB                                                  \
+    ((UB_SIZE / VECTOR_MAX_BYTESIZE - 8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE - \
+      7) /                                                                                      \
+     2)
+#define SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM                                  \
+    (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM_UB > SOFTMAX_LONG_MAX_SUB_BLOCK_NUM \
+         ? SOFTMAX_LONG_MAX_SUB_BLOCK_NUM                                    \
+         : SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM_UB)
+#define SOFTMAX_LONG_SINK_MAX_N \
+    (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM * SOFTMAX_LONG_SUB_CONTEXT_SIZE)
 // SWA segment width bound: swaSegWidth = windowSize + XLITE_MAX_M0 +
 // K_BLOCK_SIZE_2B (cxa.h / flash_cxa.h). Host-rejects wider windows
 // (XliteOpCXA / XliteOpFlashCXA): the topK path's inTopK buffer holds

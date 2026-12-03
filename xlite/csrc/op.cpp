@@ -1355,6 +1355,8 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         throw std::runtime_error(std::string(__func__) + ": indexTopK must be a multiple of " +
                                  std::to_string(TOPK_RUN_ALIGN) + " in the sparse top-k path");
     }
+    // swaSegWidth mirrors cxa.h Init (windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B).
+    const uint32_t swaSegWidth = windowSize == 0 ? 0 : windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
     if (windowSize != 0) {
         // The topK>0 path runs RunAivSoftmaxPingPong with an inTopK buffer of
         // topK + swaSegWidth elements; keep the SWA segment inside the
@@ -1363,13 +1365,26 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         // (tests/kernels/cxa.py max_row <= MAX_SOFTMAX_PINGPONG_LEN) and
         // cannot be checked here (per-row, lens-dependent); topK==0 rows go
         // through the row-tolerant RunAivSoftmaxLong instead.
-        uint32_t swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
         if (swaSegWidth > MAX_SWA_SEG_WIDTH) {
             throw std::runtime_error(std::string(__func__) + ": windowSize (" +
                                      std::to_string(windowSize) + ") needs swaSegWidth (" +
                                      std::to_string(swaSegWidth) + ") > MAX_SWA_SEG_WIDTH (" +
                                      std::to_string(MAX_SWA_SEG_WIDTH) + ")");
         }
+    }
+    // RunAivSoftmaxLong capacity, sink path (issue #36): topK==0 rows (dense
+    // mode always; sparse when the kernel's effective indexTopK is 0) run the
+    // long softmax path, whose sink slot leaves no UB room at 127 sub-blocks
+    // (SOFTMAX_LONG_SINK_MAX_N). Per-tile outN is lens-dependent but never
+    // exceeds the scores row width, so guard on that.
+    if (attnSink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
+        swaSegWidth + kvSize > SOFTMAX_LONG_SINK_MAX_N) {
+        throw std::runtime_error(
+            std::string(__func__) + ": attnSink long-softmax row width (swaSegWidth + kvSize = " +
+            std::to_string(swaSegWidth + kvSize) + ") > SOFTMAX_LONG_SINK_MAX_N (" +
+            std::to_string(SOFTMAX_LONG_SINK_MAX_N) +
+            "): the sink slot leaves no UB room at 127 sub-blocks; shrink the row or drop "
+            "attnSink");
     }
     KERNEL_PTR_TYPE(cxa) * launchKernel;
     if (EachXDtype(BF16, q, swaKCache, compressKCache, scores, output)) {

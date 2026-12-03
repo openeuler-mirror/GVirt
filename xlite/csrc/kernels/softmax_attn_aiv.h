@@ -26,6 +26,23 @@ inline __aicore__ GlobalTensor<T> NullGmTensor()
 }
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+// kernel_param.h hardcodes VECTOR_MAX_REPEAT - 1 (no include cycle allowed);
+// pin the two so the shared long-path capacity bound cannot drift.
+static_assert(SOFTMAX_LONG_SUB_CONTEXT_SIZE ==
+                  (VECTOR_MAX_REPEAT - 1) * (VECTOR_MAX_BYTESIZE / sizeof(float)),
+              "kernel_param.h SOFTMAX_LONG_SUB_CONTEXT_SIZE must mirror VECTOR_MAX_REPEAT");
+// The clamped sink bound must itself fit this arch's UB at its own sub-block
+// count (256B units: in/out/calc + calcDst + (S+1)*2 max/sum + 1 sink slot),
+// mirroring the off computation in RunAivSoftmaxLong, so the host guard never
+// admits a row the device layout assert rejects.
+static_assert(8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE +
+                      (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM <= 65
+                           ? (VECTOR_MAX_REPEAT - 1) / 2
+                           : DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1,
+                                          VECTOR_MAX_BYTESIZE / sizeof(float))) +
+                      (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM + 1) * 2 + 1 <=
+                  UB_SIZE / VECTOR_MAX_BYTESIZE,
+              "SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM must fit UB with the sink slot");
 // UB budget for RunAivSoftmaxPingPong at the worst-case feature mix (all of
 // saveMaxSum / topK / attnSink on simultaneously). Each assert must mirror the
 // UB allocation sequence in RunAivSoftmaxPingPong exactly:
@@ -1070,6 +1087,13 @@ inline __aicore__ void RunAivSoftmaxUpdate(
  *   float16_t or bfloat16_t: subBlockNum <= 127, n <= 2064512
  * With attnSink (cxa) the extra slot leaves no room at 127:
  *   float16_t or bfloat16_t: subBlockNum <= 126, n <= 2048256
+ * (C220 figures. C310's 256KB UB would fit more, but the stage1/stage2 merge
+ * flags maxFlag[SOFTMAX_LONG_MAX_SUB_BLOCK_NUM] hold one slot per sub-block,
+ * capping any long-path row at 128 sub-blocks regardless of arch — the sink
+ * bound is clamped to that in kernel_param.h.)
+ * The sink bound is enforced by the host guard (XliteOpCXA,
+ * SOFTMAX_LONG_SINK_MAX_N in kernel_param.h) and the off <= UB_SIZE /
+ * totalSubBlockNum asserts below, so an over-bound row fails fast (issue #36).
  */
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
@@ -1120,6 +1144,16 @@ inline __aicore__ void RunAivSoftmaxLong(
     off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
     __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
     off += attnSink.GetPhyAddr() != nullptr ? VECTOR_MAX_BYTESIZE : 0;
+    // Capacity formula mirror (header comment above): with the sink slot the
+    // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
+    // past the UB limit.
+    assert(off <= UB_SIZE);
+    // The stage1/stage2 merge flags below hold one slot per sub-block: rows
+    // beyond SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of
+    // bounds. On C220 this is subsumed by the UB assert above (the UB-fitting
+    // row cap is 127 sub-blocks); on C310 it also bounds the no-sink long
+    // path, whose UB-derived budget alone would admit 255.
+    assert(totalSubBlockNum <= SOFTMAX_LONG_MAX_SUB_BLOCK_NUM);
 
     // Same-address tensor views over the UB plan above; per-block sub-windows
     // are addressed as offsets of these views.
@@ -1182,7 +1216,7 @@ inline __aicore__ void RunAivSoftmaxLong(
         LocalTensor<float> totalMaxLt = maxLt[subBlockNum * calcPad];
         LocalTensor<float> totalSumLt = sumLt[subBlockNum * calcPad];
         LocalTensor<uint32_t> totalSumU32 = sumU32[subBlockNum * calcPad];
-        bool maxFlag[128] = {false};
+        bool maxFlag[SOFTMAX_LONG_MAX_SUB_BLOCK_NUM] = {false};
         int block;
         for (block = 0; block < subBlockNum; block++) {
             uint32_t offset = block * MAX_SUB_CONTEXT_SIZE;

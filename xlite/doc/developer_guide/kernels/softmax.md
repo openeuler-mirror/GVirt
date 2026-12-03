@@ -53,7 +53,7 @@ UB 布局：`in[2]`/`out[2]`（乒乓）+ FP32 计算缓冲 `cal`/`temp` + 可�
 - **stage 1（max & 部分和）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `ReduceMaxV2` / `totalMaxLt` / `totalSumLt` 的 stage1 段）：逐子块搬入→升精度→`ReduceMaxV2/ReduceMax` 求块内 max；多子块时维护 `maxLt[]`/`sumLt[]` 数组与全局 `totalMaxLt`/`totalSumLt`，新块 max 超过历史 max 时用 `exp(lastMax-totalMax)` 修正历史部分和（在线 softmax 合并），每块的 `exp(x-max)` 写入 GM `expBuf` 暂存（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `expBuf` 写入段）；
 - **stage 2（归一化）**（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `maxFlag` / `Div(calcLt` 的 stage2 段）：逐子块从 expBuf 读回 fp32，`maxFlag[block]` 标记的块乘 `exp(curMax-totalMax)` 修正，`Div` 除以 `totalSumLt`，转回 dtype 写回原行；末尾子块的尾零与未覆盖子块的整块清零处理（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `Duplicate(outLt` 尾零/整块清零段）。
 
-UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`calcDst` + 每子块 max/sum 槽 + 可选 sink 槽（attnSink 非空时才分配，见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `sink`）；stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `EVENT_ID0` / `EVENT_ID1` / `EVENT_ID3` / `EVENT_ID4` / `EVENT_ID5` 握手段）。测试覆盖至行长 2064512（`tests/kernels/test_softmax.py` 的 2064512 长行测试用例），与头文件注释的上限一致（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong` 上方注释，关键字 `subBlockNum <= 127` / `n <= 2064512`；启用 attnSink 的 cxa 路径少一个 sink 槽的余量，上界收紧为 126 / 2048256）。
+UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`calcDst` + 每子块 max/sum 槽 + 可选 sink 槽（attnSink 非空时才分配，见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `sink`）；stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`，关键字 `EVENT_ID0` / `EVENT_ID1` / `EVENT_ID3` / `EVENT_ID4` / `EVENT_ID5` 握手段）。测试覆盖至行长 2064512（`tests/kernels/test_softmax.py` 的 2064512 长行测试用例），与头文件注释的上限一致（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong` 上方注释，关键字 `subBlockNum <= 127` / `n <= 2064512`；启用 attnSink 的 cxa 路径少一个 sink 槽的余量，上界收紧为 126 / 2048256，由 `csrc/op.cpp` 的 `XliteOpCXA` 的 host guard（`csrc/kernels/kernel_param.h` 的 `SOFTMAX_LONG_SINK_MAX_N`）与 kernel 侧 `assert(off <= UB_SIZE)` 强制，越界 fail fast；子块数另受跨 arch 的 `SOFTMAX_LONG_MAX_SUB_BLOCK_NUM`（128）钳制——stage1/stage2 合并标志 `maxFlag[]` 每子块一槽，C310（256KB UB）的推导值 254 会被钳到 128，C220 的 126 不受影响——并由 kernel 侧 `assert(totalSubBlockNum <= SOFTMAX_LONG_MAX_SUB_BLOCK_NUM)` 强制）。带 attnSink 的长行正确性与越界拒绝由 `tests/kernels/cxa.py` 的 sink 行容量用例覆盖。
 
 ### 复用扩展（本入口未启用）
 
@@ -73,7 +73,7 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 | `temp` | 6976 float（109 个 256B 块） | float | 1 | `(DIV_ROUND_UP(len*4, 256)/2)*256` | 27904 |
 | **合计** | | | | | **195328** |
 
-**AIV UB——长行路径 `RunAivSoftmaxLong`（预算 `UB_SIZE=192KB`，n=2064512，`MAX_SUB_CONTEXT_SIZE=16256`，子块数 127）**
+**AIV UB——长行路径 `RunAivSoftmaxLong`（预算 `UB_SIZE=192KB`，n=2064512，`MAX_SUB_CONTEXT_SIZE=16256`，子块数 127，attnSink=null 基础配置）**
 
 | 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
 |---|---|---|---|---|---|
@@ -83,21 +83,24 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 | `calcDst` | 256 float（4 个 256B 块） | float | 1 | 子块数>65：`DIV_ROUND_UP(254,64)*256`；≤65：`127*256` | 1024 |
 | `max` | 128 个 256B 块（每子块 max 槽 + totalMax） | float | 1 | `(totalSubBlockNum+1)*VECTOR_MAX_BYTESIZE` | 32768 |
 | `sum` | 128 个 256B 块（每子块 sum 槽 + totalSum） | float | 1 | `(totalSubBlockNum+1)*VECTOR_MAX_BYTESIZE` | 32768 |
-| `sink` | 64 float（无条件预留，仅 attnSink 复用方写入） | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 |
-| **合计** | | | | | **196864** |
+| `sink` | 64 float（attnSink 非空时才条件预留，仅 attnSink 复用方写入；本配置 null 不占位） | float | 1 | `VECTOR_MAX_BYTESIZE` | 0 |
+| **合计** | | | | | **196608** |
+
+attnSink 非空的复用方（cxa）在 127 子块处布局达 196864B，越出 UB 上界，故带 sink 的行宽上界收紧为 126 子块（n ≤ 2048256 = `SOFTMAX_LONG_SINK_MAX_N`）：`max`/`sum` 各 127 槽（32512B）+ `sink` 256B，布局 196352B ≤ 196608B。
 
 **占用汇总**（各表占用列之和 vs 硬件容量；字节数）：
 
 | 存储级 | 硬件容量 | 占用 | 占比 |
 |---|---|---|---|
 | UB（常规路径，n=13952） | 192 KB | 195328 B | 99.3% |
-| UB（长行路径，n=2064512） | 192 KB | 196864 B | 100.1% |
+| UB（长行路径，n=2064512，无 sink） | 192 KB | 196608 B | 100.0% |
+| UB（长行路径带 sink 上界，n=2048256，126 子块） | 192 KB | 196352 B | 99.9% |
 
 要点：
 
 - **常规路径贴满 UB**：`in/out` 四个 Dtype 行缓冲合计 111616 B 是大头；本入口无扩展槽时布局的行长极限为 n=14016（恰 196608 B 顶满 192KB），典型配置 n=13952 已达 99.3%，更长行必须切 `softmax_long`；
 - **容量来源是头文件 `static_assert`**：`csrc/kernels/softmax_attn_aiv.h` 的 `static_assert` 块按 `MAX_SOFTMAX_PINGPONG_LEN=10496` 且计入全部 topK/saveMaxSum/sink 扩展槽验算（SWA+topK 绑定场景 195072 B、无 SWA 满配 186880 B，均 ≤ `UB_SIZE`，前者余 1536 B）作保；本入口扩展槽全空，故实际行长可放宽到 14016（恰占满 196608 B）；
-- **长行路径在 127 子块的行长上界处标称越界 256 B**：`RunAivSoftmaxLong` 上方头注释的容量公式未计入无条件预留的 `sink` 槽——按该公式 127 子块恰 196608 B 顶满，含 `sink` 后布局达 196864 B；本入口 `attnSink=null` 不写 `sink`，实际访问不越界，但启用 attnSink 的复用方在该极端行长下写 `sink` 会越过 UB 标称边界；
+- **长行路径带 sink 的行宽上界已收紧并强制（issue #36）**：`RunAivSoftmaxLong` 的 `sink` 槽按 attnSink 非空**条件分配**（并非无条件预留）；无 sink 时 127 子块恰 196608 B 顶满，带 sink 则 127 子块达 196864 B 越出 UB 上界，故带 sink 的行宽上界收紧为 126 子块 / n ≤ 2048256（`csrc/kernels/kernel_param.h` 的 `SOFTMAX_LONG_SINK_MAX_N`），由 host guard（`csrc/op.cpp` 的 `XliteOpCXA`，scores workspace 分配之后、kernel launch 之前）与 kernel 侧 `assert(off <= UB_SIZE)`（`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`）越界 fail fast；子块数另受跨 arch 的 `SOFTMAX_LONG_MAX_SUB_BLOCK_NUM`（128）钳制——stage1/stage2 合并标志 `maxFlag[]` 每子块一槽，C310（256KB UB）按 UB 推导的 254 子块会被钳到 128（n ≤ 2080768），C220 的 126 不受影响——由 kernel 侧 `assert(totalSubBlockNum <= SOFTMAX_LONG_MAX_SUB_BLOCK_NUM)` 强制（C220 上该界被 UB 界 127 隐含，C310 上同时覆盖无 sink 长行的同款缺口）；本算子入口 `attnSink=null` 不受影响，行长上界仍为 127 子块 / 2064512；
 - `temp`（常规）/`calcDst`（长行）是 `ReduceMaxV2`/`ReduceSumV2` 的部分和暂存，按 repeat 数约减半定宽。
 
 ## AscendC 迁移说明（路线 A）
@@ -117,5 +120,5 @@ UB 布局只保留单份 `in`/`out`（各 MAX_SUB_CONTEXT_SIZE）+ FP32 `calc`/`
 
 ### 验证（NPU 7，CANN 9.1.0）
 
-- `tests/kernels/test_softmax.py`（fp16/bf16 × pingpong 5 行长 + long 12 行长至 2064512，共 34 场景）：迁移前后逐行一致，全部通过（`agent_log_scripts/ascendc_migration/softmax_attn_aiv/` 的 `test_baseline.log` vs `test_after.log`）；
+- `tests/kernels/test_softmax.py`（fp16/bf16 × pingpong 5 行长 + long 12 行长至 2064512，共 34 场景）：迁移前后逐行一致，全部通过；
 - 组合冒烟（已迁 softmax_attn_aiv + CCE wrapper）：`tests/kernels/test_attention.py` 156 场景、`tests/kernels/cxa.py` 236 场景（覆盖 attnSink/SWA 掩码窗/topK gather-scatter/compressRatio 及 MIX_AIC_1_2 VEC 通道内联复用）迁移前后日志逐行一致，全部通过。
