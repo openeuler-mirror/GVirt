@@ -141,6 +141,11 @@ public:
     __aicore__ inline void WaitIpcFlag(uint32_t rankId, uint32_t flagId, uint32_t expectValue)
     {
         uint32_t flagValue = 0;
+        // Spin/poll read: GetValue is deliberate. The MTE2_S pair inside the
+        // loop orders each reload, but the __inout_pipe__(S) handling is also
+        // functional in an IPC flag poll -- it paces how the loop observes
+        // the remote rank's write (same family as ring_sync's generation
+        // poll, where the raw deref regressed allreduce avg +24.5%).
         do {
             DataCopyParams copyParams;
             copyParams.blockLen = sizeof(uint32_t);

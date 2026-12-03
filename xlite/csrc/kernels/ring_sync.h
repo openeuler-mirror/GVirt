@@ -68,6 +68,11 @@ public:
         LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u wait block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    prevBlockIdx, subBlockIdx, waitPrevGeneration);
+        // Spin/poll read: GetValue is deliberate. The MTE2_S pair inside the
+        // loop orders each reload, but the __inout_pipe__(S) handling is also
+        // functional in a generation poll -- it paces how the loop observes
+        // the cross-core write, and the raw GetPhyAddr deref regressed
+        // allreduce avg +24.5% in the msprof attribution runs.
         do {
             DataCopyPad(val, waitPrevSync, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
