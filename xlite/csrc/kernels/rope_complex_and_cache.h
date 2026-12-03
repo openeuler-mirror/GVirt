@@ -18,12 +18,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
     float rotateScale = 1.0f)
 {
     SetAtomicNone();
-    // Raw mask init: the SetMask/SetVectorMask choreography below (GatherMask
-    // residue management) writes mask values only, mode-sensitively, so
-    // pinning norm mode up front prevents inheriting a residual count mode
-    // left by an earlier kernel on the same core. Every other vector op is a
-    // Level-0/Level-2 AscendC call that sets (and, for Level-2, restores) its
-    // own mask.
+    // Raw mask init: the SetMask/SetVectorMask choreography below (the
+    // dav_c220 vreducev2 window pins; the dav_c310 DINTLV path never touches
+    // the register) writes mask values only, mode-sensitively, so pinning
+    // norm mode up front prevents inheriting a residual count mode left by an
+    // earlier kernel on the same core. Every other vector op is a Level-0/
+    // Level-2 AscendC call that sets (and, for Level-2, restores) its own mask.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -323,37 +323,34 @@ __aicore__ __inline__ void rope_complex_and_cache(
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
+        // [cos(k/(theta^(2t/dim))] / [sin(k/(theta^(2t/dim))] / [x0, x2, x4, ...] /
+        // [x1, x3, x5, ...]: pattern 1 (0x5555) takes the even lanes, pattern 2
+        // (0xaaaa) the odd lanes - the legacy de-interleave; geometry stays in
+        // 32B block units, 8 blocks per repeat (256B window per register). Both
+        // fork paths leave the mask register untouched and write the dense
+        // prefix; consumers read only the first ropeDim/2 (arch rationale in
+        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+        // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);
-        // [cos(k/(theta^(2t/dim))]
-        // vreducev2 runs through the non-deprecated GatherMask immediate form
-        // (dav_3510 has no 1:1 GatherMaskImpl): pattern 1 = 0x5555 even lanes,
-        // pattern 2 = 0xaaaa odd lanes - the same de-interleave as the legacy
-        // patternMode 1/2; stride/repeat stay in 32B block units, 8 blocks per
-        // repeat. mask = full window: the SetMask(ropeDim) register value never
-        // truncates this group (each window yields 32 <= active lanes; the
-        // consumers read only the first ropeDim/2). Mask side effect: the impl
-        // switches to count-mask mode and drives via set_vector_mask(0, mask);
-        // the trailing SetMaskNorm restores only the mode, so the (0, mask)
-        // value lingers - the SetMask(ropeDim) after these 4 calls restores it
-        // before the halfMask-programmed Muls take over.
-        uint64_t rsvdCnt = 0;
-        // Pattern-form src0 (freqs / inOutFP32) sits in the capped low-region
-        // layout; the dummy src1 (src0 + 4096B) stays inside UB
-        // (UB_GATHERMASK_GUARD).
-        GatherMask(cosU32, freqsU32[curr], (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)repeat, 8, 0), rsvdCnt);
-        // [sin(k/(theta^(2t/dim))]
-        GatherMask(sinU32, freqsU32[curr], (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)repeat, 8, 0), rsvdCnt);
+        KmGatherMask(cosU32, freqsU32[curr], (uint8_t)1,
+                     GatherMaskParams(1, (uint16_t)repeat, 8, 0));
+        KmGatherMask(sinU32, freqsU32[curr], (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)repeat, 8, 0));
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 
-        // [x0, x2, x4, ...]
-        GatherMask(xEvenU32, inOutU32View, (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0), rsvdCnt);
-        // [x1, x3, x5, ...]
-        GatherMask(xOddU32, inOutU32View, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0), rsvdCnt);
-        SetMask(ropeDim);
+        KmGatherMask(xEvenU32, inOutU32View, (uint8_t)1,
+                     GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0));
+        KmGatherMask(xOddU32, inOutU32View, (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)cos, (__ubuf__ uint32_t *)sin,
+                                       (__ubuf__ uint32_t *)freqs[curr], (uint16_t)repeat);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
+
+        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)x_even, (__ubuf__ uint32_t *)x_odd,
+                                       (__ubuf__ uint32_t *)inOutFP32, (uint16_t)totalRepeat);
+#endif
         PipeBarrier<PIPE_V>();
 
         // The half-rotation lane window (SetMask(ropeDim/2) value) folds into

@@ -268,10 +268,9 @@ public:
         off += ROUND_UP(outElems * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
 
         // calc
-        // mrgSortBuf0 hosts a GatherMask pattern-form src0 (the MrgSort output
-        // indexSorted can land here) — grow the top-down region from the
-        // UB_GATHERMASK_GUARD line so the dummy src1 (src0 + 4096B, see
-        // kernel_macro.h) stays inside the UB window.
+        // mrgSortBuf0 hosts a GatherMask src0 (the MrgSort output indexSorted
+        // can land here) — grow the top-down region from the
+        // UB_GATHERMASK_GUARD line (conservative headroom, kernel_macro.h).
         uint64_t invoff =
             UB_SIZE - UB_GATHERMASK_GUARD -
             ROUND_UP(MAX_INDEXER_KV_TILE_LEN * 2 * sizeof(float), UB_BANKGROUP_ROW_SIZE);
@@ -866,7 +865,6 @@ public:
         LocalTensor<int32_t> index0S32 = mrgSortBuf0Ub.ReinterpretCast<int32_t>();
         LocalTensor<uint32_t> rowU32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<uint32_t>();
         LocalTensor<int32_t> rowS32 = totalSortUb[3 * candTopkBlocks].ReinterpretCast<int32_t>();
-        uint64_t rsvdCnt = 0;
         if (*candMte3Hold) {
             // the previous emit deferred its trailing read of totalSort[3W, 4W); this
             // emit reuses the slot — drain before overwriting
@@ -886,14 +884,20 @@ public:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
         PipeBarrier<PIPE_V>();
-        // Pattern-form GatherMask (pattern 2 = odd lanes) extracts the (score, index)
-        // pairs' index payload into mrgSortBuf0; full-window 64-lane budget per repeat,
-        // dense dst. The impl leaves the (0, mask) residue — restore the full mask
-        // right after (same criterion as the Run entry pinning).
-        GatherMask(mrgSortBuf0Ub.ReinterpretCast<uint32_t>(),
-                   totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0), rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        // Pattern 2 (odd lanes) extracts the (score, index) pairs' index payload
+        // into mrgSortBuf0, dense dst under the pinned full-mask ambient; the
+        // dense output envelope (32 * wRepX2 elements) is unchanged on both
+        // fork paths (arch rationale in kernel_macro.h: KmGatherMask /
+        // KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(mrgSortBuf0Ub.ReinterpretCast<uint32_t>(),
+                     totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)mrgSortBuf0Ub.GetPhyAddr(),
+                                        (__ubuf__ uint32_t *)totalSortUb.GetPhyAddr(),
+                                        (uint16_t)wRepX2);
+#endif
         PipeBarrier<PIPE_V>();
         Cast(totalSortUb[(uint32_t)(2 * candTopkBlocks)], index0S32, RoundMode::CAST_NONE,
              (uint32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
@@ -911,13 +915,16 @@ public:
         LocalTensor<float> indexSortedUb;
         MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, wSortRep, indexSortedUb, candTopkBlocks);
         PipeBarrier<PIPE_V>();
-        // Same pattern-form GatherMask. indexSortedUb may land in mrgSortBuf0
-        // (the top-down region below the guard band): the dummy src1
-        // (src0 + 4096B, see kernel_macro.h) stays inside the UB window
-        // (UB_GATHERMASK_GUARD).
-        GatherMask(rowU32, indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0), rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        // Same pattern-2 extraction, same envelope (32 * wRepX2 dense elements)
+        // into rowU32 (the totalSort tail [3W, 4W) row-out window).
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(rowU32, indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)rowU32.GetPhyAddr(),
+                                        (__ubuf__ uint32_t *)indexSortedUb.GetPhyAddr(),
+                                        (uint16_t)wRepX2);
+#endif
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID7);
@@ -1294,18 +1301,20 @@ public:
                 }
             } else {
                 // aggregate topK indices from totalSort, sort them from smallest to
-                // largest. Pattern-form GatherMask (pattern 2 = odd lanes) extracts the
-                // (score, index) pairs' index payload into mrgSortBuf0 (u32 view derived
-                // here; the scalar insertion sort below reads the same view);
-                // full-window 64-lane budget per repeat, dense dst. The impl leaves the
-                // (0, mask) residue — restore the full mask right after (the Level-0
-                // calls below read the mask register).
-                uint64_t rsvdCnt = 0;
+                // largest. Pattern 2 (odd lanes) extracts the (score, index)
+                // pairs' index payload into mrgSortBuf0 (u32 view derived here;
+                // the scalar insertion sort below reads the same view), dense
+                // dst; the ambient stays pinned full for the Level-0 calls
+                // below (same fork as above).
                 LocalTensor<uint32_t> mrgSortBuf0U32 = mrgSortBuf0Ub.ReinterpretCast<uint32_t>();
-                GatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                           true, VECTOR_MAX_NUM_OF_FP32,
-                           GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0), rsvdCnt);
-                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#if defined(__DAV_C220_VEC__)
+                KmGatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                             GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
+#else  // __DAV_C310_VEC__
+                KmGatherMaskDintlv<false, true>(
+                    nullptr, (__ubuf__ uint32_t *)mrgSortBuf0Ub.GetPhyAddr(),
+                    (__ubuf__ uint32_t *)totalSortUb.GetPhyAddr(), (uint16_t)topKCalcRepeatX2);
+#endif
                 PipeBarrier<PIPE_V>();
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // acquire `out[curr]`
                 if (topKSortRepeat <= 1) {
@@ -1358,14 +1367,19 @@ public:
                     LocalTensor<float> indexSortedUb;
                     MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, topKSortRepeat, indexSortedUb, topK);
                     PipeBarrier<PIPE_V>();
-                    // Same pattern-form GatherMask: the index payload lands dense in
-                    // out[curr] (member view). Restore the full mask right after (the
-                    // residue does not self-recover).
-                    uint64_t rsvdCnt = 0;
-                    GatherMask(outUb[curr], indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                               true, VECTOR_MAX_NUM_OF_FP32,
-                               GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0), rsvdCnt);
-                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                    // Same pattern-2 extraction: the index payload lands dense in
+                    // out[curr] (member view). Deprecated 1:1 form on dav_c220
+                    // (zero mask side effects, src1 = same-address view);
+                    // KmGatherMaskDintlv on dav_c310.
+#if defined(__DAV_C220_VEC__)
+                    KmGatherMask(outUb[curr], indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                                 GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
+#else  // __DAV_C310_VEC__
+                    KmGatherMaskDintlv<false, true>(nullptr,
+                                                    (__ubuf__ uint32_t *)outUb[curr].GetPhyAddr(),
+                                                    (__ubuf__ uint32_t *)indexSortedUb.GetPhyAddr(),
+                                                    (uint16_t)topKCalcRepeatX2);
+#endif
                 }
                 PipeBarrier<PIPE_V>();
                 if (packTail) {
@@ -1579,10 +1593,11 @@ public:
 #elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         SetAtomicNone();
         // The mask init stays: the retained surfaces below (kernel_macro.h's
-        // tree-merge MrgSort helper, ConvertInput's Level-0 Cast, the GatherMask
-        // residue) do not manage the mask themselves, and Level-0 Duplicate only
-        // writes the mask register value without restoring the mode — all of them
-        // rely on the entry's normal/full-mask state.
+        // tree-merge MrgSort helper, ConvertInput's Level-0 Cast, the dav_c220
+        // GatherMask window pins / dav_c310 DINTLV path) do not manage the
+        // mask register mode themselves, and Level-0 Duplicate only writes the
+        // mask register value without restoring the mode — all of them rely on
+        // the entry's normal/full-mask state.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 

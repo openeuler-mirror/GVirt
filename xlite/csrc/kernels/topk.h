@@ -343,21 +343,19 @@ public:
     {
         DumpBuffer((__ubuf__ uint32_t *)topkBufF32[current].GetPhyAddr(), "Result", 10, 2, 1, true);
 
-        // GatherMask pattern 2 (odd lanes) extracts the index payload from the
-        // interleaved (value, index) pairs. The mask is the per-repeat element
-        // budget — the full 64-lane window under the pinned full mask. The
-        // dav_c220 impl switches to count-mask mode and programs
-        // set_vector_mask(0, mask) around vreducev2, leaving the (0, mask)
-        // residue in the register (SetMaskNorm only switches back to normal
-        // mode), so the full-mask restore below is mandatory.
-        uint64_t rsvdCnt = 0;
-        // src0 (topkBuf) lives in the low region of the capped layout — the
-        // pattern-form dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(topkBufF32[1 - current].ReinterpretCast<uint32_t>(),
-                   topkBufF32[current].ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, (uint16_t)(topK / 32), 8, 0),
-                   rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        // Pattern 2 (odd lanes) extracts the index payload from the interleaved
+        // (value, index) pairs under the pinned full mask; the dense
+        // topK-element output envelope is unchanged on both fork paths (arch
+        // rationale in kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(topkBufF32[1 - current].ReinterpretCast<uint32_t>(),
+                     topkBufF32[current].ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)(topK / 32), 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(
+            nullptr, (__ubuf__ uint32_t *)topkBufF32[1 - current].GetPhyAddr(),
+            (__ubuf__ uint32_t *)topkBufF32[current].GetPhyAddr(), (uint16_t)(topK / 32));
+#endif
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopyPad(outIndicesGm[offset * topK],

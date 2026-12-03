@@ -50,10 +50,16 @@ using namespace AscendC;
 #define UB_BANKGROUP_SIZE 131072   // 128 KB
 #define UB_BANK_CONFLICT_OFFSET 0  // UB_BANKGROUP_ROW_SIZE == VECTOR_REPEAT_BYTESIZE
 #endif
-// Top-of-UB guard band for GatherMask's pattern form: dav_c220 derives a
-// never-read dummy src1 above src0 (up to UB_GATHERMASK_GUARD bytes); the
-// 507035 address check trips once it leaves UB, so pattern-form src0 windows
-// must stay at or below UB_SIZE - UB_GATHERMASK_GUARD (top-down grows from it).
+// Top-of-UB headroom, kept for layout stability. Historically the GatherMask
+// pattern forms forced it: dav_c220's derived dummy src1 (src0 +
+// ONE_REPEAT_BYTE_SIZE * sizeof(T), +4KB for u32) tripped the 507035 address
+// check once it left UB, and dav_3510's software squeeze borrowed the top-32B
+// temporary buffer, so pattern-form src0 windows had to stay at or below
+// UB_SIZE - UB_GATHERMASK_GUARD (top-down layouts grow from it). The call
+// sites now bind src1 explicitly on dav_c220 (deprecated 1:1 form, no derived
+// pointer) and bypass the API on dav_c310 (KmGatherMaskDintlv, no tempBuf), so
+// nothing reads or writes above src0 anymore; the band remains only so buffer
+// addresses stay unchanged.
 #define UB_GATHERMASK_GUARD 4096
 #define PINGPONG_BUF_NUM 2
 #define C2_DATABLOCK 64        // The data block size of C2
@@ -348,13 +354,101 @@ __aicore__ inline LocalTensor<T> KmUbView(__ubuf__ T *ptr, uint32_t elemNum)
     return LocalTensor<T>(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(ptr), elemNum);
 }
 
+#if defined(__DAV_C220_VEC__)
+// dav_c220 GatherMask, deprecated 1:1 immediate form (the ONLY in-tree caller
+// of it): the impl emits the bare vreducev2 with zero mask side effects and
+// takes its window from the ambient mask register, so the caller pins the
+// window (SetMask) first. src1 is never dereferenced at pattern 1/2 but its
+// address is formed, so it binds the same-address view of src0 here - never
+// the 4-arg overload, whose derived nullsrc1 = src0 + ONE_REPEAT_BYTE_SIZE *
+// sizeof(T) (+4KB for u32) reads outside the src0 buffer (deterministic 507035
+// vector-core crash, device-proven on an earlier migration attempt). The
+// non-deprecated immediate form is deliberately avoided: it wraps vreducev2 in
+// the count-mask
+// dance (SetMaskCount + set_vector_mask(0, mask) + trailing SetMaskNorm) and
+// leaves the (0, mask) residue for every call. The [[deprecated]] attribute is
+// silenced once here; the form is retained on purpose and will be removed only
+// with the deprecation itself.
+template <typename T>
+__aicore__ inline void KmGatherMask(const LocalTensor<T> &dst, const LocalTensor<T> &src0,
+                                    const uint8_t pattern, const GatherMaskParams &params)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    GatherMask(dst, src0, src0, pattern, params);
+#pragma clang diagnostic pop
+}
+#endif  // __DAV_C220_VEC__
+
+#if defined(__DAV_C310_VEC__)
+// dav_c310 (dav_3510) replacement for the GatherMask pattern 1/2 de-interleave.
+// The non-deprecated immediate form lowers to a software squeeze: it rewrites
+// the vector mask register to the solid pattern bitmap (0x5555.../0xaaaa...)
+// and leaves it there, and its 1-byte-dtype path borrows the top-32B temporary
+// buffer above self-managed UB layouts - a hidden UB reservation. The
+// deprecated 1:1 form has no dav_3510 implementation at all. The vlds
+// DIST_DINTLV_B32 load replaces both: one instruction de-interleaves two full
+// registers into reg0 (even lanes = pattern 1) and reg1 (odd lanes = pattern
+// 2), with zero mask instructions, zero tempBuf and zero mask-register residue.
+// Each output lands densely at dst[0 .. 32 * repeatRegs) exactly like the
+// vreducev2 squeeze (consumers read the same valid prefix; lanes past the
+// source window carry the source buffer's register-tail padding, never read
+// past UB). An odd register count takes the CANN ExtractVf tail recipe:
+// duplicate NORM load into both registers, DeInterleave in place, store the
+// low halves (MaskPattern::H = first 32 lanes) - the src window is never
+// over-read. repeatRegs is the replaced call's GatherMaskParams.repeatTimes
+// (full 256B registers); kStoreEven/kStoreOdd pick which stream is stored
+// (pass nullptr for the discarded side). u32 only: every call site gathers
+// fp32 bit patterns through a u32 view, matching the B32 (4-byte) interleave
+// unit.
+template <bool kStoreEven, bool kStoreOdd>
+__aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ uint32_t *dstOdd,
+                                          __ubuf__ uint32_t *src, uint16_t repeatRegs)
+{
+    constexpr uint32_t ElePerReg = GetVecLen() / sizeof(uint32_t);  // 64 on dav_3510
+    Reg::RegTensor<uint32_t> reg0;
+    Reg::RegTensor<uint32_t> reg1;
+    Reg::MaskReg fullMask = Reg::CreateMask<uint32_t>();
+    const uint32_t pairs = repeatRegs / 2;
+    for (uint32_t i = 0; i < pairs; ++i) {
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_DINTLV_B32>(reg0, reg1,
+                                                                 src + i * 2 * ElePerReg);
+        if constexpr (kStoreEven) {
+            Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(dstEven + i * ElePerReg, reg0,
+                                                                 fullMask);
+        }
+        if constexpr (kStoreOdd) {
+            Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(dstOdd + i * ElePerReg, reg1,
+                                                                 fullMask);
+        }
+    }
+    if (repeatRegs % 2 == 1) {
+        const uint32_t srcOff = pairs * 2 * ElePerReg;
+        const uint32_t dstOff = pairs * ElePerReg;
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(reg0, src + srcOff);
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(reg1, src + srcOff);
+        Reg::DeInterleave(reg0, reg1, reg0, reg1);
+        Reg::MaskReg halfMask = Reg::CreateMask<uint32_t, Reg::MaskPattern::H>();
+        if constexpr (kStoreEven) {
+            Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(dstEven + dstOff, reg0, halfMask);
+        }
+        if constexpr (kStoreOdd) {
+            Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(dstOdd + dstOff, reg1, halfMask);
+        }
+    }
+}
+#endif  // __DAV_C310_VEC__
+
 // Mask-register state helpers below program the same set_vector_mask register
 // through the public AscendC state API (basic_api/kernel_common.h:
 // SetVectorMask<T>(high, low) / ResetMask() / SetMaskNorm()); callers still
-// consume the register via the non-deprecated GatherMask immediate form (impl
-// programs set_vector_mask(0, mask) around vreducev2 and leaves the (0, mask)
-// residue for the call-site restore lines) and Level-0 isSetMask=false calls,
-// so the register semantics must stay bit-identical.
+// consume the register through Level-0 isSetMask=false calls, and on dav_c220
+// through the deprecated GatherMask 1:1 form, whose bare vreducev2 reads the
+// ambient register as its window and leaves it untouched (zero side effects -
+// the pinned window before the call doubles as the state for whatever
+// follows). dav_c310's KmGatherMaskDintlv takes its masks as instruction
+// operands and never touches the register, so the register semantics must
+// stay bit-identical for both arches.
 // The 1-arg SetVectorMask<T>(len) public form is NOT used: it special-cases
 // len==typeLen/len>=128 into a full mask (AscendCUtils::SetMask), which
 // differs from this pure bit-mask computation.

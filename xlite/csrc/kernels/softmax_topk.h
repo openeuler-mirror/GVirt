@@ -93,11 +93,11 @@ public:
     __aicore__ inline void Run()
     {
         SetAtomicNone();
-        // Mask state: SelectTopK's GatherMask leaves the (0, mask) residue in
-        // the mask register (the restore lines below clean it up), and the
-        // kernel_macro.h ReduceMax/ReduceSum/MrgSort helpers follow the "enter
-        // with set_mask_norm, leave with the full mask restored" convention, so
-        // the global mask init stays.
+        // Mask state: the kernel_macro.h ReduceMax/ReduceSum/MrgSort helpers
+        // follow the "enter with set_mask_norm, leave with the full mask
+        // restored" convention, and the GatherMask fork (dav_c220 window pin /
+        // dav_c310 DINTLV) relies on the normal/full-mask entry state like the
+        // Level-0 calls below, so the global mask init stays.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // Prepare the identity indices, shared by all tokens.
@@ -264,24 +264,22 @@ public:
         LocalTensor<float> topSort;
         MrgSort(sortTmpUb, sortMrgTmpUb, nSortScores / SORT_BLOCK_SIZE, topSort, topK);
         PipeBarrier<PIPE_V>();
-        // Extract the index payload.
-        // GatherMask pattern 2 (odd lanes) takes the index of each (score,
-        // index) pair, pattern 1 (even lanes) the score/weights payload; the
-        // per-repeat element budget is the full 64-lane window (the calls run
-        // under the pinned full mask). The dav_c220 impl switches to count-mask
-        // mode and programs set_vector_mask(0, mask) around vreducev2, leaving
-        // the (0, mask) residue in the register (SetMaskNorm only switches back
-        // to normal mode), so the full-mask restore below is mandatory.
-        uint64_t rsvdCnt = 0;
-        // Pattern-form src0 (topSort) sits in the capped low-region layout; the
-        // dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(indicesTopKUb, topSort.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        // Extract the index payload (pattern 2 = odd lanes) and the weights
+        // payload (pattern 1 = even lanes) under the pinned full mask; one
+        // dav_c310 DINTLV load feeds both extractions (reg0 = even/weights,
+        // reg1 = odd/indices). Arch rationale in kernel_macro.h:
+        // KmGatherMask / KmGatherMaskDintlv.
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(indicesTopKUb, topSort.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, 1, 8, 0));
         PipeBarrier<PIPE_V>();
-        // Extract the weights payload.
-        GatherMask(weightsTopKUb.ReinterpretCast<uint32_t>(), topSort.ReinterpretCast<uint32_t>(),
-                   (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        KmGatherMask(weightsTopKUb.ReinterpretCast<uint32_t>(), topSort.ReinterpretCast<uint32_t>(),
+                     (uint8_t)1, GatherMaskParams(1, 1, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)weightsTopKUb.GetPhyAddr(),
+                                       (__ubuf__ uint32_t *)indicesTopKUb.GetPhyAddr(),
+                                       (__ubuf__ uint32_t *)topSort.GetPhyAddr(), 1);
+#endif
         PipeBarrier<PIPE_V>();
         // weights.sum(dim=-1, keepdim=True)
         ReduceSum(reduceTmpUb, weightsTopKUb, topK);

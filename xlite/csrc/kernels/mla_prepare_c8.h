@@ -59,9 +59,10 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
 
     // Ping-pong UB windows (byte offsets from the window start). The raw __ubuf__
-    // pointers feed the retained raw-signature helpers (KmUbView for GatherMask,
-    // norm.h reduce_sum/duplicate_item); the LocalTensor views serve the count
-    // APIs. packed holds [latent int8 | pe Dtype | scale float];
+    // pointers feed the retained raw-signature helpers (KmUbView for the
+    // dav_c220 GatherMask views, raw pointers for the dav_c310 DINTLV
+    // de-interleave, norm.h reduce_sum/duplicate_item); the LocalTensor views
+    // serve the count APIs. packed holds [latent int8 | pe Dtype | scale float];
     // peUb/scaleUb bind its interior slots.
     uint32_t inputBytes = ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t normalizedBytes = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
@@ -124,9 +125,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     off += VECTOR_REPEAT_BYTESIZE;
     LocalTensor<half> halfUb(TPosition::VECCALC, (uint32_t)off, groupSize);
     off += groupSize * sizeof(half);
-    // GatherMask pattern-form src0 (x/trig) and the dummy src1 (src0 + 4096B)
-    // must stay inside UB: keep the whole layout below the guard line — see
-    // UB_GATHERMASK_GUARD in kernel_macro.h.
+    // GatherMask src0 windows (x/trig) stay inside UB: keep the whole layout
+    // below the guard line (conservative headroom) — see UB_GATHERMASK_GUARD
+    // in kernel_macro.h.
     assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
 
     // Loop-invariant GatherMask operands, built once instead of per task
@@ -244,24 +245,29 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             Cast(xUb, inputsUb[curr][latentDim], RoundMode::CAST_NONE,
                  ropeRepeat * VECTOR_MAX_NUM_OF_FP32);
             PipeBarrier<PIPE_V>();
-            // GatherMask de-interleaves the RoPE lanes: pattern 1 (0x5555) selects
-            // even lanes, pattern 2 (0xaaaa) odd lanes; geometry is 32B blocks, 8
-            // blocks per repeat (256B window), full 64-lane input budget per repeat.
-            // Mask side effect: the dav_c220 impl drives vreducev2 through
-            // set_vector_mask(0, mask) in count-mask mode, and its trailing
-            // SetMaskNorm restores only the mode, not the mask value -- the (0, mask)
-            // residue does not self-recover, so the full mask is restored after this
-            // 4-call group.
-            uint64_t rsvdCnt = 0;
-            GatherMask(ropeEvenKm, xKm, (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
-            GatherMask(ropeOddKm, xKm, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
-            GatherMask(ropeCosKm, trigKm[curr], (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
-            GatherMask(ropeSinKm, trigKm[curr], (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                       GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0), rsvdCnt);
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            // Pattern 1 (0x5555) selects the even lanes, pattern 2 (0xaaaa)
+            // the odd lanes - the RoPE de-interleave under the pinned full-mask
+            // ambient. Both fork paths leave the mask register untouched and
+            // write the dense prefix; the count-API Muls below read only
+            // [0, ropeDim/2) (arch rationale in kernel_macro.h:
+            // KmGatherMask / KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+            KmGatherMask(ropeEvenKm, xKm, (uint8_t)1,
+                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
+            KmGatherMask(ropeOddKm, xKm, (uint8_t)2,
+                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
+            KmGatherMask(ropeCosKm, trigKm[curr], (uint8_t)1,
+                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
+            KmGatherMask(ropeSinKm, trigKm[curr], (uint8_t)2,
+                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
+#else  // __DAV_C310_VEC__
+            KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)ropeBase,
+                                           (__ubuf__ uint32_t *)(ropeBase + ropeStep),
+                                           (__ubuf__ uint32_t *)x, (uint16_t)ropeRepeat);
+            KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep),
+                                           (__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep),
+                                           (__ubuf__ uint32_t *)trig[curr], (uint16_t)ropeRepeat);
+#endif
             PipeBarrier<PIPE_V>();
             // Only [0, ropeDim/2) lanes participate; the count APIs restore their
             // own masks.
