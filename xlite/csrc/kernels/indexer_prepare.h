@@ -63,10 +63,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 
     // The following UB layout is designed for NPU arch 220*
     // The top-down region grows from UB_SIZE - UB_GATHERMASK_GUARD (not
-    // UB_BANKGROUP_ROW_SIZE): out_float below is the pattern-form GatherMask
-    // src0 for the in_even/in_odd split, and the dummy src1 (src0 + 4096B,
-    // see kernel_macro.h) must stay inside the UB window for the hardware
-    // address check — subsumes the old 512B bank-group reservation.
+    // UB_BANKGROUP_ROW_SIZE): conservative headroom kept for layout stability
+    // (see UB_GATHERMASK_GUARD in kernel_macro.h; subsumes the old 512B
+    // bank-group reservation); out_float below is the GatherMask src0 for
+    // the in_even/in_odd split.
     uint64_t off = 0, invoff = UB_SIZE - UB_GATHERMASK_GUARD;
     uint32_t norm_size_row =
         ROUND_UP(norm_dim * sizeof(float) + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
@@ -321,30 +321,33 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         // freqs: separate into sin/cos
-        SetMask(rope_dim);
         // [cos(k/(theta^(2t/dim))]
-        // Pattern-form GatherMask: pattern 1 (0x5555) picks the even lanes, pattern 2
-        // (0xaaaa) the odd lanes; stride/repeat stay in 32B blocks (8 blocks per 256B
-        // repeat window) and the result lands dense in dst. The mask argument is the
-        // per-repeat input element budget: the SetMask(rope_dim) window does not
-        // truncate this de-interleave (each repeat yields 32 <= in-window active lanes
-        // and consumers read only the first rope_dim/2), so the full 64-lane window
-        // reproduces the effective prefix. Mask side effect: the dav_c220 impl switches
-        // to count-mask mode and programs set_vector_mask(0, mask) around vreducev2;
-        // the trailing SetMaskNorm only restores normal mode without resetting the
-        // mask value — the (0, mask) residue does not self-recover, and the full-mask
-        // restore below is its cleanup.
-        uint64_t rsvdCnt = 0;
-        GatherMask(cosFloatU32, freqsU32Ub[curr], (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0), rsvdCnt);
+        // Pattern 1 (0x5555) picks the even lanes, pattern 2 (0xaaaa) the odd
+        // lanes; the result lands dense in dst and consumers read only the
+        // first rope_dim/2. dav_c220 takes the window from the SetMask(rope_dim)
+        // ambient (vreducev2 reads the register); the full-mask restore below
+        // re-widens it for the CCE-surface helpers. Arch rationale in
+        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv.
+#if defined(__DAV_C220_VEC__)
+        SetMask(rope_dim);
+        KmGatherMask(cosFloatU32, freqsU32Ub[curr], (uint8_t)1,
+                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
         // [sin(k/(theta^(2t/dim)]
-        GatherMask(sinFloatU32, freqsU32Ub[curr], (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0), rsvdCnt);
+        KmGatherMask(sinFloatU32, freqsU32Ub[curr], (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)cosFloatU32.GetPhyAddr(),
+                                       (__ubuf__ uint32_t *)sinFloatU32.GetPhyAddr(),
+                                       (__ubuf__ uint32_t *)freqsU32Ub[curr].GetPhyAddr(),
+                                       (uint16_t)rope_repeat);
+#endif
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // release ub_freqs[curr]
 
         PipeBarrier<PIPE_V>();
         // The full-mask restore stays for the retained CCE-surface helpers below
-        // (reduce_sum/duplicate_item/ConvertInput read the mask register state).
+        // (reduce_sum/duplicate_item/ConvertInput read the mask register state):
+        // on dav_c220 it also undoes the SetMask(rope_dim) window; on dav_c310
+        // the DINTLV path leaves the ambient untouched and this re-pins it.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
         // BEGIN: muls
@@ -408,24 +411,22 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 
         // BEGIN: rope
         // DSA indexer K layout is [rope | nope]: RoPE applies to the FIRST rope_dim elements
+        // [x0, x2, x4, ...] — pattern 1/2 de-interleave on the src0 (out_float)
+        // window, same fork as the cos/sin split above. Both fork paths leave
+        // the ambient untouched and the Level-2 count APIs below manage their
+        // own masks, so no trailing restore is needed.
+#if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);  // rope_fim must not be 0
-        // [x0, x2, x4, ...]
-        // [x0, x2, x4, ...] — pattern-form GatherMask on the src0 (out_float) window,
-        // same pattern semantics and mask-residue side effect as the cos/sin split
-        // above. Restore SetMask(rope_dim) after the two calls: the (0, mask) residue
-        // does not self-recover, and the Level-2 count APIs below manage their own
-        // masks. rsvdCnt reuses the cos/sin output slot (pure out-param: the impl
-        // clears AR before writing it back).
-        rsvdCnt = 0;
-        // src0 (out_float) lives in the top-down region, which grows from
-        // UB_SIZE - UB_GATHERMASK_GUARD — the pattern-form dummy src1
-        // (src0 + 4096B, see kernel_macro.h) stays inside the UB window.
-        GatherMask(inEvenU32, outFloatU32, (uint8_t)1, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0), rsvdCnt);
+        KmGatherMask(inEvenU32, outFloatU32, (uint8_t)1,
+                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
         // [x1, x3, x5, ...]
-        GatherMask(inOddU32, outFloatU32, (uint8_t)2, true, VECTOR_MAX_NUM_OF_FP32,
-                   GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0), rsvdCnt);
-        SetMask(rope_dim);
+        KmGatherMask(inOddU32, outFloatU32, (uint8_t)2,
+                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<true, true>(
+            (__ubuf__ uint32_t *)inEvenU32.GetPhyAddr(), (__ubuf__ uint32_t *)inOddU32.GetPhyAddr(),
+            (__ubuf__ uint32_t *)outFloatU32.GetPhyAddr(), (uint16_t)rope_repeat);
+#endif
         PipeBarrier<PIPE_V>();
         // Only [0, rope_dim / 2) lanes participate; each Level-2 call restores the
         // full mask itself.
@@ -496,9 +497,10 @@ __aicore__ inline void indexer_prepare(
     float scale = 1.0f, uint32_t top_k = 2048, bool is_long = false)
 {
     SetAtomicNone();
-    // The raw mask init stays: the retained CCE-surface consumers below (GatherMask
-    // leaves (0, mask) residue; norm.h reduce_sum/duplicate_item and the Level-0 Casts
-    // inside ConvertInput/ConvertOutput read the mask register state).
+    // The raw mask init stays: the retained CCE-surface consumers below (the
+    // dav_c220 GatherMask window pins read the ambient; norm.h
+    // reduce_sum/duplicate_item and the Level-0 Casts inside
+    // ConvertInput/ConvertOutput read the mask register state).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 

@@ -416,20 +416,18 @@ public:
             PipeBarrier<PIPE_V>();
         }
 
-        // top-K indices (GatherMask pattern 2 = index payload), then gather original weights.
-        // GatherMask pattern 2 (odd lanes) extracts the topK index payload from
-        // the fully merged (score, index) run; the per-repeat element budget is
-        // the full 64-lane window (the call runs under the pinned full mask).
-        // The dav_c220 impl switches to count-mask mode and programs
-        // set_vector_mask(0, mask) around vreducev2, leaving the (0, mask)
-        // residue in the register (SetMaskNorm only switches back to normal
-        // mode), so the full-mask restore below is mandatory.
-        uint64_t rsvdCnt = 0;
-        // Pattern-form src0 (sortMrgTmp) sits in the capped low-region layout;
-        // the dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        // top-K indices (pattern 2 = index payload), then gather original weights.
+        // Pattern 2 (odd lanes) extracts the topK index payload from the fully
+        // merged (score, index) run under the pinned full mask; both fork paths
+        // leave the ambient untouched and keep the dense dst (see
+        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, 1, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)indicesTopKUb.GetPhyAddr(),
+                                        (__ubuf__ uint32_t *)sortMrgTmpUb.GetPhyAddr(), 1);
+#endif
         PipeBarrier<PIPE_V>();
         GatherWeights();
     }

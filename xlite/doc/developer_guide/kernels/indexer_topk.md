@@ -184,7 +184,7 @@ C8 的 fp32 scores 直接搬入 `mrgSortBuf0Ub`,`inUb[0]/inUb[1]` 交替暂存 f
    - 非 `isFirst` 且 `kvSplit=0`:首个非首位置读前 `WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 等待上一 chunk 调用(同核)里 `lastTopk` 的 MTE3 写完成;非 `isFirst` 且 `kvSplit=1`:首个非首位置前 `WaitPrevCore()` 自旋等待接办上一 chunk 的 block 完成并发布候选(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `if (kvSplit) { WaitPrevCore(); ... } else { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5); }`);随后搬入 `lastSortUb[curr]`(`lastSortLen = MIN(topK, kvOffset)` 对),`MrgSort(totalSortUb, {localSort, lastSortUb}, ...)` 二路归并(AscendC 6 参公共重载,`validBit=0b11`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `MrgSort(totalSortUb, srcList, elementLengths, sortedNum, 0b11, 1)` 二路归并段);
    - `isFirst`:`totalSortUb` 已由步骤 3 直接得到;
 5. **中间结果传递**(`!isFinal`):把 `totalSortUb` 的前 `MIN(topK, totalSortLen)` 对(值,索引)写入 `lastTopk + idx*topK*2`,供下一个 KV tile 读回融合(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `DataCopyPad(lastTopkGm[(uint32_t)(idx * topK * 2)], totalSortUb.ReinterpretCast<uint32_t>()`)。`kvSplit=0` 时本次调用处理到 tile 内最后一个 query 位置(`idx == queryLen - 1`)且该位置非 final 时,同分支内 `SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5)` 完成与下一调用 wait 的配对(见下文 fence 小节);`kvSplit=1` 时最后一个 query(`idx == queryLen - 1`)处理完后 `SetNextCore()` 唤醒接办下一 chunk 的 block(内置 `PipeBarrier<PIPE_ALL>()` 保证写完成),kernel 尾部按 `resetPrevCore` 标志 `ResetPrevCore()` 清零上一 block 的 flag 供下次 launch 复用。MTE3 异步读 `totalSortUb` 的释放等待用 `totalSortOnHold` 标记**推迟到下次真正要写它之前**(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `totalSortOnHold` 标记多处 `WaitFlag<HardEvent::MTE3_V>(EVENT_ID2)` / `SetFlag<HardEvent::MTE3_V>(EVENT_ID2)`),避免空等;
-6. **末 tile 收尾**(`isFinal`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `isFinal` 末 tile 收尾段 `GatherMask(mrgSortBuf0U32` / `Muls(totalSortUb, mrgSortBuf0Ub, -1.0f` / `Sort32 + MrgSort` 按索引升序):`GatherMask` pattern 形式从 `totalSort` 抽出索引载荷;由于 `vbitsort`(`Sort32` 落同一原语)按 **float** 键比较(位 cast 的 int 仅在符号位为 0 时保序),而 topK id 可为任意 `[0, p0]` 值,这里将非负索引按位视作 float,乘 `-1` 作为排序键(其降序即 id 升序),对 topK 个候选走 `Sort32 + MrgSort` **按索引从小到大**排列,再 `GatherMask` 抽出原始索引,经 `outUb[curr]` 的 `DataCopyPad` 写到 `topkIndices + idx*topK`。最终输出为**按索引升序**的 topK 位置列表(测试按集合比较稀疏行、稠密行按模板精确比较,`tests/kernels/indexer_topk.py`;`gather_sparse_kv_cache` 顺序无关地消费稀疏行——升序/降序/乱序均可,运行时检测连续段组 burst——稠密行则依赖模板头部 `[0, p0]` 有效这一约定)。
+6. **末 tile 收尾**(`isFinal`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`,关键字 `isFinal` 末 tile 收尾段 `KmGatherMask(mrgSortBuf0U32` / `Muls(totalSortUb, mrgSortBuf0Ub, -1.0f` / `Sort32 + MrgSort` 按索引升序):奇 lane 抽取(分叉同上)从 `totalSort` 抽出索引载荷;由于 `vbitsort`(`Sort32` 落同一原语)按 **float** 键比较(位 cast 的 int 仅在符号位为 0 时保序),而 topK id 可为任意 `[0, p0]` 值,这里将非负索引按位视作 float,乘 `-1` 作为排序键(其降序即 id 升序),对 topK 个候选走 `Sort32 + MrgSort` **按索引从小到大**排列,再按奇 lane 抽取(分叉同上)取出原始索引,经 `outUb[curr]` 的 `DataCopyPad` 写到 `topkIndices + idx*topK`。最终输出为**按索引升序**的 topK 位置列表(测试按集合比较稀疏行、稠密行按模板精确比较,`tests/kernels/indexer_topk.py`;`gather_sparse_kv_cache` 顺序无关地消费稀疏行——升序/降序/乱序均可,运行时检测连续段组 burst——稠密行则依赖模板头部 `[0, p0]` 有效这一约定)。
 
 ### KV tile 间候选传递与定序(按模式)
 
@@ -202,7 +202,7 @@ C8 的 fp32 scores 直接搬入 `mrgSortBuf0Ub`,`inUb[0]/inUb[1]` 交替暂存 f
 
 ### V4.1 candidate 两级 top-k(mode 1 源 / mode 2 消费,可选)
 
-> 本节代码随 !731 合入后按本文件既有路线 A 约定完成 CCE→AscendC 移植(与上表同款映射:组池化 `vcgmax` → `ReduceDataBlock<ReduceType::MAX, float, float, false>`、掩码广播 `vbrcb` → `Brcb`、ramp `vconv_s322f32` → `Cast(CAST_NONE)`、接力合并 `vmrgsort4` → 6 参 `MrgSort`、emit 两处 `vreducev2` → `GatherMask` 立即数形态;`SetMask` 窗口尾段 → Level-0 `mask[]` 形态;`candidates`/`candidateRelay` 的 `Copy*Aligned` → `DataCopyPad`,前者 int32 视图、后者 u32 视图)。下文原语名按算法语义保留 CCE 称呼。
+> 本节代码随 !731 合入后按本文件既有路线 A 约定完成 CCE→AscendC 移植(与上表同款映射:组池化 `vcgmax` → `ReduceDataBlock<ReduceType::MAX, float, float, false>`、掩码广播 `vbrcb` → `Brcb`、ramp `vconv_s322f32` → `Cast(CAST_NONE)`、接力合并 `vmrgsort4` → 6 参 `MrgSort`、emit 两处 `vreducev2` → `KmGatherMask`/`KmGatherMaskDintlv` 分叉;`SetMask` 窗口尾段 → Level-0 `mask[]` 形态;`candidates`/`candidateRelay` 的 `Copy*Aligned` → `DataCopyPad`,前者 int32 视图、后者 u32 视图)。下文原语名按算法语义保留 CCE 称呼。
 
 V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candidateBlockSize=bs=8` 分组,源层(`candidate_source_layer`,V4.1 config 的 L20)的 indexer_topk 调用以 `candidate_mode=1` 输出每行 top-`W=candidateTopkBlocks` 个候选组 id;后续消费层以 `candidate_mode=2` 在排序前把非候选组的得分降级为 `NEG_HUGE=-1e30`——降级值仍高于 `FLOAT_MIN` 垫,故当候选不足时会以填充身份漏进 top-k(参考实现的 `where(...)` 行为,候选优先、其后接漏入的非候选填充)。与参考实现(`deepseek_v4_1.py` / `dsa_v41.py`)语义一致。candidate 关闭时(`candidate_mode=0`)与既有行为完全一致。
 
@@ -250,7 +250,7 @@ V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candida
 | `vbrcb(isOut, acc, 1, 8, groupsPerChunk/8)`(mode 2 掩码广播,!731 增量) | `Brcb`(u32 同址视图 + `BrcbRepeatParams(1, 8)`) | 落同一条 vbrcb 原语,dstBlk/dstRep 原值传递;impl 入口 ResetMask 在全掩码状态下为 no-op |
 | `vconv_s322f32(rampF, rampI, gRep, 1,1,8,8)`(candidate ramp,!731 增量) | `Cast(CAST_NONE, count 包络)` | 同宽 s32→f32 整数语义转换,impl 直落 vconv_s322f32 |
 | `vmrgsort4(mergeOut, {candLocal, relayStage}, len\|len<<16, …)`(candidate 接力合并,!731 增量) | `MrgSort` 6 参公共重载 | 同 topK 主路径判据;src1 走 `lastSortUb[1-curr]`(接力暂存借用位) |
-| `vreducev2` ×2(CandidateEmit 抽 id/输出行,!731 增量) | `GatherMask` A5 立即数形态(pattern 2) | 同末 tile 收尾两处的判据与形态,调用后恢复全掩码 |
+| `vreducev2` ×2(CandidateEmit 抽 id/输出行,!731 增量) | `KmGatherMask`/`KmGatherMaskDintlv` 分叉(pattern 2) | 同末 tile 收尾两处的判据与形态;c220 deprecated 1:1 零掩码副作用、C310 DINTLV 不触掩码寄存器,恢复行随分叉删除 |
 | `SetMask(N)` + `vector_dup(…, 1,1,1,8,0)` + 恢复(candidate gap 垫/尾段,!731 增量) | `Duplicate` Level-0 `mask[]` 形态 + 保留 `set_vector_mask(-1,-1)` 恢复行 | mask[0]=低 N 位(`SetMask` 语义)、mask[1]=0;元素粒度基址非 32B 对齐,不能折叠 count |
 | `SetMask(remain)` + 尾段 `vsub/vmul/vadd(…, 1, 1,1,1,8,8,8)`(mode 2 尾段,!731 增量) | `Sub/Mul/Add` Level-0 `mask[]` + `BinaryRepeatParams(1,1,1,8,8,8)` | mask 折叠进各调用实参,恢复行原样保留 |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(candidateRelay/candidates 行,!731 增量) | `DataCopyPad`(b32 原语,同字节) | `candidatesGm` 为 int32(有符号 -1 pad 比较)、`candidateRelayGm` 为 u32(匹配 `lastSortUb`/`totalSortUb` 调用点派生的 u32 同址视图同 dtype 面) |
@@ -260,12 +260,12 @@ UB 侧为"单一视图"模式:全部槽位(in/lastSort/out/sortIndices/defaultTo
 
 **有意保留的 CCE 表面**(与树归约同类;`ffts` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 
-- `vreducev2` ×2(末 tile 收尾抽索引载荷):R16 已换 AscendC **GatherMask 非弃用立即数形态**(`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`)——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2,末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值,寄存器残留 (0, mask),两处调用点以既有恢复行复位全掩码;deprecated 1:1 形态虽零掩码副作用,但 dav_3510 无 `GatherMaskImpl` 实现(A5 编译不过),不用;
+- `vreducev2` ×2(末 tile 收尾抽索引载荷)与 CandidateEmit 两处:双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针(507035 越界实证));dav_c310 无 1:1 `GatherMaskImpl`、非弃用立即数形态会改写掩码寄存器并借用 UB 顶 32B tempBuf(自管 UB 布局的隐性预留),走 Reg 层 **`KmGatherMaskDintlv`**(`vlds DIST_DINTLV_B32` 解交织:一条 load 出偶/奇两流,零掩码指令/零 tempBuf/零残留,稠密输出包络 32×repeat 元素不变);
 - `kernel_macro.h` 的 `MrgSort` 树归并 helper ×3:保留原样但已张量化(`LocalTensor` 形参 + `LocalTensor` 引用出参,`mrgSortBuf0Ub/1Ub`、`totalSortUb` 直接实参,`preferredDst` 为张量指针;`localSortUb`/`indexSortedUb` 出参张量直接喂 AscendC 调用);
 - 跨核同步 `ffts_cross_core_sync` / `wait_flag_dev`(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);flag 数组 `a2vSyncFlag`/`v2aSyncFlag` 相应统一为裸 flag id({0,1}/{2,3}),config 编码由 `CrossCoreSetFlag<2, PIPE_*>` 模板实参内部完成。
 - `block_idx`/`block_num`:**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);`GetSubBlockIdx` 为 1:1 可安全替换;
 - `set_padding`/`set_nd_para`(CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(未迁移的 attention/cxa/mla_v2 同款保留);
-- `set_mask_norm()`+`set_vector_mask(-1,-1)` 全局初始化与 Level-0 Duplicate 后的恢复行:GatherMask 非弃用形态调用后寄存器残留 (0, mask) 不自恢复(恢复行为其善后)、MrgSort helper、ConvertInput(Level-0 Cast)两类调用面均不自管掩码。
+- `set_mask_norm()`+`set_vector_mask(-1,-1)` 全局初始化:MrgSort helper、ConvertInput(Level-0 Cast)两类调用面不自管掩码,c220 分叉的 deprecated 1:1 形态按 ambient 取全掩码窗口(判据);(0, mask) 残留已不存在,原善后恢复行已随分叉删除。
 
 **迁移注意事项(备案)**:
 

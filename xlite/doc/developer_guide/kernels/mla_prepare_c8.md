@@ -85,7 +85,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | 迁移点 | AscendC 处理 |
 |---|---|
 | `norm<Dtype>` 子函数调用与 `coreOffset` 接力 | 原样保留（norm.h 归后续轮次；其入口/出口自管 mask 与 atomic 状态，kernel 主体不重复初始化） |
-| `vreducev2`（偶/奇分离原语） | R16 已换 AscendC **GatherMask 非弃用立即数形态**（`GatherMask(dst, src0, src1Pattern, reduceMode, mask, GatherMaskParams, rsvdCnt)`）——dav_c220 impl 先按 reduceMode 切计数掩码模式、以 `set_vector_mask(0, mask 实参)` 驱动后直发同一条 vreducev2，末尾 `SetMaskNorm` 仅切回 normal 模式、不重置掩码值，寄存器残留 (0, mask)，本组 4 条调用后统一恢复全掩码；deprecated 1:1 形态虽零掩码副作用，但 dav_3510 无 `GatherMaskImpl` 实现（A5 编译不过），不用；其前后 mask 状态与迁移前一致（Level-2 调用后恒为全位掩码） |
+| `vreducev2`（偶/奇分离原语） | 双架构分叉（`__DAV_C220_VEC__` / `__DAV_C310_VEC__`，掩码舞蹈与 (0, mask) 残留一并不再存在）：dav_c220 走 **GatherMask deprecated 1:1 形态**（`GatherMask(dst, src0, src1 同址, pattern, GatherMaskParams)`——impl 直发裸 vreducev2、零掩码副作用，窗口取调用方 ambient（本组为入口钉住的全位掩码）；src1 显式同址绑定，勿用 4 参形态的 +4KB 派生哑指针（507035 越界实证））；dav_c310 无 1:1 `GatherMaskImpl`、非弃用立即数形态会改写掩码寄存器并借用 UB 顶 32B tempBuf（自管 UB 布局的隐性预留），改走 Reg 层 **`vlds DIST_DINTLV_B32` 解交织**（kernel_macro.h 的 `KmGatherMaskDintlv`：一条 load 出偶/奇两流、零掩码指令/零 tempBuf/零残留，产出稠密前缀与 vreducev2 一致，下游 count-API Muls 只读前 ropeDim/2） |
 | norm.h 的 `reduce_sum` / `duplicate_item` | 原样保留裸指针调用（共享 helper 归 norm 轮次；两者在全位掩码下工作，`ReduceSum` 树归约自管掩码） |
 | 共享 helper `mla_cache_c8_quant` | `LocalTensor` 形参（R6 AscendC 化、现已张量化签名，内部自管 mask） |
 | `ConvertInput`（升精度 vconv） | `Cast(..., RoundMode::CAST_NONE, 包络)`；KV 行与权重用 `repeat*64`（host 强制 `latentDim%128==0`，包络=精确），RoPE 行用 `ropeRepeat*64`（`ropeDim` 可非 64 倍数，如 144/32，包络覆盖余数 lane——块取整写回依赖包络刷新的原则） |
@@ -95,7 +95,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | `vmul`/`vdiv`/`vadds`/`vsqrt`/`vconv_f322f16o`/`vconv_f162s8r` | `Mul`/`Div`/`Adds`/`Sqrt`/`Cast(ODD)`/`Cast(RINT)`，count 全部取原 repeat 包络（f162s8 用 `groupSize`，包络=精确） |
 | `CopyGmToUbufAligned` / `CopyUbufToGmAligned` | count 形态 `DataCopy`（latentDim/ropeDim*2/trig 恒 32B 整倍，原分派恒走块计数路径）；scale 写回字节粒度 → `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`（blockLen 字节语义，同 mla_cache_c8） |
 | GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | `slotsGm.GetValue(i)` / `positionGm.GetValue(i)`（`GlobalTensor` 入口绑定一次；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
-| UB 裸指针与 AscendC 视图双绑定 | `trig`/`x`/`tmp` 保留裸指针（供 GatherMask 的 KmUbView 同址绑定与 norm.h 裸指针 helper）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
+| UB 裸指针与 AscendC 视图双绑定 | `trig`/`x`/`tmp` 保留裸指针（供 dav_c220 GatherMask 的 KmUbView 同址绑定、dav_c310 DINTLV 解交织的裸指针实参与 norm.h 裸指针 helper）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`（MTE2_V/V_MTE2/MTE3_MTE2/V_MTE3/V_S，设置侧-等待侧与 CCE 参数序一致）/ `PipeBarrier<PIPE_V>()`，编排逐条平移 |
 

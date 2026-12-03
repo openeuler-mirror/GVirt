@@ -323,21 +323,23 @@ public:
         Sort32(sortTmpUb, groupScoresUb, indicesInUb,
                (int32_t)DIV_ROUND_UP(nTopkGroup, SORT_BLOCK_SIZE));
         PipeBarrier<PIPE_V>();
-        SetMask(nTopkGroup);
         // GatherMask pattern 2 (odd lanes) unpacks the group indices from the
-        // (score, index) pairs of the sort window. The mask is the per-repeat
-        // element budget: nTopkGroup*2 covers both lanes of each of the
-        // nTopkGroup pairs, so the squeeze emits exactly nTopkGroup indices.
-        // The dav_c220 impl switches to count-mask mode and programs
-        // set_vector_mask(0, mask) around vreducev2, leaving the (0, mask)
-        // residue in the register (SetMaskNorm only switches back to normal
-        // mode), so the full-mask restore below is mandatory.
-        uint64_t rsvdCnt = 0;
-        // Pattern-form src0 (sortTmpUb) sits in the capped low-region layout; the
-        // dummy src1 (src0 + 4096B) stays inside UB (UB_GATHERMASK_GUARD).
-        GatherMask(groupIndicesUb, KmUbView((__ubuf__ uint32_t *)sortTmpUb.GetPhyAddr(), 64),
-                   (uint8_t)2, true, nTopkGroup * 2, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
+        // (score, index) pairs of the sort window - exactly nTopkGroup indices.
+        // dav_c220: vreducev2 reads the SetMask(nTopkGroup) ambient as its
+        // window; the full-mask restore re-widens the register for the Level-0
+        // consumers below. dav_c310: the full-register odd stream carries the
+        // same first nTopkGroup indices as that window's squeeze (the ambient
+        // stays pinned full). Arch rationale in kernel_macro.h:
+        // KmGatherMask / KmGatherMaskDintlv.
+#if defined(__DAV_C220_VEC__)
+        SetMask(nTopkGroup);
+        KmGatherMask(groupIndicesUb, KmUbView((__ubuf__ uint32_t *)sortTmpUb.GetPhyAddr(), 64),
+                     (uint8_t)2, GatherMaskParams(1, 1, 8, 0));
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)groupIndicesUb.GetPhyAddr(),
+                                        (__ubuf__ uint32_t *)sortTmpUb.GetPhyAddr(), 1);
+#endif
         PipeBarrier<PIPE_V>();
 
         int block = DIV_ROUND_UP(nExpertsPerGroup * sizeof(float), BLOCK_SIZE);
@@ -411,15 +413,17 @@ public:
                        true);
         }
 
-        // GatherMask pattern 2 (odd lanes) extracts the topK index payload from
-        // the fully merged (score, index) run; the per-repeat element budget is
-        // the full 64-lane window (the call runs under the pinned full mask).
-        // Mask-residue handling as in CalcGroupScores: the full-mask restore
-        // below is mandatory.
-        uint64_t rsvdCnt = 0;
-        GatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, 1, 8, 0), rsvdCnt);
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        // Pattern 2 extracts the topK index payload from the fully merged
+        // (score, index) run under the pinned full mask; both fork paths
+        // leave the ambient untouched (see kernel_macro.h: KmGatherMask /
+        // KmGatherMaskDintlv).
+#if defined(__DAV_C220_VEC__)
+        KmGatherMask(indicesTopKUb, sortMrgTmpUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                     GatherMaskParams(1, 1, 8, 0));
+#else  // __DAV_C310_VEC__
+        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)indicesTopKUb.GetPhyAddr(),
+                                        (__ubuf__ uint32_t *)sortMrgTmpUb.GetPhyAddr(), 1);
+#endif
         PipeBarrier<PIPE_V>();
         DumpBuffer((__ubuf__ uint32_t *)indicesTopKUb.GetPhyAddr(), "indicesTopK 4", 160, 1, 0,
                    true);

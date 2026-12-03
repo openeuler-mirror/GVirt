@@ -1,6 +1,5 @@
 *__pycache__*/
-build/
-build_cache/
+build*/
 dist/
 extra-info/
 runtime/
