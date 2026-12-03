@@ -15,7 +15,7 @@ AIV 2b/2b+1:   dequant 镜像 walk (FP16 → BF16 原位, 乘 outScale)
 
 ## 输入输出参数
 
-Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, start, end, out_dim, in_dim, output, out_scale = None, weight_nz = False, transpose = False)`（`csrc/_C.cpp`）。kernel 签名见 `FUSED_GROUP_MATMUL_DEQUANT_FUNC_DEFINE` 宏（[csrc/kernels/fused_group_matmul_dequant.h](../../csrc/kernels/fused_group_matmul_dequant.h)）:
+Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, start, end, out_dim, in_dim, output, out_scale = None, weight_nz = False, transpose = False)`（`csrc/_C.cpp`）。kernel 签名见 `FUSED_GROUP_MATMUL_DEQUANT_FUNC_DEFINE` 宏（[csrc/kernels/fused_group_matmul_dequant.h](../../../csrc/kernels/fused_group_matmul_dequant.h)）:
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |---|---|---|---|---|
@@ -30,7 +30,7 @@ Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, star
 
 与串行链路的已知差异：动态 token 数收缩（`num`）不作用于本算子（与两段融合 group 算子一致，全部 m 行参与）。对齐约束：`in_dim % 32` 由量化侧入口保证（QuantDyn / 前移条件本身要求 hiddenSize%32==0）；`out_dim` 须满足 dequant 2D DMA 的 32B 列块约束（与独立 dequant 相同，GLM 形状天然满足）。
 
-测试参考：[tests/kernels/fused_group_matmul_dequant.py](../../tests/kernels/fused_group_matmul_dequant.py)，golden 为串行两 kernel 链（同一份 INT8 输入 + per-token scale），覆盖 nz/transpose/有/无 out_scale 交叉、零计数 expert、极小路由批（m=1/2/5/8，m<g 且 NZ 部署布局）、matmul k 分块路径（k 超单 tile k 预算触发 kLoop≥2）与长序列。perf 参考：[tests/performance/perf_fused_group_matmul_dequant.py](../../tests/performance/perf_fused_group_matmul_dequant.py)。
+测试参考：[tests/kernels/fused_group_matmul_dequant.py](../../../tests/kernels/fused_group_matmul_dequant.py)，golden 为串行两 kernel 链（同一份 INT8 输入 + per-token scale），覆盖 nz/transpose/有/无 out_scale 交叉、零计数 expert、极小路由批（m=1/2/5/8，m<g 且 NZ 部署布局）、matmul k 分块路径（k 超单 tile k 预算触发 kLoop≥2）与长序列。perf 参考：[tests/performance/perf_fused_group_matmul_dequant.py](../../../tests/performance/perf_fused_group_matmul_dequant.py)。
 
 ## 支持的数据类型
 
@@ -39,7 +39,7 @@ Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, star
 
 ## 实现原理
 
-实现位于 [csrc/kernels/fused_group_matmul_dequant.h](../../csrc/kernels/fused_group_matmul_dequant.h)，类模板 `FusedGroupMatmulDequant<int8_t, int32_t, half, bfloat16_t>`，AIC 侧复用 `GroupMatmul`，AIV 侧复用 `Dequant` 子算子原语。expert/tile 遍历的唯一事实来源是共享骨架 `GroupTileWalker`（`csrc/kernels/group_tile_walker.h`），骨架为纯遍历、不含任何跨核调用；C2V/V2C 双向同步是融合壳内显式调用（`SetC2VFlag`/`WaitC2VFlag`/`SetV2CFlag`/`WaitV2CFlag`，定义在骨架头 flag id 旁），两侧 tile 循环都由融合壳自带、完全对称：AIC 侧经 `GroupMatmul::BeginExpert` 绑定专家后每 tile `RunTileByIdx` → `SetC2VFlag()`，并按背压周期 `WaitV2CFlag()`；AIV 侧以父核索引播种同一骨架，每 tile 先 `WaitC2VFlag()` 再调 `Dequant::RunGroupExpertTile`（半行块反量化，内部含空尾跳过），并按同一周期 `SetV2CFlag()` ack——两侧的 tile 认领序列（含 `coreOffset` 相位与零计数专家跳过）由同一份骨架构造保证一致，C2V flag 的 set/wait 计数因此逐对平衡。
+实现位于 [csrc/kernels/fused_group_matmul_dequant.h](../../../csrc/kernels/fused_group_matmul_dequant.h)，类模板 `FusedGroupMatmulDequant<int8_t, int32_t, half, bfloat16_t>`，AIC 侧复用 `GroupMatmul`，AIV 侧复用 `Dequant` 子算子原语。expert/tile 遍历的唯一事实来源是共享骨架 `GroupTileWalker`（`csrc/kernels/group_tile_walker.h`），骨架为纯遍历、不含任何跨核调用；C2V/V2C 双向同步是融合壳内显式调用（`SetC2VFlag`/`WaitC2VFlag`/`SetV2CFlag`/`WaitV2CFlag`，定义在骨架头 flag id 旁），两侧 tile 循环都由融合壳自带、完全对称：AIC 侧经 `GroupMatmul::BeginExpert` 绑定专家后每 tile `RunTileByIdx` → `SetC2VFlag()`，并按背压周期 `WaitV2CFlag()`；AIV 侧以父核索引播种同一骨架，每 tile 先 `WaitC2VFlag()` 再调 `Dequant::RunGroupExpertTile`（半行块反量化，内部含空尾跳过），并按同一周期 `SetV2CFlag()` ack——两侧的 tile 认领序列（含 `coreOffset` 相位与零计数专家跳过）由同一份骨架构造保证一致，C2V flag 的 set/wait 计数因此逐对平衡。
 
 - **无 V2C 输入交接**：输入 `xQuant` 由前序 kernel（QuantDyn 或 dispatch 前移的 permutation）在同流上产出，流序保证可见性，AIC 进入即开始 group walk。旧三段融合核的 V2C 粗粒度 barrier（AIV `SyncAll<true>` 聚合 + flag 9，`PIPE_MTE3` 骑量化 store）随核内量化段一并删除。
 - **C2V per tile**（flag 8 挂 PIPE_FIX）：与两段融合 group 算子一致的已验证契约。AIC 侧**无退出回执**：MIX kernel 以全部核结束为准，AIC 可在配对 AIV 仍在 dequant 尾部 tile 时先行返回，与 dense 融合算子退出契约一致。
