@@ -310,11 +310,14 @@ private:
         // repeat step converts one DSA_GROUP_SIZE (128) slice with uniform
         // repeat strides (no row pitch), so a single Level-0 Cast under a full
         // mask covers the chunk -- Init asserts count * groupNum fits one
-        // call's uint8_t repeatTimes.
+        // call's uint8_t repeatTimes. isSetMask=false reads the Init-pinned full
+        // window: this Cast is the kernel's only mask-register writer after the
+        // entry pin (the Muls group below and all copies are false/non-vector).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Cast(halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),
-             UnaryRepeatParams{1, 1, (uint8_t)(groupSize * sizeof(half) / BLOCK_SIZE),
-                               (uint8_t)(groupSize / (BLOCK_SIZE / sizeof(int8_t)))});
+        Cast<half, int8_t, false>(
+            halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),
+            UnaryRepeatParams{1, 1, (uint8_t)(groupSize * sizeof(half) / BLOCK_SIZE),
+                              (uint8_t)(groupSize / (BLOCK_SIZE / sizeof(int8_t)))});
         PipeBarrier<PIPE_V>();
         uint32_t repeats = count * kvLoraRank / VECTOR_MAX_NUM_OF_FP32;
         ConvertInput(x, halfValues, repeats);

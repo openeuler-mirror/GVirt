@@ -259,17 +259,19 @@ public:
         PipeBarrier<PIPE_V>();
         // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
         // the row-gapped strides (16 vs 8) cannot fold to a count -> Level-0 with
-        // positional strides under the full bit mask.
+        // positional strides under the full bit mask. isSetMask=false: the stats
+        // group's trailing ResetMask above re-pinned the full window, and the
+        // false Muls in between do not touch the register.
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            Mul(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
-                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            Mul<float, false>(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
+                              BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
         PipeBarrier<PIPE_V>();
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            Add(xUb[off], xUb[off], biasUb[off], fullMask, (uint8_t)count,
-                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            Add<float, false>(xUb[off], xUb[off], biasUb[off], fullMask, (uint8_t)count,
+                              BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
         PipeBarrier<PIPE_V>();
         ConvertOutput(bfUb, xUb, count * norm_repeat);
@@ -291,16 +293,18 @@ public:
         PipeBarrier<PIPE_V>();
         // Row-gapped strides (dstRep 8 vs src0Rep 16, half-row vs row) and the query
         // broadcast (src1RepStride=0) cannot fold to a count -> Level-0 with
-        // positional strides.
-        Mul(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
-        Mul(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 8, isKey ? 8 : 0));
+        // positional strides. isSetMask=false: the full-mask Gathers above left
+        // the full window in the register, so no call re-emits it.
+        Mul<float, false>(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
+        Mul<float, false>(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, isKey ? 8 : 0));
         PipeBarrier<PIPE_V>();
-        Mul(otherUb, otherUb, ropeSignUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+        Mul<float, false>(otherUb, otherUb, ropeSignUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 0));
         PipeBarrier<PIPE_V>();
-        Add(xUb, tmpUb, otherUb, fullMask, (uint8_t)count, BinaryRepeatParams(1, 1, 1, 16, 8, 8));
+        Add<float, false>(xUb, tmpUb, otherUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 16, 8, 8));
         PipeBarrier<PIPE_V>();
         ConvertOutput(bfUb, xUb, count * calc_repeat);
     }
