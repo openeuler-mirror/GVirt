@@ -302,7 +302,8 @@ public:
 
         // Remaining full vbatch windows up to CHUNK_SIZE: 256B-aligned base, so
         // the count form's repeat x vbatch envelope converts to the Level-0 full
-        // mask form (reads the entry-pinned full window).
+        // mask form (reads the full window restored above; the entry pin itself
+        // was already overwritten by initTopk's even/odd windows).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Duplicate<Dtype, false>(scoresDtypeUb[(uint32_t)((chunk + 1) * vbatch)], min, fullMask,
                                 (uint8_t)repeat, (uint16_t)1, (uint8_t)8);

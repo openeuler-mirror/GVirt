@@ -1730,6 +1730,15 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
         throw std::invalid_argument(
             "DsaCpGatherMLA: incompatible query, cache or metadata geometry");
     }
+    // The per-query gather zero-fills each padded head row with a single
+    // repeat-bounded Duplicate (uint8_t repeatTimes): reject the wider rank up
+    // front instead of the kernel's run-time assert (real shapes run 512/768).
+    const uint32_t widerRank = kvLoraRank > ropeHeadDim ? kvLoraRank : ropeHeadDim;
+    if (widerRank > MAX_GATHER_PER_QUERY_RANK) {
+        throw std::invalid_argument(
+            "DsaCpGatherMLA: the wider of kvLoraRank/ropeHeadDim should be <= " +
+            std::to_string(MAX_GATHER_PER_QUERY_RANK));
+    }
     // Dense MLA pipelines one query's softmax with the next query's QK on
     // each cube core. Keep two queries per core in a group to enable that
     // overlap while bounding the expanded KV workspace.

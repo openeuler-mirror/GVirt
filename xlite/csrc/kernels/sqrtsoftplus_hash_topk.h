@@ -454,7 +454,8 @@ public:
         // the repeat re-read the same 32B block (indices repeat every 8 lanes);
         // Level-2 would normalize the stride and change behavior, so pass
         // Level-0 with the original strides. isSetMask=false reads the pinned
-        // full window (entry pin, or SelectTopK's post-GatherMask restore).
+        // full window (Run's entry pin; the KmGatherMask above is the
+        // deprecated 1:1 form with zero register side effects).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<int32_t, false>(sortMrgTmpUb.ReinterpretCast<int32_t>(),
                              indicesTopKUb.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,

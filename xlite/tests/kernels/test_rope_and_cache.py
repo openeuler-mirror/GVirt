@@ -6,7 +6,7 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-"""rope_and_cache vs torch reference: standard, mrope, pitched positions and caches.
+"""rope_and_cache vs torch reference: standard, mrope (interleaved and sectioned), pitched positions and caches.
 
 Collected by pytest; also directly executable:
 ``python tests/kernels/test_rope_and_cache.py``.
@@ -105,6 +105,33 @@ def apply_mrope_interleaved(x, freqs_cis, mrope_section, positions):
     cos = cos[pos_sel, lanes]  # [s, rot_dim/2]
     sin = sin[pos_sel, lanes]
     cos = torch.cat([cos, cos], dim=-1)  # [s, rot_dim]
+    sin = torch.cat([sin, sin], dim=-1)
+
+    rotary_dim = cos.shape[-1]
+    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+    x1 = x_rot[..., : x_rot.shape[-1] // 2]
+    x2 = x_rot[..., x_rot.shape[-1] // 2 :]
+    x_rot_half = torch.cat((-x2, x1), dim=-1)
+    x_rot_embedded = (x_rot * cos) + (x_rot_half * sin)
+    return torch.cat([x_rot_embedded, x_pass], dim=-1)
+
+
+def apply_mrope_sectioned(x, freqs_cis, h_range, w_range, positions):
+    """Reference for the non-interleaved (sectioned) mrope layout: freq channel
+    c in h_range/w_range picks position H/W (contiguous channel runs instead of
+    the 3-lane interleave); every other channel picks T. Same Neox half-split
+    rotation as apply_mrope_interleaved."""
+    t_pos, h_pos, w_pos = positions[0], positions[1], positions[2]
+    cos, sin = freqs_cis.chunk(2, dim=-1)
+
+    lanes = torch.arange(cos.shape[-1], device=freqs_cis.device)
+    is_h = (lanes >= h_range[0]) & (lanes < h_range[1])
+    is_w = (lanes >= w_range[0]) & (lanes < w_range[1])
+    pos_sel = torch.where(is_h, h_pos.unsqueeze(1), torch.where(is_w, w_pos.unsqueeze(1), t_pos.unsqueeze(1)))  # [s, c]
+
+    cos = cos[pos_sel, lanes]
+    sin = sin[pos_sel, lanes]
+    cos = torch.cat([cos, cos], dim=-1)
     sin = torch.cat([sin, sin], dim=-1)
 
     rotary_dim = cos.shape[-1]
@@ -332,6 +359,84 @@ def check_mrope_positions(runtime, test_dtype, label):
 
 
 # ---------------------------------------------------------------------------
+# Non-interleaved (sectioned) mrope regression: mask_h/mask_w cover contiguous
+# channel runs instead of the interleaved 3-lane pattern. The mrope merge's two
+# UB->UB shift copies run on the vector pipe and read the mask register; before
+# the full-window restore around them (mask-emit PR round 1), the ambient was
+# the maskW Add's narrow leftover window and this layout silently dropped
+# lanes. The kernel treats the masks as opaque lane patterns, so the sectioned
+# layout only changes which channels pick the H/W position rows. The temporal
+# run sits at the top so neither mask needs bit 63 (the host binding passes the
+# masks as signed int64).
+# ---------------------------------------------------------------------------
+MROPE_H_RANGE = (20, 40)  # H channels [20, 40); T covers the rest ([40, 64))
+MROPE_W_RANGE = (0, 20)  # W channels [0, 20)
+mrope_mask_h_contig = ((1 << (MROPE_H_RANGE[1] - MROPE_H_RANGE[0])) - 1) << MROPE_H_RANGE[0]
+mrope_mask_w_contig = ((1 << (MROPE_W_RANGE[1] - MROPE_W_RANGE[0])) - 1) << MROPE_W_RANGE[0]
+
+
+def check_mrope_sectioned(runtime, test_dtype, use_fp32):
+    n_heads, n_kv_heads = 8, 2
+    head_dim = rot_dim_test
+    out_features = (n_heads + 2 * n_kv_heads) * head_dim
+    num_tokens = 512
+    block_size = 128
+    block_num = num_tokens // block_size
+
+    qkv = torch.randn(num_tokens, out_features, dtype=test_dtype)
+    freqs_cis = precompute_freqs_cis(rot_dim_test, 1024, ROPE_THETA)
+    if not use_fp32:
+        freqs_cis = freqs_cis.to(test_dtype)
+    k_cache = torch.zeros(block_num, block_size, n_kv_heads, head_dim, dtype=test_dtype)
+    v_cache = torch.zeros(block_num, block_size, n_kv_heads, head_dim, dtype=test_dtype)
+    position = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int64) % 1000,
+            torch.arange(num_tokens, dtype=torch.int64) % 30,
+            torch.arange(num_tokens, dtype=torch.int64) % 40,
+        ]
+    )
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int32)
+
+    q, k, v = qkv.split([n_heads * head_dim, n_kv_heads * head_dim, n_kv_heads * head_dim], dim=1)
+
+    q4 = q.view(1, num_tokens, n_heads, head_dim).transpose(1, 2)  # [1, h, s, d]
+    k4 = k.view(1, num_tokens, n_kv_heads, head_dim).transpose(1, 2)
+    q_std = apply_mrope_sectioned(q4, freqs_cis, MROPE_H_RANGE, MROPE_W_RANGE, position)
+    k_std = apply_mrope_sectioned(k4, freqs_cis, MROPE_H_RANGE, MROPE_W_RANGE, position)
+    q_std = q_std.transpose(1, 2).reshape(num_tokens, n_heads * head_dim) * head_dim**-0.5
+    q_std = q_std.to(test_dtype)  # single final rounding (no-op on legacy)
+    k_std = k_std.transpose(1, 2).reshape(num_tokens, n_kv_heads * head_dim).to(test_dtype)
+    qkv_standard_out = torch.cat([q_std, k_std, v], dim=1)
+
+    torch.npu.synchronize()
+    rope_and_cache(
+        rt=runtime,
+        inout=qkv,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        position=position,
+        cosin=freqs_cis,
+        slot_mapping=slot_mapping,
+        n_heads=n_heads,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        rot_dim=rot_dim_test,
+        block_size=block_size,
+        is_neox=True,
+        mrope_mask_h=mrope_mask_h_contig,
+        mrope_mask_w=mrope_mask_w_contig,
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(qkv_standard_out, qkv, atol=1e-5, rtol=1e-3)
+
+    # cache side effect: rotated K must land at [slot] in k_cache
+    k_cache_flat = k_cache.view(num_tokens, n_kv_heads * head_dim)[slot_mapping.long()]
+    torch.testing.assert_close(k_cache_flat, k_std, atol=1e-5, rtol=1e-3)
+
+
+# ---------------------------------------------------------------------------
 # Pitched (non-contiguous dim-0) cache regression: k/v caches are buf[::2]
 # views, so each cache's dim-0 stride is double the contiguous pitch and the
 # two caches differ in no other way. rope_and_cache must decompose the flat
@@ -401,6 +506,12 @@ def test_mrope_large(runtime, test_dtype, use_fp32):
 @pytest.mark.parametrize("test_dtype", [torch.bfloat16, torch.float16], ids=_dtype_id)
 def test_mrope_positions(runtime, test_dtype, label):
     check_mrope_positions(runtime, test_dtype, label)
+
+
+@pytest.mark.parametrize("test_dtype", [torch.bfloat16, torch.float16], ids=_dtype_id)
+@pytest.mark.parametrize("use_fp32", USE_FP32)
+def test_mrope_sectioned(runtime, test_dtype, use_fp32):
+    check_mrope_sectioned(runtime, test_dtype, use_fp32)
 
 
 @pytest.mark.parametrize("test_dtype", [torch.bfloat16, torch.float16], ids=_dtype_id)

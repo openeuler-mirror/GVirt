@@ -151,8 +151,9 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
 
             // round_nearest via the int32r round-trip (see indexer_prepare_c8);
-            // calcCount == dim is an exact repeat envelope (dim % 64 == 0), so
-            // the Level-0 isSetMask=false calls cover the identical lanes.
+            // calcRepeat x 64 == dim is an exact repeat envelope (dim % 64 ==
+            // 0), so the Level-0 isSetMask=false calls cover the identical
+            // lanes.
             Muls<float, false>(scaleF32, absValues, 1.0f / float(127), fullMask, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             Muls<float, false>(xRowF32, xRowF32, factor, fullMask, (uint8_t)calcRepeat,

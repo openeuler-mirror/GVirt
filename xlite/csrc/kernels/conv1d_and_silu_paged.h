@@ -168,10 +168,15 @@ public:
     // the whole conversion (repeat = nElem / 64 <= 64).
     // Level-0 under the ambient full window (Init pins it; no vector op in
     // this kernel re-programs the register at f32 granularity): drops the
-    // count form's per-call mask dance.
+    // count form's per-call mask dance. repeatTimes is a uint8_t instruction
+    // field: the assert fails loudly if a future call site violates either
+    // precondition (non-64-multiple nElem silently drops its tail; more than
+    // VECTOR_MAX_REPEAT repeats wraps the field) instead of silently
+    // truncating.
     __aicore__ inline void ConvUbToFloat(const LocalTensor<Dtype> &src, int nElem,
                                          const LocalTensor<float> &dstF)
     {
+        assert(nElem % kBlock == 0 && nElem / kBlock <= VECTOR_MAX_REPEAT);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast<float, Dtype, false>(dstF, src, RoundMode::CAST_NONE, fullMask,
                                   (uint8_t)(nElem / kBlock), UnaryRepeatParams(1, 1, 8, 4));

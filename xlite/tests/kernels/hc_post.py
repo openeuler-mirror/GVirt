@@ -45,6 +45,14 @@ CASES = [
     (8, 1024, 4096),
     (1, 1, 256),  # m=1: decode single-token path
     (1, 1, 4096),  # m=1 real-scale
+    # hidden < 2048 with hidden % 64 != 0 (rows still 32B-aligned): the UB plan
+    # rounds each buffer to 32B only, so a 64-lane repeat envelope would spill
+    # past the residualFp32 tail row into xFp32's head and corrupt lanes
+    # [0,31) of every output stream; the exact-dCur count forms stay in-bounds
+    # (mask-emit review round 2 regression).
+    (2, 2, 96),
+    (2, 2, 160),
+    (2, 2, 224),
 ]
 
 

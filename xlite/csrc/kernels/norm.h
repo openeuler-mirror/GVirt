@@ -303,11 +303,10 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     uint64_t len_burst_float_per_norm = DIV_ROUND_UP(norm_dim * sizeof(float), BLOCK_SIZE);
     uint64_t len_burst_float = DIV_ROUND_UP(total_dim * sizeof(float), BLOCK_SIZE);
     uint64_t repeat_stride = DIV_ROUND_UP(norm_dim * sizeof(float), BLOCK_SIZE);
-    // Level-2 counts carry the repeat envelopes (repeat x calcPad lanes):
-    // envelope tails beyond the exact length refresh the same stale UB lanes
-    // on every pass. copy_count is the element form of the len_burst single
-    // 32B-block burst.
-    uint32_t calc_count = (uint32_t)(repeat * VECTOR_MAX_NUM_OF_FP32);
+    // The Level-0 full-mask repeats below carry the repeat envelopes (repeat
+    // x calcPad lanes): envelope tails beyond the exact length refresh the
+    // same stale UB lanes on every pass. copy_count is the element form of the
+    // len_burst single 32B-block burst.
     uint32_t copy_count = (uint32_t)(len_burst * BLOCK_SIZE / sizeof(Dtype));
     uint32_t copy_count_per_norm = (uint32_t)(len_burst_per_norm * BLOCK_SIZE / sizeof(Dtype));
     // Level-0 forms below read this full ambient mask (entry pin) instead of

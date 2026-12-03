@@ -311,8 +311,9 @@ private:
         // repeat strides (no row pitch), so a single Level-0 Cast under a full
         // mask covers the chunk -- Init asserts count * groupNum fits one
         // call's uint8_t repeatTimes. isSetMask=false reads the Init-pinned full
-        // window: this Cast is the kernel's only mask-register writer after the
-        // entry pin (the Muls group below and all copies are false/non-vector).
+        // window: this Cast is the kernel's only mask-register reader after the
+        // entry pin (isSetMask=false never writes the register; the Muls group
+        // below and all copies are false/non-vector).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast<half, int8_t, false>(
             halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),

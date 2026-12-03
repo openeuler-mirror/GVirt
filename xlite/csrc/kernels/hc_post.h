@@ -122,19 +122,18 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             // One unconditional up-cast (upcasts are lossless, CAST_NONE means no rounding;
-            // the dtype pair is carried by the tensor types). Level-0 under the ambient
-            // full window (Init pins it; no vector op re-programs the register): the
-            // repeat is the dCur envelope (rounded up to 64 lanes; the previous exact-dCur
-            // count forms left the tail lanes stale — the envelope form computes them, but
-            // GM stores below stay byte-exact so the tail never leaves UB).
-            const uint8_t rep = (uint8_t)DIV_ROUND_UP(dCur, VECTOR_MAX_NUM_OF_FP32);
-            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-            Cast<float, Dtype, false>(xFp32, inXDtypeArr[curr], RoundMode::CAST_NONE, fullMask, rep,
-                                      UnaryRepeatParams(1, 1, 8, 4));
+            // the dtype pair is carried by the tensor types). Counts stay exact dCur —
+            // narrower than ConvertInput's repeat envelope; GM stores below are byte-exact,
+            // so tail lanes never leave UB. The exact count is a layout constraint, not a
+            // style choice: the UB plan rounds each buffer to 32B only, so a 64-lane repeat
+            // envelope would run past the residualFp32 tail row into xFp32's head (Muls
+            // then reads the polluted lanes) for hidden < 2048 with hidden % 64 != 0;
+            // the Muls/Axpy envelopes would likewise spill into the ping-pong neighbor
+            // slots. Do not convert this file to Level-0 false forms (device-verified).
+            Cast(xFp32, inXDtypeArr[curr], RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {
-                Cast<float, Dtype, false>(residualFp32[h * dTile], inResidDtypeArr[curr][h * dTile],
-                                          RoundMode::CAST_NONE, fullMask, rep,
-                                          UnaryRepeatParams(1, 1, 8, 4));
+                Cast(residualFp32[h * dTile], inResidDtypeArr[curr][h * dTile],
+                     RoundMode::CAST_NONE, dCur);
             }
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
@@ -146,26 +145,23 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             }
             for (uint32_t k = 0; k < hcMult; k++) {
                 float postK = postU.GetValue(k);
-                Muls<float, false>(outFp32, xFp32, postK, fullMask, rep,
-                                   UnaryRepeatParams(1, 1, 8, 8));
+                Muls(outFp32, xFp32, postK, (int32_t)dCur);
                 PipeBarrier<PIPE_V>();
                 for (uint32_t h = 0; h < hcMult; h++) {
                     float combHK = combU.GetValue(h * hcMult + k);
-                    Axpy<float, float, false>(outFp32, residualFp32[h * dTile], combHK, fullMask,
-                                              rep, UnaryRepeatParams(1, 1, 8, 8));
+                    Axpy(outFp32, residualFp32[h * dTile], combHK, (int32_t)dCur);
                     PipeBarrier<PIPE_V>();
                 }
 
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
                 // Down-cast round mode dispatched per dtype (fp16: CAST_NONE, bf16: CAST_RINT)
                 // — numerically the same round-to-nearest-even, split only because dav_c220
-                // implements CAST_NONE for f32->f16 but not f32->bf16. Level-0 under the
-                // ambient full window; the dCur envelope tail stays in UB (byte-exact GM
-                // stores below).
+                // implements CAST_NONE for f32->f16 but not f32->bf16. Counts stay exact dCur,
+                // narrower than ConvertOutput's repeat envelope (byte-exact GM stores; the
+                // 32B-only UB layout cannot absorb a 64-lane envelope here).
                 constexpr RoundMode kRound =
                     std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
-                Cast<Dtype, float, false>(outDtypeArr[curr], outFp32, kRound, fullMask, rep,
-                                          UnaryRepeatParams(1, 1, 4, 8));
+                Cast(outDtypeArr[curr], outFp32, kRound, dCur);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);

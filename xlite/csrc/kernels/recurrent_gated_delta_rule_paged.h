@@ -33,15 +33,13 @@ public:
         }
     }
 
-    // Upcast over the rounded-up 64-lane envelope (padding lanes refresh the
-    // staging bytes); upcasts support CAST_NONE only; float is a no-op.
-    // Kept as a member instead of the shared ConvertInput helper: the shared
-    // form issues a bare vconv reading the caller's mask register, while
     // Thin adapters over the kernel_macro.h shared ConvertInput/ConvertOutput:
     // this kernel passes element counts, the shared helpers take the
-    // fullRepeat/tailLen split. MatVec restores the full window on exit, so
-    // the shared helpers' isSetMask=false full-part casts read a full ambient
-    // at every call site.
+    // fullRepeat/tailLen split and write exactly `count` lanes (full repeats
+    // under isSetMask=false plus a masked, self-cleaning SetMask tail — no
+    // envelope spill past count). Upcasts support CAST_NONE only; float is a
+    // no-op. The full repeats read the ambient window, which Init's entry pin
+    // and MatVec's exit contract keep full at every call site.
     __aicore__ inline void ConvertInput(const LocalTensor<float> &dst,
                                         const LocalTensor<Dtype> &src, uint32_t count)
     {
@@ -425,10 +423,12 @@ public:
         uint32_t rowStride = kDim / 8;
         // One {full, 0} pin covers the col loop and, for kDim == 128, the fold
         // Add and ReduceSum below; the calls read it (isSetMask=false) instead
-        // of each re-emitting set_vector_mask. The end-of-call restore returns
-        // the full window on every exit path: the shared ConvertInput/
-        // ConvertOutput adapters and the post-MatVec Level-0 readers all read
-        // a full ambient.
+        // of each re-emitting set_vector_mask. Every entry path programs the
+        // register before its first read (fullEnd pin / tail pin / reduce
+        // head pin), so callers may arrive with any window. The end-of-call
+        // restore returns the full window on every exit path: the shared
+        // ConvertInput/ConvertOutput adapters and the post-MatVec Level-0
+        // readers all read a full ambient.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         uint64_t maskArr[2] = {(uint64_t)-1, 0};
         uint32_t fullEnd = kDim & ~(64u - 1);
@@ -580,9 +580,6 @@ public:
                                   BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                 PipeBarrier<PIPE_V>();
             }
-            // Restore the full window unconditionally before MatVec (the
-            // col-loop window is {full, 0}, the tail window partial).
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
             MatVec(sf, qF, outF[row]);
             StoreStateIssue(headOffset + (uint64_t)row * kDim, cur);
         }
@@ -717,9 +714,6 @@ public:
                             BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                         PipeBarrier<PIPE_V>();
                     }
-                    // Restore the full window unconditionally before MatVec
-                    // (the col-loop window is {full, 0}, the tail partial).
-                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
                     MatVec(stateF, q, outF);
                     StoreVector(outGm[vo], outF, 64);
                     // MTP widened table: token t of span [start, end) snapshots

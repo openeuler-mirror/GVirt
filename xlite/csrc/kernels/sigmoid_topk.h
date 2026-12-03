@@ -450,7 +450,10 @@ public:
         // the repeat re-read the same 32B block (indices repeat every 8 lanes);
         // Level-2 would normalize the stride and change behavior, so pass
         // Level-0 with the original strides. isSetMask=false reads the full
-        // window the mandatory GatherMask restore above left in the register.
+        // window, which is full on both paths: nGroup > 1 restored it in
+        // CalcGroupScores after its GatherMask; nGroup == 1 early-returns and
+        // the Run entry pin still holds (this SelectTopK KmGatherMask has zero
+        // register side effects on both arch forks).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<int32_t, false>(sortMrgTmpUb.ReinterpretCast<int32_t>(),
                              indicesTopKUb.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,

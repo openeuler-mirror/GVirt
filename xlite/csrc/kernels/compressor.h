@@ -414,14 +414,13 @@ __aicore__ inline void compressor_decode_token_state(
 // out = sum_k softmax(score[k] (+ ape[k])) * kv[k] over mergeSize rows of
 // rowStride; ape may be null (no +ape term). May alias kv (Mul consumes kv
 // before out is written). dCur > 0 (tiled): only the first dCur channels are
-// live; 0 = all lanes. The maskArr window is pinned into the register once at
-// entry (for fp32, masks take the low 64 bits, applied per repeat) and every
-// instruction below runs isSetMask=false reading it — the former
-// Entry contract: the caller pins the maskArr window before calling (the
-// tiled caller programs its per-slice dcurMask; the dCur==0 caller runs under
-// the ambient full window) - the helpers below read it isSetMask=false, so an
-// internal re-pin would only duplicate the caller's programming. There is no
-// trailing mask restore: the register keeps the caller's window on exit.
+// live; 0 = all lanes. maskArr only documents the expected window (for fp32,
+// masks take the low 64 bits, applied per repeat): every call below is
+// isSetMask=false and reads the register. Entry contract: the caller pins the
+// window before calling (the tiled caller programs its per-slice dcurMask;
+// the dCur==0 caller runs under the ambient full window), so an internal
+// re-pin would only duplicate the caller's programming. There is no trailing
+// mask restore: the register keeps the caller's window on exit.
 __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<float> &score,
                                             LocalTensor<float> *ape, LocalTensor<float> &out,
                                             LocalTensor<float> &tmp, LocalTensor<float> &mx,
@@ -630,10 +629,10 @@ __aicore__ inline void compressor_blocks_weighted_sum(
         const uint32_t blkPerRow = head_dim * sizeof(float) / BLOCK_SIZE;            // 32B units
         const uint32_t srcGap = (full_dim - head_dim) * sizeof(float) / BLOCK_SIZE;  // overlap only
         const uint32_t dstGap = (paddedHeadDim - head_dim) * sizeof(float) / BLOCK_SIZE;
-        // Level-0 env for the block-loop Adds below (softmax_weighted_sum pins
-        // its own maskArr window internally and restores nothing — the dCur==0
-        // non-tiled calls leave the full window, which these full-envelope Adds
-        // and the trailing ConvertOutput both read).
+        // Level-0 env for the block-loop Adds below: the ambient full window
+        // (Run's entry pin — the dCur==0 softmax_weighted_sum calls read it and
+        // leave it unchanged), which these full-envelope Adds and the trailing
+        // ConvertOutput both read.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
         // GM bases: ape/kv/score/weightedSum are base+element-offset addressable;
@@ -798,8 +797,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvCalcUb, tmpUb, mxUb, smUb,
                                      mergeSize, paddedHeadDim, repeat, 0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                // The helper's isSetMask=false Cast reads the mask register, which
-                // softmax_weighted_sum leaves full here (dCur==0 path).
+                // The helper's isSetMask=false Cast reads the mask register,
+                // which stays at the ambient full window here (the dCur==0
+                // path never programs it).
                 ConvertOutput(kvOutUb[curr], kvCalcUb, (uint16_t)repeat);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
@@ -869,8 +869,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
             // slice of head_dim); fp32 masks take the low 64 bits, applied per
             // repeat. Pin the window once per slice: the Level-0
             // isSetMask=false Add below and softmax_weighted_sum's internal
-            // calls read it instead of re-emitting it per call
-            // (softmax_weighted_sum's entry pin programs the same value).
+            // calls read it instead of re-emitting it per call (the helper
+            // never programs the register itself).
             uint64_t dcurMask[2] = {((uint64_t)1 << dCur) - 1, 0};
             set_vector_mask(dcurMask[1], dcurMask[0]);
             if (ape != nullptr) {
