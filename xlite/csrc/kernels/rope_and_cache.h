@@ -36,31 +36,50 @@ __aicore__ inline void calc_cossin_cast(
     // design.
     uint32_t calc_count = (uint32_t)DIV_ROUND_UP(calc_size * sizeof(float), VECTOR_MAX_BYTESIZE) *
                           VECTOR_MAX_NUM_OF_FP32;
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below; each mask group pins its own window with
+    // set_vector_mask(mask[1], mask[0]) and the members read the register.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     DataCopy(local_buf, gm_buf_loop, copy_params);
     SetFlag<HardEvent::MTE2_V>(event_id);
     WaitFlag<HardEvent::MTE2_V>(event_id);
 
     // Inlined ConvertInput semantics: fp16/bf16 are both no-rounding upcasts
-    // with canonical strides, so a single CAST_NONE count call covers both.
-    Cast(local_fp32_buf, local_buf, RoundMode::CAST_NONE, calc_count);
+    // with canonical strides, so a single CAST_NONE call covers both. Level-0
+    // isSetMask=false: calc_count is an exact repeat envelope, so the pinned
+    // full mask + repeat covers the identical lanes without the count form's
+    // per-call mask dance.
+    Cast<float, Dtype, false>(local_fp32_buf, local_buf, RoundMode::CAST_NONE, fullMask,
+                              (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                              UnaryRepeatParams(1, 1, 8, 4));
     PipeBarrier<PIPE_V>();
 
     if (pos_dim > 1) {
         // The mrope lane masks are sparse bit patterns that cannot fold into
-        // Level-2 counts: Level-0 forms (mask[0] = lo, mask[1] = hi).
+        // Level-2 counts: Level-0 forms (mask[0] = lo, mask[1] = hi). Each mask
+        // group runs isSetMask=false under one pin of its window (the value the
+        // mask argument still documents) instead of every call re-emitting
+        // set_vector_mask(mask[1], mask[0]).
         uint64_t maskHw[2] = {mrope_mask_h + mrope_mask_w, 0};
         uint64_t maskH[2] = {mrope_mask_h, 0};
         uint64_t maskW[2] = {mrope_mask_w, 0};
-        Duplicate(sin_fp32_buf, (float)0, maskHw, 1, 1, 8);
-        Duplicate(cos_fp32_buf, (float)0, maskHw, 1, 1, 8);
+        set_vector_mask(maskHw[1], maskHw[0]);
+        Duplicate<float, false>(sin_fp32_buf, (float)0, maskHw, 1, 1, 8);
+        Duplicate<float, false>(cos_fp32_buf, (float)0, maskHw, 1, 1, 8);
         PipeBarrier<PIPE_V>();
 
-        Add(sin_fp32_buf, sin_fp32_buf, sin_h_buf, maskH, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
-        Add(cos_fp32_buf, cos_fp32_buf, cos_h_buf, maskH, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        set_vector_mask(maskH[1], maskH[0]);
+        Add<float, false>(sin_fp32_buf, sin_fp32_buf, sin_h_buf, maskH, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        Add<float, false>(cos_fp32_buf, cos_fp32_buf, cos_h_buf, maskH, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
-        Add(sin_fp32_buf, sin_fp32_buf, sin_w_buf, maskW, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
-        Add(cos_fp32_buf, cos_fp32_buf, cos_w_buf, maskW, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        set_vector_mask(maskW[1], maskW[0]);
+        Add<float, false>(sin_fp32_buf, sin_fp32_buf, sin_w_buf, maskW, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        Add<float, false>(cos_fp32_buf, cos_fp32_buf, cos_w_buf, maskW, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
         DataCopy(sin_fp32_buf[embed_dim], sin_fp32_buf,
@@ -70,7 +89,10 @@ __aicore__ inline void calc_cossin_cast(
         PipeBarrier<PIPE_V>();
     }
 
-    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    // Restore the full window for the pair-math chain below: the mrope branch
+    // left its maskW pin in the register, and the chain's isSetMask=false Muls
+    // read the register instead of re-programming it.
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
     if (rot_dim == HEAD_SIZE_128) {
         // q * sin (q : numHeads * headDim  sin: 1 * headDim (headDim = 128)).
         // In fp32 the sin operand is headDim(128) * 4 B = 512 B, twice
@@ -78,28 +100,35 @@ __aicore__ inline void calc_cossin_cast(
         // instructions; both write the same dst, with a dst block stride of
         // 512 / 32 (one datablock = 32 B) = 16.
         // The head_stride row pitch and the src1RepStride=0 table broadcast are
-        // not expressible with Level-2 canonical strides: Level-0 forms.
-        Mul(calc_fp32_buf, local_fp32_buf, sin_fp32_buf, fullMask, (uint8_t)n_head,
+        // not expressible with Level-2 canonical strides: Level-0 forms reading
+        // the full window pinned above.
+        Mul<float, false>(
+            calc_fp32_buf, local_fp32_buf, sin_fp32_buf, fullMask, (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
-        Mul(calc_fp32_buf[embed_dim], local_fp32_buf[embed_dim], sin_fp32_buf, fullMask,
+        Mul<float, false>(
+            calc_fp32_buf[embed_dim], local_fp32_buf[embed_dim], sin_fp32_buf, fullMask,
             (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
         PipeBarrier<PIPE_V>();
         // q * cos (q : numHeads * headDim  cos: 1 * headDim)
-        Mul(local_fp32_buf, local_fp32_buf, cos_fp32_buf, fullMask, (uint8_t)n_head,
+        Mul<float, false>(
+            local_fp32_buf, local_fp32_buf, cos_fp32_buf, fullMask, (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
-        Mul(local_fp32_buf[embed_dim], local_fp32_buf[embed_dim], cos_fp32_buf, fullMask,
+        Mul<float, false>(
+            local_fp32_buf[embed_dim], local_fp32_buf[embed_dim], cos_fp32_buf, fullMask,
             (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
         PipeBarrier<PIPE_V>();
     } else {
         // q * sin (q : numHeads * headDim  sin: 1 * headDim (headDim = 64))
-        Mul(calc_fp32_buf, local_fp32_buf, sin_fp32_buf, fullMask, (uint8_t)n_head,
+        Mul<float, false>(
+            calc_fp32_buf, local_fp32_buf, sin_fp32_buf, fullMask, (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
         PipeBarrier<PIPE_V>();
 
         // q * cos (q : numHeads * headDim  cos: 1 * headDim)
-        Mul(local_fp32_buf, local_fp32_buf, cos_fp32_buf, fullMask, (uint8_t)n_head,
+        Mul<float, false>(
+            local_fp32_buf, local_fp32_buf, cos_fp32_buf, fullMask, (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
         PipeBarrier<PIPE_V>();
     }
@@ -107,13 +136,21 @@ __aicore__ inline void calc_cossin_cast(
     // [LEGACY bf16 round-trip] torch_npu per-op parity: round the fp32
     // products to bf16 and re-expand, emulating per-op bf16 rounding.
     if constexpr (!COSSIN_FP32 && std::is_same_v<Dtype, bfloat16_t>) {
-        Cast(local_buf, local_fp32_buf, RoundMode::CAST_RINT, calc_count);
+        Cast<Dtype, float, false>(local_buf, local_fp32_buf, RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
-        Cast(tmp_buf, calc_fp32_buf, RoundMode::CAST_RINT, calc_count);
+        Cast<Dtype, float, false>(tmp_buf, calc_fp32_buf, RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
-        Cast(local_fp32_buf, local_buf, RoundMode::CAST_NONE, calc_count);
+        Cast<float, Dtype, false>(local_fp32_buf, local_buf, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                                  UnaryRepeatParams(1, 1, 8, 4));
         PipeBarrier<PIPE_V>();
-        Cast(calc_fp32_buf, tmp_buf, RoundMode::CAST_NONE, calc_count);
+        Cast<float, Dtype, false>(calc_fp32_buf, tmp_buf, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                                  UnaryRepeatParams(1, 1, 8, 4));
         PipeBarrier<PIPE_V>();
     }
 
@@ -122,24 +159,32 @@ __aicore__ inline void calc_cossin_cast(
     uint64_t rotMask[2] = {rot_dim == HEAD_SIZE_64 ? 0x00000000FFFFFFFFull : (uint64_t)-1,
                            rot_dim == HEAD_SIZE_64 ? 0 : (uint64_t)-1};
 
+    // The half-rotation pair shares one pin of rotMask (a true sub-window for
+    // rot_dim=64): both calls run isSetMask=false reading it, and the trailing
+    // restore returns the full window for the caller's next vector op.
+    set_vector_mask(rotMask[1], rotMask[0]);
     // q * cos - q * sin > q[:half] * cos - q[half:] * sin
-    Sub(local_fp32_buf, local_fp32_buf, calc_fp32_buf[embed_dim], rotMask, (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
-                           (uint8_t)head_stride});
+    Sub<float, false>(local_fp32_buf, local_fp32_buf, calc_fp32_buf[embed_dim], rotMask,
+                      (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
+                                         (uint8_t)head_stride});
     PipeBarrier<PIPE_V>();
 
     // q * cos + q * sin > q[half:] * cos + q[:half] * sin
-    Add(local_fp32_buf[embed_dim], local_fp32_buf[embed_dim], calc_fp32_buf, rotMask,
-        (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
-                           (uint8_t)head_stride});
+    Add<float, false>(local_fp32_buf[embed_dim], local_fp32_buf[embed_dim], calc_fp32_buf, rotMask,
+                      (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
+                                         (uint8_t)head_stride});
     PipeBarrier<PIPE_V>();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     // [LEGACY bf16 final rounding] round the rotated result so the caller's
     // fp32 scale step re-expands it; in fp32 mode the caller owns the single
     // final rounding.
     if constexpr (!COSSIN_FP32 && std::is_same_v<Dtype, bfloat16_t>) {
-        Cast(local_buf, local_fp32_buf, RoundMode::CAST_RINT, calc_count);
+        Cast<Dtype, float, false>(local_buf, local_fp32_buf, RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
     }
 }
@@ -162,20 +207,29 @@ __aicore__ inline void calc_cossin(
     WaitFlag<HardEvent::MTE2_V>(event_id);
 
     if (pos_dim > 1) {
-        // Sparse mrope lane masks: Level-0 masked forms (mask[0] = lo, mask[1] = hi).
+        // Sparse mrope lane masks: Level-0 masked forms (mask[0] = lo, mask[1] =
+        // hi). Each mask group runs isSetMask=false under one pin of its window
+        // instead of every call re-emitting set_vector_mask(mask[1], mask[0]).
         uint64_t maskHw[2] = {mrope_mask_h + mrope_mask_w, 0};
         uint64_t maskH[2] = {mrope_mask_h, 0};
         uint64_t maskW[2] = {mrope_mask_w, 0};
-        Duplicate(sin_buf, (Dtype)0, maskHw, 1, 1, 8);
-        Duplicate(cos_buf, (Dtype)0, maskHw, 1, 1, 8);
+        set_vector_mask(maskHw[1], maskHw[0]);
+        Duplicate<Dtype, false>(sin_buf, (Dtype)0, maskHw, 1, 1, 8);
+        Duplicate<Dtype, false>(cos_buf, (Dtype)0, maskHw, 1, 1, 8);
         PipeBarrier<PIPE_V>();
 
-        Add(sin_buf, sin_buf, sin_h_buf, maskH, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
-        Add(cos_buf, cos_buf, cos_h_buf, maskH, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        set_vector_mask(maskH[1], maskH[0]);
+        Add<Dtype, false>(sin_buf, sin_buf, sin_h_buf, maskH, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        Add<Dtype, false>(cos_buf, cos_buf, cos_h_buf, maskH, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
-        Add(sin_buf, sin_buf, sin_w_buf, maskW, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
-        Add(cos_buf, cos_buf, cos_w_buf, maskW, 1, BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        set_vector_mask(maskW[1], maskW[0]);
+        Add<Dtype, false>(sin_buf, sin_buf, sin_w_buf, maskW, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
+        Add<Dtype, false>(cos_buf, cos_buf, cos_w_buf, maskW, 1,
+                          BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
         DataCopy(sin_buf[embed_dim], sin_buf,
@@ -187,31 +241,37 @@ __aicore__ inline void calc_cossin(
 
     // Masks: the products cover the full row for rot_dim 128 (128 fp16 lanes)
     // and the low 64 lanes for rot_dim 64; the half-rotation writes only the
-    // first embed_dim lanes. Folded into the Level-0 masks below.
+    // first embed_dim lanes. Folded into the Level-0 masks below; each mask
+    // group is pinned once and read isSetMask=false, with the trailing restore
+    // returning the full window for the caller's next vector op.
     uint64_t mulMask[2] = {(uint64_t)-1, rot_dim == HEAD_SIZE_128 ? (uint64_t)-1 : 0};
     uint64_t rotMask[2] = {rot_dim == HEAD_SIZE_128 ? (uint64_t)-1 : 0x00000000FFFFFFFFull, 0};
 
+    set_vector_mask(mulMask[1], mulMask[0]);
     // k * sin
-    Mul(calc_buf, local_buf, sin_buf, mulMask, (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
+    Mul<Dtype, false>(calc_buf, local_buf, sin_buf, mulMask, (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
     PipeBarrier<PIPE_V>();
 
     // k * cos
-    Mul(local_buf, local_buf, cos_buf, mulMask, (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
+    Mul<Dtype, false>(local_buf, local_buf, cos_buf, mulMask, (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
     PipeBarrier<PIPE_V>();
 
+    set_vector_mask(rotMask[1], rotMask[0]);
     // k * cos - k * sin > k[:half] * cos - k[half:] * sin
-    Sub(local_buf, local_buf, calc_buf[embed_dim], rotMask, (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
-                           (uint8_t)head_stride});
+    Sub<Dtype, false>(local_buf, local_buf, calc_buf[embed_dim], rotMask, (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
+                                         (uint8_t)head_stride});
     PipeBarrier<PIPE_V>();
 
     // k * cos + k * sin > k[half:] * cos + k[:half] * sin
-    Add(local_buf[embed_dim], local_buf[embed_dim], calc_buf, rotMask, (uint8_t)n_head,
-        BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
-                           (uint8_t)head_stride});
+    Add<Dtype, false>(local_buf[embed_dim], local_buf[embed_dim], calc_buf, rotMask,
+                      (uint8_t)n_head,
+                      BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride,
+                                         (uint8_t)head_stride});
     PipeBarrier<PIPE_V>();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
 }
 
 // COSSIN_FP32: the cossin cache is fp32 (checked from the tensor on host);
@@ -239,6 +299,9 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
     // Level-0 mask arguments.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below; the helpers restore it on exit.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     Dtype scale = (Dtype)scale_;
     float scale_fp32 = scale_;
     uint32_t embed_dim = rot_dim / 2;
@@ -551,15 +614,17 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                 SetFlag<HardEvent::MTE2_V>(event_id);
                 WaitFlag<HardEvent::MTE2_V>(event_id);
                 if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    // staged T-row cossin -> fp32 for the cast pipeline; count
-                    // keeps the repeat envelope (block-rounded, not exact rot_dim)
-                    uint32_t cossin_count =
-                        (uint32_t)DIV_ROUND_UP(rot_dim * sizeof(float), VECTOR_MAX_BYTESIZE) *
-                        VECTOR_MAX_NUM_OF_FP32;
-                    Cast(sinFp32Ub[event_id], sinDtypeUb[event_id], RoundMode::CAST_NONE,
-                         cossin_count);
-                    Cast(cosFp32Ub[event_id], cosDtypeUb[event_id], RoundMode::CAST_NONE,
-                         cossin_count);
+                    // staged T-row cossin -> fp32 for the cast pipeline; Level-0
+                    // repeats keep the envelope (block-rounded, not exact rot_dim)
+                    // under the pinned full mask.
+                    Cast<float, Dtype, false>(
+                        sinFp32Ub[event_id], sinDtypeUb[event_id], RoundMode::CAST_NONE, fullMask,
+                        (uint8_t)DIV_ROUND_UP(rot_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                        UnaryRepeatParams(1, 1, 8, 4));
+                    Cast<float, Dtype, false>(
+                        cosFp32Ub[event_id], cosDtypeUb[event_id], RoundMode::CAST_NONE, fullMask,
+                        (uint8_t)DIV_ROUND_UP(rot_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                        UnaryRepeatParams(1, 1, 8, 4));
                     PipeBarrier<PIPE_V>();
                 }
                 if (pos_dim > 1) {
@@ -574,19 +639,29 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     SetFlag<HardEvent::MTE2_V>(event_id);
                     WaitFlag<HardEvent::MTE2_V>(event_id);
                     if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                        // count keeps the repeat envelope: one repeat covers
-                        // VECTOR_MAX_NUM_OF_FP32 lanes even when embed_dim is smaller
-                        uint32_t mrope_count =
-                            (uint32_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE) *
-                            VECTOR_MAX_NUM_OF_FP32;
-                        Cast(cosFp32MropeHUb[event_id], cosMropeHUb[event_id], RoundMode::CAST_NONE,
-                             mrope_count);
-                        Cast(sinFp32MropeHUb[event_id], sinMropeHUb[event_id], RoundMode::CAST_NONE,
-                             mrope_count);
-                        Cast(cosFp32MropeWUb[event_id], cosMropeWUb[event_id], RoundMode::CAST_NONE,
-                             mrope_count);
-                        Cast(sinFp32MropeWUb[event_id], sinMropeWUb[event_id], RoundMode::CAST_NONE,
-                             mrope_count);
+                        // Level-0 repeats keep the envelope: one repeat covers
+                        // VECTOR_MAX_NUM_OF_FP32 lanes even when embed_dim is
+                        // smaller, under the pinned full mask.
+                        Cast<float, Dtype, false>(
+                            cosFp32MropeHUb[event_id], cosMropeHUb[event_id], RoundMode::CAST_NONE,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 8, 4));
+                        Cast<float, Dtype, false>(
+                            sinFp32MropeHUb[event_id], sinMropeHUb[event_id], RoundMode::CAST_NONE,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 8, 4));
+                        Cast<float, Dtype, false>(
+                            cosFp32MropeWUb[event_id], cosMropeWUb[event_id], RoundMode::CAST_NONE,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 8, 4));
+                        Cast<float, Dtype, false>(
+                            sinFp32MropeWUb[event_id], sinMropeWUb[event_id], RoundMode::CAST_NONE,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 8, 4));
                     }
                     PipeBarrier<PIPE_V>();
                 }
@@ -611,17 +686,21 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     // semantics kept inline: fp32->fp16 CAST_NONE, fp32->bf16
                     // CAST_RINT - the same round-to-nearest-even (CANN RoundMode
                     // doc); the spelling split exists because dav_c220 implements
-                    // CAST_NONE only for the f32->fp16 pair. Count keeps the
-                    // repeat envelope.
-                    uint32_t kv_count =
-                        (uint32_t)DIV_ROUND_UP(kv_size * sizeof(float), VECTOR_MAX_BYTESIZE) *
-                        VECTOR_MAX_NUM_OF_FP32;
+                    // CAST_NONE only for the f32->fp16 pair. Level-0 repeats keep
+                    // the envelope under the pinned full mask (calc_cossin_cast
+                    // restores it on exit).
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
-                        Cast(keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_NONE,
-                             kv_count);
+                        Cast<Dtype, float, false>(
+                            keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_NONE,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(kv_size * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 4, 8));
                     } else {
-                        Cast(keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_RINT,
-                             kv_count);
+                        Cast<Dtype, float, false>(
+                            keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_RINT,
+                            fullMask,
+                            (uint8_t)DIV_ROUND_UP(kv_size * sizeof(float), VECTOR_MAX_BYTESIZE),
+                            UnaryRepeatParams(1, 1, 4, 8));
                     }
                     PipeBarrier<PIPE_V>();
                 }
@@ -640,10 +719,11 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                             cosMropeHUb[event_id], sinMropeWUb[event_id], cosMropeWUb[event_id],
                             embed_dim, rot_dim, event_id, num_heads, head_size, pos_dim,
                             mrope_mask_h, mrope_mask_w, qParams);
-                // count keeps the repeat envelope: q_repeat repeats of full
-                // VECTOR_MAX_NUM_OF_FP16 lanes
-                Muls(queryDtypeUb[event_id], queryDtypeUb[event_id], scale,
-                     (int32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP16));
+                // Level-0 repeats keep the envelope: q_repeat repeats of full
+                // VECTOR_MAX_NUM_OF_FP16 lanes under the pinned full mask
+                // (calc_cossin restores it on exit).
+                Muls<Dtype, false>(queryDtypeUb[event_id], queryDtypeUb[event_id], scale, fullMask,
+                                   (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             } else {
                 calc_cossin_cast<Dtype, COSSIN_FP32>(
@@ -654,28 +734,32 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     pos_dim, mrope_mask_h, mrope_mask_w, qParams);
                 if constexpr (COSSIN_FP32) {
                     // fp32 scale, then the single final rounding back to Dtype
-                    Muls(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
-                         (int32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                    Muls<float, false>(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
+                                       fullMask, (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
-                        Cast(queryDtypeUb[event_id], queryFp32Ub[event_id], RoundMode::CAST_NONE,
-                             (uint32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                        Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                                                  RoundMode::CAST_NONE, fullMask, (uint8_t)q_repeat,
+                                                  UnaryRepeatParams(1, 1, 4, 8));
                     } else {
-                        Cast(queryDtypeUb[event_id], queryFp32Ub[event_id], RoundMode::CAST_RINT,
-                             (uint32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                        Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                                                  RoundMode::CAST_RINT, fullMask, (uint8_t)q_repeat,
+                                                  UnaryRepeatParams(1, 1, 4, 8));
                     }
                     PipeBarrier<PIPE_V>();
                 } else {
                     // [LEGACY bf16] re-expand the rounded rotation, scale in
                     // fp32, round again (torch_npu per-op parity)
-                    Cast(queryFp32Ub[event_id], queryDtypeUb[event_id], RoundMode::CAST_NONE,
-                         (uint32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                    Cast<float, Dtype, false>(queryFp32Ub[event_id], queryDtypeUb[event_id],
+                                              RoundMode::CAST_NONE, fullMask, (uint8_t)q_repeat,
+                                              UnaryRepeatParams(1, 1, 8, 4));
                     PipeBarrier<PIPE_V>();
-                    Muls(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
-                         (int32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                    Muls<float, false>(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
+                                       fullMask, (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Cast(queryDtypeUb[event_id], queryFp32Ub[event_id], RoundMode::CAST_RINT,
-                         (uint32_t)(q_repeat * VECTOR_MAX_NUM_OF_FP32));
+                    Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                                              RoundMode::CAST_RINT, fullMask, (uint8_t)q_repeat,
+                                              UnaryRepeatParams(1, 1, 4, 8));
                     PipeBarrier<PIPE_V>();
                 }
             }

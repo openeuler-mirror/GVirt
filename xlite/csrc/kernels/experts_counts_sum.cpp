@@ -77,7 +77,14 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-            Duplicate(epCountsLocal, uint32_t(0), (int32_t)dupZeroElems(ep_counts_row_bytes));
+            // Level-0 isSetMask=false under the entry-pinned full mask: the
+            // count is the exact repeat envelope (dupZeroElems), so the
+            // covered span is identical to the count form.
+            uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+            Duplicate<uint32_t, false>(
+                epCountsLocal, uint32_t(0), fullMask,
+                (uint8_t)DIV_ROUND_UP(ep_counts_row_bytes, VECTOR_MAX_BYTESIZE), (uint16_t)1,
+                (uint8_t)8);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -112,8 +119,14 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-        Duplicate(expertsCountsLocal, uint32_t(0),
-                  (int32_t)dupZeroElems(n_routed_experts * sizeof(uint32_t)));
+        // Level-0 isSetMask=false under the entry-pinned full mask: the count
+        // is the exact repeat envelope (dupZeroElems), so the covered span is
+        // identical to the count form.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<uint32_t, false>(
+            expertsCountsLocal, uint32_t(0), fullMask,
+            (uint8_t)DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE),
+            (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
