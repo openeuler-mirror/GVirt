@@ -570,3 +570,206 @@ for name, n_heads, head_dim, window_size, compress_ratio, index_topk, test_dtype
             logging.error(f"cxa dense mismatch: {e}")
             logging.error(f"sparse_attn dense ref: {output_dense_standard}")
             logging.error(f"xlite cxa dense:        {output_xlite_dense}")
+
+# ---- long-softmax sink row capacity (issue #36) ----
+# RunAivSoftmaxLong fills its 192KB UB exactly at 127 compute sub-blocks; the
+# sink slot reserved when attn_sink is non-null leaves no room at 127, so the
+# sink path caps the row at 126 sub-blocks (kernel_param.h
+# SOFTMAX_LONG_SINK_MAX_N = 2048256), and the host guard in XliteOpCXA
+# (csrc/op.cpp) rejects wider sink rows before the launch. The
+# sub-block count is additionally capped at SOFTMAX_LONG_MAX_SUB_BLOCK_NUM
+# (128) on every arch — RunAivSoftmaxLong's stage1/stage2 merge flags
+# (maxFlag[]) hold one slot per sub-block — so on C310 (256KB UB), whose raw
+# UB derivation would allow 254 sink sub-blocks, the bound clamps to 128
+# sub-blocks / n <= 2080768. The c4a-ntok model above is the only caller
+# family that reaches RunAivSoftmaxLong with a non-null attnSink, so its
+# geometry is reused: within-bound sink rows (subBlockNum 1 and 3, incl. the
+# multi-sub-block sink fold) must match the sparse_attn reference, an
+# over-bound sink row (wider than both arches' bounds) must be rejected at
+# the XliteOpCXA entry — after the scores workspace is allocated in the cxa
+# op entry, before any kernel launch — and the stream must stay healthy
+# afterwards (a follow-up within-bound cxa still matches). The no-sink
+# 127-sub-block bound stays covered by test_softmax.py's 2064512 long case.
+_, sink_heads, sink_dim, sink_window, sink_ratio, _, sink_dtype = next(
+    model for model in models if model[0] == "c4a-ntok"
+)
+sink_scale = sink_dim**-0.5
+# swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B (cxa.h Init).
+sink_swa_seg_width = sink_window + 128 + 16
+# SOFTMAX_LONG_SINK_MAX_N (kernel_param.h): 126 sub-blocks on C220 (the test
+# hardware); C310 clamps to 128 sub-blocks / 2080768 via the maxFlag capacity.
+SINK_MAX_N = 2048256
+
+
+def run_sink_capacity_case(total_len, query_len):
+    """Run one c4a-ntok (index_topk=0, sink) case; return (output, reference)."""
+    n_compress = total_len // sink_ratio
+
+    with torch.device("npu"):
+        q = torch.randn(query_len, sink_heads, sink_dim, dtype=sink_dtype)
+        # attn_sink scaled up like the compress models above to expose sink-fold bugs.
+        attn_sink = torch.randn(sink_heads, dtype=torch.float32) * 2.0
+
+        # Reference: sparse_attn over the concatenated [SWA | compress] KV.
+        swa_full = torch.randn(total_len, sink_dim, dtype=sink_dtype)
+        comp_part = torch.randn(n_compress, sink_dim, dtype=sink_dtype)
+        kv = torch.cat([swa_full, comp_part], dim=0)
+        topk = torch.cat(
+            [
+                build_swa_topk(sink_window, total_len, query_len, "npu"),
+                build_compress_topk(sink_ratio, n_compress, total_len, query_len, sink_window, "npu"),
+            ],
+            dim=1,
+        )
+        reference = (
+            sparse_attn(q.unsqueeze(0).float(), kv.unsqueeze(0).float(), attn_sink, topk.unsqueeze(0), sink_scale)
+            .to(sink_dtype)
+            .squeeze(0)
+        )
+
+        # xlite side: paged caches reading the same token data (mirrors the loop above).
+        swa_blocks = (total_len + swa_block_size - 1) // swa_block_size
+        compress_blocks = (n_compress + compress_block_size - 1) // compress_block_size
+        swa_k_cache = torch.zeros(swa_blocks, swa_block_size, sink_dim, dtype=sink_dtype)
+        compress_k_cache = torch.zeros(compress_blocks, compress_block_size, sink_dim, dtype=sink_dtype)
+        swa_k_cache.reshape(-1, sink_dim)[:total_len].copy_(swa_full)
+        compress_k_cache.reshape(-1, sink_dim)[:n_compress].copy_(comp_part)
+        swa_k_cache = pitched_cache_view(swa_k_cache)
+        compress_k_cache = pitched_cache_view(compress_k_cache)
+        swa_block_tables = torch.arange(swa_blocks, dtype=torch.int32).unsqueeze(0)
+        compress_block_tables = torch.arange(compress_blocks, dtype=torch.int32).unsqueeze(0)
+
+        query_start_loc = torch.zeros(1, dtype=torch.int32)
+        query_lens = torch.tensor([query_len], dtype=torch.int32)
+        cached_lens = torch.tensor([total_len - query_len], dtype=torch.int32)
+        topk_indices = torch.zeros(query_len, 0, dtype=torch.int32)
+        output = torch.zeros(query_len, sink_heads, sink_dim, dtype=sink_dtype)
+
+    torch.npu.synchronize()
+    cxa(
+        rt,
+        q,
+        swa_k_cache,
+        compress_k_cache,
+        swa_block_tables,
+        compress_block_tables,
+        swa_block_size,
+        compress_block_size,
+        attn_sink,
+        output,
+        1,
+        query_start_loc,
+        query_lens,
+        cached_lens,
+        sink_heads,
+        sink_dim,
+        sink_scale,
+        sink_window,
+        sink_ratio,
+        0,
+        topk_indices,
+    )
+    torch.npu.synchronize()
+    return output, reference
+
+
+# Within-bound sink rows: subBlockNum 1 (total_len 4096) and 3 (total_len
+# 160000, incl. the multi-sub-block sink fold). Row width = swaSegWidth +
+# round_up(total_len / compress_ratio, 256), the quantity the host guard
+# bounds.
+for total_len, sub_block_num in ((4096, 1), (160000, 3)):
+    n_compress = total_len // sink_ratio
+    row_width = sink_swa_seg_width + -(-n_compress // 256) * 256
+    case_desc = f"cxa sink-capacity (total_len={total_len}, subBlockNum={sub_block_num})"
+    if row_width > SINK_MAX_N:
+        logging.error(f"{case_desc} misconfigured: row width {row_width} > SOFTMAX_LONG_SINK_MAX_N")
+        continue
+    output, reference = run_sink_capacity_case(total_len, query_len=1)
+    try:
+        torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-02)
+    except AssertionError as e:
+        logging.error(f"{case_desc} mismatch: {e}")
+        logging.error(f"sparse_attn ref: {reference}")
+        logging.error(f"xlite cxa:        {output}")
+    else:
+        logging.info("%s executed and matches the reference!", case_desc)
+
+# Over-bound sink row: total_len 8322048 -> row width 272 + 2080512 = 2080784,
+# the smallest 256-aligned width exceeding SOFTMAX_LONG_SINK_MAX_N on both
+# arches (C220 2048256 = 126 sub-blocks; C310 2080768 = 128 sub-blocks after
+# the maxFlag clamp): the sink slot leaves no UB room at 127 sub-blocks on
+# C220, and the clamped bound rejects it on C310 too. The row is rejected by
+# the guard inside XliteOpCXA, which runs after the cxa op entry allocated
+# the scores workspace (aicNum*256 rows x row width) but before any kernel
+# launch, so dummy one-block caches suffice. At full core count that
+# workspace is far larger than the 3000MB tensor pool, which would fail the
+# call with an unrelated pool error before the guard is reached — shrink the
+# runtime core count for this one call (update_core_num: aicNum =
+# round(origin * util) = 1, one 256-row workspace slab ~1GB fits the pool),
+# then restore it.
+total_len = 4 * 2080512
+with torch.device("npu"):
+    q = torch.randn(1, sink_heads, sink_dim, dtype=sink_dtype)
+    attn_sink = torch.randn(sink_heads, dtype=torch.float32)
+    swa_k_cache = torch.zeros(1, swa_block_size, sink_dim, dtype=sink_dtype)
+    compress_k_cache = torch.zeros(1, compress_block_size, sink_dim, dtype=sink_dtype)
+    swa_block_tables = torch.zeros(1, 1, dtype=torch.int32)
+    compress_block_tables = torch.zeros(1, 1, dtype=torch.int32)
+    query_start_loc = torch.zeros(1, dtype=torch.int32)
+    query_lens = torch.tensor([1], dtype=torch.int32)
+    cached_lens = torch.tensor([total_len - 1], dtype=torch.int32)
+    topk_indices = torch.zeros(1, 0, dtype=torch.int32)
+    output = torch.zeros(1, sink_heads, sink_dim, dtype=sink_dtype)
+
+case_desc = f"cxa sink-capacity over-bound (total_len={total_len})"
+cube_core_num = torch.npu.get_device_properties(0).cube_core_num
+assert cube_core_num > 0, "cube_core_num must be queryable to shrink the runtime core count"
+rt.update_core_num(1 / cube_core_num)
+try:
+    torch.npu.synchronize()
+    cxa(
+        rt,
+        q,
+        swa_k_cache,
+        compress_k_cache,
+        swa_block_tables,
+        compress_block_tables,
+        swa_block_size,
+        compress_block_size,
+        attn_sink,
+        output,
+        1,
+        query_start_loc,
+        query_lens,
+        cached_lens,
+        sink_heads,
+        sink_dim,
+        sink_scale,
+        sink_window,
+        sink_ratio,
+        0,
+        topk_indices,
+    )
+    torch.npu.synchronize()
+except RuntimeError as e:
+    if "SOFTMAX_LONG_SINK_MAX_N" in str(e):
+        logging.info(f"{case_desc} rejected by the host guard as expected: {e}")
+    else:
+        logging.error(f"{case_desc} failed with an unexpected error: {e}")
+else:
+    logging.error(f"{case_desc} was NOT rejected by the host guard")
+finally:
+    rt.update_core_num(1.0)
+
+# Stream health after the rejected call: a subsequent within-bound cxa on
+# the same runtime (and stream), at the restored full core count, still runs
+# and matches its reference.
+output, reference = run_sink_capacity_case(4096, query_len=1)
+try:
+    torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-02)
+except AssertionError as e:
+    logging.error(f"{case_desc} left the stream unhealthy (follow-up within-bound mismatch): {e}")
+    logging.error(f"sparse_attn ref: {reference}")
+    logging.error(f"xlite cxa:        {output}")
+else:
+    logging.info(f"{case_desc} stream healthy: follow-up within-bound case matches the reference")
