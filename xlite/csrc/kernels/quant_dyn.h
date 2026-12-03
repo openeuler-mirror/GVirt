@@ -258,7 +258,11 @@ private:
             // S: all scales at once; stage [0,r) = scale (absmax/127),
             // [rows, rows+r) = 127/absmax for phase 2 re-scale
             for (uint32_t i = 0; i < r; i++) {
-                float absmax = this->rowAbs.GetValue(i * 8);
+                // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
+                // per-read pipe handling; the V_S pair above orders the rowAbs
+                // Max results.
+                float absmax =
+                    *(reinterpret_cast<__ubuf__ float *>(this->rowAbs.GetPhyAddr()) + i * 8);
                 this->scaleStage.SetValue(i, absmax / float(127));
                 this->scaleStage.SetValue(this->rows + i, float(127) / absmax);
             }
@@ -299,7 +303,13 @@ private:
                 // per-row re-scale from the (resident or reloaded) xf32 chunk, then
                 // fp32→fp16(ODD)→int8(RINT) cast chain
                 for (uint32_t i = 0; i < r; i++) {
-                    float scaleRec = this->scaleStage.GetValue(this->rows + i);
+                    // Raw UB deref: scaleStage was written by same-pipe (S)
+                    // SetValue calls and the MTE3_S wait above, so in-order S
+                    // pipe covers this read; GetValue's __inout_pipe__(S)
+                    // overhead drops out.
+                    float scaleRec =
+                        *(reinterpret_cast<__ubuf__ float *>(this->scaleStage.GetPhyAddr()) +
+                          (this->rows + i));
                     // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the
                     // exact repeat envelope): reads the full-mask env instead of
                     // the Level-2 count form's per-call mask dance.
@@ -446,7 +456,9 @@ private:
         // scale = absmax / 127 → overwrite s_scaleUbuf[0] for MTE3 DMA to GM
         // (PIPE_S direct GM write is unreliable on 910B for small data).
         // scaleRec = 127 / absmax → kept as S-pipe scalar, passed to Muls.
-        float absmax = this->s_scaleUbuf.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the s_scaleUbuf Max result.
+        float absmax = *(reinterpret_cast<__ubuf__ float *>(this->s_scaleUbuf.GetPhyAddr()));
         float scale = absmax / float(127);
         this->s_scaleRec = float(127) / absmax;
         this->s_scaleUbuf.SetValue(0, scale);

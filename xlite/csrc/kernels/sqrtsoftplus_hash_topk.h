@@ -220,8 +220,10 @@ public:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         // --- tid2eid (hash) ---
         if (hash) {
-            // S-pipe scalar read from the prefetched window.
-            uint32_t inputId = inputIdsArrUb.GetValue(tokenIdx - baseInputIdsIdx);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; PrefetchInputIds' MTE2_S pair orders the batch DMA.
+            uint32_t inputId = *(reinterpret_cast<__ubuf__ uint32_t *>(inputIdsArrUb.GetPhyAddr()) +
+                                 (uint32_t)(tokenIdx - baseInputIdsIdx));
             SetFlag<HardEvent::S_MTE2>(EVENT_ID1);  // addr ready
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID1);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // tid2eidRow[curr] free
@@ -511,11 +513,15 @@ public:
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < (int)topK; ++i) {
-            uint32_t idx = indicesTopKUb.GetValue(i);
+            // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S wait above orders the topk results.
+            uint32_t idx =
+                *(reinterpret_cast<__ubuf__ uint32_t *>(indicesTopKUb.GetPhyAddr()) + (uint32_t)i);
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set);
             // GetPhyAddr bridges the LocalTensor slot back to a raw UB pointer.
             bitmapSet((__ubuf__ uint64_t *)routingMapUb.GetPhyAddr(), idx);
-            weightsSparseUb.SetValue(idx, weightsTopKUb.GetValue(i));
+            weightsSparseUb.SetValue(
+                idx, *(reinterpret_cast<__ubuf__ float *>(weightsTopKUb.GetPhyAddr()) + i));
         }
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);

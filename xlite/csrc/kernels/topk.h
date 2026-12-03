@@ -169,8 +169,11 @@ public:
 
         uint32_t mIdx = 0;
         for (int batchIdx = 0; batchIdx < nBatches; batchIdx++) {
-            uint32_t queryLen = queryLensInUb.GetValue(batchIdx);
-            uint32_t cachedLen = cachedLensInUb.GetValue(batchIdx);
+            // GetPhyAddr derefs instead of GetValue: same UB scalar loads without
+            // the __inout_pipe__(S) implicit sync; the MTE2_S pair above orders the
+            // DataCopyPad-produced data.
+            uint32_t queryLen = *(__ubuf__ uint32_t *)queryLensInUb.GetPhyAddr(batchIdx);
+            uint32_t cachedLen = *(__ubuf__ uint32_t *)cachedLensInUb.GetPhyAddr(batchIdx);
             uint32_t len = queryLen + cachedLen;
             for (int queryIdx = 0; queryIdx < queryLen; queryIdx++, mIdx++) {
                 if (mIdx % GetBlockNum() != GetBlockIdx()) {

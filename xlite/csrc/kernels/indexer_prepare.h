@@ -309,12 +309,17 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         ConvertInput(inFloatUb, inUb[curr], calc_repeat);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release in[curr]
 
-        // scalar unit fetches position/slot_mapping from UB
-        uint64_t ipos = ubPosUb.GetValue(irow - ub_pos_start);
+        // scalar unit fetches position/slot_mapping from UB. Raw UB deref:
+        // GetValue's __inout_pipe__(S) adds implicit per-read pipe handling;
+        // the MTE2_S pair at the window load above orders these reads (the
+        // window stays stable between reloads).
+        uint64_t ipos =
+            *(reinterpret_cast<__ubuf__ uint64_t *>(ubPosUb.GetPhyAddr()) + (irow - ub_pos_start));
         GlobalTensor<float> freqsRowGm = freqsGm[(uint64_t)ipos * rope_dim];
         GlobalTensor<Dtype> outputNormGm = inputGm;
         if (needs_cache) {
-            uint32_t slot = ubSlotMappingUb.GetValue(irow - ub_pos_start);
+            uint32_t slot = *(reinterpret_cast<__ubuf__ uint32_t *>(ubSlotMappingUb.GetPhyAddr()) +
+                              (irow - ub_pos_start));
             outputNormGm =
                 kcacheGm[(uint64_t)(slot / block_size) * MAX(kcache_stride, block_size * norm_dim) +
                          (slot % block_size) * norm_dim];

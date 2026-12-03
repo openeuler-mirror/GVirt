@@ -1380,12 +1380,18 @@ public:
                     // MrgSort just aliases through, so use insertion sort.
                     SetFlag<HardEvent::V_S>(EVENT_ID0);
                     WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    // GetPhyAddr derefs instead of GetValue: plain S-pipe UB loads
+                    // without the __inout_pipe__(S) implicit per-read handling; the
+                    // V_S pair above orders the GatherMask-produced data, and the
+                    // S_V pair below covers the SetValue stores.
                     for (uint32_t a = 1; a < topK; a++) {
-                        uint32_t v = mrgSortBuf0U32.GetValue(a);
+                        uint32_t v = *(__ubuf__ uint32_t *)mrgSortBuf0U32.GetPhyAddr(a);
                         int32_t b = a - 1;
-                        while (b >= 0 && mrgSortBuf0U32.GetValue((uint32_t)b) > v) {
-                            mrgSortBuf0U32.SetValue((uint32_t)(b + 1),
-                                                    mrgSortBuf0U32.GetValue((uint32_t)b));
+                        while (b >= 0 &&
+                               *(__ubuf__ uint32_t *)mrgSortBuf0U32.GetPhyAddr((uint32_t)b) > v) {
+                            mrgSortBuf0U32.SetValue(
+                                (uint32_t)(b + 1),
+                                *(__ubuf__ uint32_t *)mrgSortBuf0U32.GetPhyAddr((uint32_t)b));
                             b--;
                         }
                         mrgSortBuf0U32.SetValue((uint32_t)(b + 1), v);
@@ -1446,10 +1452,13 @@ public:
                     // source slot c/kpool is still untouched when slot c is written.
                     SetFlag<HardEvent::V_S>(EVENT_ID0);
                     WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    // Raw UB deref for the slot reads (GetValue's implicit S-pipe
+                    // handling is redundant under the V_S pair above).
                     for (int32_t c = (int32_t)topK * (int32_t)kpool - 1; c >= 0; c--) {
+                        uint32_t slot =
+                            *(__ubuf__ uint32_t *)outUb[curr].GetPhyAddr((uint32_t)c / kpool);
                         outUb[curr].SetValue((uint32_t)c,
-                                             outUb[curr].GetValue((uint32_t)c / kpool) * kpool +
-                                                 (uint32_t)(c % (int32_t)kpool));
+                                             slot * kpool + (uint32_t)(c % (int32_t)kpool));
                     }
                     for (int32_t toff = 0; toff < (int32_t)kpool - 1; toff++) {
                         outUb[curr].SetValue(topK * kpool + (uint32_t)toff, 0xFFFFFFFFu);

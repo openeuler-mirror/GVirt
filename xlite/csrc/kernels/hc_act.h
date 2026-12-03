@@ -279,9 +279,13 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     CopyGmToUbufAligned(scaleUb, hcScaleGm, scaleBytes);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    float scalePre = scaleUb.GetValue(0);
-    float scalePost = headOnly ? 0.0f : scaleUb.GetValue(1);
-    float scaleComb = headOnly ? 0.0f : scaleUb.GetValue(2);
+    // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+    // handling; the MTE2_S pair above orders the GM->UB scale loads this reads.
+    float scalePre = *(reinterpret_cast<__ubuf__ float *>(scaleUb.GetPhyAddr()));
+    float scalePost =
+        headOnly ? 0.0f : *(reinterpret_cast<__ubuf__ float *>(scaleUb.GetPhyAddr()) + 1);
+    float scaleComb =
+        headOnly ? 0.0f : *(reinterpret_cast<__ubuf__ float *>(scaleUb.GetPhyAddr()) + 2);
     if (!headOnly) {
         for (uint32_t p = 0; p < hcMult; p++) {
             offRamp.SetValue(p, (uint32_t)(p * sizeof(float)));
@@ -403,7 +407,10 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             // in head mode); pin the full window the Level-0 Axpy reads.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             for (uint32_t h = 0; h < hcMult; h++) {
-                float preH = calcUb.GetValue(h);
+                // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
+                // per-read pipe handling; the V_S pair above orders the
+                // sigmoid-chain results this reads.
+                float preH = *(reinterpret_cast<__ubuf__ float *>(calcUb.GetPhyAddr()) + h);
                 Axpy<float, float, false>(yCalc, xFp32[h * hidden], preH, fullMask, (uint8_t)vecRep,
                                           UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
