@@ -56,9 +56,6 @@ public:
 
         num = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 32);
         calcRepeat = DIV_ROUND_UP(num, 8);
-        // vecCount is the repeat envelope (calcRepeat x 64 fp32 lanes), so the
-        // Level-2 count APIs cover the same lanes the repeat form did.
-        vecCount = calcRepeat * (VECTOR_MAX_BYTESIZE / sizeof(float));
 
         // UB layout: zero-based slot offsets, every slot 256B-aligned.
         uint64_t off = 0;
@@ -106,13 +103,16 @@ public:
         // lanes).
         int lanesPerRepeat = VECTOR_MAX_BYTESIZE / sizeof(float);
         int onesCount = DIV_ROUND_UP(num_v_heads, lanesPerRepeat) * lanesPerRepeat;
-        Duplicate(ones_buf, (float)1.0, onesCount);
-        PipeBarrier<PIPE_V>();
         // The dtype<->fp32 casts use non-canonical symmetric repeat strides (8/8
         // instead of the canonical 8/4): the Level-2 Cast auto-strides would change
         // behavior for repeat>1, so the Casts below stay in the Level-0 form with
         // the strides passed verbatim under a full mask.
-        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        // Level-0 under the ambient full window (kernel entry pins it; no
+        // partial-window op runs in this kernel).
+        Duplicate<float, false>(ones_buf, (float)1.0, fullMask,
+                                (uint8_t)(onesCount / lanesPerRepeat), (uint16_t)1, (uint8_t)8);
+        PipeBarrier<PIPE_V>();
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
         for (int i = 0; i < bsz * seqlen; i++) {
             if (i % GetBlockNum() != GetBlockIdx())
@@ -132,25 +132,31 @@ public:
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast(b_buf, conv_b, RoundMode::CAST_NONE, fullMask, castRepeat,
-                     UnaryRepeatParams{1, 1, 8, 8});
+                Cast<float, Dtype, false>(b_buf, conv_b, RoundMode::CAST_NONE, fullMask, castRepeat,
+                                          UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
             }
 
+            // sigmoid chain in Level-0 under the ambient full window: the count
+            // forms re-emitted the mask dance per call (envelope = castRepeat x
+            // 64 lanes).
             // -x
-            Muls(b_buf, b_buf, (float)-1.0, vecCount);
+            Muls<float, false>(b_buf, b_buf, (float)-1.0, fullMask, castRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // e^-x
-            Exp(b_buf, b_buf, vecCount);
+            Exp<float, false>(b_buf, b_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // 1 + e^-x
-            Adds(b_buf, b_buf, (float)1.0, vecCount);
+            Adds<float, false>(b_buf, b_buf, (float)1.0, fullMask, castRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // sigmoid(x) = 1 / (1 + e^-x)
-            Div(b_buf, ones_buf, b_buf, vecCount);
+            Div<float, false>(b_buf, ones_buf, b_buf, fullMask, castRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if constexpr (std::is_same<Dtype, float>::value) {
@@ -166,7 +172,8 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast(conv_b, b_buf, kRound, fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+                Cast<Dtype, float, false>(conv_b, b_buf, kRound, fullMask, castRepeat,
+                                          UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -178,7 +185,7 @@ public:
 
     __aicore__ inline void Decay()
     {
-        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
         const uint32_t gateBytes = num_v_heads * sizeof(float);
         // load A_log
@@ -192,16 +199,18 @@ public:
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast(A_log_buf, conv_A_log, RoundMode::CAST_NONE, fullMask, castRepeat,
-                 UnaryRepeatParams{1, 1, 8, 8});
+            Cast<float, Dtype, false>(A_log_buf, conv_A_log, RoundMode::CAST_NONE, fullMask,
+                                      castRepeat, UnaryRepeatParams{1, 1, 8, 8});
             PipeBarrier<PIPE_V>();
         }
-        // e^x
-        Exp(A_log_buf, A_log_buf, vecCount);
+        // e^x; Level-0 under the ambient full window.
+        Exp<float, false>(A_log_buf, A_log_buf, fullMask, castRepeat,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // -(e^x)
-        Muls(A_log_buf, A_log_buf, (float)-1.0, vecCount);
+        // -(e^x); Level-0 under the ambient full window.
+        Muls<float, false>(A_log_buf, A_log_buf, (float)-1.0, fullMask, castRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // load dt_bias
@@ -213,8 +222,8 @@ public:
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast(dt_bias_buf, conv_dt_bias, RoundMode::CAST_NONE, fullMask, castRepeat,
-                 UnaryRepeatParams{1, 1, 8, 8});
+            Cast<float, Dtype, false>(dt_bias_buf, conv_dt_bias, RoundMode::CAST_NONE, fullMask,
+                                      castRepeat, UnaryRepeatParams{1, 1, 8, 8});
             PipeBarrier<PIPE_V>();
         }
         // load a and calc decay
@@ -234,29 +243,35 @@ public:
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast(a_buf, conv_a, RoundMode::CAST_NONE, fullMask, castRepeat,
-                     UnaryRepeatParams{1, 1, 8, 8});
+                Cast<float, Dtype, false>(a_buf, conv_a, RoundMode::CAST_NONE, fullMask, castRepeat,
+                                          UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
             }
 
+            // softplus chain in Level-0 under the ambient full window: the count
+            // forms re-emitted the mask dance per call (envelope = castRepeat x
+            // 64 lanes).
             // x = a + dt_bias
-            Add(a_buf, a_buf, dt_bias_buf, vecCount);
+            Add<float, false>(a_buf, a_buf, dt_bias_buf, fullMask, castRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // e^x
-            Exp(a_buf, a_buf, vecCount);
+            Exp<float, false>(a_buf, a_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // 1 + e^x
-            Adds(a_buf, a_buf, (float)1.0, vecCount);
+            Adds<float, false>(a_buf, a_buf, (float)1.0, fullMask, castRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // softplus(x) = ln(1 + e^x)
-            Ln(a_buf, a_buf, vecCount);
+            Ln<float, false>(a_buf, a_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // g = -e^A_log * softplus(x)
-            Mul(a_buf, a_buf, A_log_buf, vecCount);
+            Mul<float, false>(a_buf, a_buf, A_log_buf, fullMask, castRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (gFp32 || std::is_same<Dtype, float>::value) {
@@ -271,7 +286,8 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast(conv_a, a_buf, kRound, fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+                Cast<Dtype, float, false>(conv_a, a_buf, kRound, fullMask, castRepeat,
+                                          UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -311,7 +327,6 @@ private:
 
     int num;
     int calcRepeat;
-    int vecCount;
 };
 
 #define BETA_DECAY_FUNC_DEFINE(dtype)                                                  \
