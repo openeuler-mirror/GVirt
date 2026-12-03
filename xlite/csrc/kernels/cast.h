@@ -10,6 +10,9 @@ template <typename SrcType, typename TarType>
 __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
 {
     SetAtomicNone();
+    // Mask-mode pin: the tile-loop Cast calls below run as Level-0
+    // isSetMask=false forms that read this full mask instead of re-emitting
+    // mask state per call.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -49,12 +52,12 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
     for (uint32_t process = GetBlockIdx(); process < process_num; process += GetBlockNum()) {
         uint32_t actual_len =
             length - process * tile_size >= tile_size ? tile_size : length - process * tile_size;
-        // cast_count is the repeat envelope (64 fp32 lanes per 256B repeat), not
-        // the exact actual_len: the block-rounded GM store carries t2 tail lanes
-        // beyond actual_len out to GM, and those lanes must hold converted
-        // results of loaded data (the S4 regression case relies on this).
-        uint32_t cast_count = DIV_ROUND_UP(actual_len * sizeof(float), VECTOR_MAX_BYTESIZE) *
-                              VECTOR_MAX_BYTESIZE / sizeof(float);
+        // The cast spans the full repeat envelope (cast_repeat x 64 fp32 lanes
+        // per 256B repeat), not the exact actual_len: the block-rounded GM store
+        // carries t2 tail lanes beyond actual_len out to GM, and those lanes must
+        // hold converted results of loaded data (the S4 regression case relies on
+        // this).
+        uint32_t cast_repeat = DIV_ROUND_UP(actual_len * sizeof(float), VECTOR_MAX_BYTESIZE);
         // bf16 > fp32
         if ((std::is_same<SrcType, bfloat16_t>::value) && (std::is_same<TarType, float>::value)) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -65,7 +68,11 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            Cast(t2_float, t1_bf16, RoundMode::CAST_NONE, cast_count);
+            // Level-0 isSetMask=false: reads the pinned full mask instead of
+            // the count form's per-call set_mask_count + set_vector_mask +
+            // full-mask restore.
+            Cast<float, bfloat16_t, false>(t2_float, t1_bf16, RoundMode::CAST_NONE, (uint64_t)-1,
+                                           (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 8, 4));
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -91,7 +98,8 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            Cast(t2_bf16, t1_float, RoundMode::CAST_RINT, cast_count);
+            Cast<bfloat16_t, float, false>(t2_bf16, t1_float, RoundMode::CAST_RINT, (uint64_t)-1,
+                                           (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 4, 8));
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

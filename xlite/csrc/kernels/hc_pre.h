@@ -74,9 +74,9 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
     assert(off <= UB_SIZE);
 
     const int vecRep = DIV_ROUND_UP(hidden, calcPad);  // vector repeats over one hidden row
-    // vecCount is the repeat envelope (vecRep full-mask repeats of 64 fp32 lanes): tail
-    // lanes keep the legacy stale-UB bytes and never reach GM (stores are byte-exact).
-    const uint32_t vecCount = (uint32_t)(vecRep * calcPad);
+    // The Duplicate/Axpy repeat envelope is vecRep full-mask repeats of 64 fp32
+    // lanes: tail lanes keep the legacy stale-UB bytes and never reach GM
+    // (stores are byte-exact).
     const uint32_t dBytes = hidden * sizeof(Dtype);
     const uint32_t preBlocks = lenPre / BLOCK_SIZE;  // ub2ub burst count (b32)
 
@@ -106,7 +106,10 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
         DataCopy(preCalc, preStage[curr], DataCopyParams(1, (uint16_t)preBlocks, 0, 0));
-        Duplicate(yCalc, 0.0f, (int32_t)vecCount);
+        // Level-0 under the ambient full window (Init pins it; ConvertInput
+        // below also reads it): count = vecRep x 64-lane envelope.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<float, false>(yCalc, 0.0f, fullMask, (uint8_t)vecRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
 
         // Ping-pong xFp32 so convert of row h+1 overlaps Axpy of row h within V.
@@ -118,7 +121,8 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
             ConvertInput(xFp32[xfp], inDtypeArr[curr][h * hidden], (uint16_t)vecRep);
             PipeBarrier<PIPE_V>();
             float preH = preCalc.GetValue(h);
-            Axpy(yCalc, xFp32[xfp], preH, (int32_t)vecCount);
+            Axpy<float, float, false>(yCalc, xFp32[xfp], preH, fullMask, (uint8_t)vecRep,
+                                      UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             xfp = 1 - xfp;
         }
