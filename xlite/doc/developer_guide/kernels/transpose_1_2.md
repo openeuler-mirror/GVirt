@@ -50,7 +50,7 @@ UB 被均分为 4 份,两份输入 ping-pong 缓冲(`VECIN`)+ 两份输出 ping-
 
 ### 测试参考
 
-[tests/kernels/transpose_1_2.py](../../../tests/kernels/transpose_1_2.py):对 batch 1~8、seq_len 2^0~2^12、fp16/bf16 组合验证,与 `torch.transpose(1, 2)` 对比。
+[tests/kernels/test_transpose_1_2.py](../../../tests/kernels/test_transpose_1_2.py):对 batch 1~8、seq_len 2^0~2^12、fp16/bf16 组合验证,与 `torch.transpose(1, 2)` 对比。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -101,7 +101,7 @@ UB 布局与迁移前逐字节一致(四等分各 `UB_SIZE / 4`,占用仍为 196
 
 ### 验证结果
 
-[tests/kernels/transpose_1_2.py](../../../tests/kernels/transpose_1_2.py) 全部 208 个场景(bfloat16/float16 × batch 1~8 × seq_len 2^0~2^12)迁移前后均 PASS,无行为差异。
+[tests/kernels/test_transpose_1_2.py](../../../tests/kernels/test_transpose_1_2.py) 全部 208 个场景(bfloat16/float16 × batch 1~8 × seq_len 2^0~2^12)迁移前后均 PASS,无行为差异。
 
 ### 预存在缺陷
 

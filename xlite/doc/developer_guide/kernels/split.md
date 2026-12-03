@@ -10,15 +10,15 @@
 |------|------|-------|-------|------|
 | in | 输入 | [numPackets * totalSize] 字节 | 任意 | 连续输入；totalSize = Σ sizes[j] |
 | out0..out7 (outputs) | 输出 | out_j 为 [numPackets * sizes[j]] 字节 | 任意 | 最多 8 个输出；`split_col` 场景为 `[rows, widths[j]]`（每行取一段） |
-| s0..s7 (sizes) | 标量 | - | uint64_t | 各段字节数。flat split 由 Python 侧显式传入（字节，`tests/kernels/split.py` 的 `split(rt, in_, outputs, sizes_bytes, num_packets)` 调用）；split_col 由 host 侧按 `outputs[i].shape.back() * elemSize` 计算（`csrc/op.cpp` 的 `XliteOpSplitCol`，关键字 `s[i] = static_cast<uint64_t>(outputs[i].shape.back()) * elemSize`） |
+| s0..s7 (sizes) | 标量 | - | uint64_t | 各段字节数。flat split 由 Python 侧显式传入（字节，`tests/kernels/test_split.py` 的 `split(rt, in_, outputs, sizes_bytes, num_packets)` 调用）；split_col 由 host 侧按 `outputs[i].shape.back() * elemSize` 计算（`csrc/op.cpp` 的 `XliteOpSplitCol`，关键字 `s[i] = static_cast<uint64_t>(outputs[i].shape.back()) * elemSize`） |
 | nOutputs | 标量 | - | uint32_t | 输出个数 |
 | numPackets | 标量 | - | uint32_t | 包数；split_col 场景 = 输入的前导维乘积（行数，`csrc/op.cpp` 的 `XliteOpSplitCol`，关键字 `height = std::accumulate` / `static_cast<uint32_t>(height)`） |
 | totalSize | 标量 | - | uint64_t | 单包字节数 Σ sizes[j] |
 
 Python 调用方式：
 
-- flat：`split(rt, in_, outputs, sizes_bytes, num_packets)`（`tests/kernels/split.py` 的 `split(...)` 调用段），sizes 为每段字节数；
-- 列拆分：`split_col(rt, x, [q, k, v])`（`tests/kernels/split_col.py` 的 `split_col` 调用段），等价 `torch.split(x, width, dim=2)`。
+- flat：`split(rt, in_, outputs, sizes_bytes, num_packets)`（`tests/kernels/test_split.py` 的 `split(...)` 调用段），sizes 为每段字节数；
+- 列拆分：`split_col(rt, x, [q, k, v])`（`tests/kernels/test_split_col.py` 的 `split_col` 调用段），等价 `torch.split(x, width, dim=2)`。
 
 ## 支持的数据类型
 
@@ -26,7 +26,7 @@ Python 调用方式：
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（byte-wise 拷贝） | `csrc/kernels/split.cpp` | `split` |
 
-host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8（`tests/kernels/split.py` 的 `run_test` 用例段）、split_col 覆盖 bf16/fp16（`tests/kernels/split_col.py` 的 `run_case` 用例段）。仅支持 `__DAV_C220_VEC__`。`concat`（`csrc/kernels/concat.cpp`）是其镜像操作。
+host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8（`tests/kernels/test_split.py` 的 `run_test` 用例段）、split_col 覆盖 bf16/fp16（`tests/kernels/test_split_col.py` 的 `run_case` 用例段）。仅支持 `__DAV_C220_VEC__`。`concat`（`csrc/kernels/concat.cpp`）是其镜像操作。
 
 ## 实现原理
 
@@ -66,13 +66,13 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8�
 | `set_atomic_none()` + `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask((uint64_t)-1,(uint64_t)-1)`（原样保留） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
 
-验证（Ascend910B3 / CANN 9.1.0，NPU 6，迁移前后各跑一遍）：`tests/kernels/split.py` 全部 166 例 PASS（小尺寸 5 dtype × numPackets{1,2,4,8} × 7 组 sizes 含奇数字节段 [1]/[7,3]、多核大尺寸 fp16/bf16、minimax_m2 规模 210MB），迁移前后逐场景一致；`tests/kernels/split_col.py`（8×4096×6144 bf16 三等分，numPackets=32768 的列拆分路径）迁移前后均通过。数值为纯字节搬运，天然逐位一致。
+验证（Ascend910B3 / CANN 9.1.0，NPU 6，迁移前后各跑一遍）：`tests/kernels/test_split.py` 全部 166 例 PASS（小尺寸 5 dtype × numPackets{1,2,4,8} × 7 组 sizes 含奇数字节段 [1]/[7,3]、多核大尺寸 fp16/bf16、minimax_m2 规模 210MB），迁移前后逐场景一致；`tests/kernels/test_split_col.py`（8×4096×6144 bf16 三等分，numPackets=32768 的列拆分路径）迁移前后均通过。数值为纯字节搬运，天然逐位一致。
 
 ### 边界处理与 host 侧校验
 
 - `numPackets == 0 || nOutputs == 0 || totalSize == 0` 直接返回（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `if (numPackets == 0 || nOutputs == 0 || totalSize == 0)` 早返回段）；
 - 超过 8 个输出时 host 侧回退为逐包逐段 `aclrtMemcpyAsync`（`csrc/op.cpp` 的 `XliteOpSplit`，关键字 `Fallback for the rare > maxOutputs case` 段）；
-- Python 侧校验：`outputs.size() == sizes.size()`、`totalSize * numPackets == in.bytes`、每个 `outputs[j].bytes >= sizes[j] * numPackets`（防止越界写设备内存，`csrc/_C.cpp` 的 `Split` wrapper，关键字 `outputs count` / `input bytes` / `numPackets*sizes` 校验段，测试 `tests/kernels/split.py` 的 undersized output 拒绝用例段 专门验证 undersized output 被拒绝）；`split_col` 额外校验各输出 dtype/前导维一致且列宽之和等于输入列宽（`csrc/op.cpp` 的 `XliteOpSplitCol`，关键字 `XliteOpSplitCol: outputs must share dtype` / `sum(outputs last dim)` 校验段）。
+- Python 侧校验：`outputs.size() == sizes.size()`、`totalSize * numPackets == in.bytes`、每个 `outputs[j].bytes >= sizes[j] * numPackets`（防止越界写设备内存，`csrc/_C.cpp` 的 `Split` wrapper，关键字 `outputs count` / `input bytes` / `numPackets*sizes` 校验段，测试 `tests/kernels/test_split.py` 的 undersized output 拒绝用例段 专门验证 undersized output 被拒绝）；`split_col` 额外校验各输出 dtype/前导维一致且列宽之和等于输入列宽（`csrc/op.cpp` 的 `XliteOpSplitCol`，关键字 `XliteOpSplitCol: outputs must share dtype` / `sum(outputs last dim)` 校验段）。
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
