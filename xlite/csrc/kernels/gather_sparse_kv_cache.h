@@ -13,51 +13,563 @@
 // enough to interleave with the copy-outs in flight on the other chunk buffers.
 // The runtime burstCopySize parameter can only lower this.
 #define GM_UB_BURST_SIZE_TILING 8192
+// C8 dequant group: every 128 int8 values share one FP32 scale group.
+#define DSA_GROUP_SIZE 128
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-template <typename OutDtype>
-__aicore__ inline void dequant_c8_rows(const LocalTensor<OutDtype> &dst,
-                                       const LocalTensor<int8_t> &input,
-                                       const LocalTensor<half> &halfValues,
-                                       const LocalTensor<float> &x, int32_t count,
-                                       uint32_t kvLoraRank, uint32_t inputStride,
-                                       uint32_t scaleOffset)
+// Sparse (top-k) KV cache gather, split by setup stage: Init (shape-dependent UB
+// layout, no GM data) / SetFlags / TaskTilesInit (GM binding + tile counting) /
+// RunTileByIdx (one (query row, topK chunk) tile) / WaitFlags, with Run as the
+// grid-stride standalone driver. Tiles are write-disjoint (distinct (query
+// token, topk offset) ranges of the dense cache), so any core partition is
+// output-equivalent; a tile with an exhausted candidate window (cnt <= 0) is
+// empty and returns immediately.
+//
+// Dtype = paged-cache element type: bfloat16_t passthrough, or int8_t for
+// SFA-C8 (FP32 kScaleCache dequant to bfloat16_t via OutDtype). The
+// chunk-buffer handshake runs on EVENT_ID0+curr for every dtype (C8's shared
+// in/out bank and the other dtypes' chunk buffers play the same role).
+// Sequential mode (null topkIndices; the host rejects it for non-C8 dtypes)
+// expands each batch's whole causal cache into one output row.
+template <typename Dtype, typename OutDtype = Dtype>
+class GatherSparseKVCache
 {
-    constexpr uint32_t groupSize = 128;
-    uint32_t groupNum = kvLoraRank / groupSize;
-
-    PipeBarrier<PIPE_V>();
-    // Strided row conversion (dst row pitch = kvLoraRank halves in 32B blocks,
-    // src byte pitch = inputStride): Level-2 auto strides cannot express it, so
-    // keep the Level-0 Cast with explicit repeat strides under a full mask.
-    const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-    for (uint32_t group = 0; group < groupNum; ++group) {
-        Cast(halfValues[group * groupSize], input[group * groupSize], RoundMode::CAST_NONE,
-             fullMask, (uint8_t)count,
-             UnaryRepeatParams{1, 1, (uint8_t)(kvLoraRank * sizeof(half) / BLOCK_SIZE),
-                               (uint8_t)(inputStride / BLOCK_SIZE)});
+public:
+    __aicore__ inline GatherSparseKVCache()
+    {
     }
-    PipeBarrier<PIPE_V>();
-    uint32_t repeats = count * kvLoraRank / VECTOR_MAX_NUM_OF_FP32;
-    ConvertInput(x, halfValues, repeats);
-    PipeBarrier<PIPE_V>();
-    for (int i = 0; i < count; ++i) {
-        // Scale rows live at byte offset scaleOffset + i * scaleStride inside
-        // the int8 input buffer; rebind the row as float.
-        LocalTensor<float> scalesUb =
-            input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
-                .ReinterpretCast<float>();
-        for (uint32_t group = 0; group < groupNum; ++group) {
-            float s = scalesUb.GetValue(group);
-            uint32_t valueOffset = i * kvLoraRank + group * groupSize;
-            // One group is 128 contiguous fp32 lanes.
-            Muls(x[valueOffset], x[valueOffset], s, (int32_t)groupSize);
+
+    // Shape-dependent setup only: parameter binding, burst clamping and the UB
+    // buffer layout. burstCopySize only confines the per-burst size (compile-time
+    // optimum GM_UB_BURST_SIZE_TILING); the count derives from the input K bytes
+    // per token. K and PE cover the same run; a burst never crosses a chunk loop
+    // nor a cache block; burstCopyCnt == 1 degrades to token-by-token copy, even
+    // for dense rows.
+    __aicore__ inline void Init(uint32_t topK, uint32_t blockSize, uint32_t blockTableStride,
+                                uint32_t kvLoraRank, uint32_t ropeHeadDim, uint32_t kCacheStride,
+                                uint32_t peCacheStride, uint32_t compressRatio,
+                                uint32_t burstCopySize)
+    {
+        SetAtomicNone();
+        // Pin norm mode + full mask at entry: ConvertInput/ConvertOutput (called
+        // by KCacheDequant) are shared kernel_macro.h helpers that emit bare
+        // vector conversions reading the caller's mask state; a previous kernel
+        // on this core may leave a count-mode/partial mask residue (mask state
+        // never self-restores).
+        set_mask_norm();
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+
+        this->isInt8Cache = std::is_same<Dtype, int8_t>::value;
+        this->tokensPerTask = isInt8Cache ? C8_CNT_ONE_LOOP : CNT_ONE_LOOP;
+        this->topK = topK;
+        this->blockSize = blockSize;
+        this->blockTableStride = blockTableStride;
+        this->kCacheStride = kCacheStride;
+        this->peCacheStride = peCacheStride;
+        this->kvLoraRank = kvLoraRank;
+        this->ropeHeadDim = ropeHeadDim;
+        this->compressRatio = compressRatio;
+        this->indexCnt = DIV_ROUND_UP(topK, this->tokensPerTask);
+
+        uint32_t perKBytes = kvLoraRank * sizeof(OutDtype);
+        uint32_t kHeadBytes = perKBytes * this->tokensPerTask;
+        uint32_t kHeadBytesPad = ROUND_UP(kHeadBytes, BLOCK_SIZE);
+        [[maybe_unused]] uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
+        [[maybe_unused]] uint32_t peHeadBytes = perPeBytes * this->tokensPerTask;
+        [[maybe_unused]] uint32_t peHeadBytesPad = ROUND_UP(peHeadBytes, BLOCK_SIZE);
+
+        uint32_t groupNum = kvLoraRank / DSA_GROUP_SIZE;
+        this->splitScaleOffset = this->tokensPerTask * kvLoraRank;
+        this->scaleStride = ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE);
+        uint32_t inputBufBytes =
+            ROUND_UP(splitScaleOffset + this->tokensPerTask * scaleStride, VECTOR_REPEAT_BYTESIZE);
+
+        uint32_t burstSize = MIN(MIN(burstCopySize, GM_UB_BURST_SIZE), GM_UB_BURST_SIZE_TILING);
+        this->burstCopyCnt = CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u,
+                                   MIN(this->tokensPerTask, blockSize));
+
+        // UB layout: `off` offsets accumulate from 0 (C8 groups 512B-aligned
+        // first); the rotating buffers bind LocalTensor views via the 3-arg ctor.
+        uint64_t off = 0;
+        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+            if (isInt8Cache) {
+                off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
+                kInt8Bufs[b] =
+                    LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, inputBufBytes);
+                off += inputBufBytes;
+                halfBufs[b] = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off,
+                                                this->tokensPerTask * kvLoraRank);
+                off += this->tokensPerTask * kvLoraRank * sizeof(half);
+                xBufs[b] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
+                                              this->tokensPerTask * kvLoraRank);
+                off += this->tokensPerTask * kvLoraRank * sizeof(float);
+            }
+            kBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
+                                             kHeadBytesPad / sizeof(OutDtype));
+            off += kHeadBytesPad;
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+            peBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
+                                              peHeadBytesPad / sizeof(OutDtype));
+            off += peHeadBytesPad;
+#endif
+        }
+        // Reserve one 32B block up front: the plain three-way split fills UB
+        // exactly (off == UB_SIZE) for the glm5 double-channel layout, which
+        // trips the debug assert below. Window sizes stay 32B-aligned, so an
+        // unaligned-length window DMA still rounds up inside its own window --
+        // the block is the margin that keeps the assert true for every shape.
+        uint32_t windowBytes = ROUND_DOWN((UB_SIZE - off - BLOCK_SIZE) / 3u, BLOCK_SIZE);
+        this->maxBatchSize = windowBytes / sizeof(int32_t);
+        this->queryStartLocUb =
+            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        off += windowBytes;
+        this->queryLensUb =
+            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        off += windowBytes;
+        this->cachedLensUb =
+            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        off += windowBytes;
+        // The reserve above guarantees headroom, so this is a pure invariant
+        // (it also catches a (UB_SIZE - off) underflow blow-up). Pure
+        // parameter checks run host-side (op.cpp).
+        assert(off + BLOCK_SIZE <= UB_SIZE);
+        if (isInt8Cache) {
+            // C8: one KCacheDequant Cast call converts a whole chunk's int8
+            // rows, but repeatTimes is a hardware uint8_t field (instruction
+            // encoding) -- more than 255 repeats would silently truncate. The
+            // full chunk is the worst case, so assert it here and issue a
+            // single call.
+            assert(this->tokensPerTask * (kvLoraRank / DSA_GROUP_SIZE) <= VECTOR_MAX_REPEAT);
         }
     }
-    PipeBarrier<PIPE_V>();
-    ConvertOutput(dst, x, repeats);
-}
 
+    // Pre-arm the pipe flags; the final WaitFlags keeps the per-core set/wait
+    // counts balanced.
+    __aicore__ inline void SetFlags()
+    {
+        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+            // Both paths share this channel: C8 reuses the output bank until its
+            // DMA completes, the other dtypes guard the chunk buffers.
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);
+        }
+    }
+
+    // Bind the gather sources and count tiles (sum of queryLen * indexCnt per
+    // batch, identical on every core). Sequential mode (null indices,
+    // whole-cache expansion) counts one row per batch.
+    __aicore__ inline int64_t TaskTilesInit(GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables,
+                                            GM_ADDR topkIndices, GM_ADDR queryStartLoc,
+                                            GM_ADDR queryLens, GM_ADDR cachedLens,
+                                            GM_ADDR kDenseCache, GM_ADDR peDenseCache,
+                                            uint32_t batch, GM_ADDR scaleCache = nullptr)
+    {
+        kCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(kCache));
+        blockTablesGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(blockTables));
+        // topkIndices holds the kernel's uint32_t token positions; the uint32
+        // binding pairs with the uint32 reads below (int32 at GM level, same
+        // bytes). Null base for sequential (C8-only): bound but never
+        // dereferenced.
+        topkIndicesGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(topkIndices));
+        kDenseGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(kDenseCache));
+        // null base for the non-C8 instantiations: bound but never dereferenced
+        // (every use sits under the int8_t branch).
+        scaleCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scaleCache));
+        queryStartLocGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(queryStartLoc));
+        queryLensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(queryLens));
+        cachedLensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cachedLens));
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        peCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(peCache));
+        peDenseGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(peDenseCache));
+#endif
+        this->batch = batch;
+        this->sequential = topkIndices == nullptr;
+
+        // Sequential: one row per batch, so the per-batch sum is an arithmetic
+        // progression -- skip the lens-window walk entirely.
+        int64_t tiles = 0;
+        if (sequential) {
+            tiles = (int64_t)batch * indexCnt;
+        } else {
+            for (uint32_t curBatch = 0; curBatch < batch; curBatch++) {
+                PrefetchLensWindow(curBatch);
+                uint32_t rows = (uint32_t)queryLensUb.GetValue(curBatch - batchStart);
+                tiles += (int64_t)rows * indexCnt;
+            }
+        }
+        curBatchLoc = 0;
+        tileCursor = 0;
+        return tiles;
+    }
+
+    // Run one (query row, topK chunk) tile: prepare, gather. Empty tiles
+    // (exhausted candidate window) return immediately.
+    // TODO: Recheck C8 scheduling performance and token grouping after tail skipping.
+    __aicore__ inline void RunTileByIdx(int64_t idx)
+    {
+        uint32_t curBatch;
+        uint32_t offsetInQuery;
+        uint32_t offsetInTopk;
+        int32_t queryStart;
+        bool denseRow;
+        int32_t cnt;
+        if (!PrepareTile(idx, curBatch, offsetInQuery, offsetInTopk, queryStart, denseRow, cnt)) {
+            return;
+        }
+        RunChunk(curBatch, offsetInQuery, offsetInTopk, cnt, denseRow, queryStart);
+        curr = (curr + 1) % GATHER_SPARSE_KV_CACHE_BUF_NUM;
+    }
+
+    // Drain the flags armed by SetFlags.
+    __aicore__ inline void WaitFlags()
+    {
+        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);
+        }
+    }
+
+    __aicore__ inline void Run(GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables,
+                               GM_ADDR topkIndices, GM_ADDR queryStartLoc, GM_ADDR queryLens,
+                               GM_ADDR cachedLens, GM_ADDR kDenseCache, GM_ADDR peDenseCache,
+                               uint32_t batch, GM_ADDR scaleCache = nullptr)
+    {
+        SetFlags();
+        int64_t tiles =
+            TaskTilesInit(kCache, peCache, blockTables, topkIndices, queryStartLoc, queryLens,
+                          cachedLens, kDenseCache, peDenseCache, batch, scaleCache);
+        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+            RunTileByIdx(idx);
+        }
+        WaitFlags();
+    }
+
+private:
+    // Prepare one tile for RunChunk: localize linear idx to (batch, chunk
+    // offsets) then size the chunk from the prefetched lens window. Sequential
+    // rows expand the whole causal cache; otherwise the candidate window is
+    // [0, cachedLen + offsetInQuery] and dense rows (window <= topK) map
+    // identity without reading topkIndices. The per-core idx ascends, so the
+    // non-sequential walk advances a monotone cursor and never rescans
+    // (sequential is one row per batch by direct division); the counting in
+    // TaskTilesInit must match this walk. Returns false for tiles the walk
+    // passes over or with an exhausted candidate window (cnt <= 0) -- nothing
+    // to gather.
+    __aicore__ inline bool PrepareTile(int64_t idx, uint32_t &curBatch, uint32_t &offsetInQuery,
+                                       uint32_t &offsetInTopk, int32_t &queryStart, bool &denseRow,
+                                       int32_t &cnt)
+    {
+        if (sequential) {
+            curBatchLoc = (uint32_t)((uint64_t)idx / indexCnt);
+            tileCursor = (int64_t)curBatchLoc * indexCnt;
+        } else {
+            while (curBatchLoc < batch) {
+                PrefetchLensWindow(curBatchLoc);
+                int64_t rowTiles =
+                    (int64_t)queryLensUb.GetValue(curBatchLoc - batchStart) * indexCnt;
+                if (idx < tileCursor + rowTiles) {
+                    break;
+                }
+                tileCursor += rowTiles;
+                curBatchLoc++;
+            }
+            if (curBatchLoc >= batch) {
+                return false;
+            }
+        }
+        curBatch = curBatchLoc;
+        offsetInQuery = (uint64_t)(idx - tileCursor) / indexCnt;
+        offsetInTopk = (uint64_t)((idx - tileCursor) % indexCnt) * this->tokensPerTask;
+        PrefetchLensWindow(curBatch);
+        int32_t qStart = queryStartLocUb.GetValue(curBatch - batchStart);
+        int32_t cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
+        // +1: the current query token's own KV is a candidate (causal
+        // self-attention), matching the indexer's per-query range
+        // MapPosToKv(cachedLen + offsetInQuery) + 1.
+        int32_t candidates =
+            sequential
+                ? (cachedLen + queryLensUb.GetValue(curBatch - batchStart)) / (int32_t)compressRatio
+                : (cachedLen + (int32_t)offsetInQuery + 1) / (int32_t)compressRatio;
+        queryStart = qStart;
+        denseRow = sequential || candidates <= (int32_t)topK;
+        cnt = MIN((int32_t)this->tokensPerTask,
+                  MIN(candidates, (int32_t)topK) - (int32_t)offsetInTopk);
+        return cnt > 0;
+    }
+
+    // C8 dequant on the V pipe: int8 rows (+ trailing FP32 scale rows) ->
+    // OutDtype, group-wise by DSA_GROUP_SIZE with one scale per group.
+    __aicore__ inline void KCacheDequant(const LocalTensor<OutDtype> &dst,
+                                         const LocalTensor<int8_t> &input,
+                                         const LocalTensor<half> &halfValues,
+                                         const LocalTensor<float> &x, int32_t count,
+                                         uint32_t kvLoraRank, uint32_t scaleOffset)
+    {
+        constexpr uint32_t groupSize = DSA_GROUP_SIZE;
+        uint32_t groupNum = kvLoraRank / groupSize;
+
+        // One contiguous pass over the whole count x kvLoraRank region: each
+        // repeat step converts one DSA_GROUP_SIZE (128) slice with uniform
+        // repeat strides (no row pitch), so a single Level-0 Cast under a full
+        // mask covers the chunk -- Init asserts count * groupNum fits one
+        // call's uint8_t repeatTimes.
+        const uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Cast(halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),
+             UnaryRepeatParams{1, 1, (uint8_t)(groupSize * sizeof(half) / BLOCK_SIZE),
+                               (uint8_t)(groupSize / (BLOCK_SIZE / sizeof(int8_t)))});
+        PipeBarrier<PIPE_V>();
+        uint32_t repeats = count * kvLoraRank / VECTOR_MAX_NUM_OF_FP32;
+        ConvertInput(x, halfValues, repeats);
+        PipeBarrier<PIPE_V>();
+        for (int i = 0; i < count; ++i) {
+            // Scale rows live at byte offset scaleOffset + i * scaleStride inside
+            // the int8 input buffer; rebind the row as float.
+            LocalTensor<float> scalesUb =
+                input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
+                    .ReinterpretCast<float>();
+            for (uint32_t group = 0; group < groupNum; ++group) {
+                float s = scalesUb.GetValue(group);
+                uint32_t valueOffset = i * kvLoraRank + group * groupSize;
+                // One group is 128 contiguous fp32 lanes.
+                Muls(x[valueOffset], x[valueOffset], s, (int32_t)groupSize);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        ConvertOutput(dst, x, repeats);
+    }
+
+    // One burst's three MTE2 copy-ins: K rows, PE rows and (C8) the token's
+    // scale rows. `blk`/`srcTok` locate the run in GM; `i` indexes the chunk
+    // slot the run lands in.
+    __aicore__ inline void BurstCopyIn(const LocalTensor<Dtype> &kInput, uint32_t i,
+                                       uint32_t iBurst, uint32_t blk, uint32_t srcTok,
+                                       uint32_t perKBytes, uint32_t perPeBytes, uint32_t groupNum)
+    {
+        CopyGmToUbufAligned(
+            kInput[i * kvLoraRank],
+            kCacheGm[(uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
+                     (uint64_t)srcTok * kvLoraRank],
+            iBurst * perKBytes);
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        CopyGmToUbufAligned(
+            peBufs[curr][i * ropeHeadDim],
+            peCacheGm[(uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
+                      (uint64_t)srcTok * ropeHeadDim],
+            iBurst * perPeBytes);
+#endif
+        if (isInt8Cache) {
+            uint64_t slot = (uint64_t)blk * blockSize + srcTok;
+            // Per-token scale rows as one multi-burst copy: blockCount = iBurst
+            // bursts of groupNum * 4B each, strides 0 -- every burst lands in
+            // its own 32B UB slot at i * scaleStride, the pitch KCacheDequant
+            // reads back (GM rows are groupNum-float packed; the shared helper
+            // cannot express a multi-burst copy).
+            DataCopyPad(kInt8Bufs[curr][(uint32_t)(splitScaleOffset + i * scaleStride)]
+                            .ReinterpretCast<float>(),
+                        scaleCacheGm[slot * groupNum],
+                        DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
+                        DataCopyPadExtParams<float>());
+        }
+    }
+
+    // Gather one topK chunk of one query row: resolve source tokens (dense rows
+    // map identity, sparse rows read topkIndices), burst-merge in-block runs,
+    // dequantize on the V pipe in between (C8), copy the chunk out.
+    __aicore__ inline void RunChunk(uint32_t curBatch, uint32_t offsetInQuery,
+                                    uint32_t offsetInTopk, int32_t cnt, bool denseRow,
+                                    int32_t queryStart)
+    {
+        uint32_t inOffset = sequential ? curBatch : queryStart + offsetInQuery;
+        uint64_t outputOffset = (uint64_t)inOffset * topK + offsetInTopk;
+        // Channel widths: on C8 the K source rows are int8 (Dtype) while the K
+        // output is OutDtype.
+        const uint32_t perKBytes = kvLoraRank * sizeof(Dtype);
+        const uint32_t outKBytes = kvLoraRank * sizeof(OutDtype);
+        const uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
+        uint32_t groupNum = kvLoraRank / DSA_GROUP_SIZE;
+
+        ResolveSourceTokens(curBatch, offsetInTopk, outputOffset, cnt, denseRow);
+
+        // Unified slot acquire: C8's shared in/out bank and the other dtypes'
+        // chunk buffers play the same role here.
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+
+        LocalTensor<Dtype> kInput;
+        // Compile-time per-Dtype selection: the dead arm's tensor type would
+        // not otherwise instantiate (int8 staging vs OutDtype chunk buffer).
+        if constexpr (std::is_same<Dtype, int8_t>::value) {
+            kInput = kInt8Bufs[curr];
+        } else {
+            kInput = kBufs[curr];
+        }
+
+        // Burst copy-in: runs are fetched in ascending order; a descending run
+        // lands reversed, which is fine — consumers treat the gathered cache as
+        // a set. No UB -> UB copies.
+        for (int i = 0, iBurst; i < cnt; i += iBurst) {
+            uint32_t srcTok;
+            iBurst = DetectSequantialBurst(i, cnt, srcTok);
+            BurstCopyIn(kInput, (uint32_t)i, iBurst, physBlock[i], srcTok, perKBytes, perPeBytes,
+                        groupNum);
+        }
+        if (isInt8Cache) {
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            // This scalar wait orders KCacheDequant's scalar scale-row reads
+            // (rebound from the int8 input buffer) after the MTE2 copy-ins;
+            // the vector side is fenced by MTE2_V above.
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
+            KCacheDequant(kBufs[curr], kInt8Bufs[curr], halfBufs[curr], xBufs[curr], cnt,
+                          kvLoraRank, splitScaleOffset);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
+        } else {
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
+        }
+
+        // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst
+        CopyUbufToGmAligned(kDenseGm[outputOffset * kvLoraRank], kBufs[curr], cnt * outKBytes);
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        CopyUbufToGmAligned(peDenseGm[outputOffset * ropeHeadDim], peBufs[curr], cnt * perPeBytes);
+#endif
+
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+    }
+
+    // Resolve the chunk's source tokens into the per-chunk maps (dense rows
+    // take the identity-template arm; sparse rows read topkIndices from GM).
+    __aicore__ inline void ResolveSourceTokens(uint32_t curBatch, uint32_t offsetInTopk,
+                                               uint64_t outputOffset, int32_t cnt, bool denseRow)
+    {
+        // Address computation (scalar core)
+        GlobalTensor<int32_t> blkTbGm = blockTablesGm[(uint64_t)(blockTableStride * curBatch)];
+        if (denseRow) {
+            // Identity template: a dense row's topk result is [0, pos] + dummies, so
+            // slot i maps to token offsetInTopk + i and topkIndices is not read.
+            // blockSize % tokensPerTask is host-checked per dtype (C8 uses
+            // C8_CNT_ONE_LOOP, the rest CNT_ONE_LOOP), which keeps a whole dense
+            // chunk inside one physical block.
+            for (int i = 0; i < cnt; i++) {
+                physBlock[i] = blkTbGm.GetValue(offsetInTopk / blockSize);
+                physInBlockOffset[i] = offsetInTopk % blockSize + i;
+            }
+        } else {
+            // GM direct scalar reads of the topk indices, same access pattern as
+            // blkTbGm below (DCache absorbs the reuse); no UB staging.
+            for (int i = 0; i < cnt; i++) {
+                uint32_t tokPos = topkIndicesGm.GetValue(outputOffset + i);
+                physBlock[i] =
+                    blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
+                physInBlockOffset[i] = tokPos % blockSize;
+            }
+        }
+    }
+
+    // One-burst run detection over the per-chunk source-token maps: ±1 adjacency
+    // binary-detects an ascending/descending run, capped at burstCopyCnt; a
+    // descending run is fetched ascending and lands reversed (set semantics).
+    __aicore__ inline uint32_t DetectSequantialBurst(int i, int cnt, uint32_t &srcTok)
+    {
+        uint32_t iBurst = 1;
+        uint32_t blk = physBlock[i], blkOffset = physInBlockOffset[i];
+        int dir = 0;  // +1: ascending run, -1: descending run, 0: single index
+        if (i + 1 < cnt && physBlock[i + 1] == blk) {
+            if (physInBlockOffset[i + 1] == blkOffset + 1) {
+                dir = 1;
+            } else if (physInBlockOffset[i + 1] + 1 == blkOffset) {
+                dir = -1;
+            }
+        }
+        while (dir != 0 && i + iBurst < cnt && iBurst < burstCopyCnt &&
+               physBlock[i + iBurst] == blk &&
+               (int32_t)physInBlockOffset[i + iBurst] == (int32_t)blkOffset + dir * iBurst) {
+            iBurst++;
+        }
+        // Source token range: [srcTok, srcTok + iBurst) of `blk`, ascending;
+        // `blk` is a physical block id, so its GM pitch is the cache's dim-0 stride
+        srcTok = dir >= 0 ? blkOffset : blkOffset + 1 - iBurst;
+        return iBurst;
+    }
+
+    // Prefetch the rolling lens window: reload [batchStart, batchEnd) from GM
+    // when it does not cover b. The `b < batchStart` arm must stay:
+    // TaskTilesInit leaves the window on the LAST segment while RunTileByIdx
+    // restarts at 0, so the first reload of RunTileByIdx can arrive at batch 0
+    // with batchStart > 0; without the arm it reads windowUb[0 - batchStart] --
+    // uint32 underflow, silent OOB UB read (`b >= batchEnd` never fires a
+    // reload).
+    __aicore__ inline void PrefetchLensWindow(uint32_t b)
+    {
+        if (b >= batchEnd || b < batchStart) {
+            batchStart = b;
+            batchEnd = MIN(batchStart + maxBatchSize, batch);
+            uint32_t windowLen = batchEnd - batchStart;
+            SetFlag<HardEvent::S_MTE2>(EVENT_ID4);
+            WaitFlag<HardEvent::S_MTE2>(EVENT_ID4);
+            CopyGmToUbufAligned(queryStartLocUb, queryStartLocGm[batchStart],
+                                windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(queryLensUb, queryLensGm[batchStart], windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(cachedLensUb, cachedLensGm[batchStart],
+                                windowLen * sizeof(int32_t));
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
+        }
+    }
+
+    uint32_t topK = 0;
+    bool isInt8Cache = false;
+    uint32_t tokensPerTask = 0;  // C8_CNT_ONE_LOOP for int8 caches, else CNT_ONE_LOOP
+    uint32_t indexCnt = 0;
+    uint32_t blockSize = 0;
+    uint32_t blockTableStride = 0;
+    uint32_t kCacheStride = 0;
+    uint32_t peCacheStride = 0;
+    uint32_t kvLoraRank = 0;
+    uint32_t ropeHeadDim = 0;
+    uint32_t compressRatio = 1;
+    uint32_t batch = 0;
+    // Sequential mode: null indices expand each batch's whole causal cache
+    // into one output row (host enforces the C8-only support).
+    bool sequential = false;
+    uint32_t burstCopyCnt = 1;
+    uint32_t splitScaleOffset = 0;  // C8: int8 rows end, scale rows begin
+    uint32_t scaleStride = 0;       // C8: per-token scale row pitch
+    uint32_t maxBatchSize = 0;
+    uint32_t batchStart = 0;
+    uint32_t batchEnd = 0;  // end is exclusive
+    // tile localization cursor (per-core ascending idx)
+    uint32_t curBatchLoc = 0;
+    int64_t tileCursor = 0;
+    // chunk buffer rotation (standalone BUF_NUM ping-pong)
+    uint32_t curr = 0;
+    GlobalTensor<Dtype> kCacheGm;
+    GlobalTensor<float> scaleCacheGm;  // C8: per-token scale groups
+    GlobalTensor<int32_t> blockTablesGm;
+    GlobalTensor<uint32_t> topkIndicesGm;
+    GlobalTensor<OutDtype> kDenseGm;
+    GlobalTensor<int32_t> queryStartLocGm;
+    GlobalTensor<int32_t> queryLensGm;
+    GlobalTensor<int32_t> cachedLensGm;
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+    GlobalTensor<OutDtype> peCacheGm;
+    GlobalTensor<OutDtype> peDenseGm;
+#endif
+    LocalTensor<int32_t> queryStartLocUb;
+    LocalTensor<int32_t> queryLensUb;
+    LocalTensor<int32_t> cachedLensUb;
+    LocalTensor<OutDtype> kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<int8_t> kInt8Bufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<half> halfBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    LocalTensor<float> xBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+    LocalTensor<OutDtype> peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+#endif
+    uint32_t physBlock[CNT_ONE_LOOP];  // per-chunk source-token maps, scalar-core scratch
+    uint32_t physInBlockOffset[CNT_ONE_LOOP];
+};
+
+// Thin template entry for the FUNC_DEFINE symbols below (whole-batch launch,
+// hardware grid).
 template <typename Dtype, typename OutDtype = Dtype>
 __aicore__ __inline__ void gather_sparse_kv_cache(
     GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables, GM_ADDR topkIndices,
@@ -67,333 +579,11 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     uint32_t peCacheStride = 0, uint32_t compressRatio = 1,
     uint32_t burstCopySize = GM_UB_BURST_SIZE, GM_ADDR scaleCache = nullptr)
 {
-    SetAtomicNone();
-    // Pin norm mode + full mask at entry: ConvertInput/ConvertOutput (called by
-    // dequant_c8_rows) are shared kernel_macro.h helpers that emit bare vconv
-    // reading the caller's mask state; a previous kernel on this core may leave
-    // a count-mode/partial mask residue (mask state never self-restores).
-    set_mask_norm();
-    set_vector_mask((uint64_t)-1, (uint64_t)-1);
-
-    GlobalTensor<Dtype> kCacheGm;
-    GlobalTensor<int32_t> blockTablesGm;
-    // topkIndices holds the kernel's uint32_t token positions; the uint32_t
-    // binding pairs with the uint32_t LocalTensor below (int32 at GM level,
-    // same bytes).
-    GlobalTensor<uint32_t> topkIndicesGm;
-    GlobalTensor<OutDtype> kDenseGm;
-    GlobalTensor<int32_t> queryStartLocGm;
-    GlobalTensor<int32_t> queryLensGm;
-    GlobalTensor<int32_t> cachedLensGm;
-    GlobalTensor<float> scaleCacheGm;
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE  // NOPE: no position embedding, i.e., only gather K
-    GlobalTensor<OutDtype> peCacheGm;
-    GlobalTensor<OutDtype> peDenseGm;
-#endif
-    kCacheGm.SetGlobalBuffer((__gm__ Dtype *)kCache);
-    blockTablesGm.SetGlobalBuffer((__gm__ int32_t *)blockTables);
-    topkIndicesGm.SetGlobalBuffer((__gm__ uint32_t *)topkIndices);
-    kDenseGm.SetGlobalBuffer((__gm__ OutDtype *)kDenseCache);
-    queryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
-    queryLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
-    cachedLensGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
-    // null base for the non-C8 instantiations: bound but never dereferenced
-    // (every use sits under the int8_t branch).
-    scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    peCacheGm.SetGlobalBuffer((__gm__ OutDtype *)peCache);
-    peDenseGm.SetGlobalBuffer((__gm__ OutDtype *)peDenseCache);
-#endif
-
-    constexpr uint32_t tokensPerTask =
-        std::is_same<Dtype, int8_t>::value ? C8_CNT_ONE_LOOP : CNT_ONE_LOOP;
-    uint32_t perKBytes = kvLoraRank * sizeof(OutDtype);
-    uint32_t kHeadBytes = perKBytes * tokensPerTask;
-    uint32_t kHeadBytesPad = ROUND_UP(kHeadBytes, BLOCK_SIZE);
-    uint32_t topkBytesPad = ROUND_UP(tokensPerTask * sizeof(uint32_t), BLOCK_SIZE);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
-    uint32_t peHeadBytes = perPeBytes * tokensPerTask;
-    uint32_t peHeadBytesPad = ROUND_UP(peHeadBytes, BLOCK_SIZE);
-#endif
-
-    constexpr uint32_t groupSize = 128;
-    uint32_t groupNum = kvLoraRank / groupSize;
-    uint32_t splitScaleOffset = tokensPerTask * kvLoraRank;
-    uint32_t scaleStride = ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE);
-    uint32_t inputBufBytes =
-        ROUND_UP(splitScaleOffset + tokensPerTask * scaleStride, VECTOR_REPEAT_BYTESIZE);
-
-    // burstCopySize only confines the per-burst size (compile-time optimum
-    // GM_UB_BURST_SIZE_TILING); the count uses the input K bytes per token.
-    // K and PE cover the same run; a burst never crosses a chunk loop nor a cache
-    // block; burstCopyCnt == 1 degrades to token-by-token copy, even for dense rows.
-    uint32_t burstSize = MIN(MIN(burstCopySize, GM_UB_BURST_SIZE), GM_UB_BURST_SIZE_TILING);
-    uint32_t burstCopyCnt =
-        CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u, MIN(tokensPerTask, blockSize));
-
-    // UB layout: `off` offsets accumulate from 0 (C8 groups 512B-aligned first);
-    // the rotating buffers bind LocalTensor views via the 3-arg ctor.
-    uint64_t off = 0;
-    LocalTensor<OutDtype> kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<uint32_t> topks[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    LocalTensor<OutDtype> peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-#endif
-    LocalTensor<int8_t> inputBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<half> halfBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<float> xBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
-        if constexpr (std::is_same<Dtype, int8_t>::value) {
-            off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
-            inputBuf[b] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, inputBufBytes);
-            off += inputBufBytes;
-            halfBufs[b] =
-                LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, tokensPerTask * kvLoraRank);
-            off += tokensPerTask * kvLoraRank * sizeof(half);
-            xBufs[b] =
-                LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, tokensPerTask * kvLoraRank);
-            off += tokensPerTask * kvLoraRank * sizeof(float);
-        }
-        kBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
-                                         kHeadBytesPad / sizeof(OutDtype));
-        off += kHeadBytesPad;
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        peBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
-                                          peHeadBytesPad / sizeof(OutDtype));
-        off += peHeadBytesPad;
-#endif
-        topks[b] = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off,
-                                         topkBytesPad / sizeof(uint32_t));
-        off += topkBytesPad;
-    }
-    if constexpr (std::is_same<Dtype, int8_t>::value) {
-        assert(off + 3 * BLOCK_SIZE <= UB_SIZE);
-    }
-    uint32_t windowBytes = ROUND_DOWN((UB_SIZE - off) / 3u, BLOCK_SIZE);
-    uint32_t maxBatchSize = windowBytes / sizeof(int32_t);
-    LocalTensor<int32_t> queryStartLocUb(TPosition::VECCALC, (uint32_t)off,
-                                         windowBytes / sizeof(int32_t));
-    off += windowBytes;
-    LocalTensor<int32_t> queryLensUb(TPosition::VECCALC, (uint32_t)off,
-                                     windowBytes / sizeof(int32_t));
-    off += windowBytes;
-    LocalTensor<int32_t> cachedLensUb(TPosition::VECCALC, (uint32_t)off,
-                                      windowBytes / sizeof(int32_t));
-    off += windowBytes;
-    if constexpr (!std::is_same<Dtype, int8_t>::value) {
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        assert(off + BLOCK_SIZE <= UB_SIZE && perKBytes % BLOCK_SIZE == 0 && topK > 0 &&
-               compressRatio > 0 && blockSize % CNT_ONE_LOOP == 0 && kvLoraRank >= ropeHeadDim &&
-               perPeBytes % BLOCK_SIZE == 0);
-#else
-        assert(off + BLOCK_SIZE <= UB_SIZE && perKBytes % BLOCK_SIZE == 0 && topK > 0 &&
-               compressRatio > 0 && blockSize % CNT_ONE_LOOP == 0);
-#endif
-    }
-    uint32_t batchStart = 0, batchEnd = 0;  // end is exclusive
-
-    const bool sequential = std::is_same<Dtype, int8_t>::value && topkIndices == nullptr;
-    uint32_t indexCnt = DIV_ROUND_UP(topK, tokensPerTask);
-    uint32_t curr = 0;
-    uint32_t physBlock[tokensPerTask];
-    uint32_t physInBlockOffset[tokensPerTask];
-    int32_t queryStart, queryLen, cachedLen;
-    for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
-        if constexpr (std::is_same<Dtype, int8_t>::value) {
-            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + b);
-        } else {
-            SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topks[b]
-            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // kBufs[b]/peBufs[b]
-        }
-    }
-    // TODO: Recheck C8 scheduling performance and token grouping after tail skipping.
-    uint32_t validIdx = 0;
-    for (uint32_t curBatch = 0; curBatch < batch; curBatch++) {
-        if (curBatch >= batchEnd) {
-            SetFlag<HardEvent::S_MTE2>(EVENT_ID4);
-            WaitFlag<HardEvent::S_MTE2>(EVENT_ID4);
-            batchStart = curBatch;
-            batchEnd = MIN(batchStart + maxBatchSize, batch);
-            uint32_t windowLen = batchEnd - batchStart;
-            CopyGmToUbufAligned(queryStartLocUb, queryStartLocGm[batchStart],
-                                windowLen * sizeof(int32_t));
-            CopyGmToUbufAligned(queryLensUb, queryLensGm[batchStart], windowLen * sizeof(int32_t));
-            CopyGmToUbufAligned(cachedLensUb, cachedLensGm[batchStart],
-                                windowLen * sizeof(int32_t));
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
-        }
-        queryStart = queryStartLocUb.GetValue(curBatch - batchStart);
-        queryLen = queryLensUb.GetValue(curBatch - batchStart);
-        cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
-        uint64_t tasks = (uint64_t)(sequential ? 1 : queryLen) * indexCnt;
-        for (uint64_t idx = 0; idx < tasks;) {
-            uint32_t offsetInQuery = idx / indexCnt;
-            uint32_t offsetInTopk = (idx % indexCnt) * tokensPerTask;
-            int32_t numCandidates;
-            // +1: the current query token's own KV is a candidate (causal self-attention),
-            // matching the indexer's per-query range MapPosToKv(cachedLen+offsetInQuery)+1.
-            numCandidates =
-                (cachedLen + (sequential ? queryLen : offsetInQuery + 1)) / compressRatio;
-            bool denseRow = sequential || numCandidates <= topK;
-            int32_t cnt = MIN((int32_t)tokensPerTask,
-                              MIN(numCandidates, (int32_t)topK) - (int32_t)offsetInTopk);
-            if (cnt <= 0) {
-                idx = ROUND_UP(idx + 1, indexCnt);
-                continue;
-            }
-            idx++;
-            validIdx++;
-            if (validIdx % GetBlockNum() != GetBlockIdx()) {  // assign task to vector core
-                continue;
-            }
-
-            uint32_t inOffset = sequential ? curBatch : queryStart + offsetInQuery;
-            uint64_t outputOffset = (uint64_t)inOffset * topK + offsetInTopk;
-            if constexpr (std::is_same<Dtype, int8_t>::value) {
-                // Inputs and outputs share the bank until its output DMA completes.
-                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
-            }
-            // Address computation (scalar core)
-            GlobalTensor<int32_t> blkTbGm = blockTablesGm[(uint64_t)(blockTableStride * curBatch)];
-            if (denseRow && !std::is_same<Dtype, int8_t>::value) {
-                // Identity template: a dense row's topk result is [0, pos] + dummies, so
-                // slot i maps to token offsetInTopk + i; topkIndices is not read, and
-                // blockSize % CNT_ONE_LOOP keeps the whole chunk in one physical block.
-                uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
-                uint32_t base = offsetInTopk % blockSize;
-                for (int i = 0; i < cnt; i++) {
-                    physBlock[i] = blk;
-                    physInBlockOffset[i] = base + i;
-                }
-            } else {
-                if (!denseRow) {
-                    if constexpr (!std::is_same<Dtype, int8_t>::value) {
-                        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // acquire `topks[curr]`
-                    }
-                    // The GM source is only 4B-aligned in general (an int32
-                    // element offset), so keep the byte-granular DataCopyPad: the
-                    // shared helper would pick the 32B-block DataCopy by size
-                    // alone, which requires a 32B-aligned source. The uint32
-                    // binding lands on the b32 primitive, which accepts that 4B
-                    // alignment.
-                    DataCopyPad(topks[curr], topkIndicesGm[outputOffset],
-                                DataCopyExtParams(1, cnt * sizeof(int32_t), 0, 0, 0),
-                                DataCopyPadExtParams<uint32_t>());
-                    SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
-                    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
-                }
-                for (int i = 0; i < cnt; i++) {
-                    uint32_t tokPos = denseRow ? offsetInTopk + i : topks[curr].GetValue(i);
-                    physBlock[i] =
-                        blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
-                    physInBlockOffset[i] = tokPos % blockSize;
-                }
-                if constexpr (!std::is_same<Dtype, int8_t>::value) {
-                    SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // release `topks[curr]`
-                }
-            }
-
-            LocalTensor<Dtype> kInput;
-            if constexpr (std::is_same<Dtype, int8_t>::value) {
-                kInput = inputBuf[curr];
-            } else {
-                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);  // acquire chunk buffers
-                kInput = kBufs[curr];
-            }
-            // Burst copy-in: consecutive ascending/descending indices in the same block
-            // are fetched as one run in ascending order; a descending run lands reversed,
-            // which is fine — consumers treat the gathered cache as a set. No UB -> UB copies.
-            for (int i = 0, iBurst; i < cnt; i += iBurst) {
-                iBurst = 1;
-                uint32_t blk = physBlock[i], blkOffset = physInBlockOffset[i];
-                int dir = 0;  // +1: ascending run, -1: descending run, 0: single index
-                if (i + 1 < cnt && physBlock[i + 1] == blk) {
-                    if (physInBlockOffset[i + 1] == blkOffset + 1) {
-                        dir = 1;
-                    } else if (physInBlockOffset[i + 1] + 1 == blkOffset) {
-                        dir = -1;
-                    }
-                }
-                while (dir != 0 && i + iBurst < cnt && iBurst < burstCopyCnt &&
-                       physBlock[i + iBurst] == blk &&
-                       (int32_t)physInBlockOffset[i + iBurst] ==
-                           (int32_t)blkOffset + dir * iBurst) {
-                    iBurst++;
-                }
-                // Source token range: [srcTok, srcTok + iBurst) of `blk`, ascending;
-                // `blk` is a physical block id, so its GM pitch is the cache's dim-0 stride
-                uint32_t srcTok = dir >= 0 ? blkOffset : blkOffset + 1 - iBurst;
-                uint32_t kInBytes = iBurst * kvLoraRank * sizeof(Dtype);
-                CopyGmToUbufAligned(
-                    kInput[i * kvLoraRank],
-                    kCacheGm[(uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
-                             (uint64_t)srcTok * kvLoraRank],
-                    kInBytes);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-                uint32_t peInBytes = iBurst * perPeBytes;
-                CopyGmToUbufAligned(
-                    peBufs[curr][i * ropeHeadDim],
-                    peCacheGm[(uint64_t)blk *
-                                  MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
-                              (uint64_t)srcTok * ropeHeadDim],
-                    peInBytes);
-#endif
-                if constexpr (std::is_same<Dtype, int8_t>::value) {
-                    uint64_t slot = (uint64_t)blk * blockSize + srcTok;
-                    // Per-token scale rows as one multi-burst b32 copy: blockCount
-                    // = iBurst contiguous bursts of groupNum * 4B each, strides 0
-                    // (the shared helper cannot express a multi-burst copy).
-                    DataCopyPad(
-                        inputBuf[curr][(uint32_t)(splitScaleOffset + i * scaleStride)]
-                            .ReinterpretCast<float>(),
-                        scaleCacheGm[slot * groupNum],
-                        DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
-                        DataCopyPadExtParams<float>());
-                }
-            }
-            if constexpr (std::is_same<Dtype, int8_t>::value) {
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                // This scalar wait orders prior topks reads before later chunk loads.
-                // Recheck topks reuse if this wait or the index-prefetch schedule changes.
-                SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-                dequant_c8_rows(kBufs[curr], inputBuf[curr], halfBufs[curr], xBufs[curr], cnt,
-                                kvLoraRank, kvLoraRank, splitScaleOffset);
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            } else {
-                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
-                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
-            }
-
-            // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst.
-            uint32_t kOutBytes = cnt * perKBytes;
-            CopyUbufToGmAligned(kDenseGm[outputOffset * kvLoraRank], kBufs[curr], kOutBytes);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-            uint32_t peOutBytes = cnt * perPeBytes;
-            CopyUbufToGmAligned(peDenseGm[outputOffset * ropeHeadDim], peBufs[curr], peOutBytes);
-#endif
-            if constexpr (std::is_same<Dtype, int8_t>::value) {
-                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
-            } else {
-                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);  // release chunk buffers
-            }
-
-            curr = (curr + 1) % GATHER_SPARSE_KV_CACHE_BUF_NUM;
-        }
-    }
-
-    for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
-        if constexpr (std::is_same<Dtype, int8_t>::value) {
-            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + b);
-        } else {
-            WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topks[b]
-            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // chunk buffers
-        }
-    }
+    GatherSparseKVCache<Dtype, OutDtype> op;
+    op.Init(topK, blockSize, blockTableStride, kvLoraRank, ropeHeadDim, kCacheStride, peCacheStride,
+            compressRatio, burstCopySize);
+    op.Run(kCache, peCache, blockTables, topkIndices, queryStartLoc, queryLens, cachedLens,
+           kDenseCache, peDenseCache, batch, scaleCache);
 }
 
 #define GATHER_SPARSE_KV_CACHE_FUNC_DEFINE(dtype)                                                 \

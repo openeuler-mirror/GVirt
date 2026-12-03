@@ -19,10 +19,12 @@ order-independent byte-multiset oracle.
 
 Coverage: decode (query_len=1) and variable-length (prefill/mixed) queries x
 orders x burst sizes (512..16384) x topK (1..2048, including partial chunks and
-the 4B-aligned-only topkIndices GM source), compress_ratio 1/2, a deterministic
+non-multiple-of-8 topK kept as shape stress; indices are GM scalar reads, so the
+old misaligned-GM-source concern is gone), compress_ratio 1/2, a deterministic
 grouping-edge pattern, permuted block tables, host channel swap, nope
-single-channel variants, cachedLens window reload (44929 rows), and host-side
-rejection of a channel emptiness mismatch.
+single-channel variants, a cachedLens window reload case (15697 rows, one row
+past the nope-k single-window capacity so the lens window actually reloads),
+and host-side rejection of a channel emptiness mismatch.
 """
 
 import itertools
@@ -57,6 +59,8 @@ work = [
     (1, [16384], [1]),
     (3, [32751] * 3, [1] * 3),
     (3, [2047, 8191, 45841], [1, 1, 1]),  # mixed: 2047 < topK=2048 => row 0 dense (template)
+    (3, [2047, 100, 8191], [1, 0, 1]),  # zero-query batch mid-sequence: no tiles, no
+    # topkIndices rows; the batch cursor must skip it (queryStartLoc still gaps)
     (4, [2047] * 4, [1] * 4),  # all rows dense (template) for topK=2048
     (1, [131071], [1]),
     (1, [127], [1]),  # dense for both topKs; only prefix [0, 128) gathered
@@ -128,19 +132,24 @@ def gen_topk_indices(valid_len, topK, clustered, order):
         ids = torch.randperm(valid_len)[:topK].tolist()
     else:
         # seed with ~topK/2 random ids, extend each into a short consecutive
-        # run (clamped to valid_len), dedup, then top up randomly.
+        # run (clamped to valid_len), dedup, then top up randomly. Run lengths
+        # and top-up ids are drawn in one vectorized call each -- the former
+        # per-run torch.randint().item() loop dominated profile time.
         chosen = set()
         seeds = torch.randperm(valid_len)[: topK // 2 + 1].tolist()
-        for t in seeds:
-            run = int(torch.randint(1, 9, (1,)).item())
+        runs = torch.randint(1, 9, (len(seeds),)).tolist()
+        for t, run in zip(seeds, runs):
             for u in range(t, min(t + run, valid_len)):
                 chosen.add(u)
                 if len(chosen) >= topK:
                     break
             if len(chosen) >= topK:
                 break
+        # top up in batches until full: when valid_len is barely above topK a
+        # fixed draw count cannot cover the domain (coupon-collector), so loop
+        # in vectorized chunks instead of one .item() call per draw
         while len(chosen) < topK:
-            chosen.add(int(torch.randint(0, valid_len, (1,)).item()))
+            chosen.update(torch.randint(0, valid_len, (topK,)).tolist())
         ids = list(chosen)[:topK]
     ids = torch.tensor(ids, dtype=torch.int32)
     if order == "asc":
@@ -224,12 +233,19 @@ def gather_chunk_groups(phys, off, chunk, cnt, burst_cnt):
     return groups
 
 
+def _sorted_byte_rows(t):
+    """Tensor (N, D) -> lexicographically sorted array of per-row byte strings
+    (vectorized form of the former per-row tobytes + Python sorted)."""
+    flat = np.ascontiguousarray(t.cpu().contiguous().view(torch.uint8).numpy().reshape(len(t), -1))
+    return np.sort(flat.view(f"S{flat.shape[1]}").reshape(-1))
+
+
 def assert_row_set(out_rows, expected_rows):
     """Order-independent multiset comparison of gathered token rows (raw bytes):
     membership must be exact, order within a row is unspecified."""
-    a = sorted(r.view(torch.uint8).numpy().tobytes() for r in out_rows)
-    b = sorted(r.view(torch.uint8).numpy().tobytes() for r in expected_rows)
-    assert a == b, "gathered rows are not the expected token-row multiset"
+    a = _sorted_byte_rows(out_rows)
+    b = _sorted_byte_rows(expected_rows)
+    assert len(a) == len(b) and bool((a == b).all()), "gathered rows are not the expected token-row multiset"
 
 
 def run_test(
@@ -555,7 +571,8 @@ def main():
             True,
         )
 
-    # topK not a multiple of 8 (misaligned topkIndices GM source) or of 32
+    # topK not a multiple of 8 (kept as shape stress; indices are GM scalar
+    # reads, so the old misaligned-GM-source motivation is gone) or of 32
     # (partial tail chunk; cached_len=99 is dense at topK=100); topK=16/1 edge
     for topK in (100, 16, 1):
         for order, burst_copy_size in itertools.product(orders, (512, 8192)):
@@ -663,14 +680,16 @@ def main():
                 channels,
             )
 
-    # cachedLens window reload: a batch one row past the nope-k window capacity
-    # Three metadata arrays share the UB left by two chunk buffers; all rows share
-    # one physical block to keep the oversized batch cheap
-    ub_size = 196608  # 192KB, kernel_macro.h (NpuArch 2201)
-    nope_per_buf = 4096 + 128  # kHeadBytesPad (32 slots * 64 * bf16) + topkBytesPad
-    window_bytes = ((ub_size - 2 * nope_per_buf) // 3) // 32 * 32
+    # cachedLens window reload: a batch one row past the nope-k window
+    # capacity; three metadata arrays share the UB left by two chunk buffers,
+    # all rows share one physical block to keep the batch cheap. Layout:
+    # swapped channels put the 64-wide channel first, so the nope variant runs
+    # with two 4096B chunk buffers; the kernel splits the UB left after the
+    # BLOCK_SIZE headroom reserve three ways and rounds down to 32B.
+    ub_size = 196608  # 192KB, kernel_param.h (NpuArch 2201)
+    window_bytes = (ub_size - 2 * 4096 - 32) // 3 // 32 * 32
     reload_batch = window_bytes // 4 + 1
-    assert reload_batch == 15681  # re-derive if the kernel layout changes
+    assert reload_batch == 15697  # re-derive if the kernel layout changes
     run_test(
         "swapped",
         64,

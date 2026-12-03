@@ -51,7 +51,8 @@ DEFAULT_WORK = [
 ]
 DEFAULT_TOPK = [2048]
 
-# the op is BF16-only (XliteOpGatherSparseKVCache dtype check)
+# this bench covers only the BF16 path; the op also has an SFA-C8 int8
+# dequant launch (k_scale_cache), not exercised here
 DTYPES = {
     "bf16": torch.bfloat16,
     "bfloat16": torch.bfloat16,
@@ -73,7 +74,8 @@ def parse_args():
         "--dtype",
         type=str,
         default="bf16",
-        help="Kernel input dtype: bf16 (default, the only dtype the op supports)",
+        help="Kernel input dtype: bf16 (default; this bench covers only the BF16 path "
+        "-- the op also has an SFA-C8 int8 launch)",
     )
     parser.add_argument(
         "-M",
@@ -234,9 +236,10 @@ def build_case(
         query_lens_np = np.array(query_lens_list)
         query_start_loc = torch.tensor((np.cumsum(query_lens_np) - query_lens_np).tolist(), dtype=torch.int32).flatten()
 
-    # Keyword form matching the enforced binding contract: the positional
-    # zone ends at rope_head_dim; kv_heads/compress_ratio/burst_copy_size are
-    # keyword-only.
+    # Keyword form matching the convention in _C.pyi (`*` marker): the
+    # positional zone ends at rope_head_dim; kv_heads/compress_ratio/
+    # burst_copy_size are passed by keyword (pybind actually declares them
+    # positional-or-keyword, we just keep the keyword convention).
     return dict(
         k_cache=k_cache,
         pe_cache=pe_cache,

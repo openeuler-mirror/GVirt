@@ -1623,19 +1623,52 @@ void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &pe
     uint32_t aivNum = PickMinBlockNum(
         rt.aivNum, static_cast<uint64_t>(batch) *
                        DIV_ROUND_UP(indexTopK, GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
+    // Pure-parameter checks that used to live in kernel-side asserts: the
+    // identity dense-row template maps a whole chunk onto one physical block
+    // (blockSize must cover the chunk width), and a per-token channel row must
+    // be 32B-aligned in UB (bf16 element count % 16 == 0).
+    const uint32_t chunkTokens =
+        c8 ? GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP : GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP;
+    const uint32_t elemsPer32B = UB_BLOCK_SIZE / (XDtypeBit(BF16) / 8);
+    if (indexTopK == 0 || compressRatio == 0 || blockSize % chunkTokens != 0) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": indexTopK/compressRatio should be > 0 "
+                                 "and blockSize (" +
+                                 std::to_string(blockSize) + ") a multiple of the chunk width (" +
+                                 std::to_string(chunkTokens) + ")");
+    }
+    if (!c8 && topkIndices.ptr == nullptr) {
+        // Sequential (null-topk) whole-cache expansion is C8-only; the non-C8
+        // kernels always need real indices.
+        throw std::runtime_error(
+            std::string(__func__) +
+            ": sequential (null-topk) expansion is only supported for the C8 int8 cache");
+    }
+    // kvLoraRank >= ropeHeadDim needs no separate check: the swaps below always
+    // put the wider channel first.
+    if ((useK && kvLoraRank % elemsPer32B != 0) || (usePe && ropeHeadDim % elemsPer32B != 0)) {
+        throw std::runtime_error(std::string(__func__) + ": channel rank should be a multiple of " +
+                                 std::to_string(elemsPer32B) + " bf16 elements (32B UB row)");
+    }
     if (c8) {
+        // Fail-loud on what the C8 kernel consumes; same-kind conditions are
+        // merged. The numel lower bounds match the kernel's GM reads (per-token
+        // scale/PE rows, slot upper bound = kCache token count): an under-sized
+        // scale/PE cache would read past its allocation. NoPE-C8 rope shapes
+        // stay caller-contract territory.
         if (kDenseCache.ptr == nullptr || peDenseCache.ptr == nullptr ||
-            !EachXDtype(BF16, kDenseCache, peDenseCache) || !kCache.IsContiguous() ||
-            !kDenseCache.IsContiguous() || !peDenseCache.IsContiguous() || kvLoraRank == 0 ||
-            kvLoraRank % 128 != 0 || ropeHeadDim == 0 ||
-            (ropeHeadDim * XDtypeBit(BF16) / 8) % UB_BLOCK_SIZE != 0 ||
-            kCache.shape.back() != kvLoraRank || peCache.dtype != BF16 ||
-            kScaleCache.ptr == nullptr || kScaleCache.dtype != FP32 || !peCache.IsContiguous() ||
-            !kScaleCache.IsContiguous() ||
+            !EachXDtype(BF16, kDenseCache, peDenseCache, peCache) || !kCache.IsContiguous() ||
+            !kDenseCache.IsContiguous() || !peDenseCache.IsContiguous() ||
+            !peCache.IsContiguous() || !kScaleCache.IsContiguous() ||
+            kCache.shape.back() != kvLoraRank || kvLoraRank % 128 != 0 ||
+            kScaleCache.ptr == nullptr || kScaleCache.dtype != FP32 || compressRatio != 1 ||
             peCache.numel < kCache.numel / kvLoraRank * ropeHeadDim ||
-            kScaleCache.numel < kCache.numel / 128 || compressRatio != 1) {
+            kScaleCache.numel < kCache.numel / 128) {
             throw std::invalid_argument("gather_sparse_kv_cache: unsupported SFA-C8 layout");
         }
+    }
+
+    if (c8) {
         aclrtlaunch_gather_sparse_kv_and_dequant_int8_t(
             PickMinBlockNum(rt.aivNum,
                             static_cast<uint64_t>(batch) *
