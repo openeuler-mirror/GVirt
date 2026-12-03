@@ -15,6 +15,7 @@
 | enable-double-buffer | [skills/enable-double-buffer/SKILL.md](skills/enable-double-buffer/SKILL.md) | 用 Ping/Pong 双缓冲重叠搬运与计算,将 MTE2/MTE3 传输延迟隐藏在 Vector/Cube 计算之后(TPipe/TQue `InitBuffer(que, 2, ...)` 与 C-API `set_flag`/`wait_flag` 手动双缓冲) |
 | cross-core-sync | [skills/cross-core-sync/SKILL.md](skills/cross-core-sync/SKILL.md) | 实现 AscendC MIX 核 AIC/AIV 间手动同步(`CrossCoreSetFlag`/`CrossCoreWaitFlag`)并选择正确的 handoff 粒度,避免死锁 / 假唤醒 / 性能回退 |
 | op-perf-bottleneck-analysis | [skills/op-perf-bottleneck-analysis/SKILL.md](skills/op-perf-bottleneck-analysis/SKILL.md) | 定位 NPU 算子性能瓶颈(msprof 负载基线 → MIX AIC/AIV 关键路径消融 → pipeline 与流水并行性分析 → 逐段消融定位代码段),输出瓶颈结论与优化手段建议 |
+| xlite-review | [skills/xlite-review/SKILL.md](skills/xlite-review/SKILL.md) | 提交 PR 前的本地检视:对分支或 commit 按六项标准逐项审查(逻辑正确/越界访存排查、代码与注释精简、算子测试覆盖并实际运行、非必须禁止 PipeBarrier&lt;PIPE_ALL&gt;、参数命名统一、_C.cpp 前向兼容并同步 _C.pyi),输出按标准编号逐项记录的检视报告 |
 
 ## 使用方式
 
