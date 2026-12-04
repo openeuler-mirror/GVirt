@@ -308,18 +308,17 @@ public:
         LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u wait block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    prevBlockIdx, subBlockIdx, waitPrevGeneration);
-        // Spin/poll read: GetValue is the conservative default (cross-core
-        // generation poll, same shape as ring_sync). The in-loop MTE2_S
-        // pair is what orders each reload -- the pre-migration baseline ran
-        // this spin with a raw deref; converting it back only shifted
-        // per-kernel msprof numbers (R1) with no wall-clock change.
+        // Spin/poll read: raw deref (cross-core generation poll, same shape
+        // as ring_sync). The in-loop MTE2_S pair is what orders each
+        // reload; the 2-rank A/B retest found the raw form
+        // equal-or-faster vs GetValue.
         do {
             // align_b16 form (GM->UB): DataCopyPad lands the b32 primitive (same bytes).
             DataCopyPad(val, waitPrevSyncGm, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        } while (val.GetValue(0) < waitPrevGeneration);
+        } while (*(reinterpret_cast<__ubuf__ int32_t *>(val.GetPhyAddr())) < waitPrevGeneration);
         waitPrevGeneration++;
     }
 

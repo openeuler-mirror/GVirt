@@ -68,18 +68,17 @@ public:
         LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u wait block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    prevBlockIdx, subBlockIdx, waitPrevGeneration);
-        // Spin/poll read: GetValue is the conservative default, not a
-        // correctness need: the in-loop MTE2_S pair is what orders each
-        // reload (the pre-migration baseline ran this same spin with a raw
-        // deref). The raw deref only shifted the per-kernel msprof picture
-        // (R1 attribution: device0 allreduce avg +24.5%, 16-rank mean
-        // +5.6%) with no wall-clock change (stream overlap absorbs it).
+        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S
+        // pair (the pre-migration baseline ran this same spin with a raw
+        // deref). 2-rank A/B retest: raw -1~-3% on small collectives vs
+        // GetValue, neutral at large shapes; the old R1 +24.5% was a
+        // device0-only msprof apparent value with no wall-clock change.
         do {
             DataCopyPad(val, waitPrevSync, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        } while (val.GetValue(0) < waitPrevGeneration);
+        } while (*(reinterpret_cast<__ubuf__ int32_t *>(val.GetPhyAddr())) < waitPrevGeneration);
         waitPrevGeneration++;
     }
 
