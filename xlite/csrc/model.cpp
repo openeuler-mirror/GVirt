@@ -1919,6 +1919,9 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
     rt.PutTensor(idxWeight);
     rt.PutTensor(scores);
     rt.PutTensor(lastTopk);
+    if (candidateMode == 1) {
+        rt.PutTensor(*candidateRelay);
+    }
     if (q8 != nullptr) {
         rt.PutTensor(*q8);
         rt.PutTensor(*scaledWeights);
