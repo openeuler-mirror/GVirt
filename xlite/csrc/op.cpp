@@ -1283,6 +1283,27 @@ void XliteOpFlashAttention(XRuntime &rt, XTensor &qkv, XTensor &kCache, XTensor 
                  rt._attnZeroBuffer.ptr);
 }
 
+// attnSink contract (cxa.h): [nHeads] fp32, one bias per head. The softmax
+// kernels gate the sink path on a non-null GM pointer and read
+// attnSink.GetValue(headIdx) for headIdx in [0, nHeads) (softmax_attn_aiv.h),
+// so an under-length sink with non-null storage reads past its allocation
+// into the softmax denominator (issue #52). Returns the sink to launch with:
+// a null or empty sink normalizes to the null tensor (kernel no-sink path);
+// a numel in (0, nHeads) fails fast.
+static XTensor NormalizeAttnSink(const XTensor &attnSink, uint32_t nHeads, const char *op)
+{
+    if (attnSink.ptr == nullptr || attnSink.numel == 0) {
+        return {};
+    }
+    if (attnSink.numel < nHeads) {
+        throw std::runtime_error(std::string(op) + ": attnSink numel (" +
+                                 std::to_string(attnSink.numel) + ") < nHeads (" +
+                                 std::to_string(nHeads) +
+                                 "): the sink must hold one fp32 bias per head");
+    }
+    return attnSink;
+}
+
 void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressKCache,
                 XTensor &swaBlockTables, XTensor &compressBlockTables, uint32_t swaBlockSize,
                 uint32_t compressBlockSize, XTensor &attnSink, XTensor &scores, XTensor &output,
@@ -1337,6 +1358,8 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
                                  ") > XLITE_MAX_M0 (" + std::to_string(XLITE_MAX_M0) +
                                  "): one cube M0 tile cannot hold every head of a query token");
     }
+    // Sink numel contract (issue #52): normalize before any use below.
+    XTensor sink = NormalizeAttnSink(attnSink, nHeads, __func__);
     if (dense && compressRatio == 0) {
         throw std::runtime_error(std::string(__func__) +
                                  ": dense=True requires compressRatio > 0 (no compress cache)");
@@ -1377,7 +1400,7 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
     // long softmax path, whose sink slot leaves no UB room at 127 sub-blocks
     // (SOFTMAX_LONG_SINK_MAX_N). Per-tile outN is lens-dependent but never
     // exceeds the scores row width, so guard on that.
-    if (attnSink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
+    if (sink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
         swaSegWidth + kvSize > SOFTMAX_LONG_SINK_MAX_N) {
         throw std::runtime_error(
             std::string(__func__) + ": attnSink long-softmax row width (swaSegWidth + kvSize = " +
@@ -1405,10 +1428,10 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
                               : static_cast<uint32_t>(compressBlockTables.stride[0]);
     launchKernel(rt.aicNum, rt.stream, q.ptr, swaKCache.ptr, compressKCache.ptr, swaBlockTables.ptr,
                  compressBlockTables.ptr, swaBlockSize, dense ? 0 : compressBlockSize, swaStride,
-                 compStride, attnSink.ptr, scores.ptr, output.ptr, batch, queryStartLoc.ptr,
-                 lens.ptr, cachedLens.ptr, nHeads, headDim, scale, windowSize, kvSize,
-                 compressRatio, indexTopK, topkIndices.ptr, swaKCache.stride[0],
-                 compressKCache.stride[0], dense ? 1u : 0u, rt._attnZeroBuffer.ptr);
+                 compStride, sink.ptr, scores.ptr, output.ptr, batch, queryStartLoc.ptr, lens.ptr,
+                 cachedLens.ptr, nHeads, headDim, scale, windowSize, kvSize, compressRatio,
+                 indexTopK, topkIndices.ptr, swaKCache.stride[0], compressKCache.stride[0],
+                 dense ? 1u : 0u, rt._attnZeroBuffer.ptr);
 }
 
 // Unified MLA decode kernel entry. dense=false walks the paged KV cache via
@@ -1550,6 +1573,8 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
                                  ") > XLITE_MAX_M0 (" + std::to_string(XLITE_MAX_M0) +
                                  "): one cube M0 tile cannot hold every head of a query token");
     }
+    // Sink numel contract (issue #52): normalize before the launch below.
+    XTensor sink = NormalizeAttnSink(attnSink, nHeads, __func__);
     if (tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
         throw std::runtime_error(std::string(__func__) + ": tile size of kv " +
                                  std::to_string(tileSizeOfCachedKV) + " > " +
@@ -1596,11 +1621,11 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
             rt.aicNum, rt.stream, q.ptr, swaKCache.ptr, compressKCache.ptr, swaBlockTables.ptr,
             compressBlockTables.ptr, swaBlockSize, compressBlockSize,
             static_cast<uint32_t>(swaBlockTables.stride[0]),
-            static_cast<uint32_t>(compressBlockTables.stride[0]), attnSink.ptr, qk.ptr, sv.ptr,
-            max.ptr, sum.ptr, lastMax.ptr, lastSum.ptr, sync.ptr, output.ptr, batch,
-            queryStartLoc.ptr, lens.ptr, cachedLens.ptr, nHeads, headDim, scale, windowSize,
-            compressRatio, indexTopK, topkIndices.ptr, swaKCache.stride[0],
-            compressKCache.stride[0], tileSizeOfCachedKV, rt._attnZeroBuffer.ptr);
+            static_cast<uint32_t>(compressBlockTables.stride[0]), sink.ptr, qk.ptr, sv.ptr, max.ptr,
+            sum.ptr, lastMax.ptr, lastSum.ptr, sync.ptr, output.ptr, batch, queryStartLoc.ptr,
+            lens.ptr, cachedLens.ptr, nHeads, headDim, scale, windowSize, compressRatio, indexTopK,
+            topkIndices.ptr, swaKCache.stride[0], compressKCache.stride[0], tileSizeOfCachedKV,
+            rt._attnZeroBuffer.ptr);
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(q) + XT_STR(swaKCache) + XT_STR(compressKCache) +
                               XT_STR(qk) + XT_STR(sv) + XT_STR(output);

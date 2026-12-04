@@ -601,14 +601,23 @@ sink_swa_seg_width = sink_window + 128 + 16
 SINK_MAX_N = 2048256
 
 
-def run_sink_capacity_case(total_len, query_len):
-    """Run one c4a-ntok (index_topk=0, sink) case; return (output, reference)."""
+def run_sink_capacity_case(total_len, query_len, attn_sink=None, ref_sink=None, **cxa_kwargs):
+    """Run one c4a-ntok (index_topk=0, sink) case; return (output, reference).
+
+    attn_sink overrides the kernel-side sink (contract tests inject broken
+    sinks); ref_sink overrides the reference-side sink (the no-sink contract
+    test passes -inf, whose sink term is exactly zero). cxa_kwargs forward to
+    the cxa op (the flash entry adds enable_flash_attention / tile size).
+    """
     n_compress = total_len // sink_ratio
 
     with torch.device("npu"):
         q = torch.randn(query_len, sink_heads, sink_dim, dtype=sink_dtype)
-        # attn_sink scaled up like the compress models above to expose sink-fold bugs.
-        attn_sink = torch.randn(sink_heads, dtype=torch.float32) * 2.0
+        if attn_sink is None:
+            # scaled up like the compress models above to expose sink-fold bugs
+            attn_sink = torch.randn(sink_heads, dtype=torch.float32) * 2.0
+        if ref_sink is None:
+            ref_sink = attn_sink
 
         # Reference: sparse_attn over the concatenated [SWA | compress] KV.
         swa_full = torch.randn(total_len, sink_dim, dtype=sink_dtype)
@@ -622,7 +631,7 @@ def run_sink_capacity_case(total_len, query_len):
             dim=1,
         )
         reference = (
-            sparse_attn(q.unsqueeze(0).float(), kv.unsqueeze(0).float(), attn_sink, topk.unsqueeze(0), sink_scale)
+            sparse_attn(q.unsqueeze(0).float(), kv.unsqueeze(0).float(), ref_sink, topk.unsqueeze(0), sink_scale)
             .to(sink_dtype)
             .squeeze(0)
         )
@@ -668,6 +677,7 @@ def run_sink_capacity_case(total_len, query_len):
         sink_ratio,
         0,
         topk_indices,
+        **cxa_kwargs,
     )
     torch.npu.synchronize()
     return output, reference
@@ -773,3 +783,74 @@ except AssertionError as e:
     logging.error(f"xlite cxa:        {output}")
 else:
     logging.info(f"{case_desc} stream healthy: follow-up within-bound case matches the reference")
+
+# ---- attn_sink numel contract (issue #52) ----
+# The softmax kernels gate the sink path on a non-null GM pointer and read
+# attnSink.GetValue(headIdx) for headIdx in [0, nHeads) (softmax_attn_aiv.h),
+# so an under-length sink with non-null storage reads past its allocation
+# into the softmax denominator -- silent numeric pollution, no error. The host
+# guard in XliteOpCXA / XliteOpFlashCXA (csrc/op.cpp NormalizeAttnSink)
+# normalizes an empty sink to the no-sink path and rejects 0 < numel < nHeads
+# before the launch, at both sink-carrying op entries (non-flash and flash;
+# the dense entry shares XliteOpCXA). The c4a-ntok geometry above is reused.
+#
+# torch 2.10 (CPU and NPU) returns data_ptr == 0 for every zero-numel
+# construction (incl. slices), so the empty-sink normalization branch is not
+# reachable from a torch tensor here; the numel == 0 case below pins the
+# observable contract (no error, no-sink semantics) whatever the allocator
+# does, and the normalization itself covers other torch versions/allocators.
+sink_numel_desc = f"cxa sink-numel contract ({sink_heads} heads)"
+
+# under-length sink (numel=1 < n_heads=16, data_ptr non-null): both entries
+# must reject it before the launch with the expected/actual numel in the
+# message, and the stream must stay usable afterwards.
+under_sink = torch.randn(1, dtype=torch.float32, device="npu")
+assert under_sink.data_ptr() != 0, "under-length sink must carry a non-null data_ptr"
+for entry, cxa_kwargs in (
+    ("non-flash", {}),
+    ("flash", dict(enable_flash_attention=True, tile_size_of_cached_kv=8192)),
+):
+    case_desc = f"{sink_numel_desc} under-length sink, {entry} entry"
+    try:
+        run_sink_capacity_case(4096, query_len=1, attn_sink=under_sink, **cxa_kwargs)
+    except RuntimeError as e:
+        if f"attnSink numel ({under_sink.numel()}) < nHeads ({sink_heads})" in str(e):
+            logging.info(f"{case_desc} rejected by the host guard as expected: {e}")
+        else:
+            logging.error(f"{case_desc} failed with an unexpected error: {e}")
+    else:
+        logging.error(f"{case_desc} was NOT rejected by the host guard")
+
+# empty sink (numel=0): treated as absent -- no error, and the output matches
+# the no-sink reference (sink term exactly zero via a -inf sink).
+empty_sink = torch.zeros(0, dtype=torch.float32, device="npu")
+no_sink_ref_sink = torch.full((sink_heads,), float("-inf"), dtype=torch.float32, device="npu")
+for entry, cxa_kwargs in (
+    ("non-flash", {}),
+    ("flash", dict(enable_flash_attention=True, tile_size_of_cached_kv=8192)),
+):
+    case_desc = f"{sink_numel_desc} empty sink, {entry} entry"
+    try:
+        output, reference = run_sink_capacity_case(
+            4096, query_len=1, attn_sink=empty_sink, ref_sink=no_sink_ref_sink, **cxa_kwargs
+        )
+    except Exception as e:
+        logging.error(f"{case_desc} failed: {e}")
+        continue
+    try:
+        torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-02)
+    except AssertionError as e:
+        logging.error(f"{case_desc} mismatch (must equal the no-sink reference): {e}")
+        logging.error(f"no-sink ref: {reference}")
+        logging.error(f"xlite cxa:    {output}")
+    else:
+        logging.info(f"{case_desc} executed and matches the no-sink reference")
+
+# Stream health after the contract guards: a valid sink case still matches.
+output, reference = run_sink_capacity_case(4096, query_len=1)
+try:
+    torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-02)
+except AssertionError as e:
+    logging.error(f"{sink_numel_desc} left the stream unhealthy (follow-up mismatch): {e}")
+else:
+    logging.info(f"{sink_numel_desc} stream healthy: follow-up valid-sink case matches the reference")
