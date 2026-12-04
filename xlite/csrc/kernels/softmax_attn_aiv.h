@@ -295,10 +295,11 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     // saveMaxSum, topkIndices under topK, attnSink under its null check).
 
     if (topK > 0) {
-        Duplicate(cmp0Lt, static_cast<int32_t>(kvOffset / compressRatio),
-                  (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        Duplicate<int32_t, false>(cmp0Lt, static_cast<int32_t>(kvOffset / compressRatio),
+                                  (uint64_t)-1, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Cast(cmpFp320Lt, cmp0Lt, RoundMode::CAST_NONE, (uint32_t)VECTOR_MAX_NUM_OF_FP32);
+        Cast<float, int32_t, false>(cmpFp320Lt, cmp0Lt, RoundMode::CAST_NONE, (uint64_t)-1,
+                                    (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 
@@ -319,7 +320,11 @@ inline __aicore__ void RunAivSoftmaxPingPong(
         }
         if (actualCalcLen <= 0) {
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-            Duplicate(outLt[curr], Dtype(0), (int32_t)(DIV_ROUND_UP(outN, pad) * pad));
+            // Count form's DIV_ROUND_UP(outN, pad) full repeats as Level-0: reads the
+            // entry-pinned full mask instead of re-emitting the count-mask dance per
+            // call.
+            Duplicate<Dtype, false>(outLt[curr], Dtype(0), (uint64_t)-1,
+                                    (uint8_t)DIV_ROUND_UP(outN, pad), (uint16_t)1, (uint8_t)8);
             // no max/sum written: Update folds identically and skips this row too.
             PipeBarrier<PIPE_V>();
 
@@ -350,40 +355,52 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                     topK * sizeof(int32_t));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-                Duplicate(cmp1Lt, static_cast<int32_t>(kvOffset / compressRatio + causalLen),
-                          (int32_t)VECTOR_MAX_NUM_OF_FP32);
-                Duplicate(inTopKLt, minDtype,
-                          (int32_t)(DIV_ROUND_UP(swaSegWidth + topK, pad) * pad));
+                // Level-0 isSetMask=false forms: the count forms would
+                // re-emit set_mask_count + a dynamic set_vector_mask plus a
+                // full-mask restore per call; these read the caller's mask env.
+                Duplicate<int32_t, false>(
+                    cmp1Lt, static_cast<int32_t>(kvOffset / compressRatio + causalLen),
+                    (uint64_t)-1, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+                Duplicate<Dtype, false>(inTopKLt, minDtype, (uint64_t)-1,
+                                        (uint8_t)DIV_ROUND_UP(swaSegWidth + topK, pad), (uint16_t)1,
+                                        (uint8_t)8);
                 PipeBarrier<PIPE_V>();
-                Cast(cmpFp321Lt, cmp1Lt, RoundMode::CAST_NONE, (uint32_t)VECTOR_MAX_NUM_OF_FP32);
+                Cast<float, int32_t, false>(cmpFp321Lt, cmp1Lt, RoundMode::CAST_NONE, (uint64_t)-1,
+                                            (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
 
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast(indicesFp32Lt, indicesLt[curr], RoundMode::CAST_NONE,
-                     (uint32_t)(indicesRepeat * VECTOR_MAX_NUM_OF_FP32));
-                // cmp0 repeat-broadcast (src1RepStride=0) stays Level-0
-                Sub(currIndicesLt, indicesLt[curr], cmp0Lt, maskFull, (uint8_t)indicesRepeat,
-                    BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                Cast<float, int32_t, false>(indicesFp32Lt, indicesLt[curr], RoundMode::CAST_NONE,
+                                            (uint64_t)-1, (uint8_t)indicesRepeat,
+                                            UnaryRepeatParams(1, 1, 8, 8));
+                // cmp0 repeat-broadcast (src1RepStride=0); isSetMask=false reads
+                // the caller's mask env instead of re-emitting maskFull.
+                Sub<int32_t, false>(currIndicesLt, indicesLt[curr], cmp0Lt, maskFull,
+                                    (uint8_t)indicesRepeat, BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
-                Muls(indicesLt[curr], currIndicesLt, (int32_t)2,
-                     (int32_t)(indicesRepeat * VECTOR_MAX_NUM_OF_FP32));
+                Muls<int32_t, false>(indicesLt[curr], currIndicesLt, (int32_t)2, (uint64_t)-1,
+                                     (uint8_t)indicesRepeat, UnaryRepeatParams(1, 1, 8, 8));
 
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
                 float minIdx = cmpFp320Lt.GetValue(0);
                 float maxIdx = cmpFp321Lt.GetValue(0);
                 SetFlag<HardEvent::S_V>(EVENT_ID0);
                 WaitFlag<HardEvent::S_V>(EVENT_ID0);
-                // CompareScalar lowers to the same vcmpvs; the mask
-                // parameter is ignored.
-                CompareScalar(topkMask0Lt, indicesFp32Lt, minIdx, CMPMODE::GE, (uint64_t)-1,
-                              (uint8_t)topKCalRepeat, UnaryRepeatParams(0, 1, 0, 8));
-                CompareScalar(topkMask1Lt, indicesFp32Lt, maxIdx, CMPMODE::LT, (uint64_t)-1,
-                              (uint8_t)topKCalRepeat, UnaryRepeatParams(0, 1, 0, 8));
+                // CompareScalar lowers to the same vcmpvs; the mask parameter is
+                // ignored in both Level-0 forms, and the explicit false keeps the
+                // whole block in the caller's mask env (entry-pinned norm/full).
+                CompareScalar<float, uint8_t, false>(
+                    topkMask0Lt, indicesFp32Lt, minIdx, CMPMODE::GE, (uint64_t)-1,
+                    (uint8_t)topKCalRepeat, UnaryRepeatParams(0, 1, 0, 8));
+                CompareScalar<float, uint8_t, false>(
+                    topkMask1Lt, indicesFp32Lt, maxIdx, CMPMODE::LT, (uint64_t)-1,
+                    (uint8_t)topKCalRepeat, UnaryRepeatParams(0, 1, 0, 8));
                 PipeBarrier<PIPE_V>();
-                // short-lane vand: the Level-2 count keeps the 256B slot
-                // envelope (topKVandRepeat x 128 shorts)
-                And(topkMask0U16, topkMask0U16, topkMask1U16,
-                    (int32_t)(topKVandRepeat * VECTOR_MAX_NUM_OF_INT16));
+                // short-lane vand, Level-0 over topKVandRepeat repeats
+                // (topKVandRepeat x 128 shorts): same 256B slot envelope the
+                // Level-2 count kept, reading the caller's mask env.
+                And<int16_t, false>(topkMask0U16, topkMask0U16, topkMask1U16, (uint64_t)-1,
+                                    (uint8_t)topKVandRepeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -422,16 +439,24 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                         lastHitBlock = topLoop;
                     }
                 }
+                // Restore the full norm-mode window: the gather loop above
+                // programmed per-iteration partial windows; every consumer below
+                // (Level-0 false dups / retained CCE reduce helpers) reads the
+                // mask register.
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 
                 if (!needCalc && swaSegWidth == 0) {
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                    Duplicate(outLt[curr], Dtype(0), (int32_t)(DIV_ROUND_UP(outN, pad) * pad));
+                    Duplicate<Dtype, false>(outLt[curr], Dtype(0), (uint64_t)-1,
+                                            (uint8_t)DIV_ROUND_UP(outN, pad), (uint16_t)1,
+                                            (uint8_t)8);
                     if (saveMaxSum) {
-                        Duplicate(maxOutLt[curr], min, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-                        Duplicate(sumOutLt[curr], float(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Duplicate<float, false>(maxOutLt[curr], min, (uint64_t)-1, (uint8_t)1,
+                                                (uint16_t)1, (uint8_t)8);
+                        Duplicate<float, false>(sumOutLt[curr], float(0), (uint64_t)-1, (uint8_t)1,
+                                                (uint16_t)1, (uint8_t)8);
                     }
                     PipeBarrier<PIPE_V>();
 
@@ -508,7 +533,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                           (uint16_t)1, (uint8_t)8);
                                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                             } else {
-                                Duplicate(calLt[w * calPad], min, (int32_t)calPad);
+                                // full middle window: count == one 64-lane repeat
+                                Duplicate<float, false>(calLt[w * calPad], min, (uint64_t)-1,
+                                                        (uint8_t)1, (uint16_t)1, (uint8_t)8);
                             }
                         }
                         PipeBarrier<PIPE_V>();
@@ -519,7 +546,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 int lEnd = actualWinLen > (int)winSize ? actualWinLen - (int)winSize : 0;
                 int lFull = lEnd / calPad;
                 if (lFull > 0) {
-                    Duplicate(calLt, min, (int32_t)(lFull * calPad));
+                    Duplicate<float, false>(calLt, min, (uint64_t)-1, (uint8_t)lFull, (uint16_t)1,
+                                            (uint8_t)8);
                 }
                 int lRem = lEnd % calPad;
                 if (lRem > 0) {
@@ -535,7 +563,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             if (hasScale) {
-                Muls(calLt, calLt, scale, (int32_t)(repeat * calPad));
+                Muls<float, false>(calLt, calLt, scale, (uint64_t)-1, (uint8_t)repeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -562,19 +591,22 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             // QK - max (temp is a vbrcb-broadcast block: src1Blk=0/src1Rep=0
-            // repeat broadcast stays Level-0)
-            Sub(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            // repeat broadcast stays Level-0; isSetMask=false reads the pinned
+            // full-window register instead of re-emitting maskFull per call)
+            Sub<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             if (attnSink.GetPhyAddr() != nullptr) {
-                Sub(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Sub<float, false>(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             }
             PipeBarrier<PIPE_V>();
 
             // EXP = exp(QK-max)
-            Exp(calLt, calLt, (int32_t)(repeat * calPad));
+            Exp<float, false>(calLt, calLt, (uint64_t)-1, (uint8_t)repeat,
+                              UnaryRepeatParams(1, 1, 8, 8));
             if (attnSink.GetPhyAddr() != nullptr) {
-                Exp(sinkLt, sinkLt, (int32_t)calPad);
+                Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
+                                  UnaryRepeatParams(1, 1, 8, 8));
             }
             PipeBarrier<PIPE_V>();
 
@@ -583,8 +615,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             PipeBarrier<PIPE_V>();
 
             if (attnSink.GetPhyAddr() != nullptr) {
-                Add(tempLt, tempLt, sinkLt, maskFull, (uint8_t)1,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Add<float, false>(tempLt, tempLt, sinkLt, maskFull, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -597,16 +629,17 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             Brcb(tempU32, tempU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
 
-            Div(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
 
             ConvertOutput(softmaxOutLt, calLt, (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
 
             if (topK > 0) {
-                Duplicate(outLt[curr], Dtype(0),
-                          (int32_t)(DIV_ROUND_UP(origActualCalcLen, pad) * pad));
+                Duplicate<Dtype, false>(outLt[curr], Dtype(0), (uint64_t)-1,
+                                        (uint8_t)DIV_ROUND_UP(origActualCalcLen, pad), (uint16_t)1,
+                                        (uint8_t)8);
                 PipeBarrier<PIPE_V>();
                 if (swaSegWidth > 0) {
                     DataCopy(outLt[curr], softmaxOutLt,
@@ -677,7 +710,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             if (outN > actualCalcLen) {
                 if (actualCalcLen % pad != 0) {
                     // SetMaskFromHighBit bit pattern (2B dtype: fillLen > 64
-                    // spans both mask words)
+                    // spans both mask words); the full-mask restore re-pins the
+                    // window for the Level-0 false consumers below.
                     int fillLen = pad - actualCalcLen % pad;
                     uint64_t fillMask = ~(((uint64_t)1 << (64 - fillLen % 64)) - 1);
                     uint64_t fillMaskArr[2] = {fillLen > 64 ? fillMask : 0,
@@ -688,8 +722,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 }
                 int last = ROUND_UP(actualCalcLen, pad);
                 if (outN > last) {
-                    Duplicate(outLt[curr][last], Dtype(0),
-                              (int32_t)(DIV_ROUND_UP(outN - last, pad) * pad));
+                    Duplicate<Dtype, false>(outLt[curr][last], Dtype(0), (uint64_t)-1,
+                                            (uint8_t)DIV_ROUND_UP(outN - last, pad), (uint16_t)1,
+                                            (uint8_t)8);
                 }
                 PipeBarrier<PIPE_V>();
             }
@@ -978,21 +1013,28 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
             // Step 3: Compute new_max = max(max_prev, max_curr)
-            Max(newMaxLt, maxPrevLt[curr], maxCurrLt[curr], (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Max<float, false>(newMaxLt, maxPrevLt[curr], maxCurrLt[curr], (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // Step 4: Compute scale_prev = exp(max_prev - new_max)
             // Step 5: Compute scale_curr = exp(max_curr - new_max)
-            Sub(scalePrevLt, maxPrevLt[curr], newMaxLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-            Sub(scaleCurrLt, maxCurrLt[curr], newMaxLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Sub<float, false>(scalePrevLt, maxPrevLt[curr], newMaxLt, (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Sub<float, false>(scaleCurrLt, maxCurrLt[curr], newMaxLt, (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Exp(scalePrevLt, scalePrevLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-            Exp(scaleCurrLt, scaleCurrLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Exp<float, false>(scalePrevLt, scalePrevLt, (uint64_t)-1, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
+            Exp<float, false>(scaleCurrLt, scaleCurrLt, (uint64_t)-1, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // Step 6: Compute new_sum = sum_prev * scale_prev + sum_curr * scale_curr
-            Mul(tempLt, sumPrevLt[curr], scalePrevLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
-            Mul(newSumLt, sumCurrLt[curr], scaleCurrLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Mul<float, false>(tempLt, sumPrevLt[curr], scalePrevLt, (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Mul<float, false>(newSumLt, sumCurrLt[curr], scaleCurrLt, (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             Brcb(sumPrevCalU32, sumPrevU32[curr], (uint8_t)1, BrcbRepeatParams(0, 0));
             Brcb(sumCurrCalU32, sumCurrU32[curr], (uint8_t)1, BrcbRepeatParams(0, 0));
             ConvertInput(svPrevFloatLt, svPrevLt[curr], (uint16_t)repeat);
@@ -1000,29 +1042,32 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
-            Add(newSumLt, newSumLt, tempLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Add<float, false>(newSumLt, newSumLt, tempLt, (uint64_t)-1, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             // sv_prev = sv_prev * sum_prev, sv_curr *= sum_curr
             Brcb(scalePrevU32, scalePrevU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             Brcb(scaleCurrU32, scaleCurrU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
-            // vbrcb-broadcast operands (src1Blk=0/src1Rep=0) stay Level-0
-            Mul(svPrevFloatLt, svPrevFloatLt, sumPrevCalLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-            Mul(svCurrFloatLt, svCurrFloatLt, sumCurrCalLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            // vbrcb-broadcast operands (src1Blk=0/src1Rep=0) stay Level-0;
+            // isSetMask=false reads the pinned full-window register
+            Mul<float, false>(svPrevFloatLt, svPrevFloatLt, sumPrevCalLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svCurrFloatLt, svCurrFloatLt, sumCurrCalLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             Brcb(newSumU32, newSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
 
             // Step 8: Apply scale factors to sv values
             // sv_prev *= scale_prev, sv_curr *= scale_curr
-            Mul(svPrevFloatLt, svPrevFloatLt, scalePrevLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-            Mul(svCurrFloatLt, svCurrFloatLt, scaleCurrLt, maskFull, (uint8_t)repeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svPrevFloatLt, svPrevFloatLt, scalePrevLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Mul<float, false>(svCurrFloatLt, svCurrFloatLt, scaleCurrLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
 
             // Step 9: Merge scaled values: sv_out = sv_prev + sv_curr
-            Add(svOutFloatLt, svPrevFloatLt, svCurrFloatLt, (int32_t)(repeat * calcPad));
+            Add<float, false>(svOutFloatLt, svPrevFloatLt, svCurrFloatLt, (uint64_t)-1,
+                              (uint8_t)repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
 
             // Step 10: Normalize by new_sum (always performed for numerical stability)
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
@@ -1041,13 +1086,15 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // All tiles missed: newSum is 0 (or NaN), vdiv would produce 0/0.
             // Emit 0 so the next hit tile starts from a clean lastSum.
             if (zeroSum) {
-                Duplicate(svOutFloatLt, float(0), (int32_t)(repeat * calcPad));
+                Duplicate<float, false>(svOutFloatLt, float(0), (uint64_t)-1, (uint8_t)repeat,
+                                        (uint16_t)1, (uint8_t)8);
                 // Only [0] is consumed, by the Step 12 lastSum store.
-                Duplicate(newSumOutLt[curr], float(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                Duplicate<float, false>(newSumOutLt[curr], float(0), (uint64_t)-1, (uint8_t)1,
+                                        (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             } else {
-                Div(svOutFloatLt, svOutFloatLt, newSumOutLt[curr], maskFull, (uint8_t)repeat,
-                    BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                Div<float, false>(svOutFloatLt, svOutFloatLt, newSumOutLt[curr], maskFull,
+                                  (uint8_t)repeat, BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -1244,7 +1291,9 @@ inline __aicore__ void RunAivSoftmaxLong(
                 // Right causal mask: pad columns [actualCaclWinLen, swaSegWidth) with -inf.
                 // Same Level-0 bit-mask form as RunAivSoftmaxPingPong's window
                 // masks: dst stays at the repeat-aligned base; lanes are
-                // selected through mask[2].
+                // selected through mask[2]; the explicit full-mask restore
+                // after each dup is likewise required (the Level-0 false
+                // consumers and CCE reduce helpers read the mask register).
                 if (actualCaclWinLen < (int)swaSegWidth) {
                     int wstart = actualCaclWinLen / calcPad;
                     int wend = DIV_ROUND_UP(swaSegWidth, calcPad);
@@ -1276,7 +1325,9 @@ inline __aicore__ void RunAivSoftmaxLong(
                                           (uint16_t)1, (uint8_t)8);
                                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                             } else {
-                                Duplicate(calcLt[w * calcPad], min, (int32_t)calcPad);
+                                // full middle window: count == one 64-lane repeat
+                                Duplicate<float, false>(calcLt[w * calcPad], min, (uint64_t)-1,
+                                                        (uint8_t)1, (uint16_t)1, (uint8_t)8);
                             }
                         }
                         PipeBarrier<PIPE_V>();
@@ -1287,7 +1338,8 @@ inline __aicore__ void RunAivSoftmaxLong(
                 int lEnd = actualCaclWinLen > (int)winSize ? actualCaclWinLen - (int)winSize : 0;
                 int lFull = lEnd / calcPad;
                 if (lFull > 0) {
-                    Duplicate(calcLt, min, (int32_t)(lFull * calcPad));
+                    Duplicate<float, false>(calcLt, min, (uint64_t)-1, (uint8_t)lFull, (uint16_t)1,
+                                            (uint8_t)8);
                 }
                 int lRem = lEnd % calcPad;
                 if (lRem > 0) {
@@ -1303,7 +1355,8 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (hasScale) {
-                Muls(calcLt, calcLt, scale, (int32_t)(curRepeat * calcPad));
+                Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
@@ -1321,8 +1374,10 @@ inline __aicore__ void RunAivSoftmaxLong(
                 // totalMax/totalSum scalars; single-block (subBlockNum==1) still needs
                 // totalMax saved so attnSink can be folded once after the loop using the
                 // global max.
-                Duplicate(maxLt, min, (int32_t)((subBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32));
-                Duplicate(sumLt, float(0), (int32_t)((subBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32));
+                Duplicate<float, false>(maxLt, min, (uint64_t)-1, (uint8_t)(subBlockNum + 1),
+                                        (uint16_t)1, (uint8_t)8);
+                Duplicate<float, false>(sumLt, float(0), (uint64_t)-1, (uint8_t)(subBlockNum + 1),
+                                        (uint16_t)1, (uint8_t)8);
             }
             PipeBarrier<PIPE_V>();
 
@@ -1351,10 +1406,11 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
             }
 
-            Sub(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Sub<float, false>(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
-            Exp(calcLt, calcLt, (int32_t)(curRepeat * calcPad));
+            Exp<float, false>(calcLt, calcLt, (uint64_t)-1, (uint8_t)curRepeat,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             if (subBlockNum > 1) {
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
@@ -1376,16 +1432,21 @@ inline __aicore__ void RunAivSoftmaxLong(
                     LocalTensor<float> lastSumLt = sumLt[(block - 1) * calcPad];
                     if (curMaxVal > totalMaxVal) {
                         LocalTensor<float> calcTempLt = calcDstLt[calcPad];
-                        Sub(calcTempLt, lastMaxLt, totalMaxLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Sub<float, false>(calcTempLt, lastMaxLt, totalMaxLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         PipeBarrier<PIPE_V>();
-                        Exp(calcTempLt, calcTempLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                          UnaryRepeatParams(1, 1, 8, 8));
                         PipeBarrier<PIPE_V>();
-                        Mul(calcTempLt, lastSumLt, calcTempLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Mul<float, false>(calcTempLt, lastSumLt, calcTempLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         PipeBarrier<PIPE_V>();
-                        Add(calcDstLt, calcDstLt, calcTempLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Add<float, false>(calcDstLt, calcDstLt, calcTempLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         PipeBarrier<PIPE_V>();
                     } else {
-                        Add(calcDstLt, calcDstLt, lastSumLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                        Add<float, false>(calcDstLt, calcDstLt, lastSumLt, (uint64_t)-1, (uint8_t)1,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         PipeBarrier<PIPE_V>();
                     }
                 }
@@ -1404,13 +1465,14 @@ inline __aicore__ void RunAivSoftmaxLong(
         // scalar across iterations and inflate the denominator, corrupting
         // rows where subBlockNum > 1.
         if (attnSink.GetPhyAddr() != nullptr) {
-            Sub(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Sub<float, false>(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
-            Exp(sinkLt, sinkLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+            Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(totalSumLt, totalSumLt, sinkLt, maskFull, (uint8_t)1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Add<float, false>(totalSumLt, totalSumLt, sinkLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             Brcb(totalSumU32, totalSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
@@ -1439,19 +1501,20 @@ inline __aicore__ void RunAivSoftmaxLong(
 
                 if (maxFlag[block]) {
                     LocalTensor<float> calcTempLt = calcDstLt[calcPad];
-                    Sub(calcTempLt, maxLt[block * calcPad], totalMaxLt,
-                        (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                    Sub<float, false>(calcTempLt, maxLt[block * calcPad], totalMaxLt, (uint64_t)-1,
+                                      (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Exp(calcTempLt, calcTempLt, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+                    Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                      UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Mul(calcLt, calcLt, calcTempLt, maskFull, (uint8_t)curRepeat,
-                        BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                    Mul<float, false>(calcLt, calcLt, calcTempLt, maskFull, (uint8_t)curRepeat,
+                                      BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                     PipeBarrier<PIPE_V>();
                 }
             }
 
-            Div(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
             ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);
@@ -1462,7 +1525,9 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             if (block == subBlockNum - 1 && calcOutLen > actualCalcLen) {
                 if (curLen % pad != 0) {
-                    // SetMaskFromHighBit(pad, pad - curLen % pad) inlined
+                    // SetMaskFromHighBit(pad, pad - curLen % pad) inlined; the
+                    // full-mask restore re-pins the window for the Level-0
+                    // false consumers below.
                     int fillLen = pad - curLen % pad;
                     uint64_t fillMask = ~(((uint64_t)1 << (64 - fillLen % 64)) - 1);
                     uint64_t fillMaskArr[2] = {fillLen > 64 ? fillMask : 0,
@@ -1473,8 +1538,9 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
                 int last = ROUND_UP(curLen, pad);
                 if (calcOutLen - offset > last) {
-                    Duplicate(outLt[last], Dtype(0),
-                              (int32_t)(DIV_ROUND_UP(calcOutLen - offset - last, pad) * pad));
+                    Duplicate<Dtype, false>(outLt[last], Dtype(0), (uint64_t)-1,
+                                            (uint8_t)DIV_ROUND_UP(calcOutLen - offset - last, pad),
+                                            (uint16_t)1, (uint8_t)8);
                 }
                 PipeBarrier<PIPE_V>();
                 curLen = calcOutLen - offset;
@@ -1488,7 +1554,9 @@ inline __aicore__ void RunAivSoftmaxLong(
 
         if (block < totalSubBlockNum) {
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-            Duplicate(outLt, Dtype(0), (int32_t)(DIV_ROUND_UP(MAX_SUB_CONTEXT_SIZE, pad) * pad));
+            Duplicate<Dtype, false>(outLt, Dtype(0), (uint64_t)-1,
+                                    (uint8_t)DIV_ROUND_UP(MAX_SUB_CONTEXT_SIZE, pad), (uint16_t)1,
+                                    (uint8_t)8);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
         }

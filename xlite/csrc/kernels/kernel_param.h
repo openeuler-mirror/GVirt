@@ -57,6 +57,14 @@ enum class NormKind {
 #define GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP 32
 #define GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP 16
 #define GATHER_SPARSE_KV_CACHE_BUF_NUM 2
+// per_query variant (bf16): the padding zero-fill clears one padded head row
+// (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP rows x rank elements) with a single
+// Duplicate whose repeatTimes is a uint8_t field, so the wider of
+// kvLoraRank/ropeHeadDim must stay within
+// VECTOR_MAX_REPEAT x (VECTOR_MAX_BYTESIZE / sizeof(bfloat16_t)) /
+// GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP (= 1020); XliteOpDsaCpGatherMLA rejects
+// wider ranks at the host instead of the kernel's run-time assert.
+#define MAX_GATHER_PER_QUERY_RANK 1020
 // model initialization
 #define INIT_MIN_SEQ_POS 102400ull  // for the identity table 0.1.2...maxSeqLen-1
 // attention/mla/cxa/indexer

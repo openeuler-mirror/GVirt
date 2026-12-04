@@ -35,6 +35,16 @@ public:
     }
     __aicore__ inline void Process()
     {
+        // Pin norm mode + full mask: the Level-0 isSetMask=false forms in
+        // Compute() read this window instead of re-emitting mask state per
+        // call; the one-time count-form Cast below restores it after its
+        // dance. This header compiles on the AIC channel too, so the vector
+        // intrinsic goes through the same ASCEND_IS_NOT_AIC guard CANN's own
+        // impls use.
+        set_mask_norm();
+        if ASCEND_IS_NOT_AIC {
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        }
         LocalTensor<float> yFp32Local;
         LocalTensor<T> yLocal = yBuf.Get<T>();
         DataCopy(yLocal, yGm, ROUND_UP(yNumel * sizeof(T), BLOCK_SIZE) / sizeof(T));
@@ -67,14 +77,43 @@ private:
         LocalTensor<T> xLocal = queInX.DeQue<T>();
         LocalTensor<T> zLocal = queOutZ.AllocTensor<T>();
 
+        // Level-0 isSetMask=false forms under the pinned full mask: yNumel
+        // splits into full 64-lane repeats plus an optional sub-64 tail. One
+        // call per pass with repeat = fullRep (repeatTimes is a uint8_t
+        // instruction field: the assert fails loudly if a future shape ever
+        // exceeds VECTOR_MAX_REPEAT repeats instead of silently truncating);
+        // the tail keeps the count form (exact tail lanes; its dance restores
+        // the full mask), so no lane is written past yNumel into the
+        // neighboring queue slots even when yNumel is not 64-aligned.
+        const uint32_t fullRep = yNumel / VECTOR_MAX_NUM_OF_FP32;
+        const uint32_t tail = yNumel % VECTOR_MAX_NUM_OF_FP32;
+        const uint32_t tailOff = fullRep * VECTOR_MAX_NUM_OF_FP32;
+        assert(fullRep <= VECTOR_MAX_REPEAT);
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         if constexpr (std::is_same<T, float>::value) {
-            Add(zLocal, xLocal, yFp32Local, yNumel);
+            Add<float, false>(zLocal, xLocal, yFp32Local, fullMask, (uint8_t)fullRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            if (tail > 0) {
+                Add(zLocal[tailOff], xLocal[tailOff], yFp32Local[tailOff], (int32_t)tail);
+            }
         } else {
             LocalTensor<float> xFp32Local = xFp32Buf.Get<float>();
             LocalTensor<float> zFp32Local = zFp32Buf.Get<float>();
-            Cast(xFp32Local, xLocal, RoundMode::CAST_NONE, yNumel);
-            Add(zFp32Local, xFp32Local, yFp32Local, yNumel);
-            Cast(zLocal, zFp32Local, RoundMode::CAST_RINT, yNumel);
+            Cast<float, T, false>(xFp32Local, xLocal, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)fullRep, UnaryRepeatParams(1, 1, 8, 4));
+            if (tail > 0) {
+                Cast(xFp32Local[tailOff], xLocal[tailOff], RoundMode::CAST_NONE, (int32_t)tail);
+            }
+            Add<float, false>(zFp32Local, xFp32Local, yFp32Local, fullMask, (uint8_t)fullRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            if (tail > 0) {
+                Add(zFp32Local[tailOff], xFp32Local[tailOff], yFp32Local[tailOff], (int32_t)tail);
+            }
+            Cast<T, float, false>(zLocal, zFp32Local, RoundMode::CAST_RINT, fullMask,
+                                  (uint8_t)fullRep, UnaryRepeatParams(1, 1, 4, 8));
+            if (tail > 0) {
+                Cast(zLocal[tailOff], zFp32Local[tailOff], RoundMode::CAST_RINT, (int32_t)tail);
+            }
         }
 
         queOutZ.EnQue<T>(zLocal);

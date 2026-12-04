@@ -44,12 +44,14 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
     DataCopyParams rowParams(1, (uint16_t)DIV_ROUND_UP(dim * sizeof(bfloat16_t), BLOCK_SIZE), 0, 0);
     uint32_t repeats = DIV_ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
     uint32_t repeats32 = DIV_ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
-    // The count envelopes below round up to whole repeats: the block-rounded row
-    // copies and GM write-back read tail lanes past dim, which stay defined this way.
-    uint32_t rowCalcCount = repeats32 * VECTOR_MAX_NUM_OF_FP32;
-    uint32_t row3DupCount = repeats * VECTOR_MAX_NUM_OF_BF16;
-    uint32_t wCastCount =
-        DIV_ROUND_UP(n_routed_experts, VECTOR_MAX_NUM_OF_FP32) * VECTOR_MAX_NUM_OF_FP32;
+    uint32_t wCastRepeat = DIV_ROUND_UP(n_routed_experts, VECTOR_MAX_NUM_OF_FP32);
+    // Level-0 isSetMask=false forms below: they read the entry-pinned norm/full
+    // mask env instead of re-emitting a per-call set_mask_count + dynamic
+    // set_vector_mask + full-mask restore on the scalar pipe. Every count they
+    // replace was exactly a repeat envelope, so the full-mask repeats cover the
+    // same lanes; the block-rounded row copies and GM write-back read tail lanes
+    // past dim, which stay defined this way.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     const uint64_t rowLen = ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
     const uint64_t rowF32Len = ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
@@ -97,14 +99,17 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
-            Cast(wFloatUb, wBf16Ub, RoundMode::CAST_NONE, wCastCount);
+            Cast<float, bfloat16_t, false>(wFloatUb, wBf16Ub, RoundMode::CAST_NONE, fullMask,
+                                           (uint8_t)wCastRepeat, UnaryRepeatParams(1, 1, 8, 4));
             SetFlag<HardEvent::V_S>(EVENT_ID1);
             WaitFlag<HardEvent::V_S>(EVENT_ID1);
         }
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Duplicate(row2Ub, 0.0f, (int32_t)rowCalcCount);
-        Duplicate(row3Ub, (bfloat16_t)0, (int32_t)row3DupCount);
+        Duplicate<float, false>(row2Ub, 0.0f, fullMask, (uint8_t)repeats32, (uint16_t)1,
+                                (uint8_t)8);
+        Duplicate<bfloat16_t, false>(row3Ub, (bfloat16_t)0, fullMask, (uint8_t)repeats, (uint16_t)1,
+                                     (uint8_t)8);
         for (uint32_t i = experts_start_idx; i < experts_end_idx; i++) {
             if (bitmapTest(routingBits, i)) {
                 uint32_t start = startsGm.GetValue(i);
@@ -123,13 +128,18 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
                 DataCopy(rowUb, inputGm[(start + j) * dim], rowParams);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                // Full-mask repeat forms with envelope counts; Add is in-place
+                // Full-mask repeat forms, strides transcribed from the
+                // pre-migration vconv/vmuls/vadd; Add is in-place
                 // (dst == src1); the f32->bf16 downcast uses CAST_RINT
                 // (round-to-nearest-even, matching torch).
-                Cast(rowF32Ub, rowUb, RoundMode::CAST_NONE, rowCalcCount);
-                Muls(row1Ub, rowF32Ub, w, (int32_t)rowCalcCount);
-                Add(row2Ub, row1Ub, row2Ub, (int32_t)rowCalcCount);
-                Cast(row3Ub, row2Ub, RoundMode::CAST_RINT, rowCalcCount);
+                Cast<float, bfloat16_t, false>(rowF32Ub, rowUb, RoundMode::CAST_NONE, fullMask,
+                                               (uint8_t)repeats32, UnaryRepeatParams(1, 1, 8, 4));
+                Muls<float, false>(row1Ub, rowF32Ub, w, fullMask, (uint8_t)repeats32,
+                                   UnaryRepeatParams(1, 1, 8, 8));
+                Add<float, false>(row2Ub, row1Ub, row2Ub, fullMask, (uint8_t)repeats32,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Cast<bfloat16_t, float, false>(row3Ub, row2Ub, RoundMode::CAST_RINT, fullMask,
+                                               (uint8_t)repeats32, UnaryRepeatParams(1, 1, 4, 8));
             }
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

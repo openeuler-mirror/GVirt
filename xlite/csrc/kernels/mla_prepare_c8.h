@@ -21,6 +21,11 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     norm<Dtype>(attnQkvc, nullptr, qNorm, qNormBias, attnNormQc, tokens, qLoraRank, normEps, kind,
                 1, totalDim, qLoraRank, 0, 0, true, nullptr, tpSize, nullptr, nullptr, 0, 0, 0,
                 &coreOffset);
+    // Entry full-mask env: the Level-0 isSetMask=false calls below (and the
+    // ConvertInput/ConvertOutput/reduce helpers) read this register state.
+    set_mask_norm();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     uint32_t first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
     if (first >= tokens) {
@@ -199,41 +204,58 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         if (slot >= 0 || attnNormKvc) {
             // Match norm.h, including the BF16 boundary before quantization.
-            Cast(xUb, inputsUb[curr], RoundMode::CAST_NONE, calcCount);
+            // calcCount is an exact repeat envelope (latentDim % 128 == 0):
+            // isSetMask=false reads the entry-pinned full mask.
+            Cast<float, Dtype, false>(
+                xUb, inputsUb[curr], RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                UnaryRepeatParams(1, 1, 8,
+                                  (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
             PipeBarrier<PIPE_V>();
-            Mul(tmpUb, xUb, xUb, calcCount);
+            Mul<float, false>(tmpUb, xUb, xUb, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Muls(tmpUb, tmpUb, invDim, calcCount);
+            Muls<float, false>(tmpUb, tmpUb, invDim, fullMask, (uint8_t)repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             reduce_sum(tmp, 1, latentDim);
             PipeBarrier<PIPE_V>();
-            // Scalar lane-0 chain: count=1 means only lane 0 participates, and each
-            // count API restores its own mask.
-            Adds(tmpUb, tmpUb, normEps, 1);
+            // Scalar lane-0 chain: the count=1 forms meant lane 0 only; pin the
+            // lane-0 window once (SetMask(1)) instead of the per-call count-mask
+            // dance, then restore the full window duplicate_item reads.
+            uint64_t laneMask[2] = {0x1, 0x0};
+            SetMask(1);
+            Adds<float, false>(tmpUb, tmpUb, normEps, laneMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Sqrt(tmpUb, tmpUb, 1);
+            Sqrt<float, false>(tmpUb, tmpUb, laneMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+            ResetMask();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
             duplicate_item(tmp, 1, repeat, latentDim);
             PipeBarrier<PIPE_V>();
-            Div(tmpUb, xUb, tmpUb, calcCount);
+            Div<float, false>(tmpUb, xUb, tmpUb, fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             if (kvNorm) {
-                Mul(tmpUb, weightUb, tmpUb, calcCount);
+                Mul<float, false>(tmpUb, weightUb, tmpUb, fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
             if (kvNormBias) {
-                Add(tmpUb, biasUb, tmpUb, calcCount);
+                Add<float, false>(tmpUb, biasUb, tmpUb, fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
             // Downcast round mode follows dtype: fp16 runs CAST_NONE, bf16 runs
             // CAST_RINT. Not a numerical split (CAST_NONE == CAST_RINT semantics per
             // the CANN RoundMode doc) but a dav_c220 implementation gap: f32->bf16
-            // has no CAST_NONE case. Count = repeat envelope.
+            // has no CAST_NONE case. Repeat envelope.
             if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast(normalizedUb[curr], tmpUb, RoundMode::CAST_NONE, calcCount);
+                Cast<Dtype, float, false>(normalizedUb[curr], tmpUb, RoundMode::CAST_NONE, fullMask,
+                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 4, 8));
             } else {
-                Cast(normalizedUb[curr], tmpUb, RoundMode::CAST_RINT, calcCount);
+                Cast<Dtype, float, false>(normalizedUb[curr], tmpUb, RoundMode::CAST_RINT, fullMask,
+                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 4, 8));
             }
         }
         if (slot >= 0) {
@@ -242,8 +264,10 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             auto &evenUb = ropeUb[0], &oddUb = ropeUb[1], &cosUb = ropeUb[2], &sinUb = ropeUb[3];
             auto &evenCos = ropeUb[4], &oddSin = ropeUb[5], &evenSin = ropeUb[6],
                  &oddCos = ropeUb[7];
-            Cast(xUb, inputsUb[curr][latentDim], RoundMode::CAST_NONE,
-                 ropeRepeat * VECTOR_MAX_NUM_OF_FP32);
+            Cast<float, Dtype, false>(
+                xUb, inputsUb[curr][latentDim], RoundMode::CAST_NONE, fullMask, (uint8_t)ropeRepeat,
+                UnaryRepeatParams(1, 1, 8,
+                                  (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
             PipeBarrier<PIPE_V>();
             // Pattern 1 (0x5555) selects the even lanes, pattern 2 (0xaaaa)
             // the odd lanes - the RoPE de-interleave under the pinned full-mask
@@ -269,32 +293,89 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                                            (__ubuf__ uint32_t *)trig[curr], (uint16_t)ropeRepeat);
 #endif
             PipeBarrier<PIPE_V>();
-            // Only [0, ropeDim/2) lanes participate; the count APIs restore their
-            // own masks.
+            // Only [0, ropeDim/2) lanes participate. A pinned bit window can
+            // express the count window only while ropeDim/2 <= 64 (one repeat,
+            // low register — the DSV geometry rope_dim=64 keeps it at 32): the
+            // fp32 bit mask applies per repeat from the low register, so a
+            // wider window needs multiple partial repeats, which bit mode
+            // cannot express — those keep the Level-2 count forms.
             int32_t ropeCount = (int32_t)(ropeDim / 2);
-            Mul(evenCos, evenUb, cosUb, ropeCount);
-            Mul(oddSin, oddUb, sinUb, ropeCount);
-            Mul(evenSin, evenUb, sinUb, ropeCount);
-            Mul(oddCos, oddUb, cosUb, ropeCount);
-            PipeBarrier<PIPE_V>();
-            Sub(xUb, evenCos, oddSin, ropeCount);
-            Add(xUb[ropeDim / 2], evenSin, oddCos, ropeCount);
+            if (ropeCount <= (int32_t)VECTOR_MAX_NUM_OF_FP32) {
+                uint64_t ropeMask[2] = {ropeCount == (int32_t)VECTOR_MAX_NUM_OF_FP32
+                                            ? (uint64_t)-1
+                                            : (((uint64_t)1 << ropeCount) - 1),
+                                        0};
+                SetMask(ropeCount);
+                Mul<float, false>(evenCos, evenUb, cosUb, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Mul<float, false>(oddSin, oddUb, sinUb, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Mul<float, false>(evenSin, evenUb, sinUb, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Mul<float, false>(oddCos, oddUb, cosUb, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                PipeBarrier<PIPE_V>();
+                Sub<float, false>(xUb, evenCos, oddSin, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Add<float, false>(xUb[ropeDim / 2], evenSin, oddCos, ropeMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                ResetMask();
+            } else {
+                Mul(evenCos, evenUb, cosUb, ropeCount);
+                Mul(oddSin, oddUb, sinUb, ropeCount);
+                Mul(evenSin, evenUb, sinUb, ropeCount);
+                Mul(oddCos, oddUb, cosUb, ropeCount);
+                PipeBarrier<PIPE_V>();
+                Sub(xUb, evenCos, oddSin, ropeCount);
+                Add(xUb[ropeDim / 2], evenSin, oddCos, ropeCount);
+            }
             PipeBarrier<PIPE_V>();
             // Same dtype round-mode split as the norm downcast above (dav_c220
-            // has no f32->bf16 CAST_NONE case); count = ropeDim exactly.
-            if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast(peUb[curr], xUb, RoundMode::CAST_NONE, ropeDim);
+            // has no f32->bf16 CAST_NONE case). The [0, ropeDim) window folds
+            // to a pinned bit mask only when one repeat covers it (ropeDim <=
+            // 64) or the envelope is whole repeats (ropeDim % 64 == 0); other
+            // widths keep the count form.
+            if (ropeDim < VECTOR_MAX_NUM_OF_FP32 || ropeDim % VECTOR_MAX_NUM_OF_FP32 == 0) {
+                uint64_t ropeCastMask[2] = {ropeDim >= VECTOR_MAX_NUM_OF_FP32
+                                                ? (uint64_t)-1
+                                                : (((uint64_t)1 << ropeDim) - 1),
+                                            0};
+                SetMask((int32_t)ropeDim);
+                if constexpr (std::is_same_v<Dtype, float16_t>) {
+                    Cast<Dtype, float, false>(
+                        peUb[curr], xUb, RoundMode::CAST_NONE, ropeCastMask,
+                        (uint8_t)DIV_ROUND_UP(ropeDim, VECTOR_MAX_NUM_OF_FP32),
+                        UnaryRepeatParams(1, 1, 4, 8));
+                } else {
+                    Cast<Dtype, float, false>(
+                        peUb[curr], xUb, RoundMode::CAST_RINT, ropeCastMask,
+                        (uint8_t)DIV_ROUND_UP(ropeDim, VECTOR_MAX_NUM_OF_FP32),
+                        UnaryRepeatParams(1, 1, 4, 8));
+                }
+                ResetMask();
             } else {
-                Cast(peUb[curr], xUb, RoundMode::CAST_RINT, ropeDim);
+                if constexpr (std::is_same_v<Dtype, float16_t>) {
+                    Cast(peUb[curr], xUb, RoundMode::CAST_NONE, ropeDim);
+                } else {
+                    Cast(peUb[curr], xUb, RoundMode::CAST_RINT, ropeDim);
+                }
             }
             PipeBarrier<PIPE_V>();
             for (uint32_t group = 0; group < groupNum; ++group) {
-                Cast(xUb, normalizedUb[curr][group * groupSize], RoundMode::CAST_NONE, groupSize);
+                Cast<float, Dtype, false>(
+                    xUb, normalizedUb[curr][group * groupSize], RoundMode::CAST_NONE, fullMask,
+                    (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
+                    UnaryRepeatParams(
+                        1, 1, 8, (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
                 PipeBarrier<PIPE_V>();
                 mla_cache_c8_quant(xUb, tmpUb, amaxUb, factorUb, scaleUb[curr][group], groupSize);
-                Cast(halfUb, xUb, RoundMode::CAST_ODD, groupSize);
+                Cast<half, float, false>(halfUb, xUb, RoundMode::CAST_ODD, fullMask,
+                                         (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
+                                         UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
-                Cast(packedUb[curr][group * groupSize], halfUb, RoundMode::CAST_RINT, groupSize);
+                Cast<int8_t, half, false>(
+                    packedUb[curr][group * groupSize], halfUb, RoundMode::CAST_RINT, fullMask,
+                    (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP16), UnaryRepeatParams(1, 1, 4, 8));
             }
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

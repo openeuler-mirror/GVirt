@@ -18,6 +18,9 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
                              uint32_t dim, float swiglu_limit = 0.0f)
 {
     SetAtomicNone();
+    // Mask-mode pin: the tile-loop vector calls below run as Level-0
+    // isSetMask=false forms that read this full mask instead of re-emitting
+    // mask state per call.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -63,12 +66,17 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     int32_t token_len = dim * sizeof(CalType);
     int32_t tokens_per_tile = MAX_HIDDENSIZE_PER_PIECE / token_len;
 
-    // vec_count is the repeat envelope (repeat_dtype x lanes_per_repeat), not the
-    // exact tile element count: the block-rounded GM writeback carries the tail
-    // lanes out, so they must hold refreshed values.
+    // The tile-loop vector ops run repeat_dtype full repeats, not the exact tile
+    // element count: the block-rounded GM writeback carries the tail lanes out,
+    // so they must hold refreshed values.
     uint32_t lanes_per_repeat = VECTOR_MAX_BYTESIZE / sizeof(CalType);
     uint64_t repeat_dtype = DIV_ROUND_UP(tokens_per_tile * dim, lanes_per_repeat);
-    int32_t vec_count = static_cast<int32_t>(repeat_dtype * lanes_per_repeat);
+    // Level-0 isSetMask=false forms (the tile element count is padded up to
+    // an exact number of full repeats, so the full mask + repeat is
+    // bit-equivalent to the count form): the count forms re-emit
+    // set_mask_count + a dynamic set_vector_mask plus a full-mask restore
+    // on every call; these read the pinned full mask instead.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     // Config for copy operation
     uint16_t token_len_burst = DIV_ROUND_UP(token_len, BLOCK_SIZE);
@@ -101,31 +109,39 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         // x_ubuf = gate, y_ubuf = up.
         if (swiglu_limit > 0.0f) {
-            Mins(x_ubuf, x_ubuf, (CalType)swiglu_limit, vec_count);
-            Mins(y_ubuf, y_ubuf, (CalType)swiglu_limit, vec_count);
+            Mins<CalType, false>(x_ubuf, x_ubuf, (CalType)swiglu_limit, fullMask,
+                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
+            Mins<CalType, false>(y_ubuf, y_ubuf, (CalType)swiglu_limit, fullMask,
+                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Maxs(y_ubuf, y_ubuf, (CalType)(-swiglu_limit), vec_count);
+            Maxs<CalType, false>(y_ubuf, y_ubuf, (CalType)(-swiglu_limit), fullMask,
+                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
         // -x
-        Muls(cal_ubuf, x_ubuf, (CalType)-1.0, vec_count);
+        Muls<CalType, false>(cal_ubuf, x_ubuf, (CalType)-1.0, fullMask, (uint8_t)repeat_dtype,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // e^-x
-        Exp(cal_ubuf, cal_ubuf, vec_count);
+        Exp<CalType, false>(cal_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
+                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 + e^-x
-        Adds(cal_ubuf, cal_ubuf, (CalType)1.0, vec_count);
+        Adds<CalType, false>(cal_ubuf, cal_ubuf, (CalType)1.0, fullMask, (uint8_t)repeat_dtype,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // silu = x / (1 + e^-x)
-        Div(cal_ubuf, x_ubuf, cal_ubuf, vec_count);
+        Div<CalType, false>(cal_ubuf, x_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // x * silu(x) = y * x / (1 + e^-x)
-        Mul(x_ubuf, y_ubuf, cal_ubuf, vec_count);
+        Mul<CalType, false>(x_ubuf, y_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         SetFlag<HardEvent::V_MTE3>(event_id);

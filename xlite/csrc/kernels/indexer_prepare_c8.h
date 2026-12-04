@@ -129,7 +129,8 @@ public:
         // rounded[i] = i * sizeof(float): bit-decomposed masked adds. The
         // set_vector_mask(0, sign_masks[bit]) windows are non-contiguous bit masks, so
         // each Level-0 Adds carries its own mask (the count APIs cannot express them).
-        Duplicate(roundedUb, int32_t(0), VECTOR_MAX_NUM_OF_FP32);
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<int32_t, false>(roundedUb, int32_t(0), fullMask, 1, 1, 8);
         PipeBarrier<PIPE_V>();
         for (uint32_t bit = 0; bit < 6; ++bit) {
             uint64_t signMask[2] = {sign_masks[bit], 0};
@@ -137,17 +138,23 @@ public:
                  UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Muls(rowIdxI32Ub, roundedUb, int32_t(dim), VECTOR_MAX_NUM_OF_FP32);
+        // The bit-decomposed Adds leave their sign window in the register; the
+        // full-window Level-0 calls below read the register, so restore the full
+        // window first (the CCE baseline pinned set_vector_mask(-1, -1) here).
+        ResetMask();
+        Muls<int32_t, false>(rowIdxI32Ub, roundedUb, int32_t(dim), fullMask, 1,
+                             UnaryRepeatParams(1, 1, 8, 8));
         // Each row has a different gather base; fill its 64 offsets together.
         for (uint32_t r = 0; r < rows; ++r) {
             auto cosIdx = cosIdxI32Ub[r * rope_dim];
             auto sinIdx = sinIdxI32Ub[r * rope_dim];
             auto swapIdx = swapIdxI32Ub[r * rope_dim];
-            Adds(cosIdx, roundedUb, int32_t(r * rope_dim * sizeof(float)), VECTOR_MAX_NUM_OF_FP32);
-            Adds(sinIdx, roundedUb, int32_t((r * rope_dim + 1) * sizeof(float)),
-                 VECTOR_MAX_NUM_OF_FP32);
-            Adds(swapIdx, roundedUb, int32_t((r * dim + 1) * sizeof(float)),
-                 VECTOR_MAX_NUM_OF_FP32);
+            Adds<int32_t, false>(cosIdx, roundedUb, int32_t(r * rope_dim * sizeof(float)), fullMask,
+                                 1, UnaryRepeatParams(1, 1, 8, 8));
+            Adds<int32_t, false>(sinIdx, roundedUb, int32_t((r * rope_dim + 1) * sizeof(float)),
+                                 fullMask, 1, UnaryRepeatParams(1, 1, 8, 8));
+            Adds<int32_t, false>(swapIdx, roundedUb, int32_t((r * dim + 1) * sizeof(float)),
+                                 fullMask, 1, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             // Odd-lane correction under the 0xAAAA window (legacy
             // set_vector_mask(0, sign_masks[0])) -> Level-0 bit mask, same as above.
@@ -158,13 +165,22 @@ public:
                  UnaryRepeatParams(1, 1, 8, 8));
             Adds(swapIdx, roundedUb, (int32_t(r * dim) - 1) * int32_t(sizeof(float)), oddMask, 1,
                  UnaryRepeatParams(1, 1, 8, 8));
+            // The odd-lane Adds leave the 0xAAAA window in the register; restore
+            // the full window for the next iteration's full-window Adds (CCE
+            // loop-end pin).
+            ResetMask();
         }
-        Duplicate(ropeSignUb, 1.0f, VECTOR_MAX_NUM_OF_FP32);
+        Duplicate<float, false>(ropeSignUb, 1.0f, fullMask, 1, 1, 8);
         PipeBarrier<PIPE_V>();
         // Sign flip on the odd lanes: the 0x5555... window is a non-contiguous bit
         // mask -> Level-0 Duplicate carries it per call (legacy masked vector_dup).
         uint64_t ropeOddMask[2] = {0x5555555555555555, 0};
         Duplicate(ropeSignUb, -1.0f, ropeOddMask, 1, 1, 8);
+        // Restore the full window: the odd-lane residue must not leak into the
+        // tile loop's isSetMask=false readers (the first Duplicate in
+        // prepare_tile, ConvertInput/ConvertOutput) — the count forms that
+        // used to wash it after this point are converted to Level-0.
+        ResetMask();
         // align_b32 form: byte-granular pad copy regardless of alignment
         // (blockLen/strides in bytes; the 4th DataCopyPadExtParams defaults to the
         // all-zero padding args).
@@ -184,11 +200,13 @@ public:
     __aicore__ inline void LayerNorm(uint32_t count, float norm_eps)
     {
         uint32_t norm_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
-        // Repeat envelopes: one repeat covers 64 fp32 lanes, so the Level-2 counts
-        // take repeat * lanes to keep the same lane coverage.
-        int32_t row_count = (int32_t)(count * norm_repeat * VECTOR_MAX_NUM_OF_FP32);
-        int32_t norm_count = (int32_t)(norm_repeat * VECTOR_MAX_NUM_OF_FP32);
-        Muls(tmpUb, xUb, 1.0f / dim, row_count);
+        // Repeat envelopes: one repeat covers 64 fp32 lanes, so the Level-0
+        // repeats take repeat * lanes to keep the same lane coverage. The full
+        // envelope calls run isSetMask=false under the caller's pinned full
+        // register.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Muls<float, false>(tmpUb, xUb, 1.0f / dim, fullMask, (uint8_t)(count * norm_repeat),
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         reduce_sum(tmp, count, dim);
         PipeBarrier<PIPE_V>();
@@ -197,46 +215,63 @@ public:
         Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // The count-form Gather leaves the [0, count) window in the register
+        // (its tail call programs the mask and never restores); the Level-2
+        // count forms this used to feed re-set their own masks, but the
+        // isSetMask=false calls below read the register — restore the full
+        // window first.
+        ResetMask();
         for (uint32_t r = 0; r < count; ++r) {
-            Adds(xUb[r * dim], xUb[r * dim], -statsUb.GetValue(r), norm_count);
+            Adds<float, false>(xUb[r * dim], xUb[r * dim], -statsUb.GetValue(r), fullMask,
+                               (uint8_t)norm_repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
-        Mul(tmpUb, xUb, xUb, row_count);
+        Mul<float, false>(tmpUb, xUb, xUb, fullMask, (uint8_t)(count * norm_repeat),
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls(tmpUb, tmpUb, 1.0f / dim, row_count);
+        Muls<float, false>(tmpUb, tmpUb, 1.0f / dim, fullMask, (uint8_t)(count * norm_repeat),
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         reduce_sum(tmp, count, dim);
         PipeBarrier<PIPE_V>();
         Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
         PipeBarrier<PIPE_V>();
-        // Level-2 count APIs: only [0, count) lanes carry gathered stats, each call
-        // restores the full mask itself.
-        Adds(statsUb, statsUb, norm_eps, (int32_t)count);
-        Duplicate(numeratorUb, 1.0f, (int32_t)count);
+        // Only [0, count) lanes carry gathered stats (count <= 64: one repeat,
+        // low register): pin the window once for the 4-call group instead of
+        // the per-call count-mask dance, then restore the full window.
+        uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
+        SetMask((int32_t)count);
+        Adds<float, false>(statsUb, statsUb, norm_eps, countMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        Duplicate<float, false>(numeratorUb, 1.0f, countMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sqrt(statsUb, statsUb, (int32_t)count);
+        Sqrt<float, false>(statsUb, statsUb, countMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div(factorUb, numeratorUb, statsUb, (int32_t)count);
+        Div<float, false>(factorUb, numeratorUb, statsUb, countMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (uint32_t r = 0; r < count; ++r) {
-            Muls(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), norm_count);
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), fullMask,
+                               (uint8_t)norm_repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
         // the row-gapped strides (16 vs 8) cannot fold to a count -> Level-0 with
-        // positional strides under the full bit mask.
-        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        // positional strides under the full bit mask. isSetMask=false: the stats
+        // group's trailing ResetMask above re-pinned the full window, and the
+        // false Muls in between do not touch the register.
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            Mul(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
-                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            Mul<float, false>(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
+                              BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
         PipeBarrier<PIPE_V>();
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
-            Add(xUb[off], xUb[off], biasUb[off], fullMask, (uint8_t)count,
-                BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+            Add<float, false>(xUb[off], xUb[off], biasUb[off], fullMask, (uint8_t)count,
+                              BinaryRepeatParams(1, 1, 1, 16, 16, 0));
         }
         PipeBarrier<PIPE_V>();
         ConvertOutput(bfUb, xUb, count * norm_repeat);
@@ -258,16 +293,18 @@ public:
         PipeBarrier<PIPE_V>();
         // Row-gapped strides (dstRep 8 vs src0Rep 16, half-row vs row) and the query
         // broadcast (src1RepStride=0) cannot fold to a count -> Level-0 with
-        // positional strides.
-        Mul(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
-        Mul(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 8, isKey ? 8 : 0));
+        // positional strides. isSetMask=false: the full-mask Gathers above left
+        // the full window in the register, so no call re-emits it.
+        Mul<float, false>(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
+        Mul<float, false>(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, isKey ? 8 : 0));
         PipeBarrier<PIPE_V>();
-        Mul(otherUb, otherUb, ropeSignUb, fullMask, (uint8_t)count,
-            BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+        Mul<float, false>(otherUb, otherUb, ropeSignUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 0));
         PipeBarrier<PIPE_V>();
-        Add(xUb, tmpUb, otherUb, fullMask, (uint8_t)count, BinaryRepeatParams(1, 1, 1, 16, 8, 8));
+        Add<float, false>(xUb, tmpUb, otherUb, fullMask, (uint8_t)count,
+                          BinaryRepeatParams(1, 1, 1, 16, 8, 8));
         PipeBarrier<PIPE_V>();
         ConvertOutput(bfUb, xUb, count * calc_repeat);
     }
@@ -276,20 +313,31 @@ public:
     {
         uint32_t calc_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
         uint32_t quant_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP16);
-        // Full-mask repeat envelopes -> Level-2 counts (repeat * lanes).
-        int32_t row_count = (int32_t)(count * calc_repeat * VECTOR_MAX_NUM_OF_FP32);
-        Abs(tmpUb, xUb, row_count);
+        // Full-mask repeat envelopes: the Level-0 calls run isSetMask=false
+        // under the caller's pinned full register.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Abs<float, false>(tmpUb, xUb, fullMask, (uint8_t)(count * calc_repeat),
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < count; ++r) {
             ReduceMax(tmpUb[r * dim], tmpUb[r * dim], dim);
         }
         PipeBarrier<PIPE_V>();
-        // The gather and the dup/muls below run on [0, count) lanes (Level-2 counts).
+        // The gather below stays Level-2 (the count-mask window folds into the
+        // element-count mask); the dup/muls group runs on the [0, count) lane
+        // window (count <= 64: one repeat, low register) pinned once.
         Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
-        Duplicate(factorUb, 0.0f, (int32_t)count);
-        Duplicate(numeratorUb, static_cast<float>(quant_max), (int32_t)count);
+        uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
+        SetMask((int32_t)count);
+        Duplicate<float, false>(factorUb, 0.0f, countMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(numeratorUb, static_cast<float>(quant_max), countMask, (uint8_t)1,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Muls(scaleUb, statsUb, 1.0f / quant_max, (int32_t)count);
+        Muls<float, false>(scaleUb, statsUb, 1.0f / quant_max, countMask, (uint8_t)1,
+                           UnaryRepeatParams(1, 1, 8, 8));
+        // No ResetMask here: the interim consumers (CompareScalar below is
+        // mask-agnostic, then scalar reads) never read the register, and the
+        // next window programmer overwrites it.
         // CompareScalar (NE): the API mask argument is discarded by the impl
         // (mask-agnostic bitmap), repeat/strides unchanged.
         CompareScalar(roundedU8Ub, statsUb, 0.0f, CMPMODE::NE, (uint64_t)-1, 1,
@@ -306,25 +354,32 @@ public:
                 BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        // Cast under the count window (Level-2 count form).
-        Cast(scaleHalfUb, scaleUb, RoundMode::CAST_NONE, count);
+        // Cast under the [0, count) window: pin it once (count <= 64) for the
+        // f32->f16 conversion, then restore the full window for the Muls loop.
+        SetMask((int32_t)count);
+        Cast<half, float, false>(scaleHalfUb, scaleUb, RoundMode::CAST_NONE, countMask, (uint8_t)1,
+                                 UnaryRepeatParams(1, 1, 4, 8));
+        ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (uint32_t r = 0; r < count; ++r) {
-            Muls(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r),
-                 (int32_t)(calc_repeat * VECTOR_MAX_NUM_OF_FP32));
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factorUb.GetValue(r), fullMask,
+                               (uint8_t)calc_repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Preserve direct FP32 -> nearest INT32 rounding before INT8 packing.
-        Cast(roundedUb, xUb, RoundMode::CAST_RINT, (uint32_t)row_count);
+        Cast<int32_t, float, false>(roundedUb, xUb, RoundMode::CAST_RINT, fullMask,
+                                    (uint8_t)(count * calc_repeat), UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(xUb, roundedUb, RoundMode::CAST_NONE, (uint32_t)row_count);
+        Cast<float, int32_t, false>(xUb, roundedUb, RoundMode::CAST_NONE, fullMask,
+                                    (uint8_t)(count * calc_repeat), UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(halfValuesUb, xUb, RoundMode::CAST_NONE, (uint32_t)row_count);
+        Cast<half, float, false>(halfValuesUb, xUb, RoundMode::CAST_NONE, fullMask,
+                                 (uint8_t)(count * calc_repeat), UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
         // f16->s8 envelope: count * quant_repeat repeats x 128 f16 lanes.
-        Cast(quantUb, halfValuesUb, RoundMode::CAST_NONE,
-             (uint32_t)(count * quant_repeat * VECTOR_MAX_NUM_OF_FP16));
+        Cast<int8_t, half, false>(quantUb, halfValuesUb, RoundMode::CAST_NONE, fullMask,
+                                  (uint8_t)(count * quant_repeat), UnaryRepeatParams(1, 1, 4, 8));
     }
 };
 
@@ -403,7 +458,11 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     uint32_t trigRows = isKey ? count : 1;
-    Duplicate(ub.trigUb, 0.0f, (int32_t)(trigRows * VECTOR_MAX_NUM_OF_FP32));
+    // Full-envelope zero fill (trigRows x 64 lanes); isSetMask=false reads the
+    // caller's pinned full register (Init restores it after the odd-lane sign
+    // fill).
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    Duplicate<float, false>(ub.trigUb, 0.0f, fullMask, (uint8_t)trigRows, (uint16_t)1, (uint8_t)8);
     if (!freqsFp32) {
         PipeBarrier<PIPE_V>();
         ConvertOutput(ub.trigBfUb, ub.trigUb, trigRows);
@@ -491,15 +550,23 @@ __aicore__ inline void indexer_c8_store_tile(
     ub.Quantize(count);
     if (!isKey) {
         // ConvertInput's Cast runs with isSetMask=false and reads the mask register:
-        // keep the raw SetMask(count) window for the conversion below.
+        // keep the raw SetMask(count) window for the conversion below. The three
+        // calls after it stay under the same [0, count) window (count <= 64: one
+        // repeat, low register) instead of re-running the count-mask dance; the
+        // trailing ResetMask restores the full window the next tile's
+        // ConvertInput reads.
         SetMask(count);
         ConvertInput(ub.tmpUb, ub.headWeightUb[curr], 1);
-        // Level-2 counts: only [0, count) lanes carry valid values.
-        Cast(ub.otherUb, ub.scaleHalfUb, RoundMode::CAST_NONE, count);
+        uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
+        Cast<float, half, false>(ub.otherUb, ub.scaleHalfUb, RoundMode::CAST_NONE, countMask,
+                                 (uint8_t)1, UnaryRepeatParams(1, 1, 8, 4));
         PipeBarrier<PIPE_V>();
-        Mul(ub.tmpUb, ub.tmpUb, ub.otherUb, (int32_t)count);
+        Mul<float, false>(ub.tmpUb, ub.tmpUb, ub.otherUb, countMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(ub.scaledWeightsUb, ub.tmpUb, RoundMode::CAST_NONE, count);
+        Cast<half, float, false>(ub.scaledWeightsUb, ub.tmpUb, RoundMode::CAST_NONE, countMask,
+                                 (uint8_t)1, UnaryRepeatParams(1, 1, 4, 8));
+        ResetMask();
     } else {
         // Each scattered 2-byte scale needs a 32-byte-aligned UB source: Brcb
         // scatters on the u16 views of the same slots.

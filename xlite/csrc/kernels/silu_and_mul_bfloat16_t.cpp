@@ -36,6 +36,9 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     SetAtomicNone();
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     if (pm) {
         GlobalTensor<uint32_t> pmGm;
@@ -71,8 +74,10 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     LocalTensor<bfloat16_t> x32_ub1_bf16(TPosition::VECCALC, 26 * padded_dim, 2 * padded_dim);
 
     int burst_copy = DIV_ROUND_UP(dim_split * sizeof(bfloat16_t), BLOCK_SIZE);
+    // Exact repeat envelope of padded_dim: every Level-0 vector call below
+    // covers padded_dim = repeat_cal * 64 fp32 lanes (full repeats only).
+    int repeat_cal = DIV_ROUND_UP(dim_split, calc_pad);
 
-    int vec_count = padded_dim;
     DataCopyParams burst_copy_config(1, burst_copy, 0, 0);
 
     int event_id = 0;
@@ -94,49 +99,75 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        Cast(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, 2 * padded_dim);
+        // Level-0 isSetMask=false: the count form re-emits set_mask_count +
+        // dynamic set_vector_mask + full restore on every call; these read the
+        // entry-pinned full mask instead. repeat_cal is the exact repeat
+        // envelope of padded_dim (64 fp32 lanes per 256B repeat). The bf16->fp32
+        // upcast spans the gate/up halves as two Casts so each stays within
+        // VECTOR_MAX_REPEAT on the 256KB-UB archs (2*repeat_cal exceeds it there).
+        Cast<float, bfloat16_t, false>(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, fullMask,
+                                       (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 4));
+        Cast<float, bfloat16_t, false>(x32_ub[padded_dim], x32_ub_bf16[padded_dim],
+                                       RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal,
+                                       UnaryRepeatParams(1, 1, 8, 4));
         SetFlag<HardEvent::V_MTE2>(event_id);
         PipeBarrier<PIPE_V>();
 
         if (dim_split % calc_pad != 0) {
             // Zero the tail lanes [dim_split, padded_dim) so the block-rounded GM
-            // writeback does not carry stale data.
-            Duplicate(x32_ub[dim_split], float(0), padded_dim - dim_split);
-            Duplicate(x32_ub[padded_dim + dim_split], float(0), padded_dim - dim_split);
+            // writeback does not carry stale data. Loop-invariant partial window
+            // (tail < 64 fp32 lanes): pin the bitmap window once for the pair,
+            // then restore the full ambient mask for the vector chain below.
+            const uint32_t tail = padded_dim - dim_split;
+            uint64_t tailMask[2] = {(1ULL << tail) - 1, 0x0};
+            SetMask((int32_t)tail);
+            Duplicate<float, false>(x32_ub[dim_split], float(0), tailMask, (uint8_t)1, (uint16_t)1,
+                                    (uint8_t)8);
+            Duplicate<float, false>(x32_ub[padded_dim + dim_split], float(0), tailMask, (uint8_t)1,
+                                    (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
         }
 
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         if (swiglu_limit > 0.0f) {
-            Mins(x32_ub[padded_dim], x32_ub[padded_dim], (float)swiglu_limit, vec_count);
-            Mins(x32_ub, x32_ub, (float)swiglu_limit, vec_count);
+            Mins<float, false>(x32_ub[padded_dim], x32_ub[padded_dim], (float)swiglu_limit,
+                               fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
+            Mins<float, false>(x32_ub, x32_ub, (float)swiglu_limit, fullMask, (uint8_t)repeat_cal,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Maxs(x32_ub[padded_dim], x32_ub[padded_dim], (float)(-swiglu_limit), vec_count);
+            Maxs<float, false>(x32_ub[padded_dim], x32_ub[padded_dim], (float)(-swiglu_limit),
+                               fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
         // -x
-        Muls(tmp, x32_ub, float(-1.0000000000000000e+00f), vec_count);  // gate half
+        Muls<float, false>(tmp, x32_ub, float(-1.0000000000000000e+00f), fullMask,
+                           (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));  // gate half
         PipeBarrier<PIPE_V>();
 
         // exp(-x)
-        Exp(tmp, tmp, vec_count);
+        Exp<float, false>(tmp, tmp, fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 + exp(-x)
-        Adds(tmp, tmp, float(1.0), vec_count);
+        Adds<float, false>(tmp, tmp, float(1.0), fullMask, (uint8_t)repeat_cal,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // x * sigmoid(x) = x / (1 + exp(-x))
-        Div(tmp, x32_ub, tmp, vec_count);
+        Div<float, false>(tmp, x32_ub, tmp, fullMask, (uint8_t)repeat_cal,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // mul
-        Mul(tmp, tmp, x32_ub[padded_dim], vec_count);
+        Mul<float, false>(tmp, tmp, x32_ub[padded_dim], fullMask, (uint8_t)repeat_cal,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Cast(output_ub, tmp, RoundMode::CAST_RINT, padded_dim);
+        Cast<bfloat16_t, float, false>(output_ub, tmp, RoundMode::CAST_RINT, fullMask,
+                                       (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 4, 8));
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopy(yGm[y_offset], output_ub, burst_copy_config);

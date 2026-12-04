@@ -67,7 +67,16 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     // over-write past n_routed_experts is harmless because the routing bitmap
     // is loaded (and overwrites this region) after the zeroing.
     uint32_t cRepeat = DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
-    Duplicate(cUb, (uint32_t)0, (int32_t)(cRepeat * VECTOR_MAX_BYTESIZE / sizeof(uint32_t)));
+    // Level-0 under the full ambient mask pinned at entry (set_mask_norm +
+    // set_vector_mask(-1, -1) above; no vector op re-programs it in between).
+    // The count form's cRepeat * VECTOR_MAX_BYTESIZE / sizeof(uint32_t) =
+    // cRepeat * 64 u32 elements is an exact repeat envelope (64 u32 per 256B
+    // repeat), so cRepeat full-mask repeats with the same contiguous strides
+    // (blk 1, rep 8 - the pre-swap CCE vector_dup tuple) zero the identical
+    // span; isSetMask=false drops the per-call count-mask dance.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    Duplicate<uint32_t, false>(cUb, (uint32_t)0, fullMask, (uint8_t)cRepeat, (uint16_t)1,
+                               (uint8_t)8);
     PipeBarrier<PIPE_V>();
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);

@@ -229,9 +229,15 @@ private:
 
                 for (uint32_t i = 0; i < r; i++) {
                     LocalTensor<float> row = xf32[i * kPad];
-                    Mul(row, row, scale_f32, (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+                    // Level-0 isSetMask=false: the Level-2 count form re-emits
+                    // set_mask_count + a dynamic set_vector_mask plus a full-mask
+                    // restore per call; these read Init's full-mask env instead
+                    // (count = kRepeats x 64 lanes is the exact repeat envelope).
+                    Mul<float, false>(row, row, scale_f32, (uint64_t)-1, (uint8_t)kRepeats,
+                                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Add(row, row, offset_f32, (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+                    Add<float, false>(row, row, offset_f32, (uint64_t)-1, (uint8_t)kRepeats,
+                                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
 
@@ -241,13 +247,17 @@ private:
                 // RINT(ODD(x)) == RINT(x) == RINT(int16(x)) for all int8-range x.
                 // This is numerically equivalent to the former three-step chain
                 // fp32→int16(RINT)→fp16(ROUND)→int8(RINT) with one fewer vconv.
-                // Envelope: rRepeats repeats x 64 lanes = r * kPad elements.
-                Cast(xf16, xf32, RoundMode::CAST_ODD, rRepeats * VECTOR_MAX_NUM_OF_FP32);
+                // Level-0 isSetMask=false forms (count = exact repeat envelope):
+                // rRepeats repeats x 64 lanes = r * kPad elements.
+                Cast<half, float, false>(xf16, xf32, RoundMode::CAST_ODD, (uint64_t)-1,
+                                         (uint8_t)rRepeats, UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 +
                                             eventId);  // zBufs[eventId] free from prev MTE3
-                // Envelope: (r * kPad / 128) repeats x 128 lanes = r * kPad elements.
-                Cast(zBufs[eventId], xf16, RoundMode::CAST_RINT, r * kPad);
+                // (r * kPad / 128) repeats x 128 lanes = r * kPad elements.
+                Cast<int8_t, half, false>(zBufs[eventId], xf16, RoundMode::CAST_RINT, (uint64_t)-1,
+                                          (uint8_t)(r * kPad / VECTOR_MAX_NUM_OF_FP16),
+                                          UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eventId);  // zBufs[eventId] ready for MTE3
 
@@ -358,23 +368,28 @@ private:
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
-            // vmul scale, vadd offset (single row, no per-row loop)
-            Mul(this->s_xf32, this->s_xf32, this->s_scale_f32,
-                (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+            // vmul scale, vadd offset (single row, no per-row loop); Level-0
+            // isSetMask=false (count = kRepeats x 64 lanes is the exact repeat
+            // envelope) reading Init's full-mask env, like the multi-row path.
+            Mul<float, false>(this->s_xf32, this->s_xf32, this->s_scale_f32, (uint64_t)-1,
+                              (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(this->s_xf32, this->s_xf32, this->s_offset_f32,
-                (int32_t)(kRepeats * VECTOR_MAX_NUM_OF_FP32));
+            Add<float, false>(this->s_xf32, this->s_xf32, this->s_offset_f32, (uint64_t)-1,
+                              (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // fp32→fp16(ODD)→int8(RINT) cast chain (same as multi-row).
-            // Envelope: kRepeats repeats x 64 lanes = kPad elements.
-            Cast(this->s_xf16, this->s_xf32, RoundMode::CAST_ODD,
-                 kRepeats * VECTOR_MAX_NUM_OF_FP32);
+            // Level-0 isSetMask=false forms: kRepeats repeats x 64 lanes = kPad
+            // elements.
+            Cast<half, float, false>(this->s_xf16, this->s_xf32, RoundMode::CAST_ODD, (uint64_t)-1,
+                                     (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);  // s_z free from prev MTE3
-            // Envelope: (kPad / 128) repeats x 128 lanes = kPad elements.
-            Cast(this->s_z, this->s_xf16, RoundMode::CAST_RINT, kPad);
+            // (kPad / 128) repeats x 128 lanes = kPad elements.
+            Cast<int8_t, half, false>(this->s_z, this->s_xf16, RoundMode::CAST_RINT, (uint64_t)-1,
+                                      (uint8_t)(kPad / VECTOR_MAX_NUM_OF_FP16),
+                                      UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
 

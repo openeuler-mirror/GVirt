@@ -46,6 +46,9 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     if (pnum_tokens) {
         GlobalTensor<uint32_t> pnumTokensGm;
@@ -133,10 +136,6 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 
-    // n_pad is always a multiple of 64, so the repeat envelope equals the
-    // exact element count (fp32_rep repeats x 64 lanes = n_pad).
-    const uint32_t vec_count = fp32_rep * VECTOR_MAX_NUM_OF_FP32;
-
     for (uint32_t row = GetBlockIdx(); row < m; row += GetBlockNum()) {
         uint32_t low_row_offset = (2 * row) * n;
         uint32_t high_row_offset = (2 * row + 1) * n;
@@ -187,20 +186,26 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         CopyGmToUbufAligned(bias_buf, bias_row_gm, n * sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
-        // merged = Y_high × 16 + Y_low
-        Muls(merged_fp32, merged_fp32, float(MSD_MERGE_SCALE), (int32_t)vec_count);
+        // merged = Y_high × 16 + Y_low. n_pad is an exact repeat envelope
+        // (fp32_rep repeats x 64 lanes); isSetMask=false reads the
+        // entry-pinned full mask.
+        Muls<float, false>(merged_fp32, merged_fp32, float(MSD_MERGE_SCALE), fullMask,
+                           (uint8_t)fp32_rep, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Add(merged_fp32, merged_fp32, low_fp32_buf, (int32_t)vec_count);
+        Add<float, false>(merged_fp32, merged_fp32, low_fp32_buf, fullMask, (uint8_t)fp32_rep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // merged = merged + scale_bias
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
-        Add(merged_fp32, merged_fp32, bias_buf, (int32_t)vec_count);
+        Add<float, false>(merged_fp32, merged_fp32, bias_buf, fullMask, (uint8_t)fp32_rep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
         PipeBarrier<PIPE_V>();
 
         // merged = merged * scale
-        Muls(merged_fp32, merged_fp32, tokenScale, (int32_t)vec_count);
+        Muls<float, false>(merged_fp32, merged_fp32, tokenScale, fullMask, (uint8_t)fp32_rep,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // cast(merged) -> out_bufs (f32 -> bf16, round-to-nearest-even)

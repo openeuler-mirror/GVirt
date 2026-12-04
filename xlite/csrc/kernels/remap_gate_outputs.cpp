@@ -83,10 +83,6 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
     LocalTensor<uint32_t> rOutRowZero(
         TPosition::VECCALC, rOutRowAddr,
         ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
-    uint32_t wOutZeroCount =
-        DIV_ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
-    uint32_t rOutZeroCount =
-        DIV_ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
 
     // Load log2phy once per block (small: nRoutedExperts * 4B). The S-pipe reads it
     // inside the loop; a full barrier guarantees the MTE2 load completes first.
@@ -99,7 +95,13 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
     for (uint32_t t = GetBlockIdx(); t < M; t += GetBlockNum()) {
         // ===== weights scatter: wOut[t, log2phy[L]] = wIn[t, L] =====
         CopyGmToUbufAligned(wInRowUb, wInGm[(uint64_t)t * wInRowBytes], wInRowBytes);
-        Duplicate(wOutRowZero, (uint32_t)0, (int32_t)wOutZeroCount);
+        // Level-0 isSetMask=false under the entry-pinned full mask: the count
+        // is an exact repeat envelope (64 u32 per 256B repeat, segment
+        // 256B-rounded), so the covered span is identical.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<uint32_t, false>(wOutRowZero, (uint32_t)0, fullMask,
+                                   (uint8_t)DIV_ROUND_UP(wOutRowBytes, VECTOR_MAX_BYTESIZE),
+                                   (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_ALL>();  // wInRow loaded, wOutRow zeroed
         for (uint32_t L = 0; L < nRoutedExperts; L++) {
             uint32_t phy = log2phyUbuf[L];
@@ -115,7 +117,9 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
 
         // ===== routing bit scatter: if bit(t,L) in rIn → set bit(t, log2phy[L]) in rOut =====
         CopyGmToUbufAligned(rInRowUb, rInGm[(uint64_t)t * rInRowBytes], rInRowBytes);
-        Duplicate(rOutRowZero, (uint32_t)0, (int32_t)rOutZeroCount);
+        Duplicate<uint32_t, false>(rOutRowZero, (uint32_t)0, fullMask,
+                                   (uint8_t)DIV_ROUND_UP(rOutRowBytes, VECTOR_MAX_BYTESIZE),
+                                   (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_ALL>();  // rInRow loaded, rOutRow zeroed
         __ubuf__ uint64_t *rInRow64 = (__ubuf__ uint64_t *)rInRow;
         __ubuf__ uint64_t *rOutRow64 = (__ubuf__ uint64_t *)rOutRow;

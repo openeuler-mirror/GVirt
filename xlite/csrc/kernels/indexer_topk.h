@@ -570,17 +570,24 @@ public:
         LocalTensor<int32_t> negOneUb =
             mrgSortBuf1Ub[2 * candTopkBlocks].ReinterpretCast<int32_t>();
         uint32_t wRep = DIV_ROUND_UP(candTopkBlocks, calcPad);
-        Adds(rampUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
-             (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        // Count forms' wRep x 64-lane full envelopes as Level-0 (isSetMask=false):
+        // the mask register is pinned full at the Run entry and nothing in between
+        // re-programs it, so the false forms read the same window without the
+        // per-call count-mask dance.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Adds<int32_t, false>(rampUb, sortIndicesUb.ReinterpretCast<int32_t>(),
+                             -(int32_t)sortIndicesStart, fullMask, (uint8_t)wRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Duplicate(negOneUb, -1, (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<int32_t, false>(negOneUb, -1, fullMask, (uint8_t)wRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         // row[j] = j - (candTopkBlocks-gTotal): [-(candTopkBlocks-gTotal), gTotal); the pad head
         // clamps to -1
-        Adds(rowUb, rampUb, -(int32_t)(candTopkBlocks - gTotal),
-             (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<int32_t, false>(rowUb, rampUb, -(int32_t)(candTopkBlocks - gTotal), fullMask,
+                             (uint8_t)wRep, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Max(rowUb, rowUb, negOneUb, (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        Max<int32_t, false>(rowUb, rowUb, negOneUb, fullMask, (uint8_t)wRep,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID7);
@@ -670,14 +677,19 @@ public:
 
         // 0) per-row constants: local group ramp [0..groupsPerChunk) and its f32 form, rebuilt from
         //    the identity sortIndices head (relocated to this chunk's kvOffset).
-        Adds(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
-             (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        // Level-0 count-envelope conversions: gRep x 64 full lanes, contiguous
+        // strides; reads the entry-pinned full mask (isSetMask=false).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Adds<int32_t, false>(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(),
+                             -(int32_t)sortIndicesStart, fullMask, (uint8_t)gRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(rampFUb, rampIUb, RoundMode::CAST_NONE, (uint32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Cast<float, int32_t, false>(rampFUb, rampIUb, RoundMode::CAST_NONE, fullMask, (uint8_t)gRep,
+                                    UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Duplicate(onesFUb, 1.0f, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
-        Duplicate(zeroSUb, 0, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
-        Duplicate(onesSUb, 1, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(onesFUb, 1.0f, fullMask, (uint8_t)gRep, (uint16_t)1, (uint8_t)8);
+        Duplicate<int32_t, false>(zeroSUb, 0, fullMask, (uint8_t)gRep, (uint16_t)1, (uint8_t)8);
+        Duplicate<int32_t, false>(onesSUb, 1, fullMask, (uint8_t)gRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
 
         // 1) groupMax: per-group maxima, compact in [0, paddedGroups). The FLOAT_MIN
@@ -697,37 +709,51 @@ public:
         //    FLT_MAX: notPin = min(|ramp - pinLocal|, 1); groupMax = groupMax*notPin +
         //    isPin*FLT_MAX.
         int pinLocal = p0 / candBlockSize - kvOffset / candBlockSize;
-        Adds(scratchUb, rampFUb, -(float)pinLocal, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<float, false>(scratchUb, rampFUb, -(float)pinLocal, fullMask, (uint8_t)gRep,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Abs(scratchUb, scratchUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Abs<float, false>(scratchUb, scratchUb, fullMask, (uint8_t)gRep,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Min(scratchUb, scratchUb, onesFUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Min<float, false>(scratchUb, scratchUb, onesFUb, fullMask, (uint8_t)gRep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Mul(groupMaxUb, groupMaxUb, scratchUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Mul<float, false>(groupMaxUb, groupMaxUb, scratchUb, fullMask, (uint8_t)gRep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Sub(scratchUb, onesFUb, scratchUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Sub<float, false>(scratchUb, onesFUb, scratchUb, fullMask, (uint8_t)gRep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls(scratchUb, scratchUb, pinScore, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Muls<float, false>(scratchUb, scratchUb, pinScore, fullMask, (uint8_t)gRep,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Add(groupMaxUb, groupMaxUb, scratchUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Add<float, false>(groupMaxUb, groupMaxUb, scratchUb, fullMask, (uint8_t)gRep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 3) group ids: gStart + j for real groups, -1 beyond (pooled pads); ids for the
         //    sort's tie-break and the emit. id' = id - (id+1)*isPad, isPad in {0,1}.
         int gStart = kvOffset / candBlockSize;
-        Adds(idxVecUb, rampIUb, gStart, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<int32_t, false>(idxVecUb, rampIUb, gStart, fullMask, (uint8_t)gRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(isPadSUb, rampIUb, -(groups - 1), (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<int32_t, false>(isPadSUb, rampIUb, -(groups - 1), fullMask, (uint8_t)gRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Max(isPadSUb, isPadSUb, zeroSUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Max<int32_t, false>(isPadSUb, isPadSUb, zeroSUb, fullMask, (uint8_t)gRep,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Min(isPadSUb, isPadSUb, onesSUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Min<int32_t, false>(isPadSUb, isPadSUb, onesSUb, fullMask, (uint8_t)gRep,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds(scratchS32Ub, idxVecUb, 1, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<int32_t, false>(scratchS32Ub, idxVecUb, 1, fullMask, (uint8_t)gRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Mul(scratchS32Ub, scratchS32Ub, isPadSUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Mul<int32_t, false>(scratchS32Ub, scratchS32Ub, isPadSUb, fullMask, (uint8_t)gRep,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Sub(idxVecUb, idxVecUb, scratchS32Ub, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Sub<int32_t, false>(idxVecUb, idxVecUb, scratchS32Ub, fullMask, (uint8_t)gRep,
+                            BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 4) vbitsort reads full SORT_BLOCK_SIZE pairs; pad the groupMax tail (up to 24
@@ -810,11 +836,11 @@ public:
             // ~candTopkBlocks*candBlockSize tokens). Pad scores are never read: the sort
             // key is the id half alone.
             if (totalLen < candTopkBlocks) {
-                Duplicate(KmUbView((__ubuf__ int32_t *)(mergeOut + totalLen * 2),
-                                   (candTopkBlocks - totalLen) * 2),
-                          -1,
-                          (int32_t)(DIV_ROUND_UP((candTopkBlocks - totalLen) * 2, calcPad) *
-                                    VECTOR_MAX_NUM_OF_FP32));
+                Duplicate<int32_t, false>(
+                    KmUbView((__ubuf__ int32_t *)(mergeOut + totalLen * 2),
+                             (candTopkBlocks - totalLen) * 2),
+                    -1, fullMask, (uint8_t)DIV_ROUND_UP((candTopkBlocks - totalLen) * 2, calcPad),
+                    (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -899,12 +925,16 @@ public:
                                         (uint16_t)wRepX2);
 #endif
         PipeBarrier<PIPE_V>();
-        Cast(totalSortUb[(uint32_t)(2 * candTopkBlocks)], index0S32, RoundMode::CAST_NONE,
-             (uint32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        // Count envelopes as Level-0 (reads the full mask restored after the
+        // GatherMask above; contiguous strides).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Cast<float, int32_t, false>(totalSortUb[(uint32_t)(2 * candTopkBlocks)], index0S32,
+                                    RoundMode::CAST_NONE, fullMask, (uint8_t)wRep,
+                                    UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls(totalSortUb[(uint32_t)(2 * candTopkBlocks)],
-             totalSortUb[(uint32_t)(2 * candTopkBlocks)], -1.0f,
-             (int32_t)(wRep * VECTOR_MAX_NUM_OF_FP32));
+        Muls<float, false>(totalSortUb[(uint32_t)(2 * candTopkBlocks)],
+                           totalSortUb[(uint32_t)(2 * candTopkBlocks)], -1.0f, fullMask,
+                           (uint8_t)wRep, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // Sort32; src1 uses mrgSortBuf0's u32 view.
         Sort32(mrgSortBuf1Ub, totalSortUb[(uint32_t)(2 * candTopkBlocks)],
@@ -952,6 +982,9 @@ public:
         uint32_t candTopkBlocks = this->candidateTopkBlocks;
         int candBlockSize = (int)this->candidateBlockSize;
         int gRep = DIV_ROUND_UP(groupsPerChunk, calcPad);
+        // Level-0 count-envelope conversions below (gRep/fullRepeat x 64 full
+        // lanes) read the entry-pinned full mask (isSetMask=false).
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
         int gTotal = (p0 + candBlockSize) /
                      candBlockSize;  // ceil((p0+1)/candBlockSize): groups in the row's causal span
@@ -969,7 +1002,8 @@ public:
         if (hi <= lo) {
             // no candidate group intersects this chunk: every valid lane degrades
             if (fullRepeat > 0) {
-                Duplicate(mrgSortBuf0Ub, negHuge, (int32_t)(fullRepeat * VECTOR_MAX_NUM_OF_FP32));
+                Duplicate<float, false>(mrgSortBuf0Ub, negHuge, fullMask, (uint8_t)fullRepeat,
+                                        (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
             if (remain > 0) {
@@ -1003,29 +1037,36 @@ public:
         LocalTensor<float> onesFUb = KmUbView(onesF, groupsPerChunk);
         LocalTensor<float> isOutUb = KmUbView(isOut, 4096);
         LocalTensor<float> dUb = KmUbView(d, 4096);
-        Adds(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(), -(int32_t)sortIndicesStart,
-             (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Adds<int32_t, false>(rampIUb, sortIndicesUb.ReinterpretCast<int32_t>(),
+                             -(int32_t)sortIndicesStart, fullMask, (uint8_t)gRep,
+                             UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast(rampFUb, rampIUb, RoundMode::CAST_NONE, (uint32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Cast<float, int32_t, false>(rampFUb, rampIUb, RoundMode::CAST_NONE, fullMask, (uint8_t)gRep,
+                                    UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Duplicate(onesFUb, 1.0f, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(onesFUb, 1.0f, fullMask, (uint8_t)gRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         // per-group membership via min-distance over the in-range candidates in local
         // group space; acc[j] = 0 iff group j is a candidate, else 1 after the clamp.
-        Duplicate(accUb, accInit, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(accUb, accInit, fullMask, (uint8_t)gRep, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (int i = lo; i < hi; i++) {
             int cLocal = row.GetValue((uint32_t)i) - gStart;
-            Duplicate(distUb, (float)cLocal, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+            Duplicate<float, false>(distUb, (float)cLocal, fullMask, (uint8_t)gRep, (uint16_t)1,
+                                    (uint8_t)8);
             PipeBarrier<PIPE_V>();
-            Sub(distUb, rampFUb, distUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+            Sub<float, false>(distUb, rampFUb, distUb, fullMask, (uint8_t)gRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Abs(distUb, distUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+            Abs<float, false>(distUb, distUb, fullMask, (uint8_t)gRep,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Min(accUb, accUb, distUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+            Min<float, false>(accUb, accUb, distUb, fullMask, (uint8_t)gRep,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Min(accUb, accUb, onesFUb, (int32_t)(gRep * VECTOR_MAX_NUM_OF_FP32));
+        Min<float, false>(accUb, accUb, onesFUb, fullMask, (uint8_t)gRep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // broadcast to positions: posDist[8j+i] = acc[j] (isOut per position)
         // Brcb scatters acc's per-group values to the positions (dstBlk/dstRep pass
@@ -1037,13 +1078,17 @@ public:
         // degrade valid lanes: score += (NEG_HUGE - score) * isOut (== NEG_HUGE exactly).
         // Pad lanes keep FLOAT_MIN — they rank below degraded non-candidates.
         if (fullRepeat > 0) {
-            Duplicate(dUb, negHuge, (int32_t)(fullRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Duplicate<float, false>(dUb, negHuge, fullMask, (uint8_t)fullRepeat, (uint16_t)1,
+                                    (uint8_t)8);
             PipeBarrier<PIPE_V>();
-            Sub(dUb, dUb, mrgSortBuf0Ub, (int32_t)(fullRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Sub<float, false>(dUb, dUb, mrgSortBuf0Ub, fullMask, (uint8_t)fullRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Mul(dUb, dUb, isOutUb, (int32_t)(fullRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Mul<float, false>(dUb, dUb, isOutUb, fullMask, (uint8_t)fullRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(mrgSortBuf0Ub, mrgSortBuf0Ub, dUb, (int32_t)(fullRepeat * VECTOR_MAX_NUM_OF_FP32));
+            Add<float, false>(mrgSortBuf0Ub, mrgSortBuf0Ub, dUb, fullMask, (uint8_t)fullRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         if (remain > 0) {
@@ -1051,16 +1096,22 @@ public:
             LocalTensor<float> dTail = dUb[(uint32_t)(fullRepeat * calcPad)];
             LocalTensor<float> isOutTail = isOutUb[(uint32_t)(fullRepeat * calcPad)];
             // Level-0 bit-mask form (mask[0] = the low remain lanes; the
-            // BinaryRepeatParams carry the contiguous strides). The restore line
-            // stays.
+            // BinaryRepeatParams carry the contiguous strides). The four calls
+            // share the window, so pin it once instead of each call re-emitting
+            // set_vector_mask (set_vector_mask takes (high, low), the reverse of
+            // the mask array order); the trailing full-mask restore line stays.
             uint64_t remainMask[2] = {((uint64_t)1 << (uint64_t)remain) - 1, 0};
-            Duplicate(dTail, negHuge, remainMask, 1, 1, 8);
+            set_vector_mask(remainMask[1], remainMask[0]);
+            Duplicate<float, false>(dTail, negHuge, remainMask, 1, 1, 8);
             PipeBarrier<PIPE_V>();
-            Sub(dTail, dTail, scoresTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Sub<float, false>(dTail, dTail, scoresTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Mul(dTail, dTail, isOutTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Mul<float, false>(dTail, dTail, isOutTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add(scoresTail, scoresTail, dTail, remainMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Add<float, false>(scoresTail, scoresTail, dTail, remainMask, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             PipeBarrier<PIPE_V>();
         }
@@ -1079,6 +1130,10 @@ public:
         int topKSortRepeat = DIV_ROUND_UP(topK, SORT_BLOCK_SIZE);
         uint32_t topKCalcRepeat = DIV_ROUND_UP(topK, calcPad);
         uint32_t topKCalcRepeatX2 = topKCalcRepeat * 2;
+        // Count envelopes below convert to Level-0 isSetMask=false forms reading
+        // the Run entry's pinned full mask; every partial-window site in between
+        // carries its own explicit full-mask restore.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
         // The GM params arrive as GlobalTensor sub-views; alias the names the body
         // already uses (pure address views, no per-call binding).
@@ -1121,10 +1176,11 @@ public:
             int32_t idxDiff = kvOffset - sortIndicesStart;
             if (idxDiff != 0) {
                 sortIndicesStart = kvOffset;
-                // s32 view (same address, same width) feeds the running-offset Adds.
+                // s32 view (same address, same width) feeds the running-offset Adds;
+                // count envelope (sortIndicesRepeats x 64) as Level-0.
                 LocalTensor<int32_t> sortIndicesS32 = sortIndicesUb.ReinterpretCast<int32_t>();
-                Adds(sortIndicesS32, sortIndicesS32, idxDiff,
-                     (int32_t)(sortIndicesRepeats * VECTOR_MAX_NUM_OF_FP32));
+                Adds<int32_t, false>(sortIndicesS32, sortIndicesS32, idxDiff, fullMask,
+                                     (uint8_t)sortIndicesRepeats, UnaryRepeatParams(1, 1, 8, 8));
             }
 
             // pad the tail of `mrgSortBuf0` (incoming scores) with `FLOAT_MIN`
@@ -1132,9 +1188,9 @@ public:
             if (fullRepeat < repeat || sortLen > repeat * calcPad) {
                 uint16_t repeatNum = sortLen / calcPad - fullRepeat + 1;
                 // Contiguous dst stride (the srcRepeatStride slot is unused by the
-                // hardware); 256B-aligned base.
-                Duplicate(mrgSortBuf0Ub[(uint32_t)(fullRepeat * calcPad)], min,
-                          (int32_t)((uint32_t)repeatNum * VECTOR_MAX_NUM_OF_FP32));
+                // hardware); 256B-aligned base. Count envelope as Level-0.
+                Duplicate<float, false>(mrgSortBuf0Ub[(uint32_t)(fullRepeat * calcPad)], min,
+                                        fullMask, (uint8_t)repeatNum, (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
 
@@ -1170,12 +1226,14 @@ public:
             // Prepare FP32 scores.
             if constexpr (std::is_same<Dtype, int8_t>::value) {
                 // f16->f32 up-cast: CAST_NONE is the only loss-free mode (repeat*
-                // lanes count envelope).
-                Cast(mrgSortBuf1Ub, inUb[curr], RoundMode::CAST_NONE,
-                     (uint32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+                // lanes count envelope). Level-0 keeps the count form's dst/src
+                // repeat strides (8 fp32 dst / 4 half src per 64-lane repeat).
+                Cast<float, WeightDtype, false>(mrgSortBuf1Ub, inUb[curr], RoundMode::CAST_NONE,
+                                                fullMask, (uint8_t)repeat,
+                                                UnaryRepeatParams(1, 1, 8, 4));
                 PipeBarrier<PIPE_V>();
-                Mul(mrgSortBuf0Ub, mrgSortBuf0Ub, mrgSortBuf1Ub,
-                    (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+                Mul<float, false>(mrgSortBuf0Ub, mrgSortBuf0Ub, mrgSortBuf1Ub, fullMask,
+                                  (uint8_t)repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 // Restore the sort padding after DMA and rescaling.
                 int remain = validKvLen % calcPad;
                 if (remain != 0) {
@@ -1342,9 +1400,10 @@ public:
                     DataCopy(outUb[curr], mrgSortBuf0U32,
                              DataCopyParams(1, (uint16_t)(topK * sizeof(uint32_t)), 0, 0));
                 } else {
-                    // mrgSortBuf0: top k indices; totalSort: negative of the index values as scores
-                    Muls(totalSortUb, mrgSortBuf0Ub, -1.0f,
-                         (int32_t)(topKCalcRepeat * VECTOR_MAX_NUM_OF_FP32));
+                    // mrgSortBuf0: top k indices; totalSort: negative of the index values
+                    // as scores (topKCalcRepeat x 64 count envelope as Level-0).
+                    Muls<float, false>(totalSortUb, mrgSortBuf0Ub, -1.0f, fullMask,
+                                       (uint8_t)topKCalcRepeat, UnaryRepeatParams(1, 1, 8, 8));
                     // Score MrgSort returns ROUND_UP(topK, 32) entries; sink the
                     // extras so the index sort keeps the score-selected topK.
                     uint32_t topKAligned = topKSortRepeat * SORT_BLOCK_SIZE;

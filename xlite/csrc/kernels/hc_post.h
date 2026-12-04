@@ -124,7 +124,12 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             // One unconditional up-cast (upcasts are lossless, CAST_NONE means no rounding;
             // the dtype pair is carried by the tensor types). Counts stay exact dCur —
             // narrower than ConvertInput's repeat envelope; GM stores below are byte-exact,
-            // so tail lanes never leave UB.
+            // so tail lanes never leave UB. The exact count is a layout constraint, not a
+            // style choice: the UB plan rounds each buffer to 32B only, so a 64-lane repeat
+            // envelope would run past the residualFp32 tail row into xFp32's head (Muls
+            // then reads the polluted lanes) for hidden < 2048 with hidden % 64 != 0;
+            // the Muls/Axpy envelopes would likewise spill into the ping-pong neighbor
+            // slots. Do not convert this file to Level-0 false forms (device-verified).
             Cast(xFp32, inXDtypeArr[curr], RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {
                 Cast(residualFp32[h * dTile], inResidDtypeArr[curr][h * dTile],
@@ -152,7 +157,8 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                 // Down-cast round mode dispatched per dtype (fp16: CAST_NONE, bf16: CAST_RINT)
                 // — numerically the same round-to-nearest-even, split only because dav_c220
                 // implements CAST_NONE for f32->f16 but not f32->bf16. Counts stay exact dCur,
-                // narrower than ConvertOutput's repeat envelope (byte-exact GM stores).
+                // narrower than ConvertOutput's repeat envelope (byte-exact GM stores; the
+                // 32B-only UB layout cannot absorb a 64-lane envelope here).
                 constexpr RoundMode kRound =
                     std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
                 Cast(outDtypeArr[curr], outFp32, kRound, dCur);

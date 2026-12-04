@@ -28,14 +28,14 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Doc value of the entry-pinned full register for the Level-0
+    // isSetMask=false calls below.
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     uint32_t calcRepeat = dim / VECTOR_MAX_NUM_OF_FP32;
     uint32_t quantRepeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP16);
     // Host validates dim % 64 == 0, so the repeat envelopes below equal the
-    // exact element counts (calcCount == dim) and the GM stores stay
-    // byte-exact.
-    uint32_t calcCount = calcRepeat * VECTOR_MAX_NUM_OF_FP32;
-    uint32_t quantCount = quantRepeat * VECTOR_MAX_NUM_OF_FP16;
+    // exact element counts and the GM stores stay byte-exact.
 
     // Ping-pong UB layout (sections 256B-aligned): only the cross-pipe buffers
     // double (xRow/slotBuf are MTE2-written, quant/scaleF16 MTE3-read);
@@ -140,7 +140,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // xRow[curr] free two rows ahead
 
-            Abs(absValues, xRowF32, (int32_t)calcCount);
+            Abs<float, false>(absValues, xRowF32, fullMask, (uint8_t)calcRepeat,
+                              UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             ReduceMax(absValues, absValues, dim);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -149,20 +150,28 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             // zero row -> factor 0: int8 zeros, scale 0
             float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
 
-            // round_nearest via the int32r round-trip (see indexer_prepare_c8)
-            Muls(scaleF32, absValues, 1.0f / float(127), (int32_t)VECTOR_MAX_NUM_OF_FP32);
-            Muls(xRowF32, xRowF32, factor, (int32_t)calcCount);
+            // round_nearest via the int32r round-trip (see indexer_prepare_c8);
+            // calcRepeat x 64 == dim is an exact repeat envelope (dim % 64 ==
+            // 0), so the Level-0 isSetMask=false calls cover the identical
+            // lanes.
+            Muls<float, false>(scaleF32, absValues, 1.0f / float(127), fullMask, (uint8_t)1,
+                               UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(xRowF32, xRowF32, factor, fullMask, (uint8_t)calcRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Cast(rounded, xRowF32, RoundMode::CAST_RINT, calcCount);
+            Cast<int32_t, float, false>(rounded, xRowF32, RoundMode::CAST_RINT, fullMask,
+                                        (uint8_t)calcRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Cast(xRowF32, rounded, RoundMode::CAST_NONE, calcCount);
+            Cast<float, int32_t, false>(xRowF32, rounded, RoundMode::CAST_NONE, fullMask,
+                                        (uint8_t)calcRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             ConvertOutput(halfValues, xRowF32, calcRepeat);
             PipeBarrier<PIPE_V>();
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
             ConvertOutput(scaleF16[curr], scaleF32, 1);
-            Cast(quant[curr], halfValues, RoundMode::CAST_NONE, quantCount);
+            Cast<int8_t, half, false>(quant[curr], halfValues, RoundMode::CAST_NONE, fullMask,
+                                      (uint8_t)quantRepeat, UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
             // paged stores: the int8 row keeps the byte-granular DataCopyPad

@@ -262,25 +262,37 @@ public:
     // log(1+exp(-|x|)).
     __aicore__ inline void CalcScores()
     {
-        const int32_t env = (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32);
-        Abs(calcUb, scoresInUb, env);  // |x|
+        // Level-0 isSetMask=false: env was calcRepeat * 64 lanes, an exact full
+        // repeat envelope, so the entry-pinned full mask + calcRepeat repeats
+        // covers the identical lanes without the count form's per-call mask
+        // dance.
+        Abs<float, false>(calcUb, scoresInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          UnaryRepeatParams(1, 1, 8, 8));  // |x|
         PipeBarrier<PIPE_V>();
-        Muls(calcUb, calcUb, float(-1), env);  // -|x|
+        Muls<float, false>(calcUb, calcUb, float(-1), (uint64_t)-1, (uint8_t)calcRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));  // -|x|
         PipeBarrier<PIPE_V>();
-        Exp(calcUb, calcUb, env);  // exp(-|x|)
+        Exp<float, false>(calcUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          UnaryRepeatParams(1, 1, 8, 8));  // exp(-|x|)
         PipeBarrier<PIPE_V>();
-        Adds(calcUb, calcUb, float(1), env);  // 1 + exp(-|x|)
+        Adds<float, false>(calcUb, calcUb, float(1), (uint64_t)-1, (uint8_t)calcRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));  // 1 + exp(-|x|)
         PipeBarrier<PIPE_V>();
-        Ln(calcUb, calcUb, env);  // log(1+exp(-|x|))
+        Ln<float, false>(calcUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                         UnaryRepeatParams(1, 1, 8, 8));  // log(1+exp(-|x|))
         PipeBarrier<PIPE_V>();
-        Relu(sortTmpUb, scoresInUb, env);  // max(x,0)
+        Relu<float, false>(sortTmpUb, scoresInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));  // max(x,0)
         PipeBarrier<PIPE_V>();
-        Add(calcUb, calcUb, sortTmpUb, env);  // softplus
+        Add<float, false>(calcUb, calcUb, sortTmpUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));  // softplus
         PipeBarrier<PIPE_V>();
-        Sqrt(calcUnbiasedUb, calcUb, env);  // original = sqrt(softplus)
+        Sqrt<float, false>(calcUnbiasedUb, calcUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                           UnaryRepeatParams(1, 1, 8, 8));  // original = sqrt(softplus)
         PipeBarrier<PIPE_V>();
         if (biasGm.GetPhyAddr() != nullptr) {
-            Add(calcUb, calcUnbiasedUb, biasInUb, env);  // biased
+            Add<float, false>(calcUb, calcUnbiasedUb, biasInUb, (uint64_t)-1, (uint8_t)calcRepeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));  // biased
             PipeBarrier<PIPE_V>();
         }
     }
@@ -441,10 +453,13 @@ public:
         // srcBlkStride=0 keeps the non-canonical stride: the 8 source blocks of
         // the repeat re-read the same 32B block (indices repeat every 8 lanes);
         // Level-2 would normalize the stride and change behavior, so pass
-        // Level-0 with the original strides.
+        // Level-0 with the original strides. isSetMask=false reads the pinned
+        // full window (Run's entry pin; the KmGatherMask above is the
+        // deprecated 1:1 form with zero register side effects).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Muls(sortMrgTmpUb.ReinterpretCast<int32_t>(), indicesTopKUb.ReinterpretCast<int32_t>(),
-             (int32_t)4, fullMask, 1, UnaryRepeatParams(1, 0, 0, 0));
+        Muls<int32_t, false>(sortMrgTmpUb.ReinterpretCast<int32_t>(),
+                             indicesTopKUb.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,
+                             UnaryRepeatParams(1, 0, 0, 0));
         PipeBarrier<PIPE_V>();
         // Gather Level-0: src binds the u32 view of calc_unbiased at the same
         // address; the mask counts elements (64 = full-mask repeat=1);
@@ -466,11 +481,18 @@ public:
         PipeBarrier<PIPE_V>();
         // src1 stride (0, 0) broadcasts reduceTmp[0..7] per 32B block; Level-0
         // keeps the non-canonical stride (same rationale as the vmuls above).
+        // Both calls read the pinned full window instead of re-emitting it:
+        // nothing between the entry pin (or GatherMask's explicit restore) and
+        // here re-programs the mask register (ReduceSum's trailing ResetMask and
+        // the Brcb above both leave it full).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        Div<float, false>(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
-        Muls(weightsTopKUb, weightsTopKUb, scale, (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        // Level-0 isSetMask=false: count 64 is one full repeat, so the pinned
+        // full mask covers the identical lanes.
+        Muls<float, false>(weightsTopKUb, weightsTopKUb, scale, (uint64_t)-1, 1,
+                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
     }
@@ -482,8 +504,10 @@ public:
     {
         // The count envelope (calcRepeat*64 lanes) covers the whole
         // weightsSparse buffer exactly (calcRepeat*64*4 == padN).
-        Duplicate(weightsSparseUb, float(0), (int32_t)(calcRepeat * VECTOR_MAX_NUM_OF_FP32));
-        Duplicate(routingMapUb, uint32_t(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+        Duplicate<float, false>(weightsSparseUb, float(0), fullMask, (uint8_t)calcRepeat,
+                                (uint16_t)1, (uint8_t)8);
+        Duplicate<uint32_t, false>(routingMapUb, uint32_t(0), fullMask, 1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < (int)topK; ++i) {

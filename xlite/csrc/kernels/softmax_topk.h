@@ -176,15 +176,20 @@ public:
 
     __aicore__ inline void InitOutBuf()
     {
+        // Level-0 isSetMask=false: both counts are exact full-repeat envelopes
+        // (64 u32 / repeat x 64 fp32), so the entry-pinned full mask covers the
+        // identical lanes without the count form's per-call mask dance.
+        uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // init routingMap
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Duplicate(routingMapOutUb, uint32_t(0), (int32_t)VECTOR_MAX_NUM_OF_FP32);
+        Duplicate<uint32_t, false>(routingMapOutUb, uint32_t(0), fullMask, 1, (uint16_t)1,
+                                   (uint8_t)8);
         PipeBarrier<PIPE_V>();
         // init weights
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        Duplicate(weightsOutUb, float(0),
-                  (int32_t)(DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32) *
-                            VECTOR_MAX_NUM_OF_FP32));
+        Duplicate<float, false>(weightsOutUb, float(0), fullMask,
+                                (uint8_t)DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32),
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -230,12 +235,13 @@ public:
         // reduceTmp block 0 = max from the Brcb window); Level-2 would
         // normalize the stride and read outside it, so pass Level-0 with the
         // original strides.
-        Sub(calcUb, socresInUb, reduceTmpUb, fullMask, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        Sub<float, false>(calcUb, socresInUb, reduceTmpUb, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-        // EXP = exp(socres_i - max_socres)
-        Exp(calcUb, calcUb, (int32_t)(repeat * VECTOR_MAX_NUM_OF_FP32));
+        // EXP = exp(socres_i - max_socres): repeat*64 is an exact full repeat
+        // envelope, so the isSetMask=false form reads the pinned full mask.
+        Exp<float, false>(calcUb, calcUb, fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // SUM = sum(exp(socres_i - max_socres))
         ReduceSum(reduceTmpUb, calcUb, nRoutedExperts);
@@ -244,8 +250,8 @@ public:
              BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
         // EXP/SUM
-        Div(calcUb, calcUb, reduceTmpUb, fullMask, (uint8_t)repeat,
-            BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+        Div<float, false>(calcUb, calcUb, reduceTmpUb, fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
     }
 
@@ -292,8 +298,8 @@ public:
             // src1BlkStride=0 keeps the per-32B-block broadcast (same
             // rationale as CalcSoftmax).
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-            Div(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
-                BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            Div<float, false>(weightsTopKUb, weightsTopKUb, reduceTmpUb, fullMask, 1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
