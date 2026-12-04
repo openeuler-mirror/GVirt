@@ -39,7 +39,7 @@ mla_prepare_c8_bfloat16_t(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNorm
 | tokens / qLoraRank / latentDim / ropeDim | 标量 | — | uint32 | token 数与三段宽度 |
 | normEps / tpSize | 标量 | — | float / uint32 | RMSNorm epsilon / 张量并行度（tpSize 透传给 norm 子函数） |
 
-host 侧 SFA-C8 校验（`csrc/op.cpp` 的 `XliteOpMlaPrepare`，关键字 `unsupported SFA-C8 configuration`）：`attnQkvc` 为 BF16、`kvLoraRank % 128 == 0`、`ropeHeadDim * 2` 按 32B 对齐（即 `ropeDim` 为正的 16 倍数）、`slots` INT32、三路缓存连续且容量匹配；`tokens == 0` 直接返回。
+host 侧 SFA-C8 校验（`csrc/op.cpp` 的 `XliteOpMlaPrepare`，关键字 `unsupported SFA-C8 configuration`）：`attnQkvc` 为 BF16、`kvLoraRank % 128 == 0`、`ropeHeadDim * 2` 按 32B 对齐（即 `ropeDim` 为正的 16 倍数）、`slots` INT32、三路缓存连续且容量匹配；`tokens == 0` 直接返回。launch 前另按钉死的容量包络（`MLA_PREPARE_C8_MAX_LATENT_DIM` / `MLA_C8_MAX_ROPE_DIM`，见下文容量契约）对 `(latentDim, ropeDim)` 做越界 fail fast（issue #46）。
 
 ## 支持的数据类型
 
@@ -57,7 +57,7 @@ KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * GetB
 
 写回阶段：`attnNormKvc` 非空时 `DataCopy` 写 norm 行；`slot >= 0` 时 INT8 K（`DataCopy`，latentDim 恒 32B 整倍）、BF16 PE（`DataCopy`，host 保证 32B 整倍）、FP32 scale（`DataCopyPad` 字节粒度，`groupNum * 4` 可能不足 32B）按同一 slot 写出，随后置 MTE3→MTE2 旗标放行缓冲复用；循环尾部等待两套缓冲的写回旗标。
 
-UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE)` 收口。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
+UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 收口（GatherMask src0 窗口的顶部保护带，见 `csrc/kernels/kernel_macro.h`）。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -77,6 +77,8 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | **合计** | | | | | **17664** |
 
 要点：`tmp`/`weight`/`bias` 三条 fp32 行随 latentDim 线性（12 B/维），是 C8 Prepare「受 UB 容量限制」的主要来源；`weight`/`bias` 载入缓冲与 token 输入缓冲 `inputs[0]/[1]` 复用（KV 权重先搬入再升精度，V→MTE2 旗标放行后转作 token 行）。
+
+- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 侧 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`（6784）/ `MLA_C8_MAX_ROPE_DIM`（256，与 `mla_cache_c8` 共用）：`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局（190208B ≤ 192512B = `UB_SIZE - UB_GATHERMASK_GUARD`，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaPrepare`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=32` 下逐字节布局最宽可到 7168（191232B），包络改按 `ropeDim≤256` 的角落取 6784。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
 
 ## AscendC 迁移说明（路线 A：保结构换 API）
 
@@ -106,6 +108,5 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 ### 预存在特性（迁移前后行为一致，未顺手修，备案）
 
 - `ropeDim` 非 64 倍数时（如 32/144），RoPE 升精度包络会转换 `[ropeDim, ropeRepeat*64)` 的输入余数 lane，`vreducev2` 也按包络读取；超出 `ropeDim` 的部分不进入输出（后续 count 掩码截断），UB 内残留包络垃圾与迁移前一致；
-- `assert(off <= UB_SIZE)` 在 release（NDEBUG）下为空操作，超大 `latentDim` 的 UB 溢出实际由硬件报错兜底；
 - `attnNormKvc` 为空且 `slot=-1` 的 token 既不计算也不写回（仅消耗一个任务槽），与迁移前一致；
 - `first` 任务分配依赖 `norm` 子函数回填的 `coreOffset`（token 数不足整轮时部分核空转 `first >= tokens` 提前返回），行为不变。

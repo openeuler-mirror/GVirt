@@ -6,6 +6,33 @@
 #include "norm.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+// Capacity envelope (kernel_param.h MLA_PREPARE_C8_MAX_LATENT_DIM /
+// MLA_C8_MAX_ROPE_DIM): the corner of the envelope must fit the ping-pong
+// layout below, or the host guard would admit a shape the device rejects
+// (the layout grows monotonically in both dims, so the corner bounds the
+// whole rectangle). The expression mirrors the off accumulation in
+// mla_prepare_c8 exactly — 2 x (inputs/normalized/packed/trig), the x row
+// (the max of the fp32 norm calc row and the RoPE row), the tmp/weight/bias
+// fp32 rows, the 8 RoPE de-interleave windows, the amax/factor repeats and
+// the groupSize half staging row — against UB_SIZE - UB_GATHERMASK_GUARD
+// (top-of-UB headroom, kernel_macro.h). Evaluated per arch (the C220 192KB
+// UB is the binding side; the entry is BF16-only, so sizeof(bfloat16_t) is
+// the dtype size).
+static_assert(
+    2 * (ROUND_UP((MLA_PREPARE_C8_MAX_LATENT_DIM + MLA_C8_MAX_ROPE_DIM) * sizeof(bfloat16_t),
+                  VECTOR_REPEAT_BYTESIZE) +
+         ROUND_UP(MLA_PREPARE_C8_MAX_LATENT_DIM * sizeof(bfloat16_t), VECTOR_REPEAT_BYTESIZE) +
+         ROUND_UP(MLA_PREPARE_C8_MAX_LATENT_DIM + MLA_C8_MAX_ROPE_DIM * sizeof(bfloat16_t) +
+                      MLA_PREPARE_C8_MAX_LATENT_DIM / 128 * sizeof(float),
+                  VECTOR_REPEAT_BYTESIZE) +
+         ROUND_UP(MLA_C8_MAX_ROPE_DIM * sizeof(float), VECTOR_REPEAT_BYTESIZE)) +
+            MAX(MLA_PREPARE_C8_MAX_LATENT_DIM * sizeof(float),
+                ROUND_UP(MLA_C8_MAX_ROPE_DIM * sizeof(float), VECTOR_REPEAT_BYTESIZE)) +
+            3 * MLA_PREPARE_C8_MAX_LATENT_DIM * sizeof(float) +
+            8 * ROUND_UP(MLA_C8_MAX_ROPE_DIM * sizeof(float), VECTOR_REPEAT_BYTESIZE) +
+            2 * VECTOR_REPEAT_BYTESIZE + 128 * sizeof(float16_t) <=
+        UB_SIZE - UB_GATHERMASK_GUARD,
+    "MLA_PREPARE_C8_MAX_LATENT_DIM / MLA_C8_MAX_ROPE_DIM must fit the mla_prepare_c8 UB layout");
 template <typename Dtype>
 __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias,
                                       GM_ADDR attnNormQc, GM_ADDR kvNorm, GM_ADDR kvNormBias,

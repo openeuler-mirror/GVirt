@@ -264,5 +264,114 @@ def test_prepare_rope144(runtime):
     check_prepare(runtime, 17, latent_dim=128, rope_dim=144)
 
 
+# ---- UB capacity envelope (issue #46) ----
+# mla_prepare_c8 / mla_cache_c8 assert their ping-pong UB layouts
+# (assert(off <= ...) in csrc/kernels/mla_prepare_c8.h / mla_cache_c8.h), a
+# no-op in Release (NDEBUG) builds, so the supported input shape is pinned in
+# csrc/kernels/kernel_param.h — MLA_PREPARE_C8_MAX_LATENT_DIM 6784 /
+# MLA_CACHE_C8_MAX_LATENT_DIM 10624 / MLA_C8_MAX_ROPE_DIM 256 — with
+# compile-time static_asserts in the kernel headers verifying each pinned
+# corner against the actual layout (prepare 190208B of the 192512B budget =
+# UB_SIZE - UB_GATHERMASK_GUARD; cache 195584B of the 196608B UB). The host
+# guards (csrc/op.cpp XliteOpMlaPrepare / XliteOpMlaCacheC8) enforce the
+# constants as simple per-dimension bounds, decoupled from the layouts.
+CACHE_C8_MAX_LATENT_DIM = 10624
+CACHE_C8_OVER_LATENT_DIM = 10752
+PREPARE_C8_MAX_LATENT_DIM = 6784
+PREPARE_C8_OVER_LATENT_DIM = 6912
+MLA_C8_MAX_ROPE_DIM = 256
+
+
+def test_write_ub_boundary(runtime):
+    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at
+    # 195584B of the 196608B UB. The kernel runs and the output must still
+    # match the reference.
+    latent = torch.randn(3, CACHE_C8_MAX_LATENT_DIM, dtype=torch.bfloat16)
+    pe = torch.randn(3, MLA_C8_MAX_ROPE_DIM, dtype=torch.bfloat16)
+    check_write(runtime, latent, pe, "ub-boundary")
+
+
+@pytest.mark.parametrize(
+    "latent_dim,rope_dim",
+    [(CACHE_C8_OVER_LATENT_DIM, 64), (128, 65536)],
+    ids=["latent10752", "rope65536"],
+)
+def test_write_ub_rejected(runtime, latent_dim, rope_dim):
+    # 10752 exceeds MLA_CACHE_C8_MAX_LATENT_DIM 10624 (the widest latentDim
+    # the pre-envelope layout supported at ropeDim 64 — it filled the 192KB
+    # UB exactly; the rectangle envelope pins the corner at ropeDim 256
+    # instead); 65536 exceeds MLA_C8_MAX_ROPE_DIM. Rejected at the host before
+    # any launch; the tensors below satisfy every shape/dtype check so only
+    # the capacity guard fires.
+    latent = torch.randn(1, latent_dim, dtype=torch.bfloat16)
+    pe = torch.randn(1, rope_dim, dtype=torch.bfloat16)
+    cache = torch.empty(1, 1, 1, latent_dim, dtype=torch.int8)
+    pe_cache = torch.empty(1, 1, 1, rope_dim, dtype=torch.bfloat16)
+    scale_cache = torch.empty(1, 1, 1, latent_dim // 128, dtype=torch.float32)
+    slots = torch.zeros(1, dtype=torch.int32)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match=f"mla_cache_c8: latentDim \\({latent_dim}\\)"):
+        mla_cache_c8(runtime, latent, pe, slots, cache, pe_cache, scale_cache)
+
+
+def test_prepare_ub_boundary(runtime):
+    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at
+    # 190208B of the 192512B budget. The manual reference (rmsnorm_with_bias +
+    # RoPE math) deliberately avoids the non-C8 mla_prepare kernel, whose
+    # whole-row norm staging at this width is a separate, un-guarded budget.
+    check_prepare(runtime, 17, latent_dim=PREPARE_C8_MAX_LATENT_DIM, rope_dim=MLA_C8_MAX_ROPE_DIM)
+
+
+@pytest.mark.parametrize(
+    "latent_dim,rope_dim",
+    [(PREPARE_C8_OVER_LATENT_DIM, 64), (512, 16384)],
+    ids=["latent6912", "rope16384"],
+)
+def test_prepare_ub_rejected(runtime, latent_dim, rope_dim):
+    # 6912 exceeds MLA_PREPARE_C8_MAX_LATENT_DIM 6784; 16384 exceeds
+    # MLA_C8_MAX_ROPE_DIM — even a production latentDim is rejected with an
+    # oversized rope. Rejected at the host before any launch.
+    count, q_rank, block_size = 1, 2048, 128
+    x = torch.randn(count, q_rank + latent_dim + rope_dim, dtype=torch.bfloat16)
+    qw = torch.randn(q_rank, dtype=torch.bfloat16)
+    qb = torch.randn_like(qw) / 10
+    kw = torch.randn(latent_dim, dtype=torch.bfloat16)
+    kb = torch.randn_like(kw) / 10
+    q0 = torch.empty(count, q_rank, dtype=torch.bfloat16)
+    k0 = torch.empty(count, latent_dim, dtype=torch.bfloat16)
+    angles = torch.outer(torch.arange(count).float(), 1e6 ** (-torch.arange(0, rope_dim, 2).float() / rope_dim))
+    freqs = torch.polar(torch.ones_like(angles), angles).npu()
+    pos = torch.arange(count, dtype=torch.int64)
+    dims = (latent_dim, rope_dim, latent_dim // 128)
+    cache = [
+        torch.empty(1, block_size, 1, dim, dtype=dtype)
+        for dim, dtype in zip(dims, (torch.int8, torch.bfloat16, torch.float32))
+    ]
+    slots = torch.zeros(count, dtype=torch.int32)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match=f"mla_prepare_c8: latentDim \\({latent_dim}\\)"):
+        mla_prepare(
+            runtime,
+            x,
+            qw,
+            qb,
+            q0,
+            kw,
+            kb,
+            k0,
+            freqs,
+            pos,
+            q_rank,
+            latent_dim,
+            rope_dim,
+            block_size,
+            cache[0],
+            cache[1],
+            slots,
+            1e-5,
+            k_scale_cache=cache[2],
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

@@ -70,6 +70,22 @@ enum class NormKind {
 // attention/mla/cxa/indexer
 // Conservative BF16 Q RoPE budget for 192 KiB UB (178.5 KiB at ropeDim=64).
 #define ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN 4096
+// MLA-C8 (mla_prepare_c8 / mla_cache_c8) capacity envelope. The kernels size
+// ping-pong UB layouts from (latentDim, ropeDim) and only assert the fit in
+// debug builds (assert is a no-op with NDEBUG), so the supported input shape
+// is pinned here and the host guards (op.cpp XliteOpMlaPrepare /
+// XliteOpMlaCacheC8) enforce it as simple per-dimension bounds, decoupled
+// from the layouts; the static_asserts in the two kernel headers verify each
+// pinned corner against the actual layout at compile time, so the envelope
+// can never admit a shape the device rejects. The latent maxima are the
+// widest multiples of 128 whose layout fits at the rope corner (prepare
+// 190208B of the 192512B = UB_SIZE - UB_GATHERMASK_GUARD budget; cache
+// 195584B of the 196608B UB_SIZE), pinned against the C220 192KB UB and
+// conservative for the 3510's 256KB. ropeDim 256 = 4x the production MLA
+// geometry (64) and covers every exercised test width (<= 144).
+#define MLA_PREPARE_C8_MAX_LATENT_DIM 6784
+#define MLA_CACHE_C8_MAX_LATENT_DIM 10624
+#define MLA_C8_MAX_ROPE_DIM 256
 #define XLITE_MAX_M0 128
 // mmad k/n granularity in elements for a 2-byte dtype (BLOCK_SIZE / 2); the lead-in
 // RunAicQK/RunAicSV round windowStart down to is always less than this.

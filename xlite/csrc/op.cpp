@@ -1942,6 +1942,18 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         if (attnQkvc.shape[0] == 0) {
             return;
         }
+        // UB capacity envelope (issue #46): the kernel sizes its ping-pong
+        // layout from (latentDim, ropeDim) and only asserts the fit in debug
+        // builds, so the supported shape is pinned in kernel_param.h
+        // (compile-time verified against the layout by the static_assert in
+        // mla_prepare_c8.h) and rejected here before the launch.
+        if (kvLoraRank > MLA_PREPARE_C8_MAX_LATENT_DIM || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
+            throw std::runtime_error(
+                "mla_prepare_c8: latentDim (" + std::to_string(kvLoraRank) + ") / ropeDim (" +
+                std::to_string(ropeHeadDim) + ") exceeds the supported envelope (latentDim <= " +
+                std::to_string(MLA_PREPARE_C8_MAX_LATENT_DIM) +
+                ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
+        }
         aclrtlaunch_mla_prepare_c8_bfloat16_t(
             rt.aivNum, rt.stream, attnQkvc.ptr, qNorm.ptr, qNormBias.ptr, attnNormQc.ptr,
             kvNorm.ptr, kvNormBias.ptr, attnNormKvc.numel == 0 ? nullptr : attnNormKvc.ptr,
@@ -1988,6 +2000,18 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
         peCache.numel < cache.numel / latentDim * ropeDim ||
         kScaleCache.numel < cache.numel / 128) {
         throw std::invalid_argument("mla_cache_c8: expected INT8 K, BF16 PE and FP32 scale caches");
+    }
+    // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout
+    // from (latentDim, ropeDim) and only asserts the fit in debug builds, so
+    // the supported shape is pinned in kernel_param.h (compile-time verified
+    // against the layout by the static_assert in mla_cache_c8.h) and rejected
+    // here before the launch.
+    if (latentDim > MLA_CACHE_C8_MAX_LATENT_DIM || ropeDim > MLA_C8_MAX_ROPE_DIM) {
+        throw std::runtime_error(
+            "mla_cache_c8: latentDim (" + std::to_string(latentDim) + ") / ropeDim (" +
+            std::to_string(ropeDim) + ") exceeds the supported envelope (latentDim <= " +
+            std::to_string(MLA_CACHE_C8_MAX_LATENT_DIM) +
+            ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
     }
     aclrtlaunch_mla_cache_c8_bfloat16_t(PickMinBlockNum(rt.aivNum, latent.shape[0]), rt.stream,
                                         latent.ptr, pe.ptr, slotMapping.ptr, cache.ptr, peCache.ptr,
