@@ -34,7 +34,7 @@ hc_post_<dtype>(GM_ADDR x, GM_ADDR post, GM_ADDR comb, GM_ADDR residual, GM_ADDR
 | hcMult | 标量 | - | uint32 | 流数 K |
 | hidden | 标量 | - | uint32 | 每流特征维 D(测试覆盖 256 ~ 4096) |
 
-host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`)。测试 shape 约定(`tests/kernels/hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
+host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`);launch 前另有 32B 行契约守卫:`hidden * sizeof(dtype) % 32 != 0`(BF16 即 hidden % 16 != 0)抛 RuntimeError,报错含 dtype 所需元素倍数、UB staging 对齐说明与 507035/issue #53 指引(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `multiple of`)。测试 shape 约定(`tests/kernels/hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
 
 ## 支持的数据类型
 
@@ -132,6 +132,8 @@ dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `h
 - `tests/kernels/hc_post.py` 官方 5 场景迁移前、后均全 PASS(基线二进制与迁移后二进制分别实测)。
 - 追加非对齐 shape 探针(`agent_log_scripts/ascendc_migration/hc_post/probe_unaligned.py`,不属于 tests/):`m=1 hidden=2052`(tile 尾块 dCur=4,dBytes=8 走 pad 路径)、`m=5 hidden=192` 迁移前后均 PASS;`m=3 hidden=300`、`m=2 hidden=1032` 迁移前后均以同样的 507035("MTE 指令地址未按数据类型位宽对齐")崩溃——行为逐位一致。
 
-### 预存在缺陷(迁移前后行为一致,未修复,备案)
+### 预存在缺陷(迁移前后行为一致,已由 host 守卫拦截)
 
-`hidden % 16 != 0`(即 dTile 非偶数个 16 元素、`dBytes` 非 32B 整倍数)时 kernel 崩 507035。根因:K 条残差流的 UB 目的地址 `inResidDtypeArr[curr] + h*dTile` 在 h 为奇数时仅 2B 对齐(`h*dTile*sizeof(Dtype)` 非 32B 整倍数),GM→UB 字节粒度拷贝(原 `copy_gm_to_ubuf_align_b16`、迁移后 `DataCopyPad`,同一硬件路径)要求 UB 侧地址 32B 对齐。该缺陷源于 `kernel_macro.h` 共享 helper 的"任意字节数即可"假设(其 b16/b8 分派只保证 GM 侧 2B/1B 粒度),非迁移引入;修复需把 `h*dTile` 步进 ROUND_UP 到 16 元素(UB 布局随之变化),属行为变更,单独决策。host 侧当前并无 shape 约束,模型实际 hidden=4096 不受影响。
+`hidden % 16 != 0`(即 dTile 非偶数个 16 元素、`dBytes` 非 32B 整倍数)时 kernel 崩 507035。根因:K 条残差流的 UB 目的地址 `inResidDtypeArr[curr] + h*dTile` 在 h 为奇数时仅 2B 对齐(`h*dTile*sizeof(Dtype)` 非 32B 整倍数),GM→UB 字节粒度拷贝(原 `copy_gm_to_ubuf_align_b16`、迁移后 `DataCopyPad`,同一硬件路径)要求 UB 侧地址 32B 对齐。该缺陷源于 `kernel_macro.h` 共享 helper 的"任意字节数即可"假设(其 b16/b8 分派只保证 GM 侧 2B/1B 粒度),非迁移引入;仅 hidden < 2048(dTile = hidden)触发,hidden ≥ 2048 时 staging 步进整行为 4096B、GM 侧非对齐行实测不崩(见上文探针)。
+
+host 侧已按 issue #53 的统一 32B 行契约 fail fast(`csrc/op.cpp` 的 `XliteOpHcPost`):`hidden * sizeof(dtype) % 32 != 0` 在 launch 前抛 RuntimeError——覆盖实测崩溃区间(hidden < 2048)并把 hidden ≥ 2048 的非对齐形状按契约统一拒绝(非实测崩溃驱动);kernel 侧不做 `h*dTile` 步进 ROUND_UP 布局吸收(UB 布局随之变化,属行为变更,如需再单独决策)。模型实际 hidden=4096 不受影响。
