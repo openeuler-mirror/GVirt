@@ -19,6 +19,25 @@ __aicore__ inline uint32_t dupZeroElems(uint32_t bytes)
     return DIV_ROUND_UP(bytes, VECTOR_MAX_BYTESIZE) * (VECTOR_MAX_BYTESIZE / sizeof(uint32_t));
 }
 
+// Compile-time UB proof for the shape envelope the host enforces
+// (XliteOpExpertsCountsSum: n_routed_experts <= EXPERTS_COUNTS_SUM_MAX_EXPERTS
+// and ep_size <= EXPERTS_COUNTS_SUM_MAX_EP_SIZE). The disjoint layout needs
+// need(n, e) = 2 * ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en) bytes, which
+// is monotone in both arguments, so every in-envelope shape stays under the
+// corner, and the corner itself fits UB_SIZE. This is the only place the
+// exact layout math is asserted; the host keeps a decoupled component check
+// (r2 review). Rectangular bounds are deliberately conservative: unbalanced
+// shapes such as (512, 16) or (256, 128) would individually fit UB but are
+// rejected rather than mirroring the layout on the host.
+static_assert(2 * ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EXPERTS * sizeof(uint32_t), VECTOR_MAX_BYTESIZE) +
+                      ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EP_SIZE * sizeof(uint32_t),
+                               VECTOR_MAX_BYTESIZE) +
+                      ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EXPERTS * EXPERTS_COUNTS_SUM_MAX_EP_SIZE *
+                                   sizeof(uint32_t),
+                               VECTOR_MAX_BYTESIZE) <=
+                  UB_SIZE,
+              "experts_counts_sum shape envelope exceeds the per-block UB");
+
 __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
                                                  GM_ADDR tokens_per_epgroup,
                                                  GM_ADDR experts_counts_output,
@@ -53,11 +72,24 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     GlobalTensor<uint32_t> outputGm;
     outputGm.SetGlobalBuffer((__gm__ uint32_t *)experts_counts_output);
 
+    // ----- UB layout -----
+    // The two phases occupy disjoint UB regions (r1 review of PR #780):
+    // [cRow | epCountsRow || c | expertsCounts]. phase1Bytes closes the
+    // Phase 1 window and is the Phase 2 base, so Phase 2 no longer re-covers
+    // the Phase 1 window from offset 0. Regions never overlap on any shape,
+    // so Phase 1's in-flight MTE3 write-out (the DataCopyPad reading
+    // epCountsLocal) cannot meet Phase 2's MTE2 load or its Duplicate and no
+    // cross-phase fence is needed. The reuse *inside* the Phase 1 loop (each
+    // iteration's Duplicate re-zeroes epCountsLocal while the previous
+    // iteration's write-out reads it) is untouched by the layout and keeps
+    // its MTE3 -> V fence below.
+    uint32_t row_bytes = n_routed_experts * sizeof(uint32_t);
+    uint32_t ep_counts_row_bytes = ep_size * sizeof(uint32_t);
+    uint64_t phase1Bytes = ROUND_UP(row_bytes, VECTOR_MAX_BYTESIZE) +
+                           ROUND_UP(ep_counts_row_bytes, VECTOR_MAX_BYTESIZE);
+
     // ----- Phase 1: compute tokens_per_epgroup -----
     if (row_start < ep_size) {
-        uint32_t row_bytes = n_routed_experts * sizeof(uint32_t);
-        uint32_t ep_counts_row_bytes = ep_size * sizeof(uint32_t);
-
         // The accumulation cursors keep raw __ubuf__ pointers for the scalar
         // (S-pipe) read-modify-write loops; the MTE- and Duplicate-touched
         // buffers bind LocalTensors at the same addresses.
@@ -76,6 +108,18 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
                      DataCopyParams(1, (uint16_t)DIV_ROUND_UP(row_bytes, BLOCK_SIZE), 0, 0));
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+
+            // Loop-carried handoff: the previous iteration's write-out is
+            // still reading epCountsLocal through MTE3 while this iteration's
+            // Duplicate re-zeroes the same window, so the zeroing must wait
+            // for the write-out to drain. The S accumulation below is covered
+            // transitively: it already waits for the Duplicate through V_S.
+            // The first iteration of every block sees an empty MTE3 queue, so
+            // the flag fires immediately there (issue #45: multi-row blocks
+            // only exist once ep_size > GetBlockNum(), which is also when
+            // this window opens).
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 
             // Level-0 isSetMask=false under the entry-pinned full mask: the
             // count is the exact repeat envelope (dupZeroElems), so the
@@ -105,7 +149,15 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     if (GetBlockIdx() == phase2Block) {
         uint32_t input_bytes = ep_size * n_routed_experts * sizeof(uint32_t);
 
-        uint64_t off = 0;
+        // Both Phase 2 buffers base at phase1Bytes (UB isolation, issue #45
+        // / r1 review): on the same-block path (ep_size >= GetBlockNum(),
+        // phase2Block = 0, which also ran Phase 1) the MTE2 load below and
+        // the Duplicate only touch [phase1Bytes, off), disjoint from the
+        // Phase 1 window [0, phase1Bytes) that the write-out may still be
+        // reading through MTE3 — the cross-phase MTE3 -> MTE2 drain fence
+        // this layout replaces is gone. On the cross-block path phase2Block
+        // is an idle block, so the base is simply higher than the old one.
+        uint64_t off = phase1Bytes;
         __ubuf__ uint32_t *c = (__ubuf__ uint32_t *)((uintptr_t)off);
         LocalTensor<uint32_t> cLocal(TPosition::VECCALC, (uint32_t)off,
                                      ROUND_UP(input_bytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
@@ -113,6 +165,14 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
         __ubuf__ uint32_t *experts_counts = (__ubuf__ uint32_t *)((uintptr_t)off);
         LocalTensor<uint32_t> expertsCountsLocal(TPosition::VECCALC, (uint32_t)off,
                                                  dupZeroElems(n_routed_experts * sizeof(uint32_t)));
+        off += ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
+        // Device-side backstop: the host envelope (component bounds above)
+        // plus the file-scope static_assert already prove off <= UB_SIZE for
+        // every accepted shape, so this only fires if a future layout edit
+        // drifts past the proven envelope (kept per the reorder_moe
+        // assert(off <= UB_SIZE) precedent; Release builds keep device
+        // asserts alive on this stack).
+        assert(off <= UB_SIZE);
 
         DataCopy(cLocal, inputGm,
                  DataCopyParams(1, (uint16_t)DIV_ROUND_UP(input_bytes, BLOCK_SIZE), 0, 0));

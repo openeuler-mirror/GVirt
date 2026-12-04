@@ -157,6 +157,17 @@ enum class NormKind {
 // XliteOpSiluAndMul rejects it at the host; bf16 splits wide rows, exempt.
 #define SILU_AND_MUL_MAX_HIDDENSIZE_BYTES 38912
 
+// experts_counts_sum
+// Shape envelope of the disjoint phase-1/phase-2 UB layout (issue #45): the
+// host (XliteOpExpertsCountsSum) rejects shapes with n_routed_experts or
+// ep_size beyond these component bounds, and experts_counts_sum.cpp
+// static_asserts that the envelope corner's UB need fits UB_SIZE (the need
+// is monotone in both arguments, so component bounds suffice). Rectangular
+// bounds are deliberately conservative for unbalanced shapes (r2 review:
+// keep the host decoupled from the exact layout).
+#define EXPERTS_COUNTS_SUM_MAX_EXPERTS 384
+#define EXPERTS_COUNTS_SUM_MAX_EP_SIZE 120
+
 // bench micro-benchmark op selector. Each merged bench_<ct> kernel (bench_aic
 // / bench_aiv / bench_mix) takes a uint32_t op and dispatches on it; only the
 // ops valid for that core type appear in the kernel's switch. Host (op.cpp) and

@@ -3267,6 +3267,24 @@ void XliteOpExpertsCountsSum(XRuntime &rt, XTensor &expertsCountsInput, XTensor 
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // Component-bound envelope, decoupled from the kernel's UB layout (r2
+    // review): experts_counts_sum.cpp static_asserts at compile time that
+    // the envelope corner's UB need fits UB_SIZE (the need is monotone in
+    // both arguments, so component bounds suffice). Deliberately
+    // conservative for unbalanced shapes.
+    uint32_t epSize = tokensPerEpgroup.shape[0];
+    if (nRoutedExperts > EXPERTS_COUNTS_SUM_MAX_EXPERTS ||
+        epSize > EXPERTS_COUNTS_SUM_MAX_EP_SIZE) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": n_routed_experts=" + std::to_string(nRoutedExperts) +
+                                 ", ep_size=" + std::to_string(epSize) +
+                                 " exceeds the supported envelope (n_routed_experts <= " +
+                                 std::to_string(EXPERTS_COUNTS_SUM_MAX_EXPERTS) +
+                                 ", ep_size <= " + std::to_string(EXPERTS_COUNTS_SUM_MAX_EP_SIZE) +
+                                 "); the kernel's UB budget is compile-time checked in "
+                                 "csrc/kernels/experts_counts_sum.cpp"
+                                 " (issue #45)");
+    }
     aclrtlaunch_experts_counts_sum(rt.aivNum, rt.stream, expertsCountsInput.ptr,
                                    tokensPerEpgroup.ptr, expertsCountsOutput.ptr, nRoutedExperts,
                                    tokensPerEpgroup.shape[0]);
