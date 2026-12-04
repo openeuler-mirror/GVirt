@@ -65,5 +65,5 @@ perf 矩阵：GLM MoE TP16 w13/w2 × hidden 7168/6144 × m 1~4096（g=16，trans
 ## 边界处理
 
 - 零计数 expert 由 walk 自然跳过（group_matmul 既有行为）；空路由区间（区间内全部 expert 零计数）时两侧 walk 均零 tile，C2V 与 V2C 的 set/wait 计数由同一骨架构造保证恒等（walk 尾的 ack 排空对零 tile 直接跳过），不会挂起。
-- dequant/matmul 子算子各自有 `mActual/nActual` 边界处理；走格由编译期宏 `FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE`（`kernels/fused_group_matmul_dequant.h`，现全局 0x601 = Nz count 6 分块蛇形）统一给定，两臂 walker 与 Matmul 解码同码（双射、bitwise 不变）；host 侧 fuse/skip 收益规则为 `m >= 4096 && k >= 1024 && n >= 2048`（标定依据见「功能概述」）。
+- dequant/matmul 子算子各自有 `mActual/nActual` 边界处理；走格由编译期宏 `FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE`（`csrc/kernels/fused_group_matmul_dequant.h`，现全局 0x601 = Nz count 6 分块蛇形）统一给定，两臂 walker 与 Matmul 解码同码（双射、bitwise 不变）；host 侧 fuse/skip 收益规则为 `m >= 4096 && k >= 1024 && n >= 2048`（标定依据见「功能概述」）。
 - `out_scale` 传空时 dequant 镜像走 hasScale=false 路径（跳过 per-token 乘法），与独立 dequant 语义一致。
