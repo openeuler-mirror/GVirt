@@ -3049,11 +3049,19 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
                                     ": candidate mode requires an int32 [T, candidateTopkBlocks] "
                                     "buffer, topk_blocks and block_size");
     }
-    // The kernel addresses candidates row-wise ((tokenRowBase + idx) * W), so a buffer
-    // with fewer rows than query tokens or narrower than W is a GM OOB, not a
-    // degraded result.
+    // The kernel indexes candidates/relay by absolute query-token row
+    // ((tokenRowBase + idx) * W; tokenRowBase = queryStartLoc[b] + tile offset),
+    // so the buffer must hold one row per query token. Derive the true token
+    // count T from q's 2D layout — C8 flattens q to [T*nHeads, headDim]
+    // (q.shape[1] == headDim), while the non-C8/pybind path keeps
+    // [T, nHeads*headDim] (q.shape[1] == nHeads*headDim). `batch` is the sequence
+    // count (== T only in 1-token/seq decode), and q.shape[0] is T*nHeads under
+    // C8, so neither is a safe bound on its own.
+    const uint32_t qRows = !q.shape.empty() ? static_cast<uint32_t>(q.shape[0]) : 0;
+    const bool c8Layout = q.shape.size() == 2 && nHeads > 1 && q.shape[1] == headDim;
+    const uint32_t queryTokens = c8Layout ? qRows / nHeads : qRows;
     if (candidateMode > 0 &&
-        (candidates.shape[0] < q.shape[0] || candidates.shape[1] < candidateTopkBlocks)) {
+        (candidates.shape[0] < queryTokens || candidates.shape[1] < candidateTopkBlocks)) {
         throw std::invalid_argument(std::string(__func__) +
                                     ": candidates buffer must hold one row per query token and "
                                     "be at least candidateTopkBlocks wide");
@@ -3081,7 +3089,7 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
     // by 32.
     if (candidateMode == 1 &&
         (candidateRelay.shape.size() != 2 || candidateRelay.dtype != INT32 ||
-         candidateRelay.shape[0] < q.shape[0] ||
+         candidateRelay.shape[0] < queryTokens ||
          candidateRelay.shape[1] < 2 * candidateTopkBlocks || candidateTopkBlocks > MAX_TOPK_NUM ||
          candidateTopkBlocks % 8 != 0)) {
         throw std::invalid_argument(std::string(__func__) +

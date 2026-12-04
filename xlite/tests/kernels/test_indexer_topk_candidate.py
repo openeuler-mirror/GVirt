@@ -670,5 +670,58 @@ def test_config_validation(runtime):
     run_validation_errors(runtime)
 
 
+# The production V4.1 path (model.cpp ForwardAttnCXAIndexer) feeds q flattened
+# to [T*nHeads, headDim] — the C8 layout the op's row checks must derive T from
+# (T = q.shape[0]/nHeads), not the pybind [T, nHeads*headDim] shape every other
+# test here uses. This locks that branch: a compliant flat-q mode-1 launch is
+# accepted and matches the oracle, and short candidates/relay are still rejected
+# under prefill (qlen > 1, where batch < T) and decode (qlen == 1). Flipping the
+# c8Layout condition (e.g. comparing against batch) re-breaks the prefill
+# rejection, turning this test red.
+@pytest.mark.parametrize("qlen", [8, 1], ids=["prefill", "decode"])
+def test_mode1_c8_flat_layout(runtime, qlen):
+    batch, clen = 1, 21000  # span > W blocks: real candidate regime
+    b = build_inputs(batch, [clen], [qlen])
+    total = int(b["query_lens"].sum())
+
+    # Flatten [T, nHeads*headDim] -> [T*nHeads, headDim] (production C8 layout).
+    b["q"] = b["q"].view(total * N_HEADS, HEAD_DIM)
+
+    run_mode1(runtime, f"flat-c8-qlen{qlen}", b)
+
+    # Short buffers (total-1 rows) must still be rejected: the row check derives
+    # T = q.shape[0]/nHeads and compares against it, not against batch (=1). Under
+    # prefill batch < T, so a batch-based check would let these through (the
+    # regression ddfbcc04 fixed); decode has batch == T == 1, so it also rejects
+    # here only via the T derivation path.
+    short_candidates = torch.empty(total - 1, CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
+    short_relay = torch.empty(total - 1, 2 * CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
+    for label, cand, relay, needle in [
+        (
+            "flat-q short candidates",
+            short_candidates,
+            b["candidate_relay"],
+            "one row per query token",
+        ),
+        ("flat-q short relay", b["candidates"], short_relay, "one row per query token"),
+    ]:
+        try:
+            call_indexer_topk(
+                b,
+                runtime,
+                candidates=cand,
+                candidate_relay=relay,
+                candidate_mode=1,
+                candidate_topk_blocks=CAND_TOPK_BLOCKS,
+                candidate_block_size=CAND_BLOCK_SIZE,
+            )
+        except (RuntimeError, ValueError) as e:
+            assert needle in str(e), f"{label}: unexpected error: {e}"
+            logging.info("\trejected %s: %s", label, str(e).splitlines()[0][:110])
+        else:
+            raise AssertionError(f"{label} was not rejected")
+    logging.info("mode1 c8 flat layout (qlen=%d): pass", qlen)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
