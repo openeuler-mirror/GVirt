@@ -27,6 +27,8 @@ Python 调用方式（`tests/kernels/dequant.py` 测试主循环）：`dequant(r
 
 仅支持 `__DAV_C220_VEC__`，其余架构导出空实现（`csrc/kernels/dequant.h` 的 `DEQUANT_FUNC_DEFINE` 宏 #else 分支）。
 
+dtype 实例化面由编译期硬约束守卫（issue #44）：`Dequant` 模板入口（类域）带 `static_assert(sizeof(dtype) == 2)`——输出位流固定 `bfloat16_t`（2B）而模板形参只约束输入侧，非 2 字节 dtype 会造成 in/out 搬运长度失配，且六段乒乓 UB 预算按 2+4+2 B/elem（`DEQUANT_N_TILE=12288` 恰填满 192KB）推导；非 2 字节 dtype 的任何新实例化在编译期即失败。
+
 ## 实现原理
 
 实现为 `Dequant<dtype>` 类（`csrc/kernels/dequant.h` 的 `Dequant`），流程 `Run → SetFlags → TaskTilesInit → RunTileByIdx（跨 block）→ WaitFlags`（`csrc/kernels/dequant.h` 的 `Dequant::Run`）。
@@ -131,7 +133,7 @@ GM(fp16 行块) --MTE2: DataCopy(2D burst)--> UB(inUbBuf) --V: Cast--> UB(tmpUbB
 
 **预存在特性（迁移保持原行为，未顺手修）**：
 
-- 输出 dtype 与模板参数不对称：`vconv_f322bf16r` 固定产 bf16 位流写回，而模板形参 `dtype`（唯一实例化 `float16_t`）只约束输入侧；若换 2 字节以外的 dtype 实例化，in 侧搬运长度（`sizeof(dtype)`）与 out 侧（`sizeof(bfloat16_t)`）将失配——迁移前如此，迁移后以 `GlobalTensor<bfloat16_t>` 显式表达 out 侧真实类型，行为不变；
+- 输出 dtype 与模板参数不对称：`vconv_f322bf16r` 固定产 bf16 位流写回，而模板形参 `dtype`（唯一实例化 `float16_t`）只约束输入侧；若换 2 字节以外的 dtype 实例化，in 侧搬运长度（`sizeof(dtype)`）与 out 侧（`sizeof(bfloat16_t)`）将失配——迁移前如此，迁移后以 `GlobalTensor<bfloat16_t>` 显式表达 out 侧真实类型，行为不变；该实例化陷阱已由模板入口的 `static_assert(sizeof(dtype) == 2)` 编译期封堵（issue #44，见「支持的数据类型」），现有 4 处实例化（`dequant_float16_t` 与三个融合下游，均为 2 字节 dtype）不受影响；
 - 2D DMA 的 32B 可表达契约（colChunk 与 n-colChunk 须 32B 块整数，即 fp16 n%16==0）与 kernel `assert` 原样保留；文档早前「`*_align_b16` 按字节搬运、支持非 32B 对齐 n」的描述与迁移前实际代码不符（陈旧文档），已在本版修正为真实契约；
 - UB 顶满 100%（196608/196608）原样保留；
 - `scaleGmBuf` 为空时原以三目传 `nullptr` 进 `RunTile`；迁移后统一传 `gm[rowOffset]` 视图（空基址 + 偏移，从不解引用），安全性等价（读取仅发生在 `hasScale` 为真时）。

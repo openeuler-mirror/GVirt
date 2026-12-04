@@ -17,6 +17,14 @@ template <typename dtype>
 class Dequant
 {
 public:
+    // The out side is a fixed bfloat16_t bitstream while the template parameter
+    // types only the input side, and the ping-pong UB budget is 2+4+2 B/elem
+    // (see DEQUANT_N_TILE above): a non-2-byte dtype mismatches the in/out copy
+    // lengths, and one wider than 2 bytes also overflows the 192KB UB.
+    static_assert(sizeof(dtype) == 2,
+                  "Dequant outputs a fixed bfloat16_t bitstream and budgets its ping-pong UB "
+                  "layout at 2+4+2 bytes per element; instantiate only with 2-byte dtypes");
+
     __aicore__ inline Dequant()
     {
     }
