@@ -120,7 +120,10 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         for (uint32_t h = 0; h < hcMult; h++) {
             ConvertInput(xFp32[xfp], inDtypeArr[curr][h * hidden], (uint16_t)vecRep);
             PipeBarrier<PIPE_V>();
-            float preH = preCalc.GetValue(h);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S pair above orders the ub2ub relay into
+            // preCalc (V-pipe copy) before this scalar read.
+            float preH = *(reinterpret_cast<__ubuf__ float *>(preCalc.GetPhyAddr()) + h);
             Axpy<float, float, false>(yCalc, xFp32[xfp], preH, fullMask, (uint8_t)vecRep,
                                       UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();

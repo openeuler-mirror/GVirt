@@ -382,8 +382,14 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                      (uint8_t)indicesRepeat, UnaryRepeatParams(1, 1, 8, 8));
 
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                float minIdx = cmpFp320Lt.GetValue(0);
-                float maxIdx = cmpFp321Lt.GetValue(0);
+                // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
+                // pipe handling. The separated V_S pair (SetFlag above right after
+                // the Cast, WaitFlag here, with MTE2/V code in between) orders the
+                // Cast results for both scalars (cmpFp320 cast once before the tile
+                // loop, cmpFp321 recast each tile); the S_V pair below acks the
+                // reads before the next tile rewrites cmpFp321.
+                float minIdx = *(reinterpret_cast<__ubuf__ float *>(cmpFp320Lt.GetPhyAddr()));
+                float maxIdx = *(reinterpret_cast<__ubuf__ float *>(cmpFp321Lt.GetPhyAddr()));
                 SetFlag<HardEvent::S_V>(EVENT_ID0);
                 WaitFlag<HardEvent::S_V>(EVENT_ID0);
                 // CompareScalar lowers to the same vcmpvs; the mask parameter is
@@ -416,8 +422,14 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     PipeBarrier<PIPE_V>();
                 }
                 for (int topLoop = 0; topLoop < topKLoopCnt; topLoop++) {
-                    uint64_t mask0 = topkMask0U64.GetValue(topLoop * 2);
-                    uint64_t mask1 = topkMask0U64.GetValue(topLoop * 2 + 1);
+                    // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit
+                    // per-read pipe handling; the V_S pair above the loop orders
+                    // the CompareScalar/And mask results (topkMask0 is not
+                    // rewritten inside the loop).
+                    uint64_t mask0 =
+                        *(__ubuf__ uint64_t *)topkMask0U64.GetPhyAddr((uint32_t)(topLoop * 2));
+                    uint64_t mask1 =
+                        *(__ubuf__ uint64_t *)topkMask0U64.GetPhyAddr((uint32_t)(topLoop * 2 + 1));
                     // topK here is the aligned topk stride (host contract), so every
                     // 128-slot topLoop is full. kpool row padding inside the last block
                     // is -1 in GM, which fails both vcmpvs comparisons and yields a zero mask.
@@ -1078,8 +1090,10 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // PIPE_S. Sync V->S before the read and S->V after it.
             SetFlag<HardEvent::V_S>(EVENT_ID6);
             WaitFlag<HardEvent::V_S>(EVENT_ID6);
-            // First element of the vbrcb broadcast above.
-            float newSumScalar = newSumOutLt[curr].GetValue(0);
+            // First element of the vbrcb broadcast above. GetPhyAddr deref instead
+            // of GetValue: same UB scalar load without the __inout_pipe__(S)
+            // implicit sync; the V_S/S_V pair around the read orders it.
+            float newSumScalar = *(__ubuf__ float *)newSumOutLt[curr].GetPhyAddr();
             bool zeroSum = (newSumScalar == 0.0f) || (newSumScalar != newSumScalar);
             SetFlag<HardEvent::S_V>(EVENT_ID6);
             WaitFlag<HardEvent::S_V>(EVENT_ID6);
@@ -1390,8 +1404,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (subBlockNum > 1) {
                 SetFlag<HardEvent::V_S>(EVENT_ID2);
                 WaitFlag<HardEvent::V_S>(EVENT_ID2);
-                curMaxVal = calcDstLt.GetValue(0);
-                totalMaxVal = totalMaxLt.GetValue(0);
+                // GetPhyAddr derefs (GetValue's __inout_pipe__(S) implicit sync is
+                // redundant under the explicit V_S pair above).
+                curMaxVal = *(__ubuf__ float *)calcDstLt.GetPhyAddr();
+                totalMaxVal = *(__ubuf__ float *)totalMaxLt.GetPhyAddr();
                 LocalTensor<float> curMaxLt = maxLt[block * calcPad];
                 if (curMaxVal > totalMaxVal) {
                     for (int i = 0; i < block; i++) {

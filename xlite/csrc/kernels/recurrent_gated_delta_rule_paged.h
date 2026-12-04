@@ -233,8 +233,10 @@ public:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        decay = decayRow.GetValue(0);
-        beta = betaRow.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the Exp result.
+        decay = *(reinterpret_cast<__ubuf__ float *>(decayRow.GetPhyAddr()));
+        beta = *(reinterpret_cast<__ubuf__ float *>(betaRow.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
     }
@@ -663,8 +665,13 @@ public:
                     Muls<float, false>(q, q, scale, fullMask, (uint8_t)DIV_ROUND_UP(kDim, 64),
                                        UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    float decay = decayRow.GetValue(i * vHeads + h);
-                    float beta = betaRow.GetValue(i * vHeads + h);
+                    // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
+                    // per-read pipe handling; LoadGates' chunk-level V_S fence
+                    // orders the Exp results these read.
+                    float decay = *(reinterpret_cast<__ubuf__ float *>(decayRow.GetPhyAddr()) +
+                                    i * vHeads + h);
+                    float beta = *(reinterpret_cast<__ubuf__ float *>(betaRow.GetPhyAddr()) +
+                                   i * vHeads + h);
                     // Whole-tile scale over the 64*kDim lane envelope; Level-0
                     // under the ambient full window.
                     Muls<float, false>(stateF, stateF, decay, fullMask, (uint8_t)kDim,

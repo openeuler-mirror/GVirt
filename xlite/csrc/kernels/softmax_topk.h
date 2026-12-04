@@ -309,11 +309,15 @@ public:
     {
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < topK; ++i) {
-            uint32_t idx = indicesTopKUb.GetValue(i);
+            // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S wait above orders the topk results.
+            uint32_t idx =
+                *(reinterpret_cast<__ubuf__ uint32_t *>(indicesTopKUb.GetPhyAddr()) + (uint32_t)i);
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit
             // set); the u64 view of routingMapOut bridges via GetPhyAddr().
             bitmapSet((__ubuf__ uint64_t *)routingMapOutUb.GetPhyAddr(), idx);
-            weightsOutUb.SetValue(idx, weightsTopKUb.GetValue(i));
+            weightsOutUb.SetValue(
+                idx, *(reinterpret_cast<__ubuf__ float *>(weightsTopKUb.GetPhyAddr()) + i));
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             uint64_t repeatf32 = DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32);

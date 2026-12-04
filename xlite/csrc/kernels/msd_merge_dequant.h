@@ -122,6 +122,10 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     // moves forward.
     uint32_t expert_id = 0;
     uint32_t curr_expert_row = 0;
+    // Raw UB view of the prefetched counts slice: the entry MTE2_S pair above
+    // fences the load once and the table is never rewritten, so the per-row
+    // GetValue pipe handling is pure overhead.
+    __ubuf__ uint32_t *countsPtr = reinterpret_cast<__ubuf__ uint32_t *>(counts_buf.GetPhyAddr());
 
     // counts, GM -> UB; fence to the S pipe, whose scalar expert scan reads
     // counts_buf every row (cross-pipe UB reads need an explicit event flag).
@@ -147,9 +151,8 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         // stopped and advance to this row's expert. Rows advance monotonically
         // and experts partition the row axis by counts prefix sums, so the
         // scan only ever moves forward — amortized O(1) per row.
-        while (expert_id + 1 < numExperts &&
-               row >= curr_expert_row + counts_buf.GetValue(expert_id)) {
-            curr_expert_row += counts_buf.GetValue(expert_id);
+        while (expert_id + 1 < numExperts && row >= curr_expert_row + countsPtr[expert_id]) {
+            curr_expert_row += countsPtr[expert_id];
             expert_id++;
         }
 

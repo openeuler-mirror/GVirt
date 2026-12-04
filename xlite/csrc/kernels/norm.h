@@ -52,7 +52,10 @@ __aicore__ inline void duplicate_item(__ubuf__ float *buf, uint32_t cnt_per_toke
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
         LocalTensor<float> calc_norm = bufL[norm_idx * norm_dim];
-        float dupnum = calc_norm.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; every caller's V_S pair (before duplicate_item) orders the
+        // reduce_sum result this reads.
+        float dupnum = *(reinterpret_cast<__ubuf__ float *>(calc_norm.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         // Duplicate envelope: repeat repeats x 64 fp32 lanes each (the
@@ -182,7 +185,9 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            sum_sq += calc.GetValue(0);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S pair above orders the ReduceSum result.
+            sum_sq += *(reinterpret_cast<__ubuf__ float *>(calc.GetPhyAddr()));
             curr = 1 - curr;
         }
 
@@ -202,7 +207,9 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        float sqrt_val = scalar.GetValue(0);
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+        // handling; the V_S pair above orders the Sqrt result.
+        float sqrt_val = *(reinterpret_cast<__ubuf__ float *>(scalar.GetPhyAddr()));
         float rsqrt = 1.0f / sqrt_val;
         PipeBarrier<PIPE_ALL>();
 

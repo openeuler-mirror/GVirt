@@ -159,7 +159,9 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID2);
             WaitFlag<HardEvent::V_S>(EVENT_ID2);
-            sig = gateF[curr].GetValue(0);
+            // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+            // pipe handling; the V_S pair above orders the Div result.
+            sig = *(reinterpret_cast<__ubuf__ float *>(gateF[curr].GetPhyAddr()));
             SetFlag<HardEvent::S_V>(EVENT_ID2);
             WaitFlag<HardEvent::S_V>(EVENT_ID2);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);

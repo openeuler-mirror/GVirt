@@ -192,6 +192,9 @@ public:
         } else {
             for (uint32_t curBatch = 0; curBatch < batch; curBatch++) {
                 PrefetchLensWindow(curBatch);
+                // R3 experiment: this UB read stays on GetValue -- msprof
+                // showed gather avg +26% with only the GM side reverted, so
+                // the UB raw-deref form is held back here.
                 uint32_t rows = (uint32_t)queryLensUb.GetValue(curBatch - batchStart);
                 tiles += (int64_t)rows * indexCnt;
             }
@@ -263,6 +266,9 @@ private:
         } else {
             while (curBatchLoc < batch) {
                 PrefetchLensWindow(curBatchLoc);
+                // R3 experiment: this UB read stays on GetValue (the MTE2_S
+                // pair inside PrefetchLensWindow keeps the ordering) -- msprof
+                // showed gather avg +26% with only the GM side reverted.
                 int64_t rowTiles =
                     (int64_t)queryLensUb.GetValue(curBatchLoc - batchStart) * indexCnt;
                 if (idx < tileCursor + rowTiles) {
@@ -279,6 +285,10 @@ private:
         offsetInQuery = (uint64_t)(idx - tileCursor) / indexCnt;
         offsetInTopk = (uint64_t)((idx - tileCursor) % indexCnt) * this->tokensPerTask;
         PrefetchLensWindow(curBatch);
+        // R3 experiment: the batch-window UB reads stay on GetValue (the
+        // MTE2_S pair inside PrefetchLensWindow keeps the ordering) -- msprof
+        // showed gather avg +26% with only the GM side reverted, so the UB
+        // raw-deref form is held back here.
         int32_t qStart = queryStartLocUb.GetValue(curBatch - batchStart);
         int32_t cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
         // +1: the current query token's own KV is a candidate (causal
@@ -330,6 +340,9 @@ private:
                 input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
                     .ReinterpretCast<float>();
             for (uint32_t group = 0; group < groupNum; ++group) {
+                // R3 experiment: this scale read stays on GetValue -- same
+                // gather-family holdback (msprof showed gather avg +26% with
+                // only the GM side reverted).
                 float s = scalesUb.GetValue(group);
                 uint32_t valueOffset = i * kvLoraRank + group * groupSize;
                 // One group is 128 contiguous fp32 lanes (2 full repeats); the

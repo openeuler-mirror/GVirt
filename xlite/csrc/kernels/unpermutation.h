@@ -119,7 +119,9 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
                 uint32_t j = off_T == 0 ? 0 : unpIdxGm.GetValue(off_T / sizeof(uint32_t));
                 float w;
                 if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-                    w = wFloatUb.GetValue(i);
+                    // Raw UB deref (GetValue's __inout_pipe__(S) drops out):
+                    // wFloatUb is ordered by the V_S pair after the Cast above.
+                    w = *(reinterpret_cast<__ubuf__ float *>(wFloatUb.GetPhyAddr()) + i);
                 } else {
                     w = wF32Gm.GetValue(curr_token * n_routed_experts + i);
                 }

@@ -568,10 +568,13 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             GlobalTensor<Dtype> gm_key = keyGm[(uint64_t)loop1 * key_stride];
             GlobalTensor<Dtype> gm_value = valueGm[(uint64_t)loop1 * value_stride];
             // cossin (row = [cos(d/2) | sin(d/2)]; element offsets are dtype-independent)
-            cos_shift = posUb.GetValue(poslot_idx) * rot_dim;
+            // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
+            cos_shift =
+                *(reinterpret_cast<__ubuf__ int64_t *>(posUb.GetPhyAddr()) + poslot_idx) * rot_dim;
             sin_shift = cos_shift + embed_dim;
             // slot: flat slot = block * block_size + offsetInBlock
-            uint64_t slot_idx = (uint64_t)slotUb.GetValue(poslot_idx);
+            uint64_t slot_idx =
+                (uint64_t)*(reinterpret_cast<__ubuf__ int32_t *>(slotUb.GetPhyAddr()) + poslot_idx);
             kcache_startidx =
                 slot_idx / block_size * key_cache_stride + slot_idx % block_size * kv_size;
             vcache_startidx =
@@ -598,9 +601,14 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                 SetFlag<HardEvent::MTE2_V>(event_id);
                 WaitFlag<HardEvent::MTE2_V>(event_id);
                 if (pos_dim > 1) {
-                    uint32_t cos_h_shift = posHUbt.GetValue(poslot_idx) * rot_dim;
+                    // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
+                    uint32_t cos_h_shift =
+                        *(reinterpret_cast<__ubuf__ int64_t *>(posHUbt.GetPhyAddr()) + poslot_idx) *
+                        rot_dim;
                     uint32_t sin_h_shift = cos_h_shift + embed_dim;
-                    uint32_t cos_w_shift = posWUbt.GetValue(poslot_idx) * rot_dim;
+                    uint32_t cos_w_shift =
+                        *(reinterpret_cast<__ubuf__ int64_t *>(posWUbt.GetPhyAddr()) + poslot_idx) *
+                        rot_dim;
                     uint32_t sin_w_shift = cos_w_shift + embed_dim;
                     DataCopy(cosFp32MropeHUb[event_id], cossinF32Gm[cos_h_shift], cossinParams);
                     DataCopy(sinFp32MropeHUb[event_id], cossinF32Gm[sin_h_shift], cossinParams);
@@ -632,9 +640,14 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     PipeBarrier<PIPE_V>();
                 }
                 if (pos_dim > 1) {
-                    uint32_t cos_h_shift = posHUbt.GetValue(poslot_idx) * rot_dim;
+                    // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
+                    uint32_t cos_h_shift =
+                        *(reinterpret_cast<__ubuf__ int64_t *>(posHUbt.GetPhyAddr()) + poslot_idx) *
+                        rot_dim;
                     uint32_t sin_h_shift = cos_h_shift + embed_dim;
-                    uint32_t cos_w_shift = posWUbt.GetValue(poslot_idx) * rot_dim;
+                    uint32_t cos_w_shift =
+                        *(reinterpret_cast<__ubuf__ int64_t *>(posWUbt.GetPhyAddr()) + poslot_idx) *
+                        rot_dim;
                     uint32_t sin_w_shift = cos_w_shift + embed_dim;
                     DataCopy(cosMropeHUb[event_id], cossinDtypeGm[cos_h_shift], cossinParams);
                     DataCopy(sinMropeHUb[event_id], cossinDtypeGm[sin_h_shift], cossinParams);

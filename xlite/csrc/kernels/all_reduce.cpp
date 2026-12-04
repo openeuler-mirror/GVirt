@@ -141,6 +141,10 @@ public:
     __aicore__ inline void WaitIpcFlag(uint32_t rankId, uint32_t flagId, uint32_t expectValue)
     {
         uint32_t flagValue = 0;
+        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S
+        // pair; the 2-rank A/B retest found the raw form equal-or-faster
+        // (small collectives -1~-3%, large shapes neutral). Same family as
+        // ring_sync's generation poll.
         do {
             DataCopyParams copyParams;
             copyParams.blockLen = sizeof(uint32_t);
@@ -150,7 +154,7 @@ public:
             DataCopyPad(flagBuf, ipcFlagBuf[rankId][flagId], copyParams, padParams);
             SetFlag<HardEvent::MTE2_S>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID3);
-            flagValue = flagBuf.GetValue(0);
+            flagValue = *(reinterpret_cast<__ubuf__ uint32_t *>(flagBuf.GetPhyAddr()));
         } while (flagValue < expectValue);
     }
 
