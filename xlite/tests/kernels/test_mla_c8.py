@@ -24,6 +24,11 @@ tile_size = 8192
 
 MAX_SOFTMAX_PINGPONG_LEN = 10496
 MAX_DENSE_QUERY_LEN = 6
+# The dense reference re-gathers the dequantized BF16 cache through the non-C8
+# gather kernel, whose chunk width is 32 (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP):
+# narrower blocks have no dense-mode coverage. The C8 chunk is 16, so a
+# 16-wide block still exercises the pingpong/flash paths below.
+MIN_DENSE_BLOCK_SIZE = 32
 
 
 # Local copies of the SFA-C8 helper math, formerly imported from the sibling
@@ -146,7 +151,7 @@ def check_attention(
         offset += qlen
     modes = [(False, False)] if topk == 0 or max(total_lens) <= MAX_SOFTMAX_PINGPONG_LEN else []
     modes.append((True, False))
-    if topk and max(query_lens) <= MAX_DENSE_QUERY_LEN:
+    if topk and max(query_lens) <= MAX_DENSE_QUERY_LEN and block_size % MIN_DENSE_BLOCK_SIZE == 0:
         modes.append((False, True))
     for flash, dense in modes:
         run_pair(runtime, q, qr, caches, table, indices, query_lens, cached_lens, wuk, wuv, topk, flash, dense, kv_tile)
