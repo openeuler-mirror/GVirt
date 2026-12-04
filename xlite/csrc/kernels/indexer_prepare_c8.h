@@ -258,8 +258,8 @@ public:
         __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
             float factor = factorPtr[r];
-            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask,
-                               (uint8_t)norm_repeat, UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)norm_repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
@@ -372,8 +372,8 @@ public:
         __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
         for (uint32_t r = 0; r < count; ++r) {
             float factor = factorPtr[r];
-            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask,
-                               (uint8_t)calc_repeat, UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)calc_repeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
         // Preserve direct FP32 -> nearest INT32 rounding before INT8 packing.
