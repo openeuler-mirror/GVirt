@@ -483,7 +483,16 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
-        ConvertInput(UbView(calc0, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
+        // fp32 input is already the calc dtype: stage it with a plain copy
+        // (ConvertInput emits nothing for float — calc0 would stay stale). in and
+        // calc0 are both 32B-rounded to the same length (inout_blocksize /
+        // calc_blocksize), so the one-burst copy covers them exactly.
+        if constexpr (std::is_same_v<Dtype, float>) {
+            DataCopy(UbView(calc0, calcElems), UbView(in[inCurr], inElems),
+                     DataCopyParams(1, (uint16_t)len_burst, 0, 0));
+        } else {
+            ConvertInput(UbView(calc0, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
+        }
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
         inCurr = 1 - inCurr;
@@ -638,6 +647,13 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
                 // FP32 output contains every head/group, not only the first norm segment.
                 DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
                          DataCopyParams(1, (uint16_t)len_burst_float, 0, 0));
+            } else if constexpr (std::is_same_v<Dtype, float>) {
+                // fp32 output needs no downcast: stage calc1 into the fp32 out
+                // buffer (ConvertOutput emits nothing for float — out would stay
+                // stale and the GM store below would write UB residue). out and
+                // calc1 are 32B-rounded to the same length.
+                DataCopy(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
+                         DataCopyParams(1, (uint16_t)len_burst, 0, 0));
             } else {
                 ConvertOutput(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
                               (uint16_t)repeat);

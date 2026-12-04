@@ -2296,9 +2296,22 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     compCheck(kv.numel == score.numel && kv.shape == score.shape, "kv/score shape mismatch");
     compCheck(ape.ptr == nullptr || ape.dtype == FP32, "ape must be fp32");
     compCheck(freqs.ptr == nullptr || freqs.dtype == CPLXF, "freqs must be complex64");
-    compCheck((weightedSum.dtype == BF16 || weightedSum.dtype == FP16) &&
-                  weightedSum.numel == nTotalBlocks * headDim,
-              "weightedSum must be bf16 [nTotalBlocks, headDim]");
+    // weightedSum dtype contract (issue #42): the instantiation's write side
+    // (dtype conversion + the head_dim*sizeof(Dtype) row write-back) treats
+    // BOTH weightedSum and compressKv as the instantiation dtype. With
+    // compressKv present the instantiation follows compressKv.dtype, so
+    // weightedSum must match it — the pre-fix check pinned weightedSum to
+    // bf16/fp16 while still dispatching the fp32 instantiation, whose 4B
+    // element write-back then crossed the 2B row boundary (total footprint 2x
+    // the allocation). C8 (compressKv null) keeps bf16/fp16: the
+    // instantiation follows weightedSum there and its quant_cache_c8
+    // consumer is 2B.
+    compCheck(
+        weightedSum.numel == nTotalBlocks * headDim &&
+            (compressKv.ptr == nullptr ? (weightedSum.dtype == BF16 || weightedSum.dtype == FP16)
+                                       : weightedSum.dtype == compressKv.dtype),
+        "weightedSum must be [nTotalBlocks, headDim] with dtype matching compressKv "
+        "(bf16/fp16 when compressKv is absent, issue #42)");
     compCheck(compressPositions.dtype == INT64 && compressPositions.numel == nTotalBlocks,
               "compressPositions must be int64 [nTotalBlocks]");
     compCheck(compressSlotMapping.dtype == INT32 && compressSlotMapping.numel == nTotalBlocks,
@@ -2349,6 +2362,9 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     } else if (compressKv.dtype == BF16) {
         launchKernel = aclrtlaunch_compressor_bfloat16_t;
     } else if (compressKv.dtype == FP32) {
+        // fp32 compressKv + fp32 weightedSum (enforced by the dtype-contract
+        // compCheck above): the write side converts and writes back
+        // head_dim*sizeof(float) per row, on the fp32 rows.
         launchKernel = aclrtlaunch_compressor_float;
     } else {
         std::string err_str =

@@ -54,11 +54,11 @@ compressor_<dtype>(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normWeight, G
 | ape | 输入 | `[ratio, coff*head_dim]` | fp32 / null | 绝对位置编码;null 表示用原始 score(不加 ape) |
 | norm(normWeight) | 输入 | `[head_dim]` | fp32 / null | RMSNorm weight;null 跳过 norm |
 | freqs | 输入 | `[max_seq_len, rope_head_dim/2]` | complex64 / null | 预计算复数 RoPE 频率;null 跳过 rope+cache 写 |
-| weightedSum | 输出(scratch GM) | `[nTotalBlocks, head_dim]` | bf16 / fp16 | 加权求和结果(norm/rope 原地更新);最终为压缩 KV 写入前的中间量 |
+| weightedSum | 输出(scratch GM) | `[nTotalBlocks, head_dim]` | 同 compressKv 非空时的 dtype / bf16 / fp16(C8) | 加权求和结果(norm/rope 原地更新);最终为压缩 KV 写入前的中间量;写出侧(转换段与 `head_dim*sizeof(Dtype)` 行写回)按实例 dtype 处理,host 强制与 compressKv 配对(issue #42) |
 | queryStartLoc | 输入 | `[batch]` 或 `[batch+1]` | int32 | 每 batch 请求在 batchedTokens 中的起始行;host 校验 `numel >= batch`,故 v2 cu_seqlens 布局(带终止项)同样合法 |
 | queryLens | 输入 | `[batch]` | int32 | 每 batch 请求长度(decode 为 1) |
 | cachedLens | 输入 | `[batch]` | int32 / null | 每 batch 已缓存长度;null 时按 0 处理 |
-| compressKv | 输出 | `[blocks, compressBlockSize, 1, head_dim]` | bf16 / fp16 / fp32 / null | paged 压缩 KV cache;RoPE 后按 `compressSlotMapping` 写入;null(空存储)→ C8 模式(见上) |
+| compressKv | 输出 | `[blocks, compressBlockSize, 1, head_dim]` | bf16 / fp16 / fp32 / null | paged 压缩 KV cache;RoPE 后按 `compressSlotMapping` 写入;fp32 要求 weightedSum 同为 fp32(host 配对校验,issue #42);null(空存储)→ C8 模式(见上) |
 | compressPositions | 输入 | `[nTotalBlocks]` | int64 | 压缩块的绝对位置(压缩 token 空间) |
 | compressSlotMapping | 输入 | `[nTotalBlocks]` | int32 | 压缩块 → cache 平坦槽位 |
 | state | 输入/输出 | `[blocks, stateBlockSize, 1, 2*coff*head_dim]` | fp32 / null | 流式 state(prefill 溢写、decode 读);null 禁用 spill |
@@ -71,7 +71,7 @@ compressor_<dtype>(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normWeight, G
 | norm_eps | — | 标量 | float | RMSNorm epsilon |
 | doRotate / rotateScale | — | 标量 | bool / float | `doRotate` 时 `rotateScale = 1/√head_dim`,传给 `rope_complex_and_cache` |
 
-host 校验见 `csrc/op.cpp` 的 `XliteOpCompressor` 的 `compCheck` 校验 lambda(`kv/score` 必须 fp32 且同 shape、`ape`/`norm` fp32、`freqs` complex64、`weightedSum` 为 bf16/fp16 且 `numel == nTotalBlocks*head_dim`、`compressKv` 末维 == head_dim、`ratio ∈ {2,4,128}` 等)。
+host 校验见 `csrc/op.cpp` 的 `XliteOpCompressor` 的 `compCheck` 校验 lambda(`kv/score` 必须 fp32 且同 shape、`ape`/`norm` fp32、`freqs` complex64、`weightedSum` 为 `numel == nTotalBlocks*head_dim` 且 dtype 与实例一致(compressKv 非空时必须等于 `compressKv.dtype`,C8 时为 bf16/fp16——原校验钉死 bf16/fp16 却仍分派 fp32 实例,是 issue #42 越界写的入口)、`compressKv` 末维 == head_dim、`ratio ∈ {2,4,128}` 等)。
 
 ## 支持的数据类型
 
@@ -79,11 +79,11 @@ host 校验见 `csrc/op.cpp` 的 `XliteOpCompressor` 的 `compCheck` 校验 lamb
 | --- | --- | --- |
 | `compressor_float16_t` | `csrc/kernels/compressor_float16_t.cpp` | compressKv/weightedSum 为 fp16(kv/score 仍 fp32) |
 | `compressor_bfloat16_t` | `csrc/kernels/compressor_bfloat16_t.cpp` | compressKv/weightedSum 为 bf16 |
-| `compressor_float` | `csrc/kernels/compressor_float.cpp` | compressKv 为 fp32(kv/score 仍 fp32);weightedSum 仍为 bf16/fp16(host `compCheck` 强制 `weightedSum.dtype == BF16 \|\| FP16`,不接受 fp32) |
+| `compressor_float` | `csrc/kernels/compressor_float.cpp` | compressKv/weightedSum 为 fp32(kv/score 仍 fp32);写回按 `head_dim*sizeof(float)` 字节/行落在 fp32 行内,转换段以 2D `DataCopy` 替代对 float 不发射的 Cast(issue #42) |
 
 dtype 分派见 `csrc/op.cpp` 的 `XliteOpCompressor`(关键字 `compressKv.dtype`,按 `compressKv.dtype` 选;`compressKv.ptr == nullptr` 的 C8 模式改按 `weightedSum.dtype` 选)。kernel 为 `__DAV_C220_VEC__`、任务类型 `KERNEL_TYPE_MIX_AIV_1_0`(`csrc/kernels/compressor.h` 的 `compressor`(关键字 `KERNEL_TYPE_MIX_AIV_1_0`),纯 AIV)。
 
-> **已知预存在缺陷(备案,迁移未改变)**:`compressor_float` 实例的 fp32 写出侧(dtype 转换与 `head_dim*sizeof(float)` 字节写回)以 `weightedSum` 为 fp32 前提,而 host `compCheck` 强制 `weightedSum.dtype ∈ {BF16, FP16}` 且当前无 fp32 `compressKv` 的测试覆盖——该组合若经 host 进入(`compressKv.dtype == FP32`),写回会按 4B 元素越出 2B 行边界且转换段为 `ConvertOutput` 对 float 的空操作。迁移按原语义逐位保留,修复需另行决策。
+> **fp32 compressKv 修复(issue #42)**:原缺陷链条是"host 校验钉死 `weightedSum.dtype ∈ {BF16, FP16}`(2B 行)却仍按 `compressKv.dtype == FP32` 分派 `compressor_float`"——实例的写出侧按 4B 元素寻址 weightedSum(`head_dim*sizeof(float)` 字节/行、行距 `i*head_dim*4`),越出 2B 行边界,总写足迹达分配的 2 倍;且转换段(`ConvertOutput`/`ConvertInput` 与 `rope_complex_and_cache`/`norm` 内联 Cast)的 `if constexpr(fp16/bf16)` 分支对 float 全部不发射,加权求和/norm/rope 结果从未落盘,写出的是 UB 陈旧数据。修复分两层:host 改为配对契约(compressKv 非空时 `weightedSum.dtype == compressKv.dtype`,同时堵住原校验放过的 fp16/bf16 混搭静默错位);kernel 的 float 路径全部补上 2D `DataCopy` 搬运(compressor.h 两处 kvOut 暂存、norm.h 输入/输出暂存、rope_complex_and_cache.h 上变换/三处写回/rotate 原地 Muls),fp32 compress_kv + fp32 weighted_sum 全链路数值对拍 torch 参考。下游语义:`XliteOpCXA`/`XliteOpFlashCXA` 仍只读 bf16 cache,模型内 `weightedSum` 恒为 bf16——fp32 路径面向 op 直调方(python `compressor()`),C++ 模型路径配 fp32 cache 会在配对校验处明确报错。
 
 ## 实现原理
 

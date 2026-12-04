@@ -320,11 +320,19 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // (rope-region dst pitch vs input row pitch); isSetMask=false reads the
         // full ambient mask (entry pin on the first token, the pair-math
         // restore / full-mask sets on later ones - no vector op between the
-        // loop top and here re-programs the register).
-        Cast<float, Dtype, false>(
-            inOutUb, UbView(ropeIn, headElems), RoundMode::CAST_NONE, fullMask,
-            (uint8_t)nLocalHeads,
-            UnaryRepeatParams{1, 1, (uint8_t)rope_blocks, (uint8_t)input_blocks});
+        // loop top and here re-programs the register). fp32 input is already
+        // the calc dtype: a per-head 2D copy stages it instead (Cast would emit
+        // nothing for the same-type pair and leave inOutUb stale).
+        if constexpr (std::is_same_v<Dtype, float>) {
+            DataCopy(inOutUb, UbView(ropeIn, headElems),
+                     DataCopyParams((uint16_t)nLocalHeads, (uint16_t)rope_blocks,
+                                    (uint16_t)(input_blocks - rope_blocks), 0));
+        } else {
+            Cast<float, Dtype, false>(
+                inOutUb, UbView(ropeIn, headElems), RoundMode::CAST_NONE, fullMask,
+                (uint8_t)nLocalHeads,
+                UnaryRepeatParams{1, 1, (uint8_t)rope_blocks, (uint8_t)input_blocks});
+        }
         // stash remain (rope-after when offset!=0, rope-before when offset==0) for writeback.
         if (fullHeadLoad) {
             if (offset == 0) {
@@ -467,6 +475,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
                         UbView(ropeOut, headElems), interleavedUb, RoundMode::CAST_RINT, fullMask,
                         (uint8_t)totalRepeat,
                         UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+                } else if constexpr (std::is_same_v<Dtype, float>) {
+                    // fp32 writeback is a pitch-mapped copy (the interleaved
+                    // staging is contiguous per head; ropeOut's heads sit
+                    // input_blocks apart, mirroring the Cast dst pitch above).
+                    DataCopy(UbView(ropeOut, headElems), interleavedUb,
+                             DataCopyParams((uint16_t)nLocalHeads, (uint16_t)rope_blocks, 0,
+                                            (uint16_t)(input_blocks - rope_blocks)));
                 }
             } else {
                 // Per-head gather + cast under one explicit lane window: the
@@ -492,6 +507,14 @@ __aicore__ __inline__ void rope_complex_and_cache(
                             UbView(ropeOut, headElems)[h * ropeDim], interleavedUb,
                             RoundMode::CAST_RINT, headMask, (uint8_t)1,
                             UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
+                    } else if constexpr (std::is_same_v<Dtype, float>) {
+                        // fp32 writeback: the staging copy, rounded up to a
+                        // whole 32B block (both sides are 256B-padded UB
+                        // segments, so the rounded tail stays in bounds).
+                        DataCopy(UbView(ropeOut, headElems)[h * ropeDim], interleavedUb,
+                                 DataCopyParams(
+                                     1, (uint16_t)DIV_ROUND_UP(ropeDim * sizeof(float), BLOCK_SIZE),
+                                     0, 0));
                     }
                     PipeBarrier<PIPE_V>();
                 }
@@ -510,6 +533,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
                     UbView(ropeOut, headElems), inOutUb, RoundMode::CAST_RINT, fullMask,
                     (uint8_t)nLocalHeads,
                     UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
+            } else if constexpr (std::is_same_v<Dtype, float>) {
+                // fp32 writeback: per-head copy from the contiguous pair-math
+                // result into the input-pitched ropeOut rows.
+                DataCopy(UbView(ropeOut, headElems), inOutUb,
+                         DataCopyParams((uint16_t)nLocalHeads, (uint16_t)rope_blocks, 0,
+                                        (uint16_t)(input_blocks - rope_blocks)));
             }
         }
         if (fullHeadLoad) {
@@ -528,29 +557,38 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // cache-path rotate: scale the whole head by 1/sqrt(vdim) after rope, before the cache
         // write. fullHeadLoad => cache path (nLocalHeads==1), so rotateRepeat <= VECTOR_MAX_REPEAT.
         if (doRotate && fullHeadLoad) {
-            // Upcast: both dtypes are no-rounding == one CAST_NONE; Level-0
-            // with the repeat envelope (canonical strides, repeat * 64 lanes)
-            // reads the full ambient mask (every writeback path above leaves
-            // the full window: the flat Gather's full-mask set, the per-head
-            // loop's restore, or the pair-math reset).
-            Cast<float, Dtype, false>(rotateFp32Ub, UbView(outUb[curr], headElems),
-                                      RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
-                                      UnaryRepeatParams(1, 1, 8, 4));
-            PipeBarrier<PIPE_V>();
-            Muls<float, false>(rotateFp32Ub, rotateFp32Ub, rotateScale, fullMask,
-                               (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 8));
-            PipeBarrier<PIPE_V>();
-            // Downcast: fp32->fp16 CAST_NONE, fp32->bf16 CAST_RINT - the same
-            // round-to-nearest-even; the split exists because dav_c220
-            // implements CAST_NONE only for the f32->fp16 pair.
-            if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
-                                          RoundMode::CAST_RINT, fullMask, (uint8_t)rotateRepeat,
-                                          UnaryRepeatParams(1, 1, 4, 8));
-            } else if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
+            if constexpr (std::is_same_v<Dtype, float>) {
+                // fp32 is already the calc dtype: scale the whole head in place
+                // (the upcast/downcast pair below emits nothing for the
+                // same-type Casts, so the round trip would drop the scale).
+                Muls<float, false>(UbView(outUb[curr], headElems), UbView(outUb[curr], headElems),
+                                   rotateScale, fullMask, (uint8_t)rotateRepeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
+            } else {
+                // Upcast: both dtypes are no-rounding == one CAST_NONE; Level-0
+                // with the repeat envelope (canonical strides, repeat * 64 lanes)
+                // reads the full ambient mask (every writeback path above leaves
+                // the full window: the flat Gather's full-mask set, the per-head
+                // loop's restore, or the pair-math reset).
+                Cast<float, Dtype, false>(rotateFp32Ub, UbView(outUb[curr], headElems),
                                           RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
-                                          UnaryRepeatParams(1, 1, 4, 8));
+                                          UnaryRepeatParams(1, 1, 8, 4));
+                PipeBarrier<PIPE_V>();
+                Muls<float, false>(rotateFp32Ub, rotateFp32Ub, rotateScale, fullMask,
+                                   (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 8));
+                PipeBarrier<PIPE_V>();
+                // Downcast: fp32->fp16 CAST_NONE, fp32->bf16 CAST_RINT - the same
+                // round-to-nearest-even; the split exists because dav_c220
+                // implements CAST_NONE only for the f32->fp16 pair.
+                if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
+                    Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
+                                              RoundMode::CAST_RINT, fullMask, (uint8_t)rotateRepeat,
+                                              UnaryRepeatParams(1, 1, 4, 8));
+                } else if constexpr (std::is_same_v<Dtype, float16_t>) {
+                    Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
+                                              RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
+                                              UnaryRepeatParams(1, 1, 4, 8));
+                }
             }
             PipeBarrier<PIPE_V>();
         }

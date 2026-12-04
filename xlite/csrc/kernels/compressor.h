@@ -815,10 +815,23 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvCalcUb, tmpUb, mxUb, smUb,
                                      mergeSize, paddedHeadDim, repeat, 0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                // The helper's isSetMask=false Cast reads the mask register,
-                // which stays at the ambient full window here (the dCur==0
-                // path never programs it).
-                ConvertOutput(UbView(kvOutUb[curr], outElems), kvCalcUb, (uint16_t)repeat);
+                // fp32 needs no conversion but still a staged copy: ConvertOutput
+                // only emits a Cast for the 2B dtypes (a no-op for float would
+                // leave kvOutUb stale and the write-back below would store UB
+                // residue). The 2D form copies softmax's row 0 (paddedHeadDim
+                // fp32, contiguous) into the fp32 kvOutUb row; the barrier
+                // mirrors the copy_ubuf_to_ubuf visibility contract above.
+                if constexpr (std::is_same_v<Dtype, float>) {
+                    DataCopy(UbView(kvOutUb[curr], outElems), kvCalcUb,
+                             DataCopyParams(
+                                 1, (uint16_t)(paddedHeadDim * sizeof(float) / BLOCK_SIZE), 0, 0));
+                    PipeBarrier<PIPE_V>();
+                } else {
+                    // The helper's isSetMask=false Cast reads the mask register,
+                    // which stays at the ambient full window here (the dCur==0
+                    // path never programs it).
+                    ConvertOutput(UbView(kvOutUb[curr], outElems), kvCalcUb, (uint16_t)repeat);
+                }
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 CopyUbufToGmAligned(wsGm[(uint64_t)totalBlockIdx * head_dim],
@@ -969,9 +982,19 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
                     // The 32-float slice fits one repeat: program the dCur-lane
                     // window the helper's isSetMask=false Cast reads. A full-mask
-                    // call would overrun the 32-element slice tensors.
+                    // call would overrun the 32-element slice tensors. fp32 keeps
+                    // the same window (register-state parity with the Cast path)
+                    // and stages the slice with a plain copy instead — ConvertOutput
+                    // emits nothing for float, which would store stale kvOutUb.
                     SetMask(dCur);
-                    ConvertOutput(UbView(kvOutUb[curr], outElems), kvOutF32Ub, 1);
+                    if constexpr (std::is_same_v<Dtype, float>) {
+                        DataCopy(
+                            UbView(kvOutUb[curr], outElems), kvOutF32Ub,
+                            DataCopyParams(
+                                1, (uint16_t)DIV_ROUND_UP(dCur * sizeof(float), BLOCK_SIZE), 0, 0));
+                    } else {
+                        ConvertOutput(UbView(kvOutUb[curr], outElems), kvOutF32Ub, 1);
+                    }
                     PipeBarrier<PIPE_V>();
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
