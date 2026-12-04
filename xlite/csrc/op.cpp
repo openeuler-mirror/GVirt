@@ -3724,6 +3724,26 @@ void XliteOpHcPost(XRuntime &rt, XTensor &x, XTensor &post, XTensor &comb, XTens
     }
     if (x.dtype == BF16 && post.dtype == FP32 && comb.dtype == FP32 && residual.dtype == BF16 &&
         y.dtype == BF16) {
+        // hc_post stages the H residual streams as UB rows at a dTile (=
+        // min(hidden, 2048)) element stride. For hidden < 2048 a row stride
+        // that is not a 32B multiple leaves the UB row base (DataCopyPad
+        // requires a 32B-aligned UB destination) misaligned and the device
+        // aborts with 507035; GM-side misaligned rows alone do not fault (the
+        // hidden=2052 probe in the kernel doc passes with unaligned GM row
+        // bases). For hidden >= 2048 the staging stride is whole 4096B rows
+        // and no abort has been observed; the guard still enforces the
+        // issue #53 row contract uniformly instead of carving a hidden <
+        // 2048 exception, rejecting misaligned rows before any launch.
+        if (hidden * (XDtypeBit(x.dtype) / 8) % UB_BLOCK_SIZE != 0) {
+            throw std::runtime_error(std::string(__func__) + ": hidden (" + std::to_string(hidden) +
+                                     ") * sizeof(" + XDtypeStr(x.dtype) +
+                                     ") must be a 32B multiple for the hc_post row addressing, "
+                                     "i.e. hidden must be a multiple of " +
+                                     std::to_string(UB_BLOCK_SIZE / (XDtypeBit(x.dtype) / 8)) +
+                                     " elements; a misaligned row violates the 32B row contract "
+                                     "(UB staging misalignment and device abort 507035 when hidden "
+                                     "< 2048, issue #53)");
+        }
         aclrtlaunch_hc_post_bfloat16_t(PickMinBlockNum(rt.aivNum, m), rt.stream, x.ptr, post.ptr,
                                        comb.ptr, residual.ptr, y.ptr, m, hcMult, hidden);
     } else {

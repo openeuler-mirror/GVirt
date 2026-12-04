@@ -55,6 +55,39 @@ CASES = [
     (2, 2, 224),
 ]
 
+# Negative cases: with hidden < 2048 the kernel stages the H residual
+# streams as UB rows at a dTile = hidden element stride, so a row stride
+# that is not a 32B multiple (bf16 rows: hidden % 16 != 0) leaves the UB
+# row base misaligned and the device aborts with 507035 (issue #53). The
+# host enforces the 32B row contract uniformly (hidden >= 2048 included,
+# where no abort has been observed), so these cases must be rejected
+# before any launch and submit no device work.
+NEGATIVE_CASES = [
+    (2, 2, 100),  # issue #53 reproducer: 200B bf16 rows
+    (2, 2, 104),  # 208B rows: hidden % 8 == 0 still violates the 32B row contract
+]
+
+
+def run_reject_case(b, s, hidden):
+    """Run one negative case: the host must reject the misaligned hidden."""
+    n = b * s
+    with torch.device("npu"):
+        x = torch.zeros(n, hidden, dtype=torch.bfloat16)
+        residual = torch.zeros(n, HC_MULT, hidden, dtype=torch.bfloat16)
+        post = torch.zeros(n, HC_MULT, dtype=torch.float32)
+        comb = torch.zeros(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    tag = f"b={b} s={s} hidden={hidden}"
+    try:
+        hc_post(rt, x, post, comb, residual, residual, n, HC_MULT, hidden)
+    except RuntimeError as e:
+        if "multiple of 16" in str(e):
+            print(f"hc_post {tag} rejected by the host as expected!")
+            return True
+        print(f"hc_post {tag} raised an unexpected error: {e}")
+        return False
+    print(f"hc_post {tag} was NOT rejected: misaligned rows reached the kernel")
+    return False
+
 
 def run_case(b, s, hidden):
     """Run one hc_post case and compare against the PyTorch reference."""
@@ -119,6 +152,8 @@ if __name__ == "__main__":
     all_ok = True
     for b, s, hidden in CASES:
         all_ok &= run_case(b, s, hidden)
+    for b, s, hidden in NEGATIVE_CASES:
+        all_ok &= run_reject_case(b, s, hidden)
     if all_ok:
         print("==== all hc_post cases passed ====")
     else:
