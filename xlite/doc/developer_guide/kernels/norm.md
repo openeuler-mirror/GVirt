@@ -34,7 +34,7 @@ Python 侧入口:`rmsnorm / rmsnorm_with_bias / rmsnorm_variance_only / layernor
 | kcacheStride | 标量 | - | uint32_t | 写 cache 路径的 kcache dim-0 跨度(元素数),与 kcache/slot_mapping/block_size(默认传 nullptr/nullptr/0)配套;连续 cache 时等于 block_size × norm_dim × cnt_per_token(即 total_dim)的乘积,非连续时由宿主(如 mla_prepare 传 `MAX(kCache.stride[0], blockSize*kvLoraRank)`)传入,kernel 内层再做 `MAX(kcacheStride, block_size*total_dim)` 钳制 |
 | outFp32 | 标量 | - | bool | 输出是否为 fp32 |
 
-测试参考:[tests/kernels/test_rmsnorm.py](../../../tests/kernels/test_rmsnorm.py)(`[64, 8192]`、带 stride 的 `DIM=128, CNT=8`)、[tests/kernels/layernorm.py](../../../tests/kernels/layernorm.py)、[tests/kernels/l2norm.py](../../../tests/kernels/l2norm.py)、[tests/kernels/rmsnorm_full.py](../../../tests/kernels/rmsnorm_full.py)(variance-only + all_reduce + apply 三步)。
+测试参考:[tests/kernels/test_rmsnorm.py](../../../tests/kernels/test_rmsnorm.py)(`[64, 8192]`、带 stride 的 `DIM=128, CNT=8`)、[tests/kernels/test_layernorm.py](../../../tests/kernels/test_layernorm.py)、[tests/kernels/test_l2norm.py](../../../tests/kernels/test_l2norm.py)、[tests/kernels/rmsnorm_full.py](../../../tests/kernels/rmsnorm_full.py)(variance-only + all_reduce + apply 三步)。
 
 ## 支持的数据类型
 
@@ -173,10 +173,10 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 
 计数语义:Level-2 count(Add/Mul/Muls/Sub/Div/Duplicate/Sqrt 等)取原 repeat 包络(repeat×64,可达维度上包络=精确;超出精确长度的包络 lane 刷新的是与迁移前相同的陈旧 UB lane,GM 写回恒为字节精确);dtype 转换经 `ConvertInput`/`ConvertOutput` 走 repeat 形态,写入范围与包络一致(repeat 上界受 `assert(off <= UB_SIZE)` 的 UB 布局约束,2B dtype 下 total_dim≤8192 即 repeat≤128)。GM 侧 `Local`/`Global` 双视图:同一 output 基址按实际写出 dtype 绑 `GlobalTensor<Dtype>`(cast 路径)与 `GlobalTensor<float>`(outFp32/variance-only)两个张量。
 
-验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`layernorm.py`(2)、`l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`rmsnorm_full.py`(2:variance-only + apply,torchrun 单卡)、下游组合 `test_mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(日志 `agent_log_scripts/ascendc_migration/norm/test_baseline_*.log` / `test_after_*.log`;clang-format 定稿后又全量重跑一遍 `test_final_*.log`,全过)。
+验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`test_layernorm.py`(2)、`test_l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`rmsnorm_full.py`(2:variance-only + apply,torchrun 单卡)、下游组合 `test_mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `test_compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(日志 `agent_log_scripts/ascendc_migration/norm/test_baseline_*.log` / `test_after_*.log`;clang-format 定稿后又全量重跑一遍 `test_final_*.log`,全过)。
 
 ## 多组 FP32 输出
 
 `outFp32` 路径按 `cnt_per_token` 拷贝全部 head/group 的归一化结果。
 多组 RMSNorm 输出可直接交给 `silu_gate_mul`，避免先舍入到 BF16/FP16。
-`tests/kernels/silu_gate_mul.py` 校验多组 norm/gate 组合。
+`tests/kernels/test_silu_gate_mul.py` 校验多组 norm/gate 组合。

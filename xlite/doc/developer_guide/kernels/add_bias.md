@@ -14,7 +14,7 @@
 | xNumel | 标量 | - | uint32_t | x 的总元素数，host 侧传 `output.shape[0] * output.shape[1]`（`csrc/op.cpp` 的 `XliteOpAddBias`） |
 | yNumel | 标量 | - | uint32_t | 偏置长度/矩阵列宽，host 侧传 `output.shape[1]` |
 
-Python 调用方式（`tests/kernels/add_bias.py` 的 `add_bias(rt, z, bias, z)` 调用）：`add_bias(rt, z, bias, z)`。host 侧要求 input/weight/output 三者 dtype 一致（`csrc/op.cpp` 的 `XliteOpAddBias`，`EachXDtype` 校验段）。
+Python 调用方式（`tests/kernels/test_add_bias.py` 的 `add_bias(rt, z, bias, z)` 调用）：`add_bias(rt, z, bias, z)`。host 侧要求 input/weight/output 三者 dtype 一致（`csrc/op.cpp` 的 `XliteOpAddBias`，`EachXDtype` 校验段）。
 
 ## 支持的数据类型
 
@@ -60,7 +60,7 @@ add_bias 每行复用同一 bias 向量，因此 bias 只搬运/转换一次；�
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`KernelAddBias::Init`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Init`）经 Ascend C 的 `TPipe::InitBuffer` 统一分配全部 UB：输入队列 `queInX` 与输出队列 `queOutZ` 各双缓冲（BUFFER_NUM=2），bias 常驻的 `yBuf` 与非 float 路径的三个 fp32 辅助缓冲 `yFp32Buf`/`xFp32Buf`/`zFp32Buf` 单份（VECCALC 位置），框架按 `yNumel*sizeof(T)` 申请每个槽位。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：T 为 x/y/z 元素类型，实例化 fp16/bf16（2B）与 float（4B）两档——非 float 路径多出三份 fp32 辅助缓冲，占用差异由此而来，下表给两列。典型配置：测试基准每行 yNumel=HIDDEN_SIZE=7168（`tests/kernels/add_bias.py`，每次处理元素数 7168），单行整体处理、行内不分块。
+`KernelAddBias::Init`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Init`）经 Ascend C 的 `TPipe::InitBuffer` 统一分配全部 UB：输入队列 `queInX` 与输出队列 `queOutZ` 各双缓冲（BUFFER_NUM=2），bias 常驻的 `yBuf` 与非 float 路径的三个 fp32 辅助缓冲 `yFp32Buf`/`xFp32Buf`/`zFp32Buf` 单份（VECCALC 位置），框架按 `yNumel*sizeof(T)` 申请每个槽位。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：T 为 x/y/z 元素类型，实例化 fp16/bf16（2B）与 float（4B）两档——非 float 路径多出三份 fp32 辅助缓冲，占用差异由此而来，下表给两列。典型配置：测试基准每行 yNumel=HIDDEN_SIZE=7168（`tests/kernels/test_add_bias.py`，每次处理元素数 7168），单行整体处理、行内不分块。
 
 **AIV UB（容量 192KB）**
 
