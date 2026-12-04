@@ -5,6 +5,10 @@
 Run in the serving environment with both packages on PYTHONPATH. This checks
 real FLA-produced state, not a state manufactured by an xlite reference kernel.
 It does not load model weights or establish full-model correctness.
+
+The native causal_conv1d update treats its activation argument as an in/out
+buffer (fla_npu overwrites it with the result), so every reference call gets a
+clone and the original rows stay available for the xlite side of the check.
 """
 
 import argparse
@@ -222,7 +226,8 @@ def check_handoff(rt, heads, state_dtype, rows):
     before = storage.cpu().clone()
     reference_conv = conv.clone()
     x = random_input(2, 3 * channels)
-    expected = causal_conv1d(x, weight, reference_conv, bounds, ids, run_mode=1)
+    # The native update overwrites its x argument with the result; pass a clone.
+    expected = causal_conv1d(x.clone(), weight, reference_conv, bounds, ids, run_mode=1)
     for stream in range(3):
         channel_slice = slice(stream * channels, (stream + 1) * channels)
         xs = x[:, channel_slice].contiguous()
@@ -249,8 +254,9 @@ def check_handoff(rt, heads, state_dtype, rows):
         storage.copy_(before.to(device="npu"))
         reference_conv = conv.clone()
         x = random_input(4, 3 * channels)
+        # Same in/out contract as above: pass a clone, keep the original rows.
         expected = causal_conv1d(
-            x,
+            x.clone(),
             weight,
             reference_conv,
             verify_starts,
