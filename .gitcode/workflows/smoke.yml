@@ -1,0 +1,37 @@
+# Minimal smoke workflow for the hosted GitCode Actions pool: an
+# always-green print check plus the ruff hooks of the repo's live
+# pre-commit config. Proves the platform end-to-end (event triggers,
+# hosted scheduling, python tooling) before the full static subset
+# lands in !650; device-dependent checks stay with the polling bot.
+name: smoke
+
+on:
+  pull_request:
+    types: [open, update, reopen]
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  repository: read
+
+stages:
+  smoke:
+    name: smoke
+    jobs:
+      smoke-checks:
+        name: smoke checks (print, ruff)
+        runs-on: ubuntu-latest
+        steps:
+          - name: checkout the PR
+            uses: checkout
+          - name: always-green print check
+            run: |
+              python3 -c "print('smoke check: always green'); assert True"
+          - name: install pre-commit
+            # The hosted pod is ephemeral and its system 3.12 interpreter
+            # is PEP 668 managed, so a plain pip install is blocked.
+            run: python3 -m pip install --break-system-packages pre-commit
+          - name: ruff lint
+            run: pre-commit run ruff-check --all-files --hook-stage manual
+          - name: ruff format
+            run: pre-commit run ruff-format --all-files --hook-stage manual
