@@ -84,8 +84,8 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    for (int index = static_cast<int>(GetBlockIdx()); index < n_tokens * split;
-         index += static_cast<int>(GetBlockNum())) {
+    for (int index = static_cast<int>(block_idx); index < n_tokens * split;
+         index += static_cast<int>(block_num)) {
         int row = index / split;
         int line = index % split;
         int x_first_offset = row * step + line * dim_split;

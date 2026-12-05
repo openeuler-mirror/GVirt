@@ -311,7 +311,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     const int totalRep = hcMult * vecRep;  // fp32 repeats over the whole [hcMult, hidden] residual
     const uint32_t dBytes = hidden * sizeof(Dtype);
     int curr = 0;
-    for (uint32_t process = GetBlockIdx(); process < m; process += uint32_t(GetBlockNum())) {
+    for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
         const uint64_t mixOff = (uint64_t)process * mixHc;
         const uint64_t xBase = (uint64_t)process * hcMult * hidden;
         const uint64_t yRow = (uint64_t)process * hidden;

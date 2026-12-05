@@ -604,7 +604,7 @@ public:
         boundsGm.SetGlobalBuffer((__gm__ int32_t *)starts);
         hasInitialGm.SetGlobalBuffer((__gm__ int32_t *)initial);
         uint32_t tiles = vDim / 64;
-        for (uint32_t task = GetBlockIdx(); task < batch * vHeads * tiles; task += GetBlockNum()) {
+        for (uint32_t task = block_idx; task < batch * vHeads * tiles; task += block_num) {
             uint32_t row = (task % tiles) * 64;
             uint32_t h = (task / tiles) % vHeads;
             uint32_t b = task / (tiles * vHeads);
@@ -755,7 +755,7 @@ public:
 
     __aicore__ inline void Process()
     {
-        for (uint32_t idx = GetBlockIdx(); idx < batch * vHeads; idx += GetBlockNum()) {
+        for (uint32_t idx = block_idx; idx < batch * vHeads; idx += block_num) {
             ProcessHead(idx / vHeads, idx % vHeads);
         }
     }

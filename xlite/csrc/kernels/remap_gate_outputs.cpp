@@ -92,7 +92,7 @@ __aicore__ inline void remap_gate_outputs_kernel(GM_ADDR wIn, GM_ADDR rIn, GM_AD
     // Per-token phases are serialized with PipeBarrier<PIPE_ALL>: the scalar S-pipe scatter
     // reads wInRow/rInRow (loaded by MTE2) and reads/writes wOutRow/rOutRow (zeroed by V), so
     // each phase needs a full drain. Heavier than set_flag/wait_flag pairing but trivially correct.
-    for (uint32_t t = GetBlockIdx(); t < M; t += GetBlockNum()) {
+    for (uint32_t t = block_idx; t < M; t += block_num) {
         // ===== weights scatter: wOut[t, log2phy[L]] = wIn[t, L] =====
         CopyGmToUbufAligned(wInRowUb, wInGm[(uint64_t)t * wInRowBytes], wInRowBytes);
         // Level-0 isSetMask=false under the entry-pinned full mask: the count

@@ -39,7 +39,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
         LocalTensor<Dtype>(TPosition::VECCALC, dim * 2, dim),
         LocalTensor<Dtype>(TPosition::VECCALC, dim * 4, dim),
     };
-    int start = GetBlockIdx();
+    int start = block_idx;
     // Each row transfer is dim elements (dim * sizeof(Dtype) bytes, a 32B
     // multiple by the dim % 16 == 0 invariant).
     uint32_t copyCount = dim;
@@ -60,8 +60,8 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     // the same serialized copy phases. Keep the barrier-per-row loop for that
     // regime (decode batches) and pipeline the rest (prefill / large batches).
     constexpr uint32_t PIPE_MIN_ROWS_PER_CORE = 4;
-    if (batch_size < (uint32_t)GetBlockNum() * PIPE_MIN_ROWS_PER_CORE) {
-        for (int index = start; index < (int)batch_size; index += GetBlockNum()) {
+    if (batch_size < (uint32_t)block_num * PIPE_MIN_ROWS_PER_CORE) {
+        for (int index = start; index < (int)batch_size; index += block_num) {
             uint32_t row = yGm.GetValue(index);
             if ((row >= emb_end_idx) || (row < emb_start_idx)) {
                 DataCopy(zGm[(uint64_t)index * dim], zeroUb, copyCount);
@@ -82,7 +82,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     uint32_t curr = 0;
     bool hasPending = false;
     uint64_t pendIdx = 0;
-    for (int index = start; index < (int)batch_size; index += GetBlockNum()) {
+    for (int index = start; index < (int)batch_size; index += block_num) {
         uint32_t row = yGm.GetValue(index);
         if ((row >= emb_end_idx) || (row < emb_start_idx)) {
             // Out-of-range row: write the zero template straight to the output.

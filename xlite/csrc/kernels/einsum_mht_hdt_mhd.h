@@ -46,10 +46,10 @@ __aicore__ void einsum_mht_hdt_mhd(GM_ADDR mht, GM_ADDR hdt, GM_ADDR mhd, uint32
     if (matmul_op.MLoop() >= 2 && matmul_op.BWholeKResident(t)) {
         int mLoop = matmul_op.MLoop();
         int nLoop = matmul_op.NLoop();
-        int blockNum = GetBlockNum();
+        int blockNum = block_num;
         int64_t totalTiles = tiles * h;
         int64_t chunk = DIV_ROUND_UP(totalTiles, blockNum);
-        int64_t start = static_cast<int64_t>(GetBlockIdx()) * chunk;
+        int64_t start = static_cast<int64_t>(block_idx) * chunk;
         int64_t end = start + chunk < totalTiles ? start + chunk : totalTiles;
         if (start < end) {
             // idx = (hIdx * nLoop + nidx) * mLoop + midx: three divisions at
@@ -76,8 +76,8 @@ __aicore__ void einsum_mht_hdt_mhd(GM_ADDR mht, GM_ADDR hdt, GM_ADDR mhd, uint32
             }
         }
     } else {
-        int blockNum = GetBlockNum();
-        int blockIdx = GetBlockIdx();
+        int blockNum = block_num;
+        int blockIdx = block_idx;
         uint32_t coreOffset = 0;
         for (int hIdx = 0; hIdx < (int)h; hIdx++) {
             if (hIdx != 0) {

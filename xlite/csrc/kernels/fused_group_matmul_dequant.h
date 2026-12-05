@@ -71,12 +71,11 @@ public:
                                GM_ADDR out, GM_ADDR outScale, uint32_t n, int64_t kN, int64_t kK,
                                uint32_t startIdx, uint32_t endIdx)
     {
-        // GetTaskRatio() is 1 on the AIC and 2 on the AIV, so walkBlockIdx is
-        // the owning AIC core index on both arms (AIV t -> t/2).
+        // walkBlockIdx = block_idx, the owning AIC core index on both arms.
         GroupTileWalker w;
-        w.Begin(counts, n, startIdx, endIdx, GetBlockIdx() / GetTaskRatio(),
-                static_cast<int64_t>(this->parentM0), static_cast<int64_t>(this->aivN0), kN,
-                std::is_same<Dtype, int4b_t>::value, FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE);
+        w.Begin(counts, n, startIdx, endIdx, block_idx, static_cast<int64_t>(this->parentM0),
+                static_cast<int64_t>(this->aivN0), kN, std::is_same<Dtype, int4b_t>::value,
+                FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE);
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         this->groupMatmulOp.SetFlags();
         int64_t tilesProcessed = 0;

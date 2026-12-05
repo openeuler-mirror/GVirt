@@ -213,7 +213,7 @@ __aicore__ __inline__ void rope_complex_and_cache(
 
     int taskNum = nTokens;
     if (nextCoreOffset) {
-        *nextCoreOffset = (int)((coreOffset + taskNum) % GetBlockNum());
+        *nextCoreOffset = (int)((coreOffset + taskNum) % block_num);
     }
 
     // Fill the vgather index table: byte offsets that interleave the half-split
@@ -265,8 +265,8 @@ __aicore__ __inline__ void rope_complex_and_cache(
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     int curr = 0;
     int baseTokenIdx = -1;
-    uint32_t blockNum = (uint32_t)GetBlockNum();
-    int first = (int)((GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum());
+    uint32_t blockNum = (uint32_t)block_num;
+    int first = (int)((block_idx + block_num - coreOffset) % block_num);
     for (uint32_t index = (uint32_t)first; index < (uint32_t)taskNum; index += blockNum) {
         int token_idx = index;
         if (baseTokenIdx == -1 || token_idx >= baseTokenIdx + maxCnt) {

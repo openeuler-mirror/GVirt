@@ -43,23 +43,23 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     LocalTensor<uint32_t> routingCountUb(TPosition::VECCALC, routingOff + routingTileBytes,
                                          max_token_tile);
 
-    uint32_t experts_local = (experts_end_idx - experts_start_idx) / GetBlockNum();
-    uint32_t experts_remain = (experts_end_idx - experts_start_idx) % GetBlockNum();
+    uint32_t experts_local = (experts_end_idx - experts_start_idx) / block_num;
+    uint32_t experts_remain = (experts_end_idx - experts_start_idx) % block_num;
     uint32_t local_start, local_end;
     if (experts_remain == 0) {
-        local_start = experts_start_idx + experts_local * GetBlockIdx();
+        local_start = experts_start_idx + experts_local * block_idx;
         local_end = local_start + experts_local;
-    } else if (GetBlockIdx() < experts_remain) {
-        local_start = experts_start_idx + experts_local * GetBlockIdx() + GetBlockIdx();
+    } else if (block_idx < experts_remain) {
+        local_start = experts_start_idx + experts_local * block_idx + block_idx;
         local_end = local_start + experts_local + 1;
     } else {
-        local_start = experts_start_idx + experts_local * GetBlockIdx() + experts_remain;
+        local_start = experts_start_idx + experts_local * block_idx + experts_remain;
         local_end = local_start + experts_local;
     }
-    if (GetBlockIdx() == 0) {
+    if (block_idx == 0) {
         local_start = 0;
     }
-    if (GetBlockIdx() == GetBlockNum() - 1) {
+    if (block_idx == block_num - 1) {
         local_end = n_routed_experts;
     }
 
@@ -241,7 +241,7 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
 
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    for (curr_token = GetBlockIdx(); curr_token < n_tokens; curr_token += GetBlockNum()) {
+    for (curr_token = block_idx; curr_token < n_tokens; curr_token += block_num) {
         WaitFlag<HardEvent::MTE3_MTE2>(curr);
         DataCopy(routingUb[curr], routingGm[curr_token * n_routed_experts / 8], routingParams);
         SetFlag<HardEvent::MTE2_S>(curr);
@@ -297,7 +297,7 @@ extern "C" __global__ __aicore__ void permutation(
     CrossCoreSetFlag<0, PIPE_MTE3>(0);
     CrossCoreWaitFlag(0);
 
-    if (GetBlockIdx() == 0) {
+    if (block_idx == 0) {
         permutation2(input, routing_map, output, unp_idx, counts, n_tokens, dim, max_expert_sorted,
                      n_routed_experts, experts_start_idx, experts_end_idx);
     }

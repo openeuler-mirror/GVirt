@@ -36,11 +36,11 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
      * 6. all dims are expected to be multiples of 64 to avoid unexpected overflows
      *
      */
-    uint32_t n_rows_per_core = DIV_ROUND_UP(n_rows, GetBlockNum());
+    uint32_t n_rows_per_core = DIV_ROUND_UP(n_rows, block_num);
     uint32_t rel_block_idx =
-        (GetBlockIdx() + GetBlockNum() - core_offset) % GetBlockNum();  // relative block index
+        (block_idx + block_num - core_offset) % block_num;  // relative block index
     if (next_core_offset) {
-        *next_core_offset = (core_offset + n_rows) % GetBlockNum();
+        *next_core_offset = (core_offset + n_rows) % block_num;
     }
     if (rel_block_idx * n_rows_per_core >= n_rows) {
         return;

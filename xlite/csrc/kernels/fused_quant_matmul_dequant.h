@@ -79,7 +79,7 @@ public:
         this->matmulOp.TaskTilesInit(xQuant, weight, out, bias, deqScale, m, n, k);
         this->matmulOp.SetFlags();
         int64_t tiles = DIV_ROUND_UP(m, m0) * DIV_ROUND_UP(n, n0);
-        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+        for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             this->matmulOp.RunTileByIdx(idx);
             // Rides the FIX pipe queue: fires only after this tile's CopyToGm
             // retired, so the waking AIVs see landed GM data.
@@ -90,7 +90,7 @@ public:
         // AIV block id = get_block_idx()*2 + subblockid: t in [0, 2N), paired
         // AIC = t/2, sub selects which row-half of each m-tile this core
         // dequantizes.
-        int64_t t = GetBlockIdx();
+        int64_t t = block_idx * GetTaskRatio() + GetSubBlockIdx();
         bool isDyn = (quantScaleRec == nullptr);
 
         // ---- stage 1: quantize this AIV's contiguous chunk of rows — even
@@ -128,7 +128,7 @@ public:
         // sub internally.
         int64_t tiles = this->dequantOp.TaskTilesInit(out, outScale, out, num, m, n, true);
         this->dequantOp.SetFlags();
-        for (int64_t tileIdx = t; tileIdx < tiles; tileIdx += GetBlockNum() * GetTaskRatio()) {
+        for (int64_t tileIdx = t; tileIdx < tiles; tileIdx += block_num * GetTaskRatio()) {
             CrossCoreWaitFlag<0x2>(C2V_CROSS_CORE_FLAG);
             this->dequantOp.RunTileByIdx(tileIdx);
         }

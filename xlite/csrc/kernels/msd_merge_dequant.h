@@ -140,7 +140,7 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 
-    for (uint32_t row = GetBlockIdx(); row < m; row += GetBlockNum()) {
+    for (uint32_t row = block_idx; row < m; row += block_num) {
         uint32_t low_row_offset = (2 * row) * n;
         uint32_t high_row_offset = (2 * row + 1) * n;
 

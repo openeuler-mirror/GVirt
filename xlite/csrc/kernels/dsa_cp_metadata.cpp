@@ -39,7 +39,7 @@ extern "C" __global__ __aicore__ void dsa_cp_metadata(
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(cachedLensGm[i]);
     }
     // Keep the global request/block-table order, including zero-length intersections.
-    for (uint32_t i = GetBlockIdx(); i < batch; i += GetBlockNum()) {
+    for (uint32_t i = block_idx; i < batch; i += block_num) {
         uint32_t requestBegin = queryStartLocGm.GetValue(i);
         uint32_t requestLen = queryLensGm.GetValue(i);
         uint32_t intersectionBegin = MAX(requestBegin, shardBegin);
@@ -51,7 +51,7 @@ extern "C" __global__ __aicore__ void dsa_cp_metadata(
         localCachedLensGm.SetValue(
             i, cachedLensGm.GetValue(i) + (localQueryLen ? intersectionBegin - requestBegin : 0));
     }
-    for (uint32_t i = GetBlockIdx(); i < localTokenCapacity; i += GetBlockNum()) {
+    for (uint32_t i = block_idx; i < localTokenCapacity; i += block_num) {
         localSlotMappingGm.SetValue(i, i);
     }
     for (uint32_t i = 0; i < batch; i += 16) {

@@ -145,9 +145,9 @@ public:
 
             // do queryTileSize's QK^T * weight
             for (int idx = 0; idx < taskNum; idx++, totalIdx++) {
-                // AIC-only TU (KERNEL_TYPE_AIC_ONLY): GetBlockIdx()/GetBlockNum()
-                // return the raw block values on the AIC.
-                if (totalIdx % GetBlockNum() != GetBlockIdx()) {
+                // AIC-only TU (KERNEL_TYPE_AIC_ONLY): block_idx/block_num are
+                // the raw block values.
+                if (totalIdx % block_num != block_idx) {
                     continue;
                 }
                 int kvIdx = idx % kvNum;

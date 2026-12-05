@@ -35,7 +35,7 @@ extern "C" __global__ __aicore__ void dsa_cp_reorder_wo(GM_ADDR input, GM_ADDR o
     bool hasPending = false;
     uint64_t pendDstOff = 0;
     uint32_t pendBytes = 0;
-    for (uint64_t task = GetBlockIdx(); task < tasks; task += GetBlockNum()) {
+    for (uint64_t task = block_idx; task < tasks; task += block_num) {
         const uint64_t dstBlock = task / tilesPerBlock;
         const uint64_t offset = (task % tilesPerBlock) * bufBytes;
         const uint64_t rank = dstBlock % ranks;

@@ -68,8 +68,8 @@ public:
         ringSync.Init(sync);
 
         // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins (here
-        // and in the RunAic/RunAiv task split) because GetBlockIdx() is
-        // subblock-flattened on the AIV but raw on the AIC, and swapping them
+        // and in the RunAic/RunAiv task split) because the AscendC block-id
+        // API is subblock-flattened on the AIV but raw on the AIC, and swapping them
         // breaks the task split and the ffts cross-core relay.
         // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
         this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
@@ -182,7 +182,7 @@ public:
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                            "kv [%u - %u)} use %d temp buf: QK\n",
-                           GetBlockIdx(), batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
+                           block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, kvOffset, kvOffset + kvLen, curr);
                 aicHelper.RunAicQK(q[mhOffset], swaKCache, compressKCache, swaBt, compressBt,
                                    absQueryStart, queryTaskLen, kvOffset, kvLen, calcLen, calcLen,
@@ -194,7 +194,7 @@ public:
                     CrossCoreWaitFlag(2);
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                                "kv [%u - %u)} use %d temp buf: SV\n",
-                               GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                               block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
                     aicHelper.RunAicSV(qk[last], swaKCache, lastCompressKCache, lastSwaBt,
@@ -228,7 +228,7 @@ public:
             CrossCoreWaitFlag(2);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                        "kv [%u - %u)} use %d temp buf: SV\n",
-                       GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                       block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
             aicHelper.RunAicSV(qk[last], swaKCache, lastCompressKCache, lastSwaBt, lastCompressBt,

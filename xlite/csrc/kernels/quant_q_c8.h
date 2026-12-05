@@ -130,7 +130,7 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t curr = 0;
-    for (uint32_t row = (uint32_t)GetBlockIdx(); row < rows; row += (uint32_t)GetBlockNum()) {
+    for (uint32_t row = (uint32_t)block_idx; row < rows; row += (uint32_t)block_num) {
         // row + headWeight GM -> UB (slot curr returned two rows back)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         CopyGmToUbufAligned(qRowUb[curr], qGm[(uint64_t)row * dim], dim * sizeof(dtype));

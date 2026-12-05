@@ -558,8 +558,8 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         key_cache_stride = MAX(key_cache_stride, block_size * kv_size);
         value_cache_stride = MAX(value_cache_stride, block_size * kv_size);
-        for (uint32_t loop1 = (GetBlockIdx() + processed_num_tokens), ping = 1;
-             loop1 < (processed_num_tokens + iter_posslot_num); loop1 += GetBlockNum()) {
+        for (uint32_t loop1 = (block_idx + processed_num_tokens), ping = 1;
+             loop1 < (processed_num_tokens + iter_posslot_num); loop1 += block_num) {
             auto event_id = ping == 1 ? EVENT_ID0 : EVENT_ID1;
             poslot_idx = loop1 - processed_num_tokens;
 

@@ -99,7 +99,7 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
     SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
     int curr = 0;
-    for (uint32_t tok = GetBlockIdx(); tok < m; tok += uint32_t(GetBlockNum())) {
+    for (uint32_t tok = block_idx; tok < m; tok += uint32_t(block_num)) {
         // Load per-token scalar tables post[H]/comb[H*H].
         CopyGmToUbufAligned(postU, postGm[tok * hcMult], postBytes);
         CopyGmToUbufAligned(combU, combGm[tok * hcMult * hcMult], combBytes);

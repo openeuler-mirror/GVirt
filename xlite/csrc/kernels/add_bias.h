@@ -57,7 +57,7 @@ public:
             yFp32Local = yLocal;
         }
 
-        for (uint32_t loop = GetBlockIdx(); loop < rowNum; loop += GetBlockNum()) {
+        for (uint32_t loop = block_idx; loop < rowNum; loop += block_num) {
             CopyIn(loop);
             Compute(loop, yFp32Local);
             CopyOut(loop);

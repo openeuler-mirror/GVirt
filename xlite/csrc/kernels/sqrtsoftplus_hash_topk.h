@@ -176,7 +176,7 @@ public:
         }
 
         int curr = 0;
-        for (int tokenIdx = GetBlockIdx(); tokenIdx < (int)nTokens; tokenIdx += GetBlockNum()) {
+        for (int tokenIdx = block_idx; tokenIdx < (int)nTokens; tokenIdx += block_num) {
             FetchInputs(tokenIdx, curr);
             CalcScores();
             if (hash) {

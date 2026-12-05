@@ -117,8 +117,8 @@ public:
             for (uint32_t i = 0; i < dim1; i += 16 * tileDim1) {
                 padDim1 = (i + tileDim1 * 16 > dim1) ? i + tileDim1 * 16 - dim1 : 0;
                 for (uint32_t j = 0; j < dim2; j += 16 * tileDim2) {
-                    aivCnt = (aivCnt + 1) % GetBlockNum();
-                    if (aivCnt % GetBlockNum() != GetBlockIdx())
+                    aivCnt = (aivCnt + 1) % block_num;
+                    if (aivCnt % block_num != block_idx)
                         continue;
                     padDim2 = (j + tileDim2 * 16 > dim2) ? j + tileDim2 * 16 - dim2 : 0;
                     CopyIn(b, i, j, ping);

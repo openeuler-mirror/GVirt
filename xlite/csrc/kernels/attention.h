@@ -52,8 +52,8 @@ public:
         this->groupMemSize = headNumInGroup * headSize;
 
         // block_idx/block_num stay raw CCE builtins: Init and the task rotation
-        // run on both the AIC and the AIV, where GetBlockIdx() differs
-        // (subblock-flattened on the AIV vs. raw block id on the AIC), so the
+        // run on both the AIC and the AIV, where the AscendC block-id API
+        // differs (subblock-flattened on the AIV vs. raw block id on the AIC), so the
         // AscendC form would desynchronize the ping-pong split and the
         // CrossCore (ffts) handshake. GetSubBlockIdx() is 1:1 with
         // get_subblockid() and safe everywhere.
@@ -137,7 +137,7 @@ public:
                 uint32_t calcLen = cachedLen + queryTaskStart + queryTaskLen;
                 dbg_printf("block%d: batch %d query start %u query [%u - %u) do QK kvHeadIdx %u "
                            "calcLen %u, use %d qk buf\n",
-                           GetBlockIdx(), batchIdx, queryStart, queryTaskOffset,
+                           block_idx, batchIdx, queryStart, queryTaskOffset,
                            queryTaskOffset + queryTaskLen, kvHeadIdx, calcLen, curr);
                 aicHelper.RunAicQK(input[qOffset], this->kCache, queryTaskLen, kvHeadIdx,
                                    blockTable, 0, calcLen, qk[curr]);
@@ -147,8 +147,8 @@ public:
                     // wait vector softmax done
                     CrossCoreWaitFlag(1);
                     // do softmax * V
-                    dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n",
-                               GetBlockIdx(), lastkvHeadIdx, lastCalcLen, lastQkIdx);
+                    dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n", block_idx,
+                               lastkvHeadIdx, lastCalcLen, lastQkIdx);
                     aicHelper.RunAicSV(qk[lastQkIdx], this->vCache, lastQueryTaskLen, lastkvHeadIdx,
                                        lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true,
                                        this->zeroGm);
@@ -171,7 +171,7 @@ public:
         // do last softmax * V
         if (needDoSV != 0) {
             CrossCoreWaitFlag(1);
-            dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n", GetBlockIdx(),
+            dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n", block_idx,
                        lastkvHeadIdx, lastCalcLen, lastQkIdx);
             aicHelper.RunAicSV(qk[lastQkIdx], this->vCache, lastQueryTaskLen, lastkvHeadIdx,
                                lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true,

@@ -22,7 +22,7 @@ extern "C" __global__ __aicore__ void dsa_cp_write_kv_cache_by_slot(
     // buffer serves all tokens and all row segments.
     LocalTensor<uint8_t> buffer(TPosition::VECCALC, 0, UB_SIZE);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    for (uint32_t t = GetBlockIdx(); t < numTokens; t += GetBlockNum()) {
+    for (uint32_t t = block_idx; t < numTokens; t += block_num) {
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(slotMappingGm[t]);
         int32_t slot = slotMappingGm.GetValue(t);
         if (slot < 0) {

@@ -48,7 +48,7 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);  // t1_dtype is free (initial)
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);  // t2_dtype is free (initial)
 
-    for (uint32_t process = GetBlockIdx(); process < process_num; process += GetBlockNum()) {
+    for (uint32_t process = block_idx; process < process_num; process += block_num) {
         // --- MTE2 pipeline: load x from GM to UB ---
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);  // wait for V to release t1_dtype
         DataCopy(t1_dtype, xGm[process * y_numel], copy_len);

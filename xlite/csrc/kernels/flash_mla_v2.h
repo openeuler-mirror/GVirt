@@ -59,7 +59,7 @@ public:
         ringSync.Init(sync);
 
         // MIX_AIC_1_2 kernel: keep raw block_idx/block_num builtins here and in
-        // the RunAic/RunAiv task splits. AscendC GetBlockIdx() returns a
+        // the RunAic/RunAiv task splits. The AscendC block-id API returns a
         // subblock-flattened id on the AIV but the raw block id on the AIC;
         // the task split and the qk/sv ping-pong workspace addressing must
         // agree on the raw id on both sides.
@@ -166,7 +166,7 @@ public:
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                            "kv [%u - %u)} use %d temp buf: QK\n",
-                           GetBlockIdx(), batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
+                           block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, kvOffset, kvOffset + kvLen, curr);
                 aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], batchKCache, batchPeCache,
                                    queryTaskLen, blockTable, kvOffset, kvLen, qk[curr]);
@@ -178,7 +178,7 @@ public:
                     // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                                "kv [%u - %u)} use %d temp buf: SV\n",
-                               GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                               block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, kvOffset,
                                kvOffset + kvLen, last);
                     aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable,
@@ -206,7 +206,7 @@ public:
             CrossCoreWaitFlag(2);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                        "kv [%u - %u)} use %d temp buf: SV\n",
-                       GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                       block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
             aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable, lastKvOffset,

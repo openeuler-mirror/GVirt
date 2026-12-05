@@ -74,8 +74,8 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
     uint64_t pendGbo = 0;
     uint32_t pendSize = 0;
 
-    for (uint64_t gbo = (uint64_t)GetBlockIdx() * segBufSize; gbo < totalBytes;
-         gbo += (uint64_t)GetBlockNum() * segBufSize) {
+    for (uint64_t gbo = (uint64_t)block_idx * segBufSize; gbo < totalBytes;
+         gbo += (uint64_t)block_num * segBufSize) {
         uint32_t remain =
             (uint32_t)((gbo + segBufSize > totalBytes) ? totalBytes - gbo : segBufSize);
 

@@ -112,7 +112,8 @@ __aicore__ inline void GetSwizzledMNBlockIdx(int32_t loopIdx, int32_t mLoop, int
 
 // Both sides MUST seed Begin() with the same m0 (the AIC tile m — the AIV
 // passes parentM0), n0, kN and the same int4Packed expression; n0 must be > 0.
-// GetBlockNum() returns the AIC core count on both sides of a MIX launch.
+// block_num is the raw block count — the AIC core count on both sides of a
+// MIX launch (the AscendC block-count API returns the same raw value).
 //
 // NextTile() is pure traversal: it hands out this core's tiles and never
 // touches the cross-core flag — the fused shells bracket each tile with the
@@ -148,7 +149,7 @@ struct GroupTileWalker {
         this->endIdx = endIdx;
         this->i = startIdx;
         this->walkBlockIdx = walkBlockIdx;
-        this->blockNum = GetBlockNum();
+        this->blockNum = block_num;
         this->m0 = m0;
         this->n0 = n0;
         this->kN = kN;

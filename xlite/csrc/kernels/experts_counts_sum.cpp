@@ -51,19 +51,19 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     // ----- work distribution -----
     uint32_t row_start, row_end;
     {
-        uint32_t remain = ep_size % GetBlockNum();
-        uint32_t avg = ep_size / GetBlockNum();
-        if (GetBlockIdx() < remain) {
-            row_start = GetBlockIdx() * avg + GetBlockIdx();
+        uint32_t remain = ep_size % block_num;
+        uint32_t avg = ep_size / block_num;
+        if (block_idx < remain) {
+            row_start = block_idx * avg + block_idx;
             row_end = row_start + avg + 1;
         } else {
-            row_start = GetBlockIdx() * avg + remain;
+            row_start = block_idx * avg + remain;
             row_end = row_start + avg;
         }
     }
 
     // pick Phase 2 block: first idle block, or block 0 if none idle
-    uint32_t phase2Block = (ep_size < GetBlockNum()) ? ep_size : 0;
+    uint32_t phase2Block = (ep_size < block_num) ? ep_size : 0;
 
     GlobalTensor<uint32_t> inputGm;
     inputGm.SetGlobalBuffer((__gm__ uint32_t *)experts_counts_input);
@@ -116,7 +116,7 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
             // transitively: it already waits for the Duplicate through V_S.
             // The first iteration of every block sees an empty MTE3 queue, so
             // the flag fires immediately there (issue #45: multi-row blocks
-            // only exist once ep_size > GetBlockNum(), which is also when
+            // only exist once ep_size > block_num, which is also when
             // this window opens).
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
@@ -146,11 +146,11 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     }
 
     // ----- Phase 2: one block computes experts_counts_output -----
-    if (GetBlockIdx() == phase2Block) {
+    if (block_idx == phase2Block) {
         uint32_t input_bytes = ep_size * n_routed_experts * sizeof(uint32_t);
 
         // Both Phase 2 buffers base at phase1Bytes (UB isolation, issue #45
-        // / r1 review): on the same-block path (ep_size >= GetBlockNum(),
+        // / r1 review): on the same-block path (ep_size >= block_num,
         // phase2Block = 0, which also ran Phase 1) the MTE2 load below and
         // the Duplicate only touch [phase1Bytes, off), disjoint from the
         // Phase 1 window [0, phase1Bytes) that the write-out may still be

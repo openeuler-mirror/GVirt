@@ -131,7 +131,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     int curr = 0;
     const bool broadcast = (gateDim == 1 && !siluGate);
 
-    for (uint32_t token = GetBlockIdx(); token < numTokens; token += uint32_t(GetBlockNum())) {
+    for (uint32_t token = block_idx; token < numTokens; token += uint32_t(block_num)) {
         float sig = 0.0f;
         if (broadcast) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);

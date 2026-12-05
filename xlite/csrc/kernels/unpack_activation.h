@@ -180,10 +180,10 @@ __aicore__ inline void unpack_activation(GM_ADDR act_packed, GM_ADDR act_out, ui
     PipeBarrier<PIPE_V>();
 
     // Number of rows this block processes.
-    if (GetBlockIdx() >= m) {
+    if (block_idx >= m) {
         return;
     }
-    uint32_t n = (m - GetBlockIdx() + GetBlockNum() - 1) / GetBlockNum();
+    uint32_t n = (m - block_idx + block_num - 1) / block_num;
 
     // Three-stage decoupled pipeline: iteration i does
     //   store(i-1) ∥ load(i+1) ∥ compute(i)
@@ -195,14 +195,14 @@ __aicore__ inline void unpack_activation(GM_ADDR act_packed, GM_ADDR act_out, ui
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 
     // row tracks the GM row being computed in the current iteration.
-    uint32_t row = GetBlockIdx();
+    uint32_t row = block_idx;
     uint32_t eid = 0;
     uint32_t other = 1 - eid;
 
     // ---- Prologue: load row 0 (and row 1 if n >= 2), compute row 0 ----
     unpack_load(in_bufs, packed_gm, row, k, eid);
     if (n >= 2) {
-        unpack_load(in_bufs, packed_gm, row + GetBlockNum(), k, other);
+        unpack_load(in_bufs, packed_gm, row + block_num, k, other);
     }
     unpack_compute(in_i16_bufs, in_bufs, out_low_bufs, out_high_bufs, low_and_i16, low_and_s8,
                    work_fp16, fp16_buf, vand_mask, fp16_rep, int16_rep, eid);
@@ -211,16 +211,16 @@ __aicore__ inline void unpack_activation(GM_ADDR act_packed, GM_ADDR act_out, ui
     for (uint32_t i = 1; i < n; ++i) {
         other = eid;
         eid = 1 - eid;
-        row += GetBlockNum();
+        row += block_num;
 
         // 1. Store row (i-1) — dispatch MTE3 before V's wait, so MTE3 works
         //    even while V is blocked.
-        unpack_store(low_gm, out_low_s8_bufs, out_high_s8_bufs, row - GetBlockNum(), k_half, other);
+        unpack_store(low_gm, out_low_s8_bufs, out_high_s8_bufs, row - block_num, k_half, other);
 
         // 2. Load row (i+1) — dispatch MTE2 before V's wait, so MTE2 prefetches
         //    the next input while V computes the current row.
         if (i + 1 < n) {
-            unpack_load(in_bufs, packed_gm, row + GetBlockNum(), k, other);
+            unpack_load(in_bufs, packed_gm, row + block_num, k, other);
         }
 
         // 3. Compute row (i) — V may block on WaitFlag, but MTE2/MTE3 already

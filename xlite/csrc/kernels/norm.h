@@ -149,7 +149,7 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
 
-    for (uint32_t tok = GetBlockIdx(); tok < token_num; tok += (uint32_t)GetBlockNum()) {
+    for (uint32_t tok = block_idx; tok < token_num; tok += (uint32_t)block_num) {
         const uint64_t inElemOff = (uint64_t)tok * in_step;
         // out_step is an element count passed by the host (op.cpp sends
         // out.shape[1]). The cast path addresses through the Dtype-typed
@@ -291,7 +291,7 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
                                       reinterpret_cast<__gm__ Dtype *>(output), token_num, norm_dim,
                                       norm_eps, in_step, out_step, outFp32);
         if (nextCoreOffset) {
-            *nextCoreOffset = (coreOffset + token_num) % GetBlockNum();
+            *nextCoreOffset = (coreOffset + token_num) % block_num;
         }
         return;
     }
@@ -405,10 +405,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     int inCurr = 0;
     int outCurr = 0;
 
-    if (token_num >= GetBlockNum() ||
-        (GetBlockIdx() >= coreOffset && GetBlockIdx() < coreOffset + token_num) ||
-        (GetBlockIdx() < coreOffset &&
-         GetBlockIdx() < ((coreOffset + token_num) % GetBlockNum()))) {
+    if (token_num >= block_num || (block_idx >= coreOffset && block_idx < coreOffset + token_num) ||
+        (block_idx < coreOffset && block_idx < ((coreOffset + token_num) % block_num))) {
         if (weight) {
             DataCopy(in[inCurr], weightGm, copy_count_per_norm);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
@@ -460,12 +458,12 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     }
 
     if (nextCoreOffset) {
-        *nextCoreOffset = (coreOffset + token_num) % GetBlockNum();
+        *nextCoreOffset = (coreOffset + token_num) % block_num;
     }
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
-    int first = (int)((GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum());
-    for (uint32_t loop = first; loop < token_num; loop += (uint32_t)GetBlockNum()) {
+    int first = (int)((block_idx + block_num - coreOffset) % block_num);
+    for (uint32_t loop = first; loop < token_num; loop += (uint32_t)block_num) {
         uint32_t block = 0, block_offset = 0;
         if (need_cache) {
             uint32_t slot_idx = (uint32_t)slotMappingGm.GetValue(loop);

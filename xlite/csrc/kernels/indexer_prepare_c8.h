@@ -648,7 +648,7 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
                                           bool isLong, float normEps)
 {
     // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2 kernel and
-    // AscendC GetBlockIdx() returns a subblock-flattened index on the AIV
+    // the AscendC block-id API returns a subblock-flattened index on the AIV
     // (get_block_idx() * get_subblockdim() + get_subblockid()) while the AIC sees the
     // raw block id - the two sides disagree, the task/workspace/CrossCore* (ffts)
     // choreography desynchronizes and the cross-core barrier deadlocks. They are only
