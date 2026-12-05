@@ -30,7 +30,7 @@ public:
     // strategy does not align well with that of matmul, it is preferable to
     // complete the fusion operator in a single submission, with each AIV
     // processing multiple consecutive rows.
-    // Notice: In the Mix operator, GetBlockNum is determined by the number
+    // Notice: In the Mix operator, block_num is determined by the number
     // of AICs. Therefore, taskRatio is required to supplement the actual
     // number of AIVs. This is not required for the AIV operator.
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR x, GM_ADDR scales, GM_ADDR z,
@@ -49,7 +49,7 @@ public:
             this->m = m;
         }
         this->k = k;
-        this->tileRows = DIV_ROUND_UP(this->m, GetBlockNum() * taskRatio);
+        this->tileRows = DIV_ROUND_UP(this->m, block_num * taskRatio);
         this->isSingleRow = (this->tileRows == 1);
 
         constexpr uint32_t align = VECTOR_REPEAT_BYTESIZE / sizeof(dtype);
@@ -82,7 +82,7 @@ public:
     {
         int64_t tiles = TaskTilesInit(x, scale, out, pnumTokens, m, k);
         SetFlags();
-        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+        for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
         WaitFlags();

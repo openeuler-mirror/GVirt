@@ -63,8 +63,8 @@ public:
         this->topK = topkIndices != nullptr ? topK : 0;
 
         // MIX_AIC_1_2 kernel: keep raw block_idx/block_num builtins here.
-        // AscendC GetBlockIdx() returns a subblock-flattened id on the AIV but
-        // the raw block id on the AIC, and the qk ping-pong workspace below
+        // The AscendC block-id API returns a subblock-flattened id on the AIV
+        // but the raw block id on the AIC, and the qk ping-pong workspace below
         // must be addressed identically by the AIC writer and the AIV reader.
         this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
         this->qk[1].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
@@ -124,8 +124,8 @@ public:
             }
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
             int taskNum = queryNum;
-            int firstCore = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
-            for (int idx = firstCore; idx < taskNum; idx += GetBlockNum()) {
+            int firstCore = (block_idx + block_num - coreOffset) % block_num;
+            for (int idx = firstCore; idx < taskNum; idx += block_num) {
                 int queryIdx = idx;
                 int queryTaskLen = queryTileSize;
                 int queryTaskStart = queryIdx * queryTileSize;
@@ -155,7 +155,7 @@ public:
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                            " use %d temp buf: QK\n",
-                           GetBlockIdx(), batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
+                           block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, calcLen, curr);
                 aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], batchKCache, batchPeCache,
                                    queryTaskLen, blockTable, 0, calcLen, qk[curr]);
@@ -167,7 +167,7 @@ public:
                     // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                                " use %d temp buf: SV\n",
-                               GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                               block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastCalcLen, last);
                     aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable, 0,
                                        lastCalcLen, oAbsorb[lastAbsorbOffset]);
@@ -185,7 +185,7 @@ public:
 
                 curr = 1 - curr;
             }
-            coreOffset = (coreOffset + taskNum) % GetBlockNum();
+            coreOffset = (coreOffset + taskNum) % block_num;
             queryStart = -1;
             cachedLen = -1;
         }
@@ -195,7 +195,7 @@ public:
             CrossCoreWaitFlag(1);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                        " use %d temp buf: SV\n",
-                       GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                       block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastCalcLen, last);
             aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable, 0,
                                lastCalcLen, oAbsorb[lastAbsorbOffset]);
@@ -243,8 +243,8 @@ public:
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
             int taskNum = queryNum;
             // Raw block_idx/block_num (MIX exception, see Init): the AIC side of
-            // this same partition uses GetBlockIdx(), which returns the raw
-            // block id on the AIC, so both sides agree on the task assignment.
+            // this same partition also uses the raw builtins, so both sides
+            // agree on the task assignment.
             int firstCore = (block_idx + block_num - coreOffset) % block_num;
             for (int idx = firstCore; idx < taskNum; idx += block_num) {
                 int queryIdx = idx;

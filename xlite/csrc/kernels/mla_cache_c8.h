@@ -158,7 +158,7 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     uint32_t eid = 1;
-    for (uint32_t row = GetBlockIdx(); row < tokens; row += GetBlockNum()) {
+    for (uint32_t row = block_idx; row < tokens; row += block_num) {
         int32_t slot = slotsGm.GetValue(row);
         if (slot < 0) {
             continue;

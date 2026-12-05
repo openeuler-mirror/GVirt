@@ -103,8 +103,10 @@ public:
         int64_t tileCount =
             TaskTilesInit(x, y, z, bias, deqScale, outScale, num, m, n, k, xSrcDValue, zDstDValue);
         int64_t tilesProcessed = 0;
-        for (int64_t tileIdx = GetBlockIdx(); tileIdx < tileCount;
-             tileIdx += GetBlockNum() * GetTaskRatio()) {
+        // Flattened worker id: raw block_idx on the AIC (GetTaskRatio() is 1,
+        // GetSubBlockIdx() is 0), 2*block_idx + sub on the AIV.
+        for (int64_t tileIdx = block_idx * GetTaskRatio() + GetSubBlockIdx(); tileIdx < tileCount;
+             tileIdx += block_num * GetTaskRatio()) {
             RunTileByIdx(tileIdx, tilesProcessed);
             tilesProcessed++;
         }

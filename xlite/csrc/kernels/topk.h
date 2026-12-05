@@ -176,7 +176,7 @@ public:
             uint32_t cachedLen = *(__ubuf__ uint32_t *)cachedLensInUb.GetPhyAddr(batchIdx);
             uint32_t len = queryLen + cachedLen;
             for (int queryIdx = 0; queryIdx < queryLen; queryIdx++, mIdx++) {
-                if (mIdx % GetBlockNum() != GetBlockIdx()) {
+                if (mIdx % block_num != block_idx) {
                     continue;
                 }
                 PipeBarrier<PIPE_ALL>();

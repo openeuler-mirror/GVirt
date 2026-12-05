@@ -206,7 +206,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID6);
 
     int curr = 0;
-    for (uint32_t work = GetBlockIdx(); work < totalWork; work += uint32_t(GetBlockNum())) {
+    for (uint32_t work = block_idx; work < totalWork; work += uint32_t(block_num)) {
         const uint32_t token = work / hcMult;
         const uint32_t branch = work % hcMult;
         const uint32_t branchDimOff = branch * dim;

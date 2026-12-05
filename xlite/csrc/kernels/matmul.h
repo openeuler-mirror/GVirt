@@ -261,7 +261,7 @@ public:
     {
         SetFlags();
         int64_t tiles = TaskTilesInit(x, y, z, bias, deqScale, m, n, k, xSrcDValue, zDstDValue);
-        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+        for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
         WaitFlags();

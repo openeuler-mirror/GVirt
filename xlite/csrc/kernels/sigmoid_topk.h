@@ -160,7 +160,7 @@ public:
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        for (int tokenIdx = GetBlockIdx(); tokenIdx < nTokens; tokenIdx += GetBlockNum()) {
+        for (int tokenIdx = block_idx; tokenIdx < nTokens; tokenIdx += block_num) {
             InitOutBuf();
             CopyInScores(tokenIdx);
             CalcSigmoid();

@@ -239,7 +239,7 @@ public:
         int64_t tiles =
             TaskTilesInit(kCache, peCache, blockTables, topkIndices, queryStartLoc, queryLens,
                           cachedLens, kDenseCache, peDenseCache, batch, scaleCache);
-        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+        for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
         WaitFlags();

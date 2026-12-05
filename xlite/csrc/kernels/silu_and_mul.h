@@ -33,11 +33,11 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
 
     // split the matrix in a row-major manner such that each row (2 * dim elements) is contained in
     // a single block
-    int32_t block_dims = static_cast<int32_t>(GetBlockNum());
+    int32_t block_dims = static_cast<int32_t>(block_num);
     int32_t tokens_per_block = DIV_ROUND_UP(num_tokens, block_dims);
 
     // calculate actual batch size == how many tokens (rows) are handled in current block
-    int32_t tokens_copied = tokens_per_block * static_cast<int32_t>(GetBlockIdx());
+    int32_t tokens_copied = tokens_per_block * static_cast<int32_t>(block_idx);
     int32_t tokens_to_copy = tokens_per_block;
     if (tokens_copied + tokens_to_copy > num_tokens) {
         tokens_to_copy = num_tokens - tokens_copied;

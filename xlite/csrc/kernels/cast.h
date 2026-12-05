@@ -42,14 +42,13 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
     // tile_size must align to 32B in output granularity; unaligned interior splits make the
     // block-rounded GM write spill stale UB tail lanes into the next core's region (16B corruption)
     uint32_t elem_per_blk = BLOCK_SIZE / sizeof(TarType);
-    uint32_t tile_size =
-        length <= max_num * GetBlockNum() ? DIV_ROUND_UP(length, GetBlockNum()) : max_num;
+    uint32_t tile_size = length <= max_num * block_num ? DIV_ROUND_UP(length, block_num) : max_num;
     tile_size = DIV_ROUND_UP(tile_size, elem_per_blk) * elem_per_blk;
     uint32_t process_num = DIV_ROUND_UP(length, tile_size);
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    for (uint32_t process = GetBlockIdx(); process < process_num; process += GetBlockNum()) {
+    for (uint32_t process = block_idx; process < process_num; process += block_num) {
         uint32_t actual_len =
             length - process * tile_size >= tile_size ? tile_size : length - process * tile_size;
         // The cast spans the full repeat envelope (cast_repeat x 64 fp32 lanes

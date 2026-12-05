@@ -88,7 +88,7 @@ __aicore__ void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output
     }
 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    for (curr_token = GetBlockIdx(); curr_token < n_tokens; curr_token += GetBlockNum()) {
+    for (curr_token = block_idx; curr_token < n_tokens; curr_token += block_num) {
         DataCopy(routingUb, routingGm[curr_token * n_routed_experts / 8], routingParams);
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             DataCopy(wBf16Ub, wBf16Gm[curr_token * n_routed_experts], weightsParams);

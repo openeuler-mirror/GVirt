@@ -340,7 +340,7 @@ public:
             return;
         }
         LoadFloatVec(apeF, ape, poolBlocksF);
-        for (uint32_t ti = GetBlockIdx(); ti < numTokens; ti += GetBlockNum()) {
+        for (uint32_t ti = block_idx; ti < numTokens; ti += block_num) {
             ProcessOneToken(ti);
         }
     }
@@ -498,7 +498,7 @@ public:
             return;
         }
         uint32_t total = numReqs * cap;
-        for (uint32_t pid = GetBlockIdx(); pid < total; pid += GetBlockNum()) {
+        for (uint32_t pid = block_idx; pid < total; pid += block_num) {
             ProcessOneRow(pid);
         }
     }

@@ -415,7 +415,7 @@ public:
         SetFlag<HardEvent::S_V>(EVENT_ID1);
         WaitFlag<HardEvent::S_V>(EVENT_ID1);
 
-        for (int t = (int)GetBlockIdx(); t < totalTiles; t += (int)GetBlockNum()) {
+        for (int t = (int)block_idx; t < totalTiles; t += (int)block_num) {
             uint64_t c0 = (uint64_t)t * kChanTile;
             // Weight tile [64][K] -> w_f, loaded once per tile, reused across batch.
             if constexpr (std::is_same<Dtype, float>::value) {
@@ -464,7 +464,7 @@ public:
         // Hand the scalar-written table to V once for the whole prefill task loop.
         SetFlag<HardEvent::S_V>(EVENT_ID1);
         WaitFlag<HardEvent::S_V>(EVENT_ID1);
-        for (uint32_t task = GetBlockIdx(); task < batch * tiles; task += GetBlockNum()) {
+        for (uint32_t task = block_idx; task < batch * tiles; task += block_num) {
             uint32_t b = task / tiles;
             uint64_t c0 = (task % tiles) * kChanTile;
             // Conv page/row selector: C == 1 uses the legacy col-0 page,

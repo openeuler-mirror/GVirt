@@ -82,8 +82,8 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
     uint64_t pendDstOff = 0;  // flat output offset of the sub-segment awaiting write
     uint32_t pendSize = 0;
 
-    for (uint64_t bo = (uint64_t)GetBlockIdx() * segBufSize; bo < totalBytes;
-         bo += (uint64_t)GetBlockNum() * segBufSize) {
+    for (uint64_t bo = (uint64_t)block_idx * segBufSize; bo < totalBytes;
+         bo += (uint64_t)block_num * segBufSize) {
         uint32_t remain = (uint32_t)((bo + segBufSize > totalBytes) ? totalBytes - bo : segBufSize);
 
         // Read sub-segments of [bo, bo+remain) from scattered inputs into

@@ -71,7 +71,7 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     uint64_t pendDst = 0;
     uint32_t pendSize = 0;
 
-    for (uint64_t seg = (uint64_t)GetBlockIdx(); seg < totalSegs; seg += (uint64_t)GetBlockNum()) {
+    for (uint64_t seg = (uint64_t)block_idx; seg < totalSegs; seg += (uint64_t)block_num) {
         uint64_t t = seg / nVHeads;
         uint32_t hv = (uint32_t)(seg % nVHeads);
         uint32_t kh = hv / expand;

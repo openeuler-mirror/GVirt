@@ -115,7 +115,7 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t curr = 0;
-    for (uint32_t row = GetBlockIdx(); row < rows; row += GetBlockNum()) {
+    for (uint32_t row = block_idx; row < rows; row += block_num) {
         // row + slot GM -> UB (slot curr returned two rows back)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         CopyGmToUbufAligned(xRow[curr], xGm[static_cast<uint64_t>(row) * dim], dim * sizeof(dtype));

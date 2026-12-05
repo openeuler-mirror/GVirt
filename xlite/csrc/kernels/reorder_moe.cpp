@@ -27,13 +27,13 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
 
     // distribute pairs across blocks
     uint32_t pairStart, pairEnd;
-    uint32_t remain = numPairs % GetBlockNum();
-    uint32_t avg = numPairs / GetBlockNum();
-    if (GetBlockIdx() < remain) {
-        pairStart = GetBlockIdx() * avg + GetBlockIdx();
+    uint32_t remain = numPairs % block_num;
+    uint32_t avg = numPairs / block_num;
+    if (block_idx < remain) {
+        pairStart = block_idx * avg + block_idx;
         pairEnd = pairStart + avg + 1;
     } else {
-        pairStart = GetBlockIdx() * avg + remain;
+        pairStart = block_idx * avg + remain;
         pairEnd = pairStart + avg;
     }
 

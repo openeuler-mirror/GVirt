@@ -54,7 +54,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
-    uint32_t first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
+    uint32_t first = (block_idx + block_num - coreOffset) % block_num;
     if (first >= tokens) {
         return;
     }
@@ -208,14 +208,14 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     }
     SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
-    uint32_t taskNum = DIV_ROUND_UP(tokens - first, GetBlockNum());
+    uint32_t taskNum = DIV_ROUND_UP(tokens - first, block_num);
     for (uint32_t task = 0; task < taskNum; ++task) {
         uint32_t curr = task % PINGPONG_BUF_NUM;
-        uint32_t row = first + task * GetBlockNum();
+        uint32_t row = first + task * block_num;
         int32_t nextSlot = -1;
         if (task + 1 < taskNum) {
             uint32_t next = 1 - curr;
-            uint32_t nextRow = row + GetBlockNum();
+            uint32_t nextRow = row + block_num;
             nextSlot = slotsGm.GetValue(nextRow);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + next);
             if (nextSlot >= 0 || attnNormKvc) {

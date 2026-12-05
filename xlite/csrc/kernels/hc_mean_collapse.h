@@ -80,7 +80,7 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
     const int totalRep = hcMult * vecRep;              // fp32 repeats over [hcMult, hidden]
     const uint32_t dBytes = hidden * sizeof(Dtype);
 
-    for (uint32_t process = GetBlockIdx(); process < m; process += GetBlockNum()) {
+    for (uint32_t process = block_idx; process < m; process += block_num) {
         const uint64_t xBase = (uint64_t)process * hcMult * hidden;  // row's stream 0 offset
         const uint64_t yRow = (uint64_t)process * hidden;
 

@@ -239,7 +239,7 @@ public:
     {
         SetFlags();
         int64_t tiles = TaskTilesInit(in, scale, out, pnumTokens, m, n, false);
-        for (int64_t idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum()) {
+        for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
         WaitFlags();
@@ -252,16 +252,16 @@ public:
     // the empty-tail skips inside still consume one wait per handed-out tile,
     // matching the AIC's set count. Preconditions: TaskTilesInit has bound the
     // GM buffers and the row stride (n = kN; its flat grid is unused), and the
-    // walker was seeded with walkBlockIdx = GetBlockIdx() / 2 (parent AIC of
+    // walker was seeded with walkBlockIdx = block_idx (parent AIC of
     // the MIX_AIC_1_2 pair), m0 = the AIC m-tile and n0 = this->n0. The row
-    // half is sub = GetBlockIdx() % 2.
+    // half is sub = GetSubBlockIdx().
     __aicore__ inline void RunGroupExpertTile(GroupTileWalker &w)
     {
         int64_t parentM0 = w.m0;
         int64_t halfM0 = static_cast<int64_t>(this->m0);
         int64_t n0 = static_cast<int64_t>(this->n0);
         int64_t kN = static_cast<int64_t>(this->n);
-        int64_t sub = GetBlockIdx() % 2;
+        int64_t sub = GetSubBlockIdx();
         // Signed locals: localRows goes negative on tail half-blocks
         // (kM < midx*parentM0 + sub*halfM0 + 1) and must clamp to a skip —
         // as an unsigned it would wrap to a huge row count and the
@@ -294,7 +294,7 @@ public:
         constexpr uint64_t colAlign = VECTOR_MAX_BYTESIZE / sizeof(dtype);
         uint64_t colChunk = ROUND_UP(MIN(n, DEQUANT_N_TILE), colAlign);
         uint64_t groupRows = DEQUANT_N_TILE / colChunk;
-        uint64_t m0 = DIV_ROUND_UP(m, (uint64_t)GetBlockNum() * 4);
+        uint64_t m0 = DIV_ROUND_UP(m, (uint64_t)block_num * 4);
         return MAX(MIN(m0, groupRows), 1);
     }
 

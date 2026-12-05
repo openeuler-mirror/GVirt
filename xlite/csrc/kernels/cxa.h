@@ -102,8 +102,8 @@ public:
         this->qkStride = swaSegWidth + kvSize;
 
         // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2
-        // kernel and Init runs on both the AIC and the AIV, where
-        // GetBlockIdx() differs (subblock-flattened on the AIV vs. raw block
+        // kernel and Init runs on both the AIC and the AIV, where the AscendC
+        // block-id API differs (subblock-flattened on the AIV vs. raw block
         // id on the AIC), so the AscendC form would desynchronize the
         // ping-pong scores split and the CrossCore (ffts) handshake.
         // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
@@ -177,8 +177,8 @@ public:
             }
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
             int taskNum = queryNum;
-            int firstCore = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
-            for (int idx = firstCore; idx < taskNum; idx += GetBlockNum()) {
+            int firstCore = (block_idx + block_num - coreOffset) % block_num;
+            for (int idx = firstCore; idx < taskNum; idx += block_num) {
                 int queryIdx = idx;
                 int queryTaskLen = queryTileSize;
                 int queryTaskStart = queryIdx * queryTileSize;
@@ -201,7 +201,7 @@ public:
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
                            " use %d temp buf: QK\n",
-                           GetBlockIdx(), batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
+                           block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, curr);
                 aicHelper.RunAicQK(q[mhOffset], swaKCache, batchCompressKCache, swaBt, compressBt,
                                    absQueryStart, queryTaskLen, 0, calcLen, calcLen, maxSeqLen,
@@ -214,7 +214,7 @@ public:
                     // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
                                " use %d temp buf: SV\n",
-                               GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                               block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
                     aicHelper.RunAicSV(scores[last], swaKCache, lastCompressKCache, lastSwaBt,
                                        lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0,
@@ -236,7 +236,7 @@ public:
 
                 curr = 1 - curr;
             }
-            coreOffset = (coreOffset + taskNum) % GetBlockNum();
+            coreOffset = (coreOffset + taskNum) % block_num;
             queryStart = -1;
             cachedLen = -1;
         }
@@ -246,7 +246,7 @@ public:
             CrossCoreWaitFlag(1);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
                        " use %d temp buf: SV\n",
-                       GetBlockIdx(), lastBatchIdx, lastQueryTaskOffset,
+                       block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
             aicHelper.RunAicSV(scores[last], swaKCache, lastCompressKCache, lastSwaBt,
                                lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0, lastCalcLen,

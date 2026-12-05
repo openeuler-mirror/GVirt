@@ -115,7 +115,7 @@ public:
         PipeBarrier<PIPE_V>();
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
         for (int i = 0; i < bsz * seqlen; i++) {
-            if (i % GetBlockNum() != GetBlockIdx())
+            if (i % block_num != block_idx)
                 continue;
             int bOffset = num_v_heads * i;
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -228,7 +228,7 @@ public:
         }
         // load a and calc decay
         for (int i = 0; i < bsz * seqlen; i++) {
-            if (i % GetBlockNum() != GetBlockIdx())
+            if (i % block_num != block_idx)
                 continue;
             int aOffset = num_v_heads * i;
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);

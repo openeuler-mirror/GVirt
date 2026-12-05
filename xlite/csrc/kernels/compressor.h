@@ -94,8 +94,8 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     __gm__ const uint32_t *stateBlockTable, uint32_t maxStateBlocks, uint32_t stateBlockSize,
     uint64_t stateCacheStrideDim0)
 {
-    const uint32_t blockNum = GetBlockNum();
-    const uint32_t blockIdx = GetBlockIdx();
+    const uint32_t blockNum = block_num;
+    const uint32_t blockIdx = block_idx;
     const uint32_t coff = 1 + overlap;
     const uint32_t rowFloats = coff * head_dim;     // one half-row (kv or score)
     const uint32_t stateRowFloats = 2 * rowFloats;  // [kv | score] per state slot
@@ -289,8 +289,8 @@ __aicore__ inline void compressor_decode_token_state(
     uint32_t head_dim, uint32_t full_dim, __gm__ const uint32_t *stateBlockTable,
     uint32_t maxStateBlocks, uint32_t stateBlockSize, uint64_t stateCacheStrideDim0)
 {
-    const uint32_t blockNum = GetBlockNum();
-    const uint32_t blockIdx = GetBlockIdx();
+    const uint32_t blockNum = block_num;
+    const uint32_t blockIdx = block_idx;
     const uint32_t stateRowFloats = 2 * full_dim;
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t repeat = DIV_ROUND_UP(full_dim, calcPad);
@@ -581,8 +581,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
     uint32_t mergeSize = (1 + overlap) * ratio;  // 2*ratio or ratio
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t paddedHeadDim = ROUND_UP(head_dim, calcPad);
-    const uint32_t blockNum = GetBlockNum();
-    const uint32_t blockIdx = GetBlockIdx();
+    const uint32_t blockNum = block_num;
+    const uint32_t blockIdx = block_idx;
     // Non-tiled (ratio=2/4) vs tiled (ratio=128) UB layout, chosen by size.
     // UB footprint of the non-tiled branch below, matched 1:1 to its `off` bumps:
     //   8 × (mergeSize * paddedHeadDim * sizeof(float))  -- kvUb[0/1], scoreUb[0/1],

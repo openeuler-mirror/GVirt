@@ -48,7 +48,7 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
     LocalTensor<Dtype> out[2] = {out1, out2};
 
     if (nextCoreOffset) {
-        *nextCoreOffset = (coreOffset + shape0) % GetBlockNum();
+        *nextCoreOffset = (coreOffset + shape0) % block_num;
     }
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -56,8 +56,8 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     int curr = 0;
-    int first = (GetBlockIdx() + GetBlockNum() - coreOffset) % GetBlockNum();
-    for (uint32_t process = first; process < shape0; process += uint32_t(GetBlockNum())) {
+    int first = (block_idx + block_num - coreOffset) % block_num;
+    for (uint32_t process = first; process < shape0; process += uint32_t(block_num)) {
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         CopyGmToUbufAligned(in[curr], inputGm[process * shape1 + calcOffset], (uint32_t)actualLen);
 

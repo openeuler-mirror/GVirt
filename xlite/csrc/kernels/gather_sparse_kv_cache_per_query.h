@@ -101,7 +101,7 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // kBufs[b]/peBufs[b]
     }
     // Assign query/KV chunks directly to vector cores, including padding chunks.
-    for (uint32_t task = GetBlockIdx(); task < groupLen * topkChunks; task += GetBlockNum()) {
+    for (uint32_t task = block_idx; task < groupLen * topkChunks; task += block_num) {
         uint32_t query = task / topkChunks;
         uint32_t offsetInTopk = (task % topkChunks) * CNT_ONE_LOOP;
         if (query != lastQuery) {

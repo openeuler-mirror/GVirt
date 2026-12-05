@@ -93,7 +93,7 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
     SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
 
     int curr = 0;
-    for (uint32_t process = GetBlockIdx(); process < m; process += uint32_t(GetBlockNum())) {
+    for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
         GlobalTensor<Dtype> xBase = xGm[(uint64_t)process * hcMult * hidden];
         GlobalTensor<Dtype> yRow = yGm[(uint64_t)process * hidden];
 

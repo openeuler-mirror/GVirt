@@ -92,8 +92,8 @@ public:
         // glm5 indexer scores need no per-head ReLU; upstream fusion applies one.
         this->reluQk = reluQk > 0;
         this->tileSizeOfCachedKV = ROUND_UP(INDEXER_KV_TILE_LEN, SORT_BLOCK_SIZE);
-        // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins. AscendC
-        // GetBlockIdx() flattens subblocks on the AIV (get_block_idx() *
+        // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins. The
+        // AscendC block-id API flattens subblocks on the AIV (get_block_idx() *
         // get_subblockdim() + get_subblockid()) while the AIC sees the raw value,
         // so swapping them breaks the task split and the ffts cross-core relay.
         // GetSubBlockIdx() returns the raw subblock id (1:1 with get_subblockid).

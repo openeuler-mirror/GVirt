@@ -23,7 +23,7 @@
 // expert's weight/deqScale by indirect GM pointer arrays. Tile dispatch keeps
 // the phase continuous across experts (the walker's coreOffset), so the global
 // tile index gidx = coreOffset_e + idx_local enumerates every (expert, m-tile,
-// n-tile) exactly once and core `b` owns {gidx ≡ b (mod GetBlockNum())}.
+// n-tile) exactly once and core `b` owns {gidx ≡ b (mod block_num)}.
 //
 // The per-tile C2V raise for fused MIX shells is an explicit SetC2VFlag()
 // call the shell makes after each tile (group_tile_walker.h): the fused shell
@@ -107,7 +107,7 @@ public:
                                     uint32_t startIdx, uint32_t endIdx)
     {
         GroupTileWalker w;
-        w.Begin(counts, n, startIdx, endIdx, GetBlockIdx(), static_cast<int64_t>(this->m0),
+        w.Begin(counts, n, startIdx, endIdx, block_idx, static_cast<int64_t>(this->m0),
                 static_cast<int64_t>(this->n0), kN, std::is_same<Dtype, int4b_t>::value,
                 /*swizzle=*/0);
         while (w.NextExpert()) {
