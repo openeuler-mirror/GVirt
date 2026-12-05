@@ -29,7 +29,7 @@ mla_cache_c8(rt, latent, pe, slot_mapping, cache, pe_cache, k_scale_cache)
 | tokens | kernel 标量 | — | uint32_t | 本次 token 数，由 `latent.shape[0]` 得到 |
 | latentDim / ropeDim | kernel 标量 | — | uint32_t | 由 `latent.shape[1]`、`pe.shape[1]` 得到 |
 
-`D` 为正且是 128 的整数倍，`R` 为正且 BF16 字节按 32 字节对齐；缓冲区须能放入 UB。输入和缓存连续存放；调用方保证有效 slot 不重复且在缓存范围内。输入不会被修改。host 侧校验 latent/pe 均为 2D、行数一致且 `slotMapping` 条目数等于 T，T=0 时直接返回（`csrc/op.cpp` 的 `XliteOpMlaCacheC8`）。
+`D` 为正且是 128 的整数倍，`R` 为正且 BF16 字节按 32 字节对齐；缓冲区须能放入 UB。输入和缓存连续存放；调用方保证有效 slot 不重复且在缓存范围内。输入不会被修改。host 侧校验 latent/pe 均为 2D、行数一致且 `slotMapping` 条目数等于 T，T=0 时直接返回（`csrc/op.cpp` 的 `XliteOpMlaCacheC8`）；launch 前另按钉死的容量包络（`MLA_CACHE_C8_MAX_LATENT_DIM` / `MLA_C8_MAX_ROPE_DIM`，见下文容量契约）对 `(D, R)` 做越界 fail fast（issue #46）。
 
 ## 支持的数据类型
 
@@ -82,7 +82,8 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 
 - 两套乒乓各 5888 B(未对齐),加 2×256 B 行对齐垫片共 12288 B(恰 12 KiB,与上文「每核共 12 KiB」一致),仅占 UB 6.3%,非常宽裕;
 - 大头是整行 fp32 暂存 `xBuf`(每套 2048 B)与搬入/打包行 `inputs`/`packed`(每套 1024/768 B);latentDim 增大时线性部分约 18 B/维(`inputs`/`packed`/`xBuf`/`halfBuf` 两套共 2×(2+1+4+2) B);
-- 容量来源:kernel 内 `assert(off <= UB_SIZE)`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`);host 侧 `XliteOpMlaCacheC8`(`csrc/op.cpp` 的 `XliteOpMlaCacheC8`)校验 `latentDim%128==0`、`ropeDim*sizeof(Dtype)` 按 32B 对齐,但不设 D 的显式上界——更大的 latentDim 由该 assert 兜底。
+- 容量来源:kernel 内 `assert(off <= UB_SIZE)`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`);host 侧 `XliteOpMlaCacheC8`(`csrc/op.cpp` 的 `XliteOpMlaCacheC8`)校验 `latentDim%128==0`、`ropeDim*sizeof(Dtype)` 按 32B 对齐,并在 launch 前按容量包络常量（`MLA_CACHE_C8_MAX_LATENT_DIM` / `MLA_C8_MAX_ROPE_DIM`，`csrc/kernels/kernel_param.h`）对 `(latentDim, ropeDim)` 做越界 fail fast(issue #46);
+- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 的 `assert(off <= UB_SIZE)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_CACHE_C8_MAX_LATENT_DIM`（10624）/ `MLA_C8_MAX_ROPE_DIM`（256）：`csrc/kernels/mla_cache_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(10624, 256)` 的布局（195584B ≤ 196608B，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaCacheC8`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=64` 下逐字节布局最宽可到 10752（恰顶满 196608B），包络改按 `ropeDim≤256` 的角落取 10624。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
 
 ## AscendC 迁移说明(路线 A:保结构换 API)
 
@@ -110,5 +111,4 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 
 - `mla_cache_c8_quant` 的 vabs/vmuls 包络按 `groupSize/64` 向下取整:groupSize 非 64 整倍时余数 lane 不参与计算(现两处调用方均传常量 128,不可达);
-- `assert(off <= UB_SIZE)` 在 release(NDEBUG)下为空操作,超大 latentDim 的 UB 溢出实际由硬件报错兜底;
 - `mla_prepare_c8.h`(仍 CCE)与本内核共用 `mla_cache_c8_quant`:helper 内部 AscendC 化对两条调用路径同步生效,`mla_prepare` 侧 13 个场景已随上表验证一并回归通过。

@@ -6,6 +6,28 @@
 #include "kernel_operator.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+// Capacity envelope (kernel_param.h MLA_CACHE_C8_MAX_LATENT_DIM /
+// MLA_C8_MAX_ROPE_DIM): the corner of the envelope must fit the ping-pong
+// layout below, or the host guard would admit a shape the device rejects
+// (the layout grows monotonically in both dims, so the corner bounds the
+// whole rectangle). The expression mirrors the off accumulation in
+// mla_cache_c8 exactly — per set: inputs/packed/x/quant-scratch rows, the
+// amax and factor repeats, the half staging row, each set end rounded up to
+// UB_BANKGROUP_ROW_SIZE — and is evaluated per arch (the C220 192KB UB is
+// the binding side; the entry is BF16-only, so sizeof(bfloat16_t) is the
+// dtype size).
+static_assert(
+    2 * ROUND_UP(
+            ROUND_UP(MLA_CACHE_C8_MAX_LATENT_DIM * sizeof(bfloat16_t), VECTOR_REPEAT_BYTESIZE) +
+                ROUND_UP(MLA_CACHE_C8_MAX_LATENT_DIM + MLA_C8_MAX_ROPE_DIM * sizeof(bfloat16_t) +
+                             MLA_CACHE_C8_MAX_LATENT_DIM / 128 * sizeof(float),
+                         VECTOR_REPEAT_BYTESIZE) +
+                ROUND_UP(MLA_CACHE_C8_MAX_LATENT_DIM * sizeof(float), UB_BUF_ALIGN_SIZE) +
+                ROUND_UP(128 * sizeof(float), UB_BUF_ALIGN_SIZE) + 2 * VECTOR_REPEAT_BYTESIZE +
+                ROUND_UP(MLA_CACHE_C8_MAX_LATENT_DIM * sizeof(float16_t), UB_BUF_ALIGN_SIZE),
+            UB_BANKGROUP_ROW_SIZE) <=
+        UB_SIZE,
+    "MLA_CACHE_C8_MAX_LATENT_DIM / MLA_C8_MAX_ROPE_DIM must fit the mla_cache_c8 UB layout");
 // Per-group quantization: abs -> ReduceMax -> scale factor -> multiply. The
 // row-level BF16->FP32 and FP32->INT8 casts are hoisted to the caller so they
 // run once per row instead of per group.
