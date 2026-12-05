@@ -2382,13 +2382,19 @@ def silu_and_mul(
         None: `out` is written in place.
 
     Raises:
-        RuntimeError: fp16/fp32 ``n`` beyond the kernel's hidden-size byte
-            budget (``n * dtype_size > 38912`` bytes, i.e. ``n > 19456`` fp16 /
-            ``n > 9728`` fp32): a wider hidden slice would hang the kernel
-            (issue #40), so the host rejects it. bf16 has no ``n`` bound
-            (the kernel splits wide rows into UB-sized segments, issue #39);
-            split segment widths that are not 32B multiples leave boundary or
-            tail columns wrong (pre-existing defect, issue #38).
+        RuntimeError: fp16/fp32 ``n`` whose row width is not a 32B multiple
+            (``n % 16 != 0`` fp16, ``n % 8 != 0`` fp32): the kernel's MTE
+            block copies quantize the row pitch up to 32B and drift across
+            row boundaries, so the host rejects misaligned rows before any
+            launch (issue #38). Also fp16/fp32 ``n`` beyond the kernel's
+            hidden-size byte budget (``n * dtype_size > 38912`` bytes, i.e.
+            ``n > 19456`` fp16 / ``n > 9728`` fp32): a wider hidden slice
+            would hang the kernel (issue #40), so the host rejects it. bf16
+            has no ``n`` bound (the kernel splits wide rows into UB-sized
+            segments, issue #39); split segment widths that are not 32B
+            multiples leave boundary or tail columns wrong (the bf16
+            variant's pre-existing defect, out of scope for issue #38's
+            host guard).
     """
     ...
 

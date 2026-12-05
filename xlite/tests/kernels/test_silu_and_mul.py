@@ -11,7 +11,28 @@
 Collected by the default pytest run; also directly executable:
 ``python tests/kernels/test_silu_and_mul.py``.
 
-bf16 width contract (issues #39/#40/#38): the bf16 variant stages each row
+fp16/fp32 row-alignment contract (issue #38): the templated kernel moves
+rows with multi-burst MTE block copies whose burst lengths and pitches
+count 32B blocks, so a row width whose token_len (dim * dtype size) is not
+a 32B multiple (fp16 dim%16 != 0, fp32 dim%8 != 0) quantizes every per-row
+burst up to ceil32(token_len) — rows drift across row boundaries and the
+block-rounded write-back overruns the output row tail. The kernel has no
+correct form for such widths on C220 (byte-granular DataCopyPad requires
+32B-aligned UB-side copy bases and pads every non-32B block footprint to
+32B; multi-burst DataCopyPad packing is unreliable at blockCount >= 3;
+vector ops need 32B-aligned UB operand bases), and real models keep fp16
+dim%16 == 0 and fp32 dim%8 == 0 — so XliteOpSiluAndMul rejects misaligned
+fp16/fp32 rows at the host before any launch. The misaligned shapes below
+are asserted as host-rejection negatives: exact RuntimeError text, a
+sentinel output left untouched (no device work submitted), and a
+clean-width canary op right after each rejection (stream stays healthy).
+Aligned widths stay value-asserted, including the M=1 / M=410 tile edges
+(the multi-tile M=410 edge runs subprocess-isolated: an aligned M=410
+launch that follows same-process prefix launches can hit a pre-existing
+nondeterministic pipeline race — whole zero rows, repro (2304,1) ->
+(2304,410) fp32 — that predates this PR and is out of scope here).
+
+bf16 width contract (issues #39/#40): the bf16 variant stages each row
 segment in a 30-bytes-per-padded-column UB layout, so its single-segment
 maximum is ROUND_DOWN(UB_SIZE / 30, 64) = 6528 on C220 (issue #39; the old
 raw-column bound 6554 overran UB by 1152B for dim_split in (6528, 6554]).
@@ -19,14 +40,16 @@ Wider rows halve into more segments and keep working with no host-side cap.
 Split-segment GM copies are block-rounded to 32B: segment widths that are
 not 16-element multiples make the writes drift across segment/row boundaries
 (racy boundary columns), odd tail columns are dropped, and on C220 residues
-below 8 elements escalate to an MTE trap — all pre-existing defect behavior
-tracked by issue #38: this suite asserts completion/capacity for such widths,
-not their output values. Widths whose block-rounded copies also overrun the
-tensor end by 16B (6544/13088/26176 — newly reachable once the bound is
-tightened; pre-fix their GM copies were exact and only UB overflowed, and
-the overrun's collateral can zero later tensors of the same process) run in
-subprocess isolation with completion-only assertions until issue #38 lands
-an aligned split.
+below 8 elements escalate to an MTE trap — the bf16 variant's own alignment
+defect (issue #38 guards the fp16/fp32 path at the host; the bf16 variant
+keeps its defect out of scope): this suite asserts completion/capacity for
+such widths, not their output values.
+Widths whose block-rounded copies also overrun the tensor end by 16B
+(6544/13088/26176 — newly reachable once the bound is tightened; pre-fix
+their GM copies were exact and only UB overflowed, and the overrun's
+collateral can zero later tensors of the same process) run in subprocess
+isolation with completion-only assertions until the bf16 variant gets an
+aligned split.
 """
 
 import subprocess
@@ -40,6 +63,33 @@ from xlite._C import silu_and_mul
 
 M = 41  # rows, matches the legacy script and the issue #40 reproduction
 DIMS = [2304, 6400]
+
+# Row widths whose token_len is NOT a 32B multiple (issue #38): fp16
+# dim%16 != 0, fp32 dim%8 != 0. 2306 is the issue's literal repro
+# (token_len = 4612B fp16 / 9224B fp32), 2311 an odd width, 1025 a small odd
+# width. The host guard rejects these before any launch — the exact error
+# text, the untouched sentinel output, and the post-rejection stream health
+# are asserted below. bf16 is excluded on purpose: it dispatches to the
+# split-segment variant, which is exempt from this guard (issue #40
+# precedent) and carries its own segment-alignment defect instead.
+MISALIGNED_DIMS = [2306, 2311, 1025]
+MISALIGNED_IDS = ["odd-2306", "odd-2311", "small-odd-1025"]
+
+# Exact guard message fragments keyed by dtype: the negative tests assert
+# the RuntimeError text verbatim, so the strings mirror op.cpp's message
+# construction (sizeof names + per-dtype element modulus).
+XDTYPE_NAMES = {torch.float16: "FP16", torch.float: "FP32"}
+ALIGNMENT_MODULI = {torch.float16: 16, torch.float: 8}
+
+
+def _alignment_error(dtype, dim):
+    return (
+        f"XliteOpSiluAndMul: hidden size (out.shape[1]={dim}) * sizeof({XDTYPE_NAMES[dtype]}) "
+        f"must be a 32B multiple for the fp16/fp32 silu_and_mul row copies, i.e. dim must be a "
+        f"multiple of {ALIGNMENT_MODULI[dtype]} elements; a misaligned row quantizes the MTE "
+        f"block copies' row pitch up to 32B and drifts them across row boundaries (issue #38)"
+    )
+
 
 # fp32 op-order flips the final rounding by 1 output ULP; a 1-ULP bf16 error
 # is 2^-7 = 0.78% relative, so bf16 needs an ULP-aware rtol. The clamp output
@@ -60,7 +110,7 @@ CLAMP_TOLERANCES = {
 # issue #40): fp16/fp32 slices wider than 38912 bytes hang the tile loop, so
 # the host rejects them; bf16 splits wide rows and is exempt — 19520 is
 # split-aligned (4 x 4880, 32B segments), unaligned widths (e.g. 19457) drop
-# the dim % split tail columns (pre-existing defect, out of scope).
+# the dim % split tail columns (the bf16 variant's own defect, out of scope).
 HIDDEN_BUDGET_DIMS = [
     (torch.float, 9728, True),
     (torch.float16, 19456, True),
@@ -93,7 +143,8 @@ BF16_SPLIT_CAP_IDS = ["single-6528", "split-padded6528-13024", "split-dimsplit65
 # they halve once more and complete with the layout at half the budget.
 # 6529/13058 halve onto the 16-element-aligned segment width 3264, so their
 # GM copies are exact 32B multiples: only the dim % split tail columns stay
-# uncovered (issue #38, out of scope) and the covered prefix
+# uncovered (the bf16 split-segment alignment defect, out of scope here) and
+# the covered prefix
 # [0, split * dim_split) is deterministic and value-asserted in the test.
 BF16_BAND_COMPLETION_DIMS = [6529, 13058]
 BF16_BAND_COMPLETION_IDS = ["band-k0-6529", "band-k1-13058"]
@@ -106,9 +157,11 @@ BF16_BAND_COMPLETION_IDS = ["band-k0-6529", "band-k1-13058"]
 # that overflowed UB instead), and its collateral extends well past the
 # overrun itself (measured: later tensors in the same process lost whole
 # row ranges in about half the runs, layout-dependent). Root cause is the
-# segment-width alignment defect tracked by issue #38 (out of scope);
-# until it lands an aligned split, these widths run in a subprocess that
-# asserts completion only — never in the pytest process (PR #769 review).
+# bf16 variant's segment-width alignment defect (out of scope: issue #38
+# guards the fp16/fp32 path at the host; the bf16 variant keeps its
+# defect); until the bf16 variant gets an aligned split, these widths run
+# in a subprocess that asserts completion only — never in the pytest
+# process (PR #769 review).
 BF16_BAND_ISOLATED_DIMS = [6544, 13088, 26176]
 BF16_BAND_ISOLATED_IDS = ["band-k0-6544", "band-k1-13088", "band-k2-26176"]
 
@@ -132,6 +185,115 @@ def test_silu_and_mul(runtime, dtype, dim):
 
     atol, rtol = TOLERANCES[dtype]
     torch.testing.assert_close(standard, output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+@pytest.mark.parametrize("dim", MISALIGNED_DIMS, ids=MISALIGNED_IDS)
+def test_silu_and_mul_misaligned_rows_rejected(runtime, dtype, dim):
+    """issue #38: misaligned fp16/fp32 rows are rejected at the host, verbatim.
+
+    The guard fires before the launch: the sentinel output must stay
+    untouched (no device work submitted for this op) and a clean-width
+    canary op right after must still compute (the stream stays healthy).
+    """
+    input = torch.randn(M, dim * 2, dtype=dtype)
+    output = torch.full((M, dim), 7.0, dtype=dtype)
+    torch.npu.synchronize()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        silu_and_mul(runtime, input, output)
+    assert str(excinfo.value) == _alignment_error(dtype, dim)
+
+    torch.npu.synchronize()
+    assert bool((output == 7.0).all()), "the guard must not submit any device work"
+
+    canary_in = torch.randn(M, 2304 * 2, dtype=dtype)
+    canary_out = torch.empty(M, 2304, dtype=dtype)
+    silu_and_mul(runtime, canary_in, canary_out)
+    torch.npu.synchronize()
+    atol, rtol = TOLERANCES[dtype]
+    canary_ref = _silu_mul_reference(canary_in[..., :2304], canary_in[..., 2304:], dtype)
+    torch.testing.assert_close(canary_ref, canary_out, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+@pytest.mark.parametrize("m", [1, 410], ids=["single-token", "multi-tile"])
+def test_silu_and_mul_misaligned_edges_rejected(runtime, dtype, m):
+    """issue #38: the row-alignment guard fires for any token count.
+
+    M=1 and M=410 on the literal repro width dim=2306 both reject with the
+    same verbatim message — the contract is on the row shape, not the batch.
+    """
+    input = torch.randn(m, 2306 * 2, dtype=dtype)
+    output = torch.full((m, 2306), 7.0, dtype=dtype)
+    torch.npu.synchronize()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        silu_and_mul(runtime, input, output)
+    assert str(excinfo.value) == _alignment_error(dtype, 2306)
+
+    torch.npu.synchronize()
+    assert bool((output == 7.0).all()), "the guard must not submit any device work"
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+def test_silu_and_mul_aligned_single_token(runtime, dtype):
+    """Aligned-width single-token edge on the kernel's tile loop (issue #38).
+
+    m=1 is one row / one partial tile per block on the literal repro's
+    aligned neighbor width (2304): the multi-burst row copies and the
+    block-rounded write-back must stay numerically exact.
+    """
+    m, dim = 1, 2304
+    input = torch.randn(m, dim * 2, dtype=dtype)
+    output = torch.empty(m, dim, dtype=dtype)
+    standard = _silu_mul_reference(input[..., :dim], input[..., dim:], dtype)
+
+    torch.npu.synchronize()
+    silu_and_mul(runtime, input, output)
+    torch.npu.synchronize()
+
+    atol, rtol = TOLERANCES[dtype]
+    torch.testing.assert_close(standard, output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+def test_silu_and_mul_aligned_multitile_isolated(dtype):
+    """Aligned M=410 multi-tile edge, subprocess-isolated per dtype (issue #38).
+
+    m=410 gives every block several tiles — full tokens_per_tile ones
+    (8 fp16 / 4 fp32 rows) plus a shrunken tail tile — exercising the
+    ping-pong double buffer. It runs first-op-in-fresh-process: an aligned
+    M=410 launch following same-process prefix launches can hit a
+    pre-existing nondeterministic pipeline race (whole zero rows in about
+    half the runs, repro (2304,1) -> (2304,410) fp32, present on the
+    bit-identical pre-#38 aligned path and out of scope here), while the
+    first-op form is deterministic and exact.
+    """
+    child = (
+        "import torch, torch_npu; "
+        "from xlite._C import Runtime, silu_and_mul; "
+        "torch.manual_seed(1234); "
+        "rt = Runtime(0, size=512); "
+        f"dt = {dtype}; "
+        "dim = 2304; m = 410; "
+        "x = torch.randn(m, dim * 2, dtype=dt, device='npu'); "
+        "y = torch.empty(m, dim, dtype=dt, device='npu'); "
+        "silu_and_mul(rt, x, y); "
+        "torch.npu.synchronize(); "
+        "gate = x[..., :dim]; up = x[..., dim:]; "
+        "want = (torch.nn.functional.silu(gate.float()) * up.float()).to(dt); "
+        "diff = (y.float() - want.float()).abs(); "
+        "tol = 2e-5 + 2e-3 * want.float().abs(); "
+        "assert bool((diff <= tol).all()), f'max_err={diff.max().item():.6g}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr[-500:]
 
 
 @pytest.mark.parametrize("swiglu_limit", [2.0, 10.0])
@@ -208,7 +370,8 @@ def test_bf16_band_widths_complete(runtime, dim):
     exact 32B multiple with no overrun: the covered prefix
     [0, split * dim_split) IS deterministic (6529 -> 2x3264 covers 6528,
     13058 -> 4x3264 covers 13056) and value-asserted; the dropped dim % split
-    tail is issue #38 dirt (see the module-level notes). A clean-width canary
+    tail is the bf16 variant's alignment dirt (see the module-level notes).
+    A clean-width canary
     afterwards proves the stream stayed usable. The block-overrun band widths
     (6544/13088/26176) are covered by the isolated test below.
     """
@@ -256,8 +419,10 @@ def test_bf16_band_widths_isolated(dim):
     finish, and a clean-width canary op on the same stream must finish too
     (the pre-fix UB overrun wedged the stream with 507035), but no value is
     checked because the overrun dirties the child's own later tensors as
-    well. Root cause is issue #38 (out of scope); the widths can return to
-    in-process value assertions once it lands an aligned split.
+    well. Root cause is the bf16 variant's segment-width alignment defect
+    (out of scope: issue #38 guards the fp16/fp32 path at the host; the
+    bf16 variant keeps its defect); the widths can return to in-process
+    value assertions once the bf16 variant gets an aligned split.
     """
     child = (
         "import torch, torch_npu; "
@@ -284,18 +449,20 @@ def test_bf16_band_widths_isolated(dim):
 
 @pytest.mark.broken
 def test_bf16_issue39_literal_repro_6554():
-    """Issue #39 literal repro dim=6554 — UB capacity fixed, correctness is #38's.
+    """Issue #39 literal repro dim=6554 — UB capacity fixed, values are the bf16 defect's.
 
     Post-fix the staging layout for this width is 30*ROUND_UP(3277, 64) =
     99840B, far inside the 196608B UB — the capacity claim of issue #39 holds.
     The call itself still cannot serve this width reliably: the split segment
     width 3277 is not a 32B multiple, so the block-rounded GM copies hit the
-    pre-existing defect tracked by issue #38; on C220 hardware this residue
+    bf16 variant's pre-existing alignment defect (issue #38 guards the
+    fp16/fp32 path at the host); on C220 hardware this residue
     escalates from silent drift to an MTE trap (aclError 507035, vector-core
     exception) that wedges the device until process exit. The op is therefore
     run in a subprocess: it must never hang, and its failure must surface as
     a normal Python RuntimeError (fail loud, not silent corruption). Tracked
-    as broken until #38 is fixed; opt in with ``pytest -m broken``.
+    as broken until the bf16 variant gets an aligned split; opt in with
+    ``pytest -m broken``.
     """
     child = (
         "import torch, torch_npu; "
