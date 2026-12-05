@@ -3986,6 +3986,44 @@ def dsa_cp_gather_mla(
     """
     ...
 
+def gather_mla_v2(
+    rt: Runtime,
+    q_with_qr: torch.Tensor,
+    qr: torch.Tensor,
+    k_cache: torch.Tensor,
+    pe_cache: torch.Tensor,
+    wuk_t: torch.Tensor,
+    wuv: torch.Tensor,
+    output: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lens: torch.Tensor,
+    cached_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    topk_indices: torch.Tensor,
+    n_heads: int,
+    rope_head_dim: int,
+    nope_head_dim: int,
+    v_head_dim: int,
+    kv_lora_rank: int,
+    block_size: int,
+    batch: int,
+    scale: float,
+    top_k: int,
+    nz: bool = False,
+) -> None:
+    """Gather the selected KV and run dense MLA v2 through one op (A/B entry).
+
+    Takes the same inputs as :func:`mla_v2` (``dense=True``) so both can be fed
+    identically for bit-exact comparison: ``mla_v2(dense=True)`` runs
+    gather_sparse_kv_cache + dense mla_v2 as two ops, while this entry is
+    fused-only -- every batch reaches the tile-pipelined fused gather_mla_v2
+    kernel (per-row gather DMA overlapped with per-row softmax on the AIV);
+    there is no batch routing. Violating widths (top_k > MAX_TOPK_NUM or
+    top_k % 16) or head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0
+    geometry throw at any batch. The result is written in place to ``output``.
+    """
+    ...
+
 def gather_sparse_kv_cache(
     rt: Runtime,
     k_cache: torch.Tensor,

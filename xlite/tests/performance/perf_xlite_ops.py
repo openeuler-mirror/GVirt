@@ -120,6 +120,17 @@ KERNEL_OP_OVERRIDES = (
         f"vec_{op}_aiv": "bench_vec"
         for op in ("add_f32", "mul_f32", "add_i32", "add_f16", "sqrt_f32", "exp_f32")
     }
+    | {
+        # mla_v2(dense=True) 内部发射 gather_sparse_kv_cache + mla_v2 两个算子;
+        # gather kernel 名与 mla_v2 无共享前缀, 自动归因会丢弃, 导致 device_us
+        # 不含 gather 开销. 手工指回 mla_v2, 使 device_us = gather + mla (不含
+        # einsum, 但 einsum 在融合和串行路径都有, 可抵消).
+        "gather_sparse_kv_cache": "mla_v2",
+        "flash_mla_v2": "mla_v2",
+        # fused gather_mla_v2 kernel 同理: 指回 gather_mla_v2 op, 使其 device_us
+        # 含融合核自身的全部设备时间 (serial 对照组的 mla_v2 已含其 gather).
+        "gather_mla_v2": "gather_mla_v2",
+    }
 )
 
 # 归因防串扰: 名字明显非 xlite 的 device 事件(调用窗口后紧跟的 torch kernel 拖尾
