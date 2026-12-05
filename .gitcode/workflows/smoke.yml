@@ -7,8 +7,13 @@ name: smoke
 
 on:
   pull_request:
+    # The schema requires at least one branches/branches-ignore entry.
+    # Ignoring a name nothing uses leaves every PR's events matched: the
+    # previous branches: [master] filter is unverified against head-vs-
+    # base branch matching and may have excluded every fork PR — the
+    # no-runs symptom seen after !785 merged.
+    branches-ignore: [__never__]
     types: [open, update, reopen]
-    branches: [master]
   workflow_dispatch:
 
 permissions:
