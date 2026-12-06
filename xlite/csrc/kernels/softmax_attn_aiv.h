@@ -1156,6 +1156,42 @@ inline __aicore__ void RunAivSoftmaxUpdate(
  * SOFTMAX_LONG_SINK_MAX_N in kernel_param.h) and the off <= UB_SIZE /
  * totalSubBlockNum asserts below, so an over-bound row fails fast (issue #36).
  */
+// RunAivSoftmaxLong's UB layout, single-sourced: the function body allocates
+// through this plan; fused consumers (FusionGatherMLAV2::LayoutAivFusedUb)
+// take .total as their softmax-region watermark, not hand-kept constants.
+// total depends only on (maxSubCtx, sizeof(Dtype), totalSubBlockNum, hasSink);
+// calcDst halves the repeat budget in the V2 scatter form (two 32B outs/rep).
+struct SoftmaxLongUbPlan {
+    uint32_t inOff;
+    uint32_t outOff;
+    uint32_t calcOff;
+    uint32_t calcDstOff;
+    uint32_t maxOff;
+    uint32_t sumOff;
+    uint32_t sinkOff;
+    uint32_t total;
+};
+
+template <typename Dtype>
+inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubCtx, uint32_t totalSubBlockNum,
+                                                      bool hasSink)
+{
+    constexpr uint32_t calcPad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);
+    SoftmaxLongUbPlan p{};
+    p.inOff = 0;
+    p.outOff = p.inOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcOff = p.outOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcDstOff = p.calcOff + maxSubCtx * (uint32_t)sizeof(float);
+    p.maxOff =
+        p.calcDstOff + (totalSubBlockNum <= 65
+                            ? (VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE
+                            : DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE);
+    p.sumOff = p.maxOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.sinkOff = p.sumOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.total = p.sinkOff + (hasSink ? VECTOR_MAX_BYTESIZE : 0);
+    return p;
+}
+
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
     const GlobalTensor<Dtype> &buf, const GlobalTensor<float> &expBuf, int32_t m, uint32_t n,
@@ -1163,7 +1199,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
     uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
     uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
 {
     SetAtomicNone();
     // Conservative mask init kept (see RunAivSoftmaxPingPong note)
@@ -1180,35 +1217,24 @@ inline __aicore__ void RunAivSoftmaxLong(
 
     // VECTOR_MAX_REPEAT - 1 for Dtype size 2, float size 4
     uint32_t maxRepeat = VECTOR_MAX_REPEAT - 1;
-    const uint32_t MAX_SUB_CONTEXT_SIZE = maxRepeat * calcPad;
+    const uint32_t MAX_SUB_CONTEXT_SIZE =
+        maxSubContextSize > 0 ? MIN(maxSubContextSize, maxRepeat * calcPad) : maxRepeat * calcPad;
     uint32_t totalSubBlockNum = DIV_ROUND_UP(outN, MAX_SUB_CONTEXT_SIZE);
 
-    uint32_t off = 0;
-    auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(Dtype);
-    auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(Dtype);
-    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(float);
-    __ubuf__ float *calcDst = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    int useV2 = 0;
-    if (totalSubBlockNum <= 65) {
-        useV2 = 1;
-        off += (VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE;
-        ;
-    } else {
-        off += DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE;
-    }
-    auto *max = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
-    auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
-    __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += attnSink.GetPhyAddr() != nullptr ? VECTOR_MAX_BYTESIZE : 0;
+    auto ub = PlanSoftmaxLongUb<Dtype>(MAX_SUB_CONTEXT_SIZE, totalSubBlockNum,
+                                       attnSink.GetPhyAddr() != nullptr);
+    auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.inOff);
+    auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.outOff);
+    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcOff);
+    __ubuf__ float *calcDst = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcDstOff);
+    auto *max = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.maxOff);
+    auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sumOff);
+    __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sinkOff);
+    int useV2 = totalSubBlockNum <= 65 ? 1 : 0;
     // Capacity formula mirror (header comment above): with the sink slot the
     // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
     // past the UB limit.
-    assert(off <= UB_SIZE);
+    assert(ub.total <= UB_SIZE);
     // The stage1/stage2 merge flags below hold one slot per sub-block: rows
     // beyond SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of
     // bounds. On C220 this is subsumed by the UB assert above (the UB-fitting
@@ -1602,11 +1628,12 @@ inline __aicore__ void RunAivSoftmax(
     uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
     uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
     uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
 {
     RunAivSoftmaxLong<Dtype>(buf, expBuf, m, n, calcLen, outN, seqHead, maskOff, maskStride,
                              hasScale, scale, kvOffset, topK, topkIndices, winSize, winCalcLen,
-                             compressRatio, attnSink, swaSegWidth);
+                             compressRatio, attnSink, swaSegWidth, maxSubContextSize);
 }
 
 #else
@@ -1629,7 +1656,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
     uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
     uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
 {
 }
 #endif

@@ -83,7 +83,32 @@ def matrix_nd2nz(matrix):
     # torch_npu 2.9 leaves ALLOW_INTERNAL_FORMAT unset (casts silently no-op).
     _ensure_cann_ge_paths()
     torch.npu.config.allow_internal_format = True
-    return torch_npu.npu_format_cast(matrix, ACL_FORMAT_FRACTAL_NZ)
+    # torch_npu 2.10.post7 regression: npu_format_cast on a tensor derived via
+    # a view/reshape/contiguous() chain -- even a .contiguous() result with
+    # _base=None and storage_offset 0 -- builds a TransData whose lazily-deferred
+    # build fails ("groups should be greater than 1, but now is 1", EZ3002);
+    # the error pops at the next unrelated H2D copy and, once popped, poisons
+    # every later cast/copy in the process. No clone defense here (same
+    # exposure as master, not a PR regression); on 2.10.post7 pass tensors
+    # that are not view-derived, or clone before calling.
+    out = torch_npu.npu_format_cast(matrix, ACL_FORMAT_FRACTAL_NZ)
+    # Fail LOUDLY on the silent-no-op shape: never hand back a mistagged ND
+    # tensor -- post !703 the kernels detect NZ solely by the format tag, so a
+    # no-op cast would fake ND coverage while the caller's weight_nz says
+    # True. Failure inventory (when matrix_nd2nz fails and what you will see):
+    #   1. te/tbe not importable (PYTHONPATH stripped the CANN python dirs):
+    #      RuntimeError AclSetCompileopt ... 500001 raised AT the cast.
+    #   2. torch_npu >= 2.10.post7 casting a reshape/transpose view: deferred
+    #      EZ3002 "TransData groups should be greater than 1" popping at the
+    #      next unrelated H2D copy (misleading stack).
+    #   3. npu_format_cast silently no-ops (returns input, tag stays ND):
+    #      this RuntimeError right here.
+    if not is_nz_format(out):
+        raise RuntimeError(
+            "matrix_nd2nz unavailable: npu_format_cast silently no-oped (FRACTAL_NZ tag"
+            " did not land) -- see the failure inventory in weight_utils.matrix_nd2nz"
+        )
+    return out
 
 
 def is_nz_format(tensor):
@@ -141,9 +166,10 @@ def nd2nz_or_skip(tensor, context):
 
     Wraps the two NZ-unavailable shapes described at the sentinel above: a
     cached sentinel failure prints the environmental reason (so the test file
-    does not crash at the cast line on a GE-less container), and a successful
-    cast whose tag did not land prints the silent-no-op notice (same wording
-    as require_nz_format). Post !703 the kernels detect NZ solely by the tag
+    does not crash at the cast line on a GE-less container), and the
+    silent-no-op shape raises inside matrix_nd2nz (which fails loudly on the
+    untagged result) -- caught here and reported as the same skip instead of
+    crashing the case. Post !703 the kernels detect NZ solely by the tag
     of the tensor they actually receive, so either shape would otherwise
     fake ND coverage while weight_nz says True.
 
@@ -155,11 +181,13 @@ def nd2nz_or_skip(tensor, context):
             f"{context} SKIPPED: FRACTAL_NZ cast unavailable ({reason}) — skipping instead of crashing at npu_format_cast"
         )
         return None
-    nz = matrix_nd2nz(tensor)
-    if is_nz_format(nz):
-        return nz
-    print(f"{context} SKIPPED: FRACTAL_NZ tag unavailable (npu_format_cast silent no-op) — would fake ND coverage")
-    return None
+    try:
+        return matrix_nd2nz(tensor)
+    except RuntimeError as e:
+        if "silently no-oped" not in str(e):
+            raise  # a genuine cast failure -- crash loudly, not a skip shape
+        print(f"{context} SKIPPED: FRACTAL_NZ tag unavailable (npu_format_cast silent no-op) — would fake ND coverage")
+        return None
 
 
 def load_tensor(path: str):

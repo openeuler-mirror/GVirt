@@ -120,6 +120,19 @@ KERNEL_OP_OVERRIDES = (
         f"vec_{op}_aiv": "bench_vec"
         for op in ("add_f32", "mul_f32", "add_i32", "add_f16", "sqrt_f32", "exp_f32")
     }
+    | {
+        # mla_v2(dense=True) 内部发射 gather_sparse_kv_cache + mla_v2 两个算子;
+        # gather kernel 名与 mla_v2 无共享前缀, 自动归因会丢弃, 导致 device_us
+        # 不含 gather 开销. 手工指回 mla_v2, 使 device_us = gather + mla (不含
+        # einsum, 但 einsum 在融合和串行路径都有, 可抵消). 仅当 mla_v2 在本次
+        # profile 有调用窗口时生效(attribute_device 内守卫): 单独剖析 gather
+        # 时不参与映射, 走自动归因.
+        "gather_sparse_kv_cache": "mla_v2",
+        "flash_mla_v2": "mla_v2",
+        # fused gather_mla_v2 kernel 同理: 指回 gather_mla_v2 op, 使其 device_us
+        # 含融合核自身的全部设备时间 (serial 对照组的 mla_v2 已含其 gather).
+        "gather_mla_v2": "gather_mla_v2",
+    }
 )
 
 # 归因防串扰: 名字明显非 xlite 的 device 事件(调用窗口后紧跟的 torch kernel 拖尾
@@ -254,7 +267,8 @@ def attribute_device(anns, devs):
 
     1) 就近投票: 每个事件找最近前置窗口(容忍 ATTR_GAP_US 偏晚), 得到每个 kernel
        名对 op 的得票; 名字命中 NON_XLITE_KERNEL_PATTERNS 的事件不投票;
-    2) name→op 映射: KERNEL_OP_OVERRIDES 优先; 否则要求得票率 >= ATTR_VOTE_MIN
+    2) name→op 映射: KERNEL_OP_OVERRIDES 优先(仅当目标 op 在本次 profile 有
+       窗口); 否则要求得票率 >= ATTR_VOTE_MIN
        且 kernel 名与 op 名共享前缀 >= ATTR_PREFIX_MIN(xlite kernel 名由算子名
        派生, 如 matmul_dequant→matmul_int8_t_5 共享 "matmul"; aclnn* 等无共享
        前缀, 天然被拒);
@@ -285,13 +299,18 @@ def attribute_device(anns, devs):
             continue
         votes.setdefault(name, Counter())[win_key[i][0]] += 1
 
-    # 步骤 2: name→op 映射
+    # 步骤 2: name→op 映射. KERNEL_OP_OVERRIDES 优先, 但仅当其目标 op 在本次
+    # profile 有调用窗口时生效: "gather_sparse_kv_cache"→"mla_v2" 只服务融合
+    # A/B(串行臂 mla_v2 内部发射 gather); 单独剖析 gather 时没有 mla_v2 窗口,
+    # 该重定向若全局生效会把全部 gather kernel 指向 0 窗口的 mla_v2, 数量不
+    # 匹配退回后就近归因全部落空 -- 此时回落自动投票即可正确归因.
+    active_overrides = {k: v for k, v in KERNEL_OP_OVERRIDES.items() if op_ann_idx[v] > 0}
     name_to_op = {}
     for name, counter in votes.items():
         op, cnt = counter.most_common(1)[0]
-        overridden = any(name.startswith(k) or k == name for k in KERNEL_OP_OVERRIDES)
+        overridden = any(name.startswith(k) or k == name for k in active_overrides)
         if overridden:
-            name_to_op[name] = next(v for k, v in KERNEL_OP_OVERRIDES.items() if name.startswith(k) or k == name)
+            name_to_op[name] = next(v for k, v in active_overrides.items() if name.startswith(k) or k == name)
             continue
         if cnt / sum(counter.values()) >= ATTR_VOTE_MIN and len(os.path.commonprefix([name, op])) >= ATTR_PREFIX_MIN:
             name_to_op[name] = op

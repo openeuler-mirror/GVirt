@@ -17,12 +17,8 @@
 // Per-seq cached-KV token threshold for routing decode+DSA to the dense
 // (sparse gather) path vs the paged path; see ForwardAttnMLAV2.
 #define XLITE_MLA_DENSE_THRESHOLD 280
-// Max query length for still routing a non-decode (MTP / small prefill) step through
-// the dense (sparse gather) path.
-#define XLITE_SMALL_PREFILL_THRESHOLD 6
 // Small DSA-CP batches use head TP to avoid full W^O gathering.
 #define XLITE_DSA_CP_TP_TOKEN_THRESHOLD 1024
-
 XModel::XModel(struct XModelConfig &c, uint32_t rankId) : _c(c), _rankId(rankId)
 {
     // Physical slot count = logical + redundant; equals nRoutedExperts when EPLB is off.
@@ -945,12 +941,35 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
 
     XTensor &oAbsorb = rt.GetTensor({hiddenState.shape[0], nLocalHeads * _c.kvLoraRank},
                                     hiddenState.dtype, DBG_LOC);
+
+    // Fused-eligibility fold for the branch below: small prefill (decode/MTP)
+    // enters the gather family unconditionally (XliteOpGatherMLA degrades to
+    // its serial two-op route internally); large prefill enters only when the
+    // fused kernel is eligible -- otherwise it stays with the mla family
+    // (flash): the serial route's [m, topkWidth, dim] workspace does not fit
+    // the pool at chunked-prefill scale. topkWidth is NOT provably <=
+    // MAX_TOPK_NUM (the GLM5 kpool runtime packs topk rows to 2176 slots,
+    // runtime.cpp), so the explicit ceiling stays. blockSize % 32 and
+    // topkWidth > 0 are deliberately out of the fold: a config violating
+    // either fails loud inside the op (XliteOpGatherMLAV2 throws; the
+    // pre-PR serial gather route threw on the same conditions), not a
+    // silent flash degrade.
+    bool fusedTopkOk = topkWidth <= MAX_TOPK_NUM &&
+                       topkWidth % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0 &&
+                       XLITE_GATHER_MLA_ROW_TILE * nLocalHeads + 4 <= XLITE_MAX_M0 &&
+                       _c.kvLoraRank >= _c.ropeHeadDim;
     // Route DSA to the dense (sparse gather) path only when it pays off. Below ~280
     // tokens/seq the gather overhead dominates and the dense path regresses by up to 9%
     // on short-prompt + large-batch cases (see paged vs dense perf sweep).
-    // Cond 1 (cached KV > tile): long-seq fallback where dense is consistently faster.
+    // Cond 1 (cached KV > tile): long-seq fallback where dense is consistently faster;
+    //   any query length -- a large prefill here rides the fused-eligibility fold
+    //   above (fused when eligible, flash otherwise).
     // Cond 2 (per-seq cached KV > 280 * batch): perf-derived threshold that steers
-    //   degenerate short-prompt + large-batch cases back to paged to avoid regression.
+    //   degenerate short-prompt + large-batch cases back to paged to avoid regression;
+    //   small prefill only: a chunked prefill still inside the tile window stays with
+    //   the paged mla family -- its early chunks have a small cached base, where the
+    //   topk materialization cannot pay off (the pre-refactor chain routed the same
+    //   window paged: blocks <= tile was intercepted before the large-prefill route).
     // Decode always qualifies; a non-decode (MTP / small prefill) step also qualifies
     // when its max query length is small enough that the per-query-token dense cache
     // (forced queryTileSize=1) still beats the paged path on long sequences.
@@ -961,55 +980,34 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // flash MLAV2 path, where topkIndices feeds the softmax mask and -1 is
     // filtered natively.
     if (_c.attnType == XMODEL_ATTN_DSA && topkIndices != nullptr &&
-        (maxNumBlocks * _c.blockSizes[0] > rt._tileSizeOfCachedKV ||
-         maxNumBlocks * _c.blockSizes[0] > XLITE_MLA_DENSE_THRESHOLD * rt._batch) &&
-        rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD) {
-        XTensor &kDense = rt.GetTensor({hiddenState.shape[0], topkWidth, _c.kvLoraRank},
-                                       hiddenState.dtype, DBG_LOC);
-        XTensor &peDense = rt.GetTensor({hiddenState.shape[0], topkWidth, _c.ropeHeadDim},
-                                        hiddenState.dtype, DBG_LOC);
-        XliteOpGatherSparseKVCache(rt, kCache, peCache, rt._attnBlockTables[0], *topkIndices,
-                                   rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, kDense,
-                                   peDense, rt._batch, topkWidth, _c.blockSizes[0], _c.kvLoraRank,
-                                   _c.ropeHeadDim, _c.nKvHeads);
-        XTensor &qkDense =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topkWidth}, hiddenState.dtype, DBG_LOC);
-        XliteOpMLAV2(rt, qAbsorb, qPe, kDense, peDense, qkDense, oAbsorb, rt._attnQueryStartLoc,
-                     rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], nLocalHeads,
-                     _c.ropeHeadDim, _c.kvLoraRank, _c.blockSizes[0], rt._batch, topkWidth,
-                     _c.softmaxScale, 0, XTensor(), true, true);
-        rt.PutTensor(qkDense);
-        rt.PutTensor(peDense);
-        rt.PutTensor(kDense);
-    } else if (maxNumBlocks * _c.blockSizes[0] <= rt._tileSizeOfCachedKV) {
-        XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, maxNumBlocks * _c.blockSizes[0]},
-                                   hiddenState.dtype, DBG_LOC);
-        XliteOpMLAV2(rt, qAbsorb, qPe, kCache, peCache, qk, oAbsorb, rt._attnQueryStartLoc,
-                     rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], nLocalHeads,
-                     _c.ropeHeadDim, _c.kvLoraRank, _c.blockSizes[0], rt._batch,
-                     maxNumBlocks * _c.blockSizes[0], _c.softmaxScale, topkWidth,
-                     topkIndices == nullptr ? XTensor() : *topkIndices, false, true);
-        rt.PutTensor(qk);
+        ((maxNumBlocks * _c.blockSizes[0] > rt._tileSizeOfCachedKV &&
+          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD || fusedTopkOk)) ||
+         (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD &&
+          maxNumBlocks * _c.blockSizes[0] > XLITE_MLA_DENSE_THRESHOLD * rt._batch))) {
+        // The gather family: DSA sparse-gather attention in one call. Large
+        // chunked prefill (flash's QK/SV walk the whole paged KV, device time
+        // linear in the cached length -- measured 19->55 ms chunk1->5 on
+        // GLM-5.2-w8a8, 60k, chunk 8192) routes to the fused kernel, which
+        // keeps per-chunk time flat (2.0x mean / 3.4x chunk7, tile workspace
+        // independent of the query length). XliteOpGatherMLA picks fused vs
+        // the serial two-op sequence internally (batch economics + workspace
+        // contracts documented there).
+        XliteOpGatherMLA(rt, qAbsorb, qPe, kCache, peCache, *topkIndices, rt._attnBlockTables[0],
+                         rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, oAbsorb,
+                         hiddenState.shape[0], rt._batch, topkWidth, nLocalHeads, _c.ropeHeadDim,
+                         _c.kvLoraRank, _c.nKvHeads, _c.blockSizes[0], rt._maxQueryLen,
+                         _c.softmaxScale);
     } else {
-        XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, rt._tileSizeOfCachedKV},
-                                   hiddenState.dtype, DBG_LOC);
-        XTensor &sv =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, _c.kvLoraRank}, hiddenState.dtype, DBG_LOC);
-        XTensor &max = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
-        XTensor &sum = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
-        XTensor &lastMax = rt.GetTensor({hiddenState.shape[0], nLocalHeads}, FP32, DBG_LOC);
-        XTensor &lastSum = rt.GetTensor({hiddenState.shape[0], nLocalHeads}, FP32, DBG_LOC);
-        XliteOpFlashMLAV2(rt, qAbsorb, qPe, kCache, peCache, qk, sv, max, sum, lastMax, lastSum,
-                          _sync, oAbsorb, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens,
-                          rt._attnBlockTables[0], nLocalHeads, _c.ropeHeadDim, _c.kvLoraRank,
-                          _c.blockSizes[0], rt._batch, _c.softmaxScale, rt._tileSizeOfCachedKV,
-                          topkWidth, topkIndices == nullptr ? XTensor() : *topkIndices, false);
-        rt.PutTensor(lastSum);
-        rt.PutTensor(lastMax);
-        rt.PutTensor(sum);
-        rt.PutTensor(max);
-        rt.PutTensor(sv);
-        rt.PutTensor(qk);
+        // The mla family: paged when the whole cached KV fits one tile, flash
+        // (online softmax) otherwise -- XliteOpMLA picks by the tile fit.
+        // topkIndices stays a sparse mask on both routes (-1 filtered
+        // natively). Large-DSA chunked prefill lands here only when the
+        // fused kernel is ineligible (see the fold above).
+        XliteOpMLA(rt, qAbsorb, qPe, kCache, peCache, oAbsorb, _sync, rt._attnQueryStartLoc,
+                   rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], topkWidth,
+                   topkIndices == nullptr ? XTensor() : *topkIndices, nLocalHeads, _c.ropeHeadDim,
+                   _c.kvLoraRank, _c.blockSizes[0], rt._batch, maxNumBlocks * _c.blockSizes[0],
+                   hiddenState.shape[0], rt._tileSizeOfCachedKV, _c.softmaxScale);
     }
     rt.PutTensor(qPe);
     rt.PutTensor(qAbsorb);
