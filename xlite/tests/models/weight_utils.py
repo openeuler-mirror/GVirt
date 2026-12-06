@@ -166,9 +166,10 @@ def nd2nz_or_skip(tensor, context):
 
     Wraps the two NZ-unavailable shapes described at the sentinel above: a
     cached sentinel failure prints the environmental reason (so the test file
-    does not crash at the cast line on a GE-less container), and a successful
-    cast whose tag did not land prints the silent-no-op notice (same wording
-    as require_nz_format). Post !703 the kernels detect NZ solely by the tag
+    does not crash at the cast line on a GE-less container), and the
+    silent-no-op shape raises inside matrix_nd2nz (which fails loudly on the
+    untagged result) -- caught here and reported as the same skip instead of
+    crashing the case. Post !703 the kernels detect NZ solely by the tag
     of the tensor they actually receive, so either shape would otherwise
     fake ND coverage while weight_nz says True.
 
@@ -180,11 +181,13 @@ def nd2nz_or_skip(tensor, context):
             f"{context} SKIPPED: FRACTAL_NZ cast unavailable ({reason}) — skipping instead of crashing at npu_format_cast"
         )
         return None
-    nz = matrix_nd2nz(tensor)
-    if is_nz_format(nz):
-        return nz
-    print(f"{context} SKIPPED: FRACTAL_NZ tag unavailable (npu_format_cast silent no-op) — would fake ND coverage")
-    return None
+    try:
+        return matrix_nd2nz(tensor)
+    except RuntimeError as e:
+        if "silently no-oped" not in str(e):
+            raise  # a genuine cast failure -- crash loudly, not a skip shape
+        print(f"{context} SKIPPED: FRACTAL_NZ tag unavailable (npu_format_cast silent no-op) — would fake ND coverage")
+        return None
 
 
 def load_tensor(path: str):

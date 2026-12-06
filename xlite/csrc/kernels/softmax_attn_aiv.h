@@ -1157,8 +1157,8 @@ inline __aicore__ void RunAivSoftmaxUpdate(
  * totalSubBlockNum asserts below, so an over-bound row fails fast (issue #36).
  */
 // RunAivSoftmaxLong's UB layout, single-sourced: the function body allocates
-// through this plan; fused consumers (MLAV2::LayoutAivFusedUb) take .total as
-// their softmax-region watermark instead of hand-kept constants.
+// through this plan; fused consumers (FusionGatherMLAV2::LayoutAivFusedUb)
+// take .total as their softmax-region watermark, not hand-kept constants.
 // total depends only on (maxSubCtx, sizeof(Dtype), totalSubBlockNum, hasSink);
 // calcDst halves the repeat budget in the V2 scatter form (two 32B outs/rep).
 struct SoftmaxLongUbPlan {

@@ -31,47 +31,30 @@
 // Sequential mode (null topkIndices; the host rejects it for non-C8 dtypes)
 // expands each batch's whole causal cache into one output row.
 //
-// ---- fused gather_mla_v2 shell contract ----
-// The fused shell (gather_mla_v2.h) embeds this class with
-// Init(..., isFused=true) and drives it per query row instead of walking the
-// tile index space:
-//   - isFused selects the flag channel set: EVENT_ID6/7 with 2 slots, kept
-//     clear of the standalone kernel's EVENT_ID0-3 and the MLA softmax's
-//     EVENT_ID0-5 on the shared MTE2/MTE3 pipes. SetFlags/WaitFlags arm and
-//     drain exactly those channels; standalone mode uses EVENT_ID0 with all
-//     BUF_NUM chunk buffers.
-//   - TaskTilesInit, one signature for both modes: standalone mode also
-//     binds the lens pointers and counts tiles; the fused branch (isFused)
-//     binds the gather pointers ONLY (one GM set per launch, called once by
-//     the shell's Init; lens/batch args pass through unused). The standalone
-//     UB (chunk buffers + lens window at offset 0) is MLAV2 softmax-region
-//     memory on a fused core -- the fused path never touches it; RunRow works
-//     off shell-supplied slots and parameterized lens.
-//   - RunRow gathers exactly one query row: the row's chunks split across
-//     the two AIV subcores (sub % 2 == get_subblockid()); the slot buffers
-//     come from MLAV2's fused UB layout (the shell rotates them); rowBase is
-//     the shared MlaTileWsRowBase formula. Dispatches MTE2/MTE3 and returns
-//     without blocking the scalar core -- the in-flight DMA overlaps the
-//     caller's softmax on the V pipe. The shell owns the flag2 (gather
-//     done) signal.
+// ---- fused gather_mla_v2 contract ----
+// The fused operator (gather_mla_v2.h's FusionGatherMLAV2) embeds this class
+// with Init(..., isFused=true) and drives it per query row instead of walking
+// the tile index space:
+//   - isFused selects the flag channels: EVENT_ID6/7 with 2 slots, clear of
+//     the standalone EVENT_ID0-3 and the MLA softmax's EVENT_ID0-5; standalone
+//     mode uses EVENT_ID0 with all BUF_NUM chunk buffers.
+//   - TaskTilesInit (one signature, both modes): the fused branch binds the
+//     gather pointers ONLY (one GM set per launch; lens/batch args unused --
+//     the operator schedules rows itself). The standalone UB (offset 0:
+//     chunk buffers + lens window) is the operator's softmax-region memory on
+//     a fused core; the fused path never touches it, RunRow works off
+//     operator-supplied slots and parameterized lens.
+//   - RunRow gathers exactly one query row (chunks split across the 2 AIV
+//     subcores, slot buffers from the operator's AIV-half UB, rowBase via the
+//     shared MlaTileWsRowBase formula). Dispatches MTE2/MTE3 and returns
+//     without blocking the scalar core; the in-flight DMA overlaps the
+//     caller's softmax on the V pipe. The operator owns the flag2 signal.
 template <typename Dtype, typename OutDtype = Dtype>
 class GatherSparseKVCache
 {
 public:
-    // Intra-core EVENT_ID channels per mode, bitmask form for the fused
-    // shell's no-overlap assert (gather_mla_v2.h): a colliding subOp fails
-    // the build instead of hanging the device.
-    static constexpr uint32_t StandaloneEventMask()
-    {
-        return (1u << EVENT_ID0) | (1u << EVENT_ID1) | (1u << EVENT_ID4);
-    }
-    static constexpr uint32_t FusedEventMask()
-    {
-        return (1u << EVENT_ID6) | (1u << EVENT_ID7);
-    }
-
     // One fused pingpong slot's size per channel, single-sourced for the
-    // shell's fused-UB layout (gather_mla_v2.h; same ROUND_UP the standalone
+    // fused operator's UB layout (gather_mla_v2.h; same ROUND_UP the standalone
     // Init lays out per chunk buffer): kSlot/peSlot = ROUND_UP(cnt * dim *
     // sizeof(OutDtype), 32B), topkSlot = ROUND_UP(cnt * 4B, 32B).
     static constexpr uint32_t KSlotBytes(uint32_t kvLoraRank, uint32_t cnt)
@@ -96,7 +79,7 @@ public:
     // optimum GM_UB_BURST_SIZE_TILING); the count derives from the input K bytes
     // per token. K and PE cover the same run; a burst never crosses a chunk loop
     // nor a cache block; burstCopyCnt == 1 degrades to token-by-token copy, even
-    // for dense rows. isFused: see the fused shell contract above.
+    // for dense rows. isFused: see the fused gather_mla_v2 contract above.
     __aicore__ inline void Init(uint32_t topK, uint32_t blockSize, uint32_t blockTableStride,
                                 uint32_t kvLoraRank, uint32_t ropeHeadDim, uint32_t kCacheStride,
                                 uint32_t peCacheStride, uint32_t compressRatio,
@@ -197,14 +180,14 @@ public:
     }
 
     // Pre-arm the pipe flags; the final WaitFlags keeps the per-core set/wait
-    // counts balanced. Channel set per the fused shell contract.
+    // counts balanced. Channel set per the fused gather_mla_v2 contract.
     __aicore__ inline void SetFlags()
     {
         if (this->isFused) {
             // EVENT_ID6/7 with 2 slots: topk staging (S sets, MTE2 waits) and
             // the chunk buffers (MTE3 sets, MTE2 waits). The standalone
             // EVENT_ID0 channels stay unused on a fused core -- its UB offset
-            // 0 is MLAV2 softmax-region memory.
+            // 0 is the fused operator's softmax-region memory.
             for (uint32_t b = 0; b < 2u; b++) {
                 SetFlag<HardEvent::S_MTE2>(EVENT_ID6 + b);
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID6 + b);
@@ -227,10 +210,10 @@ public:
                                             GM_ADDR kDenseCache, GM_ADDR peDenseCache,
                                             uint32_t batch, GM_ADDR scaleCache = nullptr)
     {
-        // Fused shell contract: bind the gather pointers ONLY (one GM set per
-        // launch, called once by the shell's Init); no lens window here -- its
-        // UB + EVENT_ID4 sit in MLAV2's softmax region on the fused core, and
-        // the shell schedules rows itself (lens/batch args pass through
+        // Fused contract: bind the gather pointers ONLY (one GM set per
+        // launch, called once by the fused operator's Init); no lens window here -- its
+        // UB + EVENT_ID4 sit in the operator's softmax region on the fused core, and
+        // the operator schedules rows itself (lens/batch args pass through
         // unused). Tile counting is the standalone driver's business.
         if (this->isFused) {
             kCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(kCache));
@@ -288,8 +271,8 @@ public:
     // Run one (query row, topK chunk) tile: prepare, gather. Empty tiles
     // (exhausted candidate window) return immediately.
     // Fused guard: standalone tile indexing + the lens window (EVENT_ID4)
-    // belong to the standalone kernel; on a fused core both sit inside MLAV2's
-    // softmax UB region -- the shell drives RunRow instead.
+    // belong to the standalone kernel; on a fused core both sit inside the fused operator's
+    // softmax UB region -- the fused operator drives RunRow instead.
     // TODO: Recheck C8 scheduling performance and token grouping after tail skipping.
     __aicore__ inline void RunTileByIdx(int64_t idx)
     {
@@ -337,24 +320,24 @@ public:
         WaitFlags();
     }
 
-    // ---- fused gather_mla_v2 path (per-row, shell-driven) ----
+    // ---- fused gather_mla_v2 path (per-row, operator-driven) ----
 
-    // Gather exactly one query row for the fused shell (gather_mla_v2.h): the
+    // Gather exactly one query row for the fused operator (gather_mla_v2.h): the
     // row's topK chunks split across the two AIV sub-cores by chunk parity,
-    // the slot buffers (k/pe/topk) come from MLAV2's fused UB layout and the
+    // the slot buffers (k/pe/topk) come from the fused operator's UB layout and the
     // event channels run on EVENT_ID6+slot (2 rotating slots). Differs from
-    // the standalone tile path: topk indices stage through the shell's UB
+    // the standalone tile path: topk indices stage through the operator's UB
     // slot (4B-aligned GM source; see RunChunkRow) and the output row lands
     // at the tile-workspace phase offset `rowBase` (MlaTileWsRowBase, can be
     // negative relative to the dense row index -- kept int32 downstream).
-    // C8 is not wired into the fused shell (gather_mla_v2 is BF16 today).
+    // C8 is not wired into the fused path (gather_mla_v2 is BF16 today).
     __aicore__ inline void RunRow(uint32_t curBatch, uint32_t offsetInQuery, int32_t queryStart,
                                   int32_t cachedLen, int32_t rowBase, __ubuf__ OutDtype *kBuf,
                                   __ubuf__ OutDtype *peBuf, __ubuf__ uint32_t *topkBuf,
                                   uint32_t slot)
     {
-        assert(!isInt8Cache);  // fused shell is BF16-only today
-        uint32_t subIdx = get_subblockid();
+        assert(!isInt8Cache);  // fused path is BF16-only today
+        uint32_t subIdx = GetSubBlockIdx();
         for (uint32_t sub = 0; sub < indexCnt; sub++) {
             if (sub % 2 != subIdx) {
                 continue;
@@ -615,17 +598,17 @@ private:
         }
     }
 
-    // ---- fused per-row chunk (RunRow's worker; see the fused shell contract) ----
-    // The standalone RunChunk's row-oriented twin for the fused shell: the
+    // ---- fused per-row chunk (RunRow's worker; see the fused gather_mla_v2 contract) ----
+    // The standalone RunChunk's row-oriented twin for the fused path: the
     // slot buffers, event channel and tile-workspace row offset arrive as
-    // parameters (the shell owns the rotation), and the row's topk indices
-    // stage through the shell's UB slot -- the GM source is only 4B-aligned
+    // parameters (the fused operator owns the rotation), and the row's topk indices
+    // stage through the operator's UB slot -- the GM source is only 4B-aligned
     // in general (topK * inOffset + offsetInTopk is an int32 element offset),
     // so the 32B-block primitive the size alone would allow cannot be used
     // (b16 granularity tolerates it). Buffer pointers stay raw __ubuf__/__gm__
-    // (they alias MLAV2's fused UB layout, which has no LocalTensor view) and
+    // (they alias the fused operator's UB layout, which has no LocalTensor view) and
     // the copies go through the byte-granular primitives directly. C8 is not
-    // wired into the fused shell.
+    // wired into the fused path.
     __aicore__ inline void RunChunkRow(uint32_t curBatch, uint32_t offsetInQuery,
                                        uint32_t offsetInTopk, int32_t cnt, bool denseRow,
                                        int32_t queryStart, int32_t rowBase, __ubuf__ OutDtype *kBuf,
@@ -651,10 +634,9 @@ private:
             }
         } else {
             WaitFlag<HardEvent::S_MTE2>(eid);  // acquire `topkBuf`
-            copy_gm_to_ubuf_align_b16(topkBuf,
-                                      (__gm__ int32_t *)topkIndicesGm.GetPhyAddr() +
-                                          (uint64_t)inOffset * topK + offsetInTopk,
-                                      0, 1, cnt * sizeof(int32_t), 0, 0, 0, 0);
+            CopyGmToUbufAligned(KmUbView<uint32_t>(topkBuf, tokensPerTask),
+                                topkIndicesGm[(uint64_t)inOffset * topK + offsetInTopk],
+                                cnt * sizeof(int32_t));
             SetFlag<HardEvent::MTE2_S>(eid);
             WaitFlag<HardEvent::MTE2_S>(eid);
             for (int i = 0; i < cnt; i++) {
@@ -669,35 +651,20 @@ private:
         // lands reversed (set semantics, same as the standalone path).
         WaitFlag<HardEvent::MTE3_MTE2>(eid);  // acquire chunk buffers
         for (int i = 0, iBurst; i < cnt; i += iBurst) {
-            iBurst = 1;
-            uint32_t blk = physBlock[i], blkOffset = physInBlockOffset[i];
-            int dir = 0;  // +1: ascending run, -1: descending run, 0: single index
-            if (i + 1 < cnt && physBlock[i + 1] == blk) {
-                if (physInBlockOffset[i + 1] == blkOffset + 1) {
-                    dir = 1;
-                } else if (physInBlockOffset[i + 1] + 1 == blkOffset) {
-                    dir = -1;
-                }
-            }
-            while (dir != 0 && i + iBurst < cnt && iBurst < burstCopyCnt &&
-                   physBlock[i + iBurst] == blk &&
-                   (int32_t)physInBlockOffset[i + iBurst] == (int32_t)blkOffset + dir * iBurst) {
-                iBurst++;
-            }
-            uint32_t srcTok = dir >= 0 ? blkOffset : blkOffset + 1 - iBurst;
-            copy_gm_to_ubuf(
-                kBuf + i * kvLoraRank,
-                (__gm__ Dtype *)kCacheGm.GetPhyAddr() +
-                    (uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
-                    (uint64_t)srcTok * kvLoraRank,
-                0, 1, iBurst * perKBytes / BLOCK_SIZE, 0, 0);
+            uint32_t srcTok;
+            iBurst = DetectSequantialBurst(i, cnt, srcTok);
+            uint32_t blk = physBlock[i];
+            CopyGmToUbufAligned(
+                KmUbView<OutDtype>(kBuf, tokensPerTask * kvLoraRank)[i * kvLoraRank],
+                kCacheGm[(uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
+                         (uint64_t)srcTok * kvLoraRank],
+                iBurst * perKBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-            copy_gm_to_ubuf(
-                peBuf + i * ropeHeadDim,
-                (__gm__ OutDtype *)peCacheGm.GetPhyAddr() +
-                    (uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
-                    (uint64_t)srcTok * ropeHeadDim,
-                0, 1, iBurst * perPeBytes / BLOCK_SIZE, 0, 0);
+            CopyGmToUbufAligned(
+                KmUbView<OutDtype>(peBuf, tokensPerTask * ropeHeadDim)[i * ropeHeadDim],
+                peCacheGm[(uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
+                          (uint64_t)srcTok * ropeHeadDim],
+                iBurst * perPeBytes);
 #endif
         }
         SetFlag<HardEvent::MTE2_MTE3>(eid);
@@ -707,13 +674,13 @@ private:
         // wsRow stays int32: rowBase can be negative (tile-workspace phase
         // offset) -- uint32_t subtraction would overflow.
         int32_t wsRow = (int32_t)inOffset - rowBase;
-        copy_ubuf_to_gm((__gm__ OutDtype *)kDenseGm.GetPhyAddr() +
-                            (uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * kvLoraRank,
-                        kBuf, 0, 1, cnt * outKBytes / BLOCK_SIZE, 0, 0);
+        CopyUbufToGmAligned(
+            kDenseGm[(uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * kvLoraRank],
+            KmUbView<OutDtype>(kBuf, tokensPerTask * kvLoraRank), cnt * outKBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        copy_ubuf_to_gm((__gm__ OutDtype *)peDenseGm.GetPhyAddr() +
-                            (uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * ropeHeadDim,
-                        peBuf, 0, 1, cnt * perPeBytes / BLOCK_SIZE, 0, 0);
+        CopyUbufToGmAligned(
+            peDenseGm[(uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * ropeHeadDim],
+            KmUbView<OutDtype>(peBuf, tokensPerTask * ropeHeadDim), cnt * perPeBytes);
 #endif
         SetFlag<HardEvent::MTE3_MTE2>(eid);
     }
@@ -793,8 +760,8 @@ private:
     // tile localization cursor (per-core ascending idx)
     uint32_t curBatchLoc = 0;
     int64_t tileCursor = 0;
-    // drive mode: fused = EVENT_ID6/7 (2 shell-rotated slots); standalone =
-    // EVENT_ID0 (BUF_NUM chunk buffers). See the fused shell contract above.
+    // drive mode: fused = EVENT_ID6/7 (2 operator-rotated slots); standalone =
+    // EVENT_ID0 (BUF_NUM chunk buffers). See the fused gather_mla_v2 contract above.
     bool isFused = false;
     // chunk buffer rotation (standalone BUF_NUM ping-pong)
     uint32_t curr = 0;

@@ -2520,11 +2520,9 @@ void GatherSparseKVCache(XRuntime &rt, at::Tensor &kCache, at::Tensor &peCache,
 // serial routing lives in the model call site (ForwardAttnMLAV2) only). Compare via
 // `output` (post wuv einsum); qk is not exposed.
 // compressRatio precondition: this binding reaches the fused kernel, which
-// requires compressRatio == 1 (XliteOpGatherMLAV2 throws otherwise). The
-// dense-gather compressRatio != 1 equivalence warnings (read ⊆ write breakage,
-// zero-fill must be restored before any such caller) live with the production
-// dense branch at ForwardAttnMLAV2 (model.cpp); a general-purpose caller of
-// THIS entry must not pass compressed caches.
+// requires compressRatio == 1 (XliteOpGatherMLAV2 throws otherwise: both
+// kernel consumers fold by the ratio, silently computing wrong geometry).
+// A general-purpose caller of THIS entry must not pass compressed caches.
 void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache,
                  at::Tensor &peCache, at::Tensor &wukT, at::Tensor &wuv, at::Tensor &output,
                  at::Tensor &queryStartLoc, at::Tensor &lens, at::Tensor &cachedLens,
@@ -2557,7 +2555,7 @@ void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &
         rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
 
     const uint32_t tileWsRows =
-        XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_TILE_K * rt.aicNum;
+        XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_ROW_TILE * rt.aicNum;
     XTensor &kDense = rt.GetTensor({tileWsRows, topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
     XTensor &peDense = rt.GetTensor({tileWsRows, topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
     XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);

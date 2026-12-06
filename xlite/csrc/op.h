@@ -146,48 +146,45 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
                            XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
                            uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t topK,
                            float scale);
-// Batch threshold the model call site (ForwardAttnMLAV2 in model.cpp) uses to
-// route between the serial two-op path and the tile-level fused kernel: below
-// it the per-row gather ∥ softmax overlap cannot pay off at low row counts
-// and the serial path (standalone gather + dense MLA) runs instead; at or
-// above it the tile-level kernel's overlap wins. Tuned via profiling (see
-// xlite_prof_results/).
+// Batch threshold the gather family uses (XliteOpGatherMLA) to route between
+// the serial two-op path and the tile-level fused kernel: below it the
+// per-row gather ∥ softmax overlap cannot pay off at low row counts and the
+// serial path (standalone gather + dense MLA) runs instead; at or above it
+// the tile-level kernel's overlap wins. Tuned via profiling (see the
+// gather_mla_v2 entry in tests/performance/perf_xlite_ops.py).
 #define XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD 12
+// Max query length for still treating a step as small prefill (decode / MTP):
+// small prefill degrades to the serial two-op route below the batch threshold,
+// larger (chunked) prefill always fuses when eligible.
+#define XLITE_SMALL_PREFILL_THRESHOLD 6
 
-// K-row tile batching factor for the tile-level fused gather_mla_v2 kernel;
-// also the tile workspace size: 3*TILE_K*aicNum rows (triple-buffered -- the
-// 3-phase derivation lives in gather_mla_v2.h). gather_mla_v2.h's TILE_K
-// derives from this macro. 1 today: reachable callers are decode-shaped
-// (maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD), whose group-aligned row
-// count never exceeds 1, so K > 1 only inflates the tile workspace K-fold --
-// see gather_mla_v2.h's TILE_K comment for the re-enable checklist.
-#ifndef XLITE_GATHER_MLA_TILE_K
-#define XLITE_GATHER_MLA_TILE_K 1
+// Row-tile batching factor of the fused kernel; the tile workspace is
+// TILE_WS_PHASES*ROW_TILE*aicNum rows (triple-buffered, derivation in
+// gather_mla_v2.h). 1 today: decode callers have <= 1 group row, the
+// large-prefill route runs flat at 1, and a wider tile reopens the softmax
+// scratch-parking geometry -- see gather_mla_v2.h's ROW_TILE comment.
+#ifndef XLITE_GATHER_MLA_ROW_TILE
+#define XLITE_GATHER_MLA_ROW_TILE 1
 #endif
 #ifndef XLITE_GATHER_MLA_TILE_WS_PHASES
 #define XLITE_GATHER_MLA_TILE_WS_PHASES 3
 #endif
-// Gather + MLA decode (dense path): the tile-level fused kernel (gather_mla_v2),
-// tile-pipelined over query rows -- per-row gather DMA (MTE2/MTE3) overlaps with
-// per-row softmax V-compute on the AIV. The former chunk-level fused kernel only
-// saved the two-kernel launch gap (kernel-time parity with the serial path) and
-// was removed. This is the canonical statement of the fused-only contract;
-// the callers and guards below reference it rather than restate it.
-// Fused-only, no serial fallback. Width preconditions (indexTopK <= MAX_TOPK_NUM,
-// indexTopK % 16) throw inside the op (op.cpp) as the fail-loud backstop for
-// direct callers. Exactly one caller routes around all of this, the model call
-// site (ForwardAttnMLAV2): batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD,
-// head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0 geometry check, and
-// violating widths all take the serial two-op path
-// (XliteOpGatherSparseKVCache -> XliteOpMLAV2(dense)) before calling in (serial
-// dense has no width ceiling; folding the preconditions into its predicate
-// removed the former "batch 11 runs, batch 12 throws" divergence). The
-// GatherMLAV2 binding (_C.cpp) has no routing: every batch reaches this kernel,
-// so violating widths/geometry throw inside the op at any batch.
+// Gather + MLA decode (dense path): the tile-level fused kernel
+// (gather_mla_v2), per-row gather DMA (MTE2/MTE3) overlapping per-row softmax
+// V-compute on the AIV. Fused-only, no serial fallback -- this is the
+// canonical contract statement. Width/geometry preconditions (indexTopK <=
+// MAX_TOPK_NUM, indexTopK % 16, ROW_TILE*nHeads+4 <= XLITE_MAX_M0,
+// kvLoraRank >= ropeHeadDim) throw inside the op (op.cpp) as the fail-loud
+// backstop. The one routing caller is the model call site
+// (ForwardAttnMLAV2): below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD, failing
+// head geometry, or violating widths take the serial two-op path first
+// (serial dense has no width ceiling), so the predicate degrades instead of
+// diverging into "batch 11 runs, batch 12 throws". The GatherMLAV2 binding
+// (_C.cpp) has no routing: every batch reaches this kernel.
 // pagedKCache/pagedPeCache are the paged source caches gather reads from; the
 // fused kernel binds K/PE positionally and requires BOTH. The
 // dense workspace (kDense/peDense) is allocated by the caller as the tile-local
-// triple buffer ([3*TILE_K*aicNum, topK, dim], O(1) in m). QK/softmax/SV math
+// triple buffer ([3*ROW_TILE*aicNum, topK, dim], O(1) in m). QK/softmax/SV math
 // is identical to XliteOpMLAV2(dense=true) per query row, so outputs are
 // bit-identical to the serial reference. indexTopK is both gather's output
 // width and the cube's maxSeqLen (dense cache tokens per query).
@@ -198,6 +195,28 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                         uint32_t batch, uint32_t indexTopK, uint32_t blockSize, uint32_t kvLoraRank,
                         uint32_t ropeHeadDim, uint32_t nHeads, float scale,
                         uint32_t compressRatio = 1, uint32_t burstCopySize = GM_UB_BURST_SIZE);
+// DSA sparse-gather attention, one call: the tile-pipelined fused kernel
+// (XliteOpGatherMLAV2) when eligible, the serial two-op sequence
+// (XliteOpGatherSparseKVCache -> XliteOpMLAV2 dense) otherwise (small
+// batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD / fused-ineligible
+// geometry). Allocates both routes' workspaces from the runtime pool.
+// Routing contract: exactly one caller, model.cpp's ForwardAttnMLAV2.
+void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache,
+                      XTensor &peCache, XTensor &topkIndices, XTensor &blockTables,
+                      XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
+                      XTensor &oAbsorb, uint32_t numQueryTokens, uint32_t batch, uint32_t indexTopK,
+                      uint32_t nHeads, uint32_t ropeHeadDim, uint32_t kvLoraRank, uint32_t nKvHeads,
+                      uint32_t blockSize, uint32_t maxQueryLen, float scale);
+// MLA attention without gather: paged XliteOpMLAV2 when the whole cached KV
+// fits one tile (maxSeqLen <= tileSizeOfCachedKV), flash (XliteOpFlashMLAV2)
+// otherwise. topkIndices stays an optional sparse mask on both routes.
+// Routing contract: exactly one caller, model.cpp's ForwardAttnMLAV2.
+void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,
+                XTensor &oAbsorb, XTensor &sync, XTensor &queryStartLoc, XTensor &queryLens,
+                XTensor &cachedLens, XTensor &blockTables, uint32_t topkWidth,
+                const XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
+                uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t maxSeqLen,
+                uint32_t numQueryTokens, uint32_t tileSizeOfCachedKV, float scale);
 void XliteOpAddBias(XRuntime &rt, XTensor &input, XTensor &weight, XTensor &output);
 void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor &norm,
                           float normEps, XTensor &out, const XTensor &normBias = XTensor());

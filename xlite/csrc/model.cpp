@@ -973,7 +973,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
         // Gather + MLA decode (dense path), routed to the serial two-op
         // sequence (XliteOpGatherSparseKVCache -> XliteOpMLAV2 dense) below
         // XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD, for head counts failing the
-        // fused kernel's TILE_K*nHeads+4 <= XLITE_MAX_M0 scratch-parking
+        // fused kernel's ROW_TILE*nHeads+4 <= XLITE_MAX_M0 scratch-parking
         // geometry, or for widths violating the fused op's preconditions (see
         // the topk note below). 910B3 decode
         // A/B with forced fusion measured the fused kernel BEHIND serial at small
@@ -1009,8 +1009,8 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
         // throws". The op throws stay as the fail-loud backstop for direct op
         // callers. Production 2048 is aligned and still fuses.
         if (rt._batch < XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD ||
-            XLITE_GATHER_MLA_TILE_K * nLocalHeads + 4 > XLITE_MAX_M0 || topkWidth > MAX_TOPK_NUM ||
-            topkWidth % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0) {
+            XLITE_GATHER_MLA_ROW_TILE * nLocalHeads + 4 > XLITE_MAX_M0 ||
+            topkWidth > MAX_TOPK_NUM || topkWidth % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0) {
             XTensor &kDense = rt.GetTensor({hiddenState.shape[0], topkWidth, _c.kvLoraRank},
                                            hiddenState.dtype, DBG_LOC);
             XTensor &peDense = rt.GetTensor({hiddenState.shape[0], topkWidth, _c.ropeHeadDim},
@@ -1030,7 +1030,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
             rt.PutTensor(kDense);
         } else {
             const uint32_t tileWsRows =
-                XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_TILE_K * rt.aicNum;
+                XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_ROW_TILE * rt.aicNum;
             XTensor &kDense =
                 rt.GetTensor({tileWsRows, topkWidth, _c.kvLoraRank}, hiddenState.dtype, DBG_LOC);
             XTensor &peDense =

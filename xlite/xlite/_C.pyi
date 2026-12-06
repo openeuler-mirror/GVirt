@@ -4018,9 +4018,12 @@ def gather_mla_v2(
     gather_sparse_kv_cache + dense mla_v2 as two ops, while this entry is
     fused-only -- every batch reaches the tile-pipelined fused gather_mla_v2
     kernel (per-row gather DMA overlapped with per-row softmax on the AIV);
-    there is no batch routing. Violating widths (top_k > MAX_TOPK_NUM or
-    top_k % 16) or head counts failing the TILE_K*nHeads+4 <= XLITE_MAX_M0
-    geometry throw at any batch. The result is written in place to ``output``.
+    there is no batch routing. Host guards throw at any batch on: null
+    ``topk_indices``; ``top_k`` of 0, above MAX_TOPK_NUM, or not a multiple
+    of 16; ``kv_lora_rank``/``rope_head_dim`` not multiples of 16, or
+    ``kv_lora_rank < rope_head_dim``; ``block_size % 32``; head counts
+    failing the ROW_TILE*nHeads+4 <= XLITE_MAX_M0 geometry (nHeads over
+    XLITE_MAX_M0 included). The result is written in place to ``output``.
     """
     ...
 
