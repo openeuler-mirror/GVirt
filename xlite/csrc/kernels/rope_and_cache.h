@@ -313,84 +313,84 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
     uint32_t kv_size = num_kv_heads * head_size;
     uint32_t pos_dim = (mrope_mask_h != 0 || mrope_mask_w != 0) ? 3 : 1;
 
-    GlobalTensor<Dtype> queryGm, keyGm, valueGm;
-    GlobalTensor<Dtype> keyCacheGm, valueCacheGm;
-    // One cossin GM region, two dtype views: fp32 staging vs legacy Dtype staging.
-    GlobalTensor<float> cossinF32Gm;
-    GlobalTensor<Dtype> cossinDtypeGm;
-    GlobalTensor<int64_t> positionsGm;
-    GlobalTensor<int32_t> slotMappingGm;
-    queryGm.SetGlobalBuffer((__gm__ Dtype *)query);
-    keyGm.SetGlobalBuffer((__gm__ Dtype *)key);
-    valueGm.SetGlobalBuffer((__gm__ Dtype *)value);
-    keyCacheGm.SetGlobalBuffer((__gm__ Dtype *)key_cache);
-    valueCacheGm.SetGlobalBuffer((__gm__ Dtype *)value_cache);
-    cossinF32Gm.SetGlobalBuffer((__gm__ float *)cos_sin_cache);
-    cossinDtypeGm.SetGlobalBuffer((__gm__ Dtype *)cos_sin_cache);
-    positionsGm.SetGlobalBuffer((__gm__ int64_t *)positions);
-    slotMappingGm.SetGlobalBuffer((__gm__ int32_t *)slot_mapping);
+    // GM bases: raw __gm__ pointers; views are pinned at each use site
+    // (GmView). One cossin GM region, two dtype views: fp32 staging vs legacy
+    // Dtype staging.
+    __gm__ Dtype *queryGm = reinterpret_cast<__gm__ Dtype *>(query);
+    __gm__ Dtype *keyGm = reinterpret_cast<__gm__ Dtype *>(key);
+    __gm__ Dtype *valueGm = reinterpret_cast<__gm__ Dtype *>(value);
+    __gm__ Dtype *keyCacheGm = reinterpret_cast<__gm__ Dtype *>(key_cache);
+    __gm__ Dtype *valueCacheGm = reinterpret_cast<__gm__ Dtype *>(value_cache);
+    __gm__ float *cossinF32Gm = reinterpret_cast<__gm__ float *>(cos_sin_cache);
+    __gm__ Dtype *cossinDtypeGm = reinterpret_cast<__gm__ Dtype *>(cos_sin_cache);
+    __gm__ int64_t *positionsGm = reinterpret_cast<__gm__ int64_t *>(positions);
+    __gm__ int32_t *slotMappingGm = reinterpret_cast<__gm__ int32_t *>(slot_mapping);
 
-    // Each UB slot binds a LocalTensor at its byte offset via the 3-arg ctor
-    // (no TPipe).
+    // Each UB slot binds a raw __ubuf__ pointer at its byte offset; views are
+    // pinned at each use site (UbView) so the tensor position stays
+    // compile-time.
     uint32_t q_bytesize = q_size * sizeof(Dtype);
-    LocalTensor<Dtype> queryDtypeUb[PINGPONG_BUF_NUM] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, 0, q_size),
-        LocalTensor<Dtype>(TPosition::VECCALC, q_bytesize, q_size)};
+    __ubuf__ Dtype *queryDtypeUb[PINGPONG_BUF_NUM] = {
+        reinterpret_cast<__ubuf__ Dtype *>(0), reinterpret_cast<__ubuf__ Dtype *>(q_bytesize)};
+    const uint32_t qElems = q_size;
 
     uint32_t kv_start = PINGPONG_BUF_NUM * q_bytesize;
     uint32_t kv_bytesize = kv_size * sizeof(Dtype);
-    LocalTensor<Dtype> keyDtypeUb[PINGPONG_BUF_NUM] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, kv_start, kv_size),
-        LocalTensor<Dtype>(TPosition::VECCALC, kv_start + kv_bytesize, kv_size)};
-    LocalTensor<Dtype> valueDtypeUb[PINGPONG_BUF_NUM] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, kv_start + 2 * kv_bytesize, kv_size),
-        LocalTensor<Dtype>(TPosition::VECCALC, kv_start + 3 * kv_bytesize, kv_size)};
+    __ubuf__ Dtype *keyDtypeUb[PINGPONG_BUF_NUM] = {
+        reinterpret_cast<__ubuf__ Dtype *>(kv_start),
+        reinterpret_cast<__ubuf__ Dtype *>(kv_start + kv_bytesize)};
+    __ubuf__ Dtype *valueDtypeUb[PINGPONG_BUF_NUM] = {
+        reinterpret_cast<__ubuf__ Dtype *>(kv_start + 2 * kv_bytesize),
+        reinterpret_cast<__ubuf__ Dtype *>(kv_start + 3 * kv_bytesize)};
+    const uint32_t kvElems = kv_size;
 
     // cossin staged in Dtype (legacy paths; idle when the cache is fp32)
     uint32_t cossin_start = kv_start + 4 * kv_bytesize;
     uint32_t cossin_blocksize = ROUND_UP(rot_dim * sizeof(Dtype), BLOCK_SIZE);
     uint32_t cossin_elems = cossin_blocksize / sizeof(Dtype);
-    LocalTensor<Dtype> cosDtypeUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> sinDtypeUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> cosMropeHUb[PINGPONG_BUF_NUM], cosMropeWUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> sinMropeHUb[PINGPONG_BUF_NUM], sinMropeWUb[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *cosDtypeUb[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *sinDtypeUb[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *cosMropeHUb[PINGPONG_BUF_NUM], *cosMropeWUb[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *sinMropeHUb[PINGPONG_BUF_NUM], *sinMropeWUb[PINGPONG_BUF_NUM];
     {
         int ubuf_num = 0;
-        cosDtypeUb[0] = LocalTensor<Dtype>(
-            TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-        cosDtypeUb[1] = LocalTensor<Dtype>(
-            TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-        sinDtypeUb[0] = LocalTensor<Dtype>(
-            TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-        sinDtypeUb[1] = LocalTensor<Dtype>(
-            TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
+        cosDtypeUb[0] =
+            reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+        cosDtypeUb[1] =
+            reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+        sinDtypeUb[0] =
+            reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+        sinDtypeUb[1] =
+            reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
         if (pos_dim > 1) {
-            cosMropeHUb[0] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            cosMropeHUb[1] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            cosMropeWUb[0] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            cosMropeWUb[1] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            sinMropeHUb[0] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            sinMropeHUb[1] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            sinMropeWUb[0] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
-            sinMropeWUb[1] = LocalTensor<Dtype>(
-                TPosition::VECCALC, cossin_start + cossin_blocksize * (ubuf_num++), cossin_elems);
+            cosMropeHUb[0] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            cosMropeHUb[1] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            cosMropeWUb[0] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            cosMropeWUb[1] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            sinMropeHUb[0] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            sinMropeHUb[1] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            sinMropeWUb[0] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
+            sinMropeWUb[1] =
+                reinterpret_cast<__ubuf__ Dtype *>(cossin_start + cossin_blocksize * (ubuf_num++));
         }
         cossin_start += ubuf_num * cossin_blocksize;
     }
 
-    LocalTensor<Dtype> queryCalcDtypeUb, keyCalcDtypeUb;
-    LocalTensor<float> queryFp32Ub[PINGPONG_BUF_NUM], keyFp32Ub[PINGPONG_BUF_NUM];
-    LocalTensor<float> cosFp32Ub[PINGPONG_BUF_NUM], sinFp32Ub[PINGPONG_BUF_NUM];
-    LocalTensor<float> cosFp32MropeHUb[PINGPONG_BUF_NUM], cosFp32MropeWUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> sinFp32MropeHUb[PINGPONG_BUF_NUM], sinFp32MropeWUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> queryCalcFp32Ub, keyCalcFp32Ub;
+    __ubuf__ Dtype *queryCalcDtypeUb, *keyCalcDtypeUb;
+    __ubuf__ float *queryFp32Ub[PINGPONG_BUF_NUM], *keyFp32Ub[PINGPONG_BUF_NUM];
+    __ubuf__ float *cosFp32Ub[PINGPONG_BUF_NUM], *sinFp32Ub[PINGPONG_BUF_NUM];
+    __ubuf__ float *cosFp32MropeHUb[PINGPONG_BUF_NUM], *cosFp32MropeWUb[PINGPONG_BUF_NUM];
+    __ubuf__ float *sinFp32MropeHUb[PINGPONG_BUF_NUM], *sinFp32MropeWUb[PINGPONG_BUF_NUM];
+    __ubuf__ float *queryCalcFp32Ub, *keyCalcFp32Ub;
+    uint32_t queryCalcElems = 0, keyCalcElems = 0;
+    uint32_t cossinF32Elems = 0;
 
     uint32_t calcbuf_start = ROUND_UP(cossin_start, BLOCK_SIZE);
     if constexpr (COSSIN_FP32 || std::is_same_v<Dtype, bfloat16_t>) {
@@ -401,26 +401,26 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
         uint32_t q_fp32_blocksize = ROUND_UP(q_size * sizeof(float), BLOCK_SIZE);
         uint32_t kv_fp32_blocksize = ROUND_UP(kv_size * sizeof(float), BLOCK_SIZE);
         uint32_t cossin_fp32_blocksize = ROUND_UP(rot_dim * sizeof(float), BLOCK_SIZE);
-        uint32_t cossin_fp32_elems = cossin_fp32_blocksize / sizeof(float);
+        cossinF32Elems = cossin_fp32_blocksize / sizeof(float);
 
-        queryCalcDtypeUb = LocalTensor<Dtype>(TPosition::VECCALC, calcbuf_start,
-                                              MAX(q_bytesize, kv_bytesize) / sizeof(Dtype));
+        queryCalcDtypeUb = reinterpret_cast<__ubuf__ Dtype *>(calcbuf_start);
         calcbuf_start += MAX(q_bytesize, kv_bytesize);
+        queryCalcElems = MAX(q_bytesize, kv_bytesize) / sizeof(Dtype);
 
         {
             int ubuf_num = 0;
-            queryFp32Ub[0] = LocalTensor<float>(
-                TPosition::VECCALC, calcbuf_start + q_fp32_blocksize * (ubuf_num++), q_size);
-            queryFp32Ub[1] = LocalTensor<float>(
-                TPosition::VECCALC, calcbuf_start + q_fp32_blocksize * (ubuf_num++), q_size);
+            queryFp32Ub[0] =
+                reinterpret_cast<__ubuf__ float *>(calcbuf_start + q_fp32_blocksize * (ubuf_num++));
+            queryFp32Ub[1] =
+                reinterpret_cast<__ubuf__ float *>(calcbuf_start + q_fp32_blocksize * (ubuf_num++));
             calcbuf_start += ubuf_num * q_fp32_blocksize;
         }
         {
             int ubuf_num = 0;
-            keyFp32Ub[0] = LocalTensor<float>(
-                TPosition::VECCALC, calcbuf_start + kv_fp32_blocksize * (ubuf_num++), kv_size);
-            keyFp32Ub[1] = LocalTensor<float>(
-                TPosition::VECCALC, calcbuf_start + kv_fp32_blocksize * (ubuf_num++), kv_size);
+            keyFp32Ub[0] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              kv_fp32_blocksize * (ubuf_num++));
+            keyFp32Ub[1] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              kv_fp32_blocksize * (ubuf_num++));
             calcbuf_start += ubuf_num * kv_fp32_blocksize;
         }
 
@@ -428,60 +428,49 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
         // would alias mrope onto cos/sin and the merge would zero the h/w lanes)
         {
             int ubuf_num = 0;
-            cosFp32Ub[0] = LocalTensor<float>(TPosition::VECCALC,
-                                              calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                                              cossin_fp32_elems);
-            cosFp32Ub[1] = LocalTensor<float>(TPosition::VECCALC,
-                                              calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                                              cossin_fp32_elems);
-            sinFp32Ub[0] = LocalTensor<float>(TPosition::VECCALC,
-                                              calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                                              cossin_fp32_elems);
-            sinFp32Ub[1] = LocalTensor<float>(TPosition::VECCALC,
-                                              calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                                              cossin_fp32_elems);
+            cosFp32Ub[0] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              cossin_fp32_blocksize * (ubuf_num++));
+            cosFp32Ub[1] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              cossin_fp32_blocksize * (ubuf_num++));
+            sinFp32Ub[0] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              cossin_fp32_blocksize * (ubuf_num++));
+            sinFp32Ub[1] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
+                                                              cossin_fp32_blocksize * (ubuf_num++));
             if (pos_dim > 1) {
-                cosFp32MropeHUb[0] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                cosFp32MropeHUb[1] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                cosFp32MropeWUb[0] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                cosFp32MropeWUb[1] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                sinFp32MropeHUb[0] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                sinFp32MropeHUb[1] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                sinFp32MropeWUb[0] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
-                sinFp32MropeWUb[1] = LocalTensor<float>(
-                    TPosition::VECCALC, calcbuf_start + cossin_fp32_blocksize * (ubuf_num++),
-                    cossin_fp32_elems);
+                cosFp32MropeHUb[0] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                cosFp32MropeHUb[1] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                cosFp32MropeWUb[0] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                cosFp32MropeWUb[1] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                sinFp32MropeHUb[0] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                sinFp32MropeHUb[1] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                sinFp32MropeWUb[0] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
+                sinFp32MropeWUb[1] = reinterpret_cast<__ubuf__ float *>(
+                    calcbuf_start + cossin_fp32_blocksize * (ubuf_num++));
             }
             calcbuf_start += ubuf_num * cossin_fp32_blocksize;
         }
 
-        queryCalcFp32Ub = LocalTensor<float>(TPosition::VECCALC, calcbuf_start, q_size);
-        keyCalcFp32Ub =
-            LocalTensor<float>(TPosition::VECCALC, calcbuf_start + q_fp32_blocksize, kv_size);
+        queryCalcFp32Ub = reinterpret_cast<__ubuf__ float *>(calcbuf_start);
+        keyCalcFp32Ub = reinterpret_cast<__ubuf__ float *>(calcbuf_start + q_fp32_blocksize);
         calcbuf_start += (q_fp32_blocksize + kv_fp32_blocksize);
 
         // round-trip tmp; only written by the legacy bf16 path
         keyCalcDtypeUb = queryCalcDtypeUb;
+        keyCalcElems = queryCalcElems;
     } else {
         // [LEGACY fp16 direct math] TODO(deprecate-isFp32)
-        queryCalcDtypeUb = LocalTensor<Dtype>(TPosition::VECCALC, calcbuf_start, q_size);
-        keyCalcDtypeUb =
-            LocalTensor<Dtype>(TPosition::VECCALC, calcbuf_start + q_bytesize, kv_size);
+        queryCalcDtypeUb = reinterpret_cast<__ubuf__ Dtype *>(calcbuf_start);
+        keyCalcDtypeUb = reinterpret_cast<__ubuf__ Dtype *>(calcbuf_start + q_bytesize);
         calcbuf_start += 2 * q_bytesize;
+        queryCalcElems = q_size;
+        keyCalcElems = kv_size;
     }
 
     // pos and slot
@@ -496,16 +485,16 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
 
     uint32_t pos_size = ROUND_UP(iter_posslot_num * sizeof(uint64_t), BLOCK_SIZE);
     uint32_t slot_size = ROUND_UP(iter_posslot_num * sizeof(uint32_t), BLOCK_SIZE);
-    LocalTensor<int64_t> posUb(TPosition::VECCALC, params_start, pos_size / sizeof(int64_t));
-    LocalTensor<int64_t> posHUbt, posWUbt;
+    __ubuf__ int64_t *posUb = reinterpret_cast<__ubuf__ int64_t *>(params_start);
+    __ubuf__ int64_t *posHUbt, *posWUbt;
     if (pos_dim > 1) {
-        posHUbt = LocalTensor<int64_t>(TPosition::VECCALC, params_start + pos_size,
-                                       pos_size / sizeof(int64_t));
-        posWUbt = LocalTensor<int64_t>(TPosition::VECCALC, params_start + 2 * pos_size,
-                                       pos_size / sizeof(int64_t));
+        posHUbt = reinterpret_cast<__ubuf__ int64_t *>(params_start + pos_size);
+        posWUbt = reinterpret_cast<__ubuf__ int64_t *>(params_start + 2 * pos_size);
     }
-    LocalTensor<int32_t> slotUb(TPosition::VECCALC, params_start + pos_dim * pos_size,
-                                slot_size / sizeof(int32_t));
+    __ubuf__ int32_t *slotUb =
+        reinterpret_cast<__ubuf__ int32_t *>(params_start + pos_dim * pos_size);
+    const uint32_t posElems = pos_size / sizeof(int64_t);
+    const uint32_t slotElems = slot_size / sizeof(int32_t);
 
     uint64_t q_repeat;
     if constexpr (COSSIN_FP32 || std::is_same_v<Dtype, bfloat16_t>) {
@@ -544,14 +533,17 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             slotParams.blockLen = lenBurst_slot;
         }
         // copy positions and slotmapping
-        DataCopy(posUb, positionsGm[processed_num_tokens], posParams);
+        DataCopy(UbView(posUb, posElems), GmView(positionsGm + processed_num_tokens), posParams);
         if (pos_dim > 1) {
             // mrope rows are contiguous runs; only the row-to-row jump uses the dim-0 pitch
-            DataCopy(posHUbt, positionsGm[processed_num_tokens + positions_stride], posParams);
-            DataCopy(posWUbt, positionsGm[processed_num_tokens + 2 * (uint64_t)positions_stride],
+            DataCopy(UbView(posHUbt, posElems),
+                     GmView(positionsGm + processed_num_tokens + positions_stride), posParams);
+            DataCopy(UbView(posWUbt, posElems),
+                     GmView(positionsGm + processed_num_tokens + 2 * (uint64_t)positions_stride),
                      posParams);
         }
-        DataCopy(slotUb, slotMappingGm[processed_num_tokens], slotParams);
+        DataCopy(UbView(slotUb, slotElems), GmView(slotMappingGm + processed_num_tokens),
+                 slotParams);
         PipeBarrier<PIPE_ALL>();
 
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -564,65 +556,71 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             poslot_idx = loop1 - processed_num_tokens;
 
             // qkv
-            GlobalTensor<Dtype> gm_query = queryGm[(uint64_t)loop1 * query_stride];
-            GlobalTensor<Dtype> gm_key = keyGm[(uint64_t)loop1 * key_stride];
-            GlobalTensor<Dtype> gm_value = valueGm[(uint64_t)loop1 * value_stride];
+            __gm__ Dtype *gm_query = queryGm + (uint64_t)loop1 * query_stride;
+            __gm__ Dtype *gm_key = keyGm + (uint64_t)loop1 * key_stride;
+            __gm__ Dtype *gm_value = valueGm + (uint64_t)loop1 * value_stride;
             // cossin (row = [cos(d/2) | sin(d/2)]; element offsets are dtype-independent)
             // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
-            cos_shift =
-                *(reinterpret_cast<__ubuf__ int64_t *>(posUb.GetPhyAddr()) + poslot_idx) * rot_dim;
+            cos_shift = (uint32_t)(*(posUb + poslot_idx) * rot_dim);
             sin_shift = cos_shift + embed_dim;
             // slot: flat slot = block * block_size + offsetInBlock
-            uint64_t slot_idx =
-                (uint64_t)*(reinterpret_cast<__ubuf__ int32_t *>(slotUb.GetPhyAddr()) + poslot_idx);
+            uint64_t slot_idx = (uint64_t)(*(slotUb + poslot_idx));
             kcache_startidx =
                 slot_idx / block_size * key_cache_stride + slot_idx % block_size * kv_size;
             vcache_startidx =
                 slot_idx / block_size * value_cache_stride + slot_idx % block_size * kv_size;
-            GlobalTensor<Dtype> gm_kcache = keyCacheGm[kcache_startidx];
-            GlobalTensor<Dtype> gm_vcache = valueCacheGm[vcache_startidx];
+            __gm__ Dtype *gm_kcache = keyCacheGm + kcache_startidx;
+            __gm__ Dtype *gm_vcache = valueCacheGm + vcache_startidx;
 
             SetFlag<HardEvent::S_MTE2>(event_id);
             WaitFlag<HardEvent::S_MTE2>(event_id);
 
             WaitFlag<HardEvent::MTE3_MTE2>(event_id);
             // cache value
-            DataCopy(valueDtypeUb[event_id], gm_value, kvParams);
+            DataCopy(UbView(valueDtypeUb[event_id], kvElems), GmView(gm_value), kvParams);
             SetFlag<HardEvent::MTE2_MTE3>(event_id);
             WaitFlag<HardEvent::MTE2_MTE3>(event_id);
-            DataCopy(gm_vcache, valueDtypeUb[event_id], kvParams);
+            DataCopy(GmView(gm_vcache), UbView(valueDtypeUb[event_id], kvElems), kvParams);
 
             if constexpr (COSSIN_FP32) {
                 // copy fp32 cos and sin, repeat for d/2
-                DataCopy(cosFp32Ub[event_id], cossinF32Gm[cos_shift], cossinParams);
-                DataCopy(cosFp32Ub[event_id][embed_dim], cossinF32Gm[cos_shift], cossinParams);
-                DataCopy(sinFp32Ub[event_id], cossinF32Gm[sin_shift], cossinParams);
-                DataCopy(sinFp32Ub[event_id][embed_dim], cossinF32Gm[sin_shift], cossinParams);
+                DataCopy(UbView(cosFp32Ub[event_id], cossinF32Elems),
+                         GmView(cossinF32Gm + cos_shift), cossinParams);
+                DataCopy(UbView(cosFp32Ub[event_id], cossinF32Elems)[embed_dim],
+                         GmView(cossinF32Gm + cos_shift), cossinParams);
+                DataCopy(UbView(sinFp32Ub[event_id], cossinF32Elems),
+                         GmView(cossinF32Gm + sin_shift), cossinParams);
+                DataCopy(UbView(sinFp32Ub[event_id], cossinF32Elems)[embed_dim],
+                         GmView(cossinF32Gm + sin_shift), cossinParams);
                 SetFlag<HardEvent::MTE2_V>(event_id);
                 WaitFlag<HardEvent::MTE2_V>(event_id);
                 if (pos_dim > 1) {
                     // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
-                    uint32_t cos_h_shift =
-                        *(reinterpret_cast<__ubuf__ int64_t *>(posHUbt.GetPhyAddr()) + poslot_idx) *
-                        rot_dim;
+                    uint32_t cos_h_shift = (uint32_t)(*(posHUbt + poslot_idx) * rot_dim);
                     uint32_t sin_h_shift = cos_h_shift + embed_dim;
-                    uint32_t cos_w_shift =
-                        *(reinterpret_cast<__ubuf__ int64_t *>(posWUbt.GetPhyAddr()) + poslot_idx) *
-                        rot_dim;
+                    uint32_t cos_w_shift = (uint32_t)(*(posWUbt + poslot_idx) * rot_dim);
                     uint32_t sin_w_shift = cos_w_shift + embed_dim;
-                    DataCopy(cosFp32MropeHUb[event_id], cossinF32Gm[cos_h_shift], cossinParams);
-                    DataCopy(sinFp32MropeHUb[event_id], cossinF32Gm[sin_h_shift], cossinParams);
-                    DataCopy(cosFp32MropeWUb[event_id], cossinF32Gm[cos_w_shift], cossinParams);
-                    DataCopy(sinFp32MropeWUb[event_id], cossinF32Gm[sin_w_shift], cossinParams);
+                    DataCopy(UbView(cosFp32MropeHUb[event_id], cossinF32Elems),
+                             GmView(cossinF32Gm + cos_h_shift), cossinParams);
+                    DataCopy(UbView(sinFp32MropeHUb[event_id], cossinF32Elems),
+                             GmView(cossinF32Gm + sin_h_shift), cossinParams);
+                    DataCopy(UbView(cosFp32MropeWUb[event_id], cossinF32Elems),
+                             GmView(cossinF32Gm + cos_w_shift), cossinParams);
+                    DataCopy(UbView(sinFp32MropeWUb[event_id], cossinF32Elems),
+                             GmView(cossinF32Gm + sin_w_shift), cossinParams);
                     SetFlag<HardEvent::MTE2_V>(event_id);
                     WaitFlag<HardEvent::MTE2_V>(event_id);
                 }
             } else {
                 // copy cos and sin, repeat for d/2
-                DataCopy(cosDtypeUb[event_id], cossinDtypeGm[cos_shift], cossinParams);
-                DataCopy(cosDtypeUb[event_id][embed_dim], cossinDtypeGm[cos_shift], cossinParams);
-                DataCopy(sinDtypeUb[event_id], cossinDtypeGm[sin_shift], cossinParams);
-                DataCopy(sinDtypeUb[event_id][embed_dim], cossinDtypeGm[sin_shift], cossinParams);
+                DataCopy(UbView(cosDtypeUb[event_id], cossin_elems),
+                         GmView(cossinDtypeGm + cos_shift), cossinParams);
+                DataCopy(UbView(cosDtypeUb[event_id], cossin_elems)[embed_dim],
+                         GmView(cossinDtypeGm + cos_shift), cossinParams);
+                DataCopy(UbView(sinDtypeUb[event_id], cossin_elems),
+                         GmView(cossinDtypeGm + sin_shift), cossinParams);
+                DataCopy(UbView(sinDtypeUb[event_id], cossin_elems)[embed_dim],
+                         GmView(cossinDtypeGm + sin_shift), cossinParams);
                 SetFlag<HardEvent::MTE2_V>(event_id);
                 WaitFlag<HardEvent::MTE2_V>(event_id);
                 if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
@@ -630,29 +628,31 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     // repeats keep the envelope (block-rounded, not exact rot_dim)
                     // under the pinned full mask.
                     Cast<float, Dtype, false>(
-                        sinFp32Ub[event_id], sinDtypeUb[event_id], RoundMode::CAST_NONE, fullMask,
+                        UbView(sinFp32Ub[event_id], cossinF32Elems),
+                        UbView(sinDtypeUb[event_id], cossin_elems), RoundMode::CAST_NONE, fullMask,
                         (uint8_t)DIV_ROUND_UP(rot_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                         UnaryRepeatParams(1, 1, 8, 4));
                     Cast<float, Dtype, false>(
-                        cosFp32Ub[event_id], cosDtypeUb[event_id], RoundMode::CAST_NONE, fullMask,
+                        UbView(cosFp32Ub[event_id], cossinF32Elems),
+                        UbView(cosDtypeUb[event_id], cossin_elems), RoundMode::CAST_NONE, fullMask,
                         (uint8_t)DIV_ROUND_UP(rot_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                         UnaryRepeatParams(1, 1, 8, 4));
                     PipeBarrier<PIPE_V>();
                 }
                 if (pos_dim > 1) {
                     // Raw UB derefs: the PIPE_ALL barrier above orders the MTE2 window loads.
-                    uint32_t cos_h_shift =
-                        *(reinterpret_cast<__ubuf__ int64_t *>(posHUbt.GetPhyAddr()) + poslot_idx) *
-                        rot_dim;
+                    uint32_t cos_h_shift = (uint32_t)(*(posHUbt + poslot_idx) * rot_dim);
                     uint32_t sin_h_shift = cos_h_shift + embed_dim;
-                    uint32_t cos_w_shift =
-                        *(reinterpret_cast<__ubuf__ int64_t *>(posWUbt.GetPhyAddr()) + poslot_idx) *
-                        rot_dim;
+                    uint32_t cos_w_shift = (uint32_t)(*(posWUbt + poslot_idx) * rot_dim);
                     uint32_t sin_w_shift = cos_w_shift + embed_dim;
-                    DataCopy(cosMropeHUb[event_id], cossinDtypeGm[cos_h_shift], cossinParams);
-                    DataCopy(sinMropeHUb[event_id], cossinDtypeGm[sin_h_shift], cossinParams);
-                    DataCopy(cosMropeWUb[event_id], cossinDtypeGm[cos_w_shift], cossinParams);
-                    DataCopy(sinMropeWUb[event_id], cossinDtypeGm[sin_w_shift], cossinParams);
+                    DataCopy(UbView(cosMropeHUb[event_id], cossin_elems),
+                             GmView(cossinDtypeGm + cos_h_shift), cossinParams);
+                    DataCopy(UbView(sinMropeHUb[event_id], cossin_elems),
+                             GmView(cossinDtypeGm + sin_h_shift), cossinParams);
+                    DataCopy(UbView(cosMropeWUb[event_id], cossin_elems),
+                             GmView(cossinDtypeGm + cos_w_shift), cossinParams);
+                    DataCopy(UbView(sinMropeWUb[event_id], cossin_elems),
+                             GmView(cossinDtypeGm + sin_w_shift), cossinParams);
                     SetFlag<HardEvent::MTE2_V>(event_id);
                     WaitFlag<HardEvent::MTE2_V>(event_id);
                     if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
@@ -660,22 +660,26 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                         // VECTOR_MAX_NUM_OF_FP32 lanes even when embed_dim is
                         // smaller, under the pinned full mask.
                         Cast<float, Dtype, false>(
-                            cosFp32MropeHUb[event_id], cosMropeHUb[event_id], RoundMode::CAST_NONE,
+                            UbView(cosFp32MropeHUb[event_id], cossinF32Elems),
+                            UbView(cosMropeHUb[event_id], cossin_elems), RoundMode::CAST_NONE,
                             fullMask,
                             (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 8, 4));
                         Cast<float, Dtype, false>(
-                            sinFp32MropeHUb[event_id], sinMropeHUb[event_id], RoundMode::CAST_NONE,
+                            UbView(sinFp32MropeHUb[event_id], cossinF32Elems),
+                            UbView(sinMropeHUb[event_id], cossin_elems), RoundMode::CAST_NONE,
                             fullMask,
                             (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 8, 4));
                         Cast<float, Dtype, false>(
-                            cosFp32MropeWUb[event_id], cosMropeWUb[event_id], RoundMode::CAST_NONE,
+                            UbView(cosFp32MropeWUb[event_id], cossinF32Elems),
+                            UbView(cosMropeWUb[event_id], cossin_elems), RoundMode::CAST_NONE,
                             fullMask,
                             (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 8, 4));
                         Cast<float, Dtype, false>(
-                            sinFp32MropeWUb[event_id], sinMropeWUb[event_id], RoundMode::CAST_NONE,
+                            UbView(sinFp32MropeWUb[event_id], cossinF32Elems),
+                            UbView(sinMropeWUb[event_id], cossin_elems), RoundMode::CAST_NONE,
                             fullMask,
                             (uint8_t)DIV_ROUND_UP(embed_dim * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 8, 4));
@@ -686,18 +690,27 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
 
             if constexpr (!COSSIN_FP32 && !std::is_same_v<Dtype, bfloat16_t>) {
                 // [LEGACY fp16 direct math] TODO(deprecate-isFp32)
-                calc_cossin(gm_key, keyDtypeUb[event_id], keyCalcDtypeUb, sinDtypeUb[event_id],
-                            cosDtypeUb[event_id], sinMropeHUb[event_id], cosMropeHUb[event_id],
-                            sinMropeWUb[event_id], cosMropeWUb[event_id], embed_dim, rot_dim,
+                calc_cossin(GmView(gm_key), UbView(keyDtypeUb[event_id], kvElems),
+                            UbView(keyCalcDtypeUb, keyCalcElems),
+                            UbView(sinDtypeUb[event_id], cossin_elems),
+                            UbView(cosDtypeUb[event_id], cossin_elems),
+                            UbView(sinMropeHUb[event_id], cossin_elems),
+                            UbView(cosMropeHUb[event_id], cossin_elems),
+                            UbView(sinMropeWUb[event_id], cossin_elems),
+                            UbView(cosMropeWUb[event_id], cossin_elems), embed_dim, rot_dim,
                             event_id, num_kv_heads, head_size, pos_dim, mrope_mask_h, mrope_mask_w,
                             kvParams);
             } else {
                 calc_cossin_cast<Dtype, COSSIN_FP32>(
-                    gm_key, keyDtypeUb[event_id], queryCalcDtypeUb, keyFp32Ub[event_id],
-                    keyCalcFp32Ub, sinFp32Ub[event_id], cosFp32Ub[event_id],
-                    sinFp32MropeHUb[event_id], cosFp32MropeHUb[event_id], sinFp32MropeWUb[event_id],
-                    cosFp32MropeWUb[event_id], embed_dim, rot_dim, event_id, num_kv_heads,
-                    head_size, pos_dim, mrope_mask_h, mrope_mask_w, kvParams);
+                    GmView(gm_key), UbView(keyDtypeUb[event_id], kvElems),
+                    UbView(queryCalcDtypeUb, queryCalcElems), UbView(keyFp32Ub[event_id], kvElems),
+                    UbView(keyCalcFp32Ub, kvElems), UbView(sinFp32Ub[event_id], cossinF32Elems),
+                    UbView(cosFp32Ub[event_id], cossinF32Elems),
+                    UbView(sinFp32MropeHUb[event_id], cossinF32Elems),
+                    UbView(cosFp32MropeHUb[event_id], cossinF32Elems),
+                    UbView(sinFp32MropeWUb[event_id], cossinF32Elems),
+                    UbView(cosFp32MropeWUb[event_id], cossinF32Elems), embed_dim, rot_dim, event_id,
+                    num_kv_heads, head_size, pos_dim, mrope_mask_h, mrope_mask_w, kvParams);
                 if constexpr (COSSIN_FP32) {
                     // Single final rounding of the rotated key, ConvertOutput
                     // semantics kept inline: fp32->fp16 CAST_NONE, fp32->bf16
@@ -708,14 +721,14 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     // restores it on exit).
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
                         Cast<Dtype, float, false>(
-                            keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_NONE,
-                            fullMask,
+                            UbView(keyDtypeUb[event_id], kvElems),
+                            UbView(keyFp32Ub[event_id], kvElems), RoundMode::CAST_NONE, fullMask,
                             (uint8_t)DIV_ROUND_UP(kv_size * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 4, 8));
                     } else {
                         Cast<Dtype, float, false>(
-                            keyDtypeUb[event_id], keyFp32Ub[event_id], RoundMode::CAST_RINT,
-                            fullMask,
+                            UbView(keyDtypeUb[event_id], kvElems),
+                            UbView(keyFp32Ub[event_id], kvElems), RoundMode::CAST_RINT, fullMask,
                             (uint8_t)DIV_ROUND_UP(kv_size * sizeof(float), VECTOR_MAX_BYTESIZE),
                             UnaryRepeatParams(1, 1, 4, 8));
                     }
@@ -726,40 +739,53 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             WaitFlag<HardEvent::V_MTE3>(event_id);
 
             // Update key and cache key
-            DataCopy(gm_key, keyDtypeUb[event_id], kvParams);
-            DataCopy(gm_kcache, keyDtypeUb[event_id], kvParams);
+            DataCopy(GmView(gm_key), UbView(keyDtypeUb[event_id], kvElems), kvParams);
+            DataCopy(GmView(gm_kcache), UbView(keyDtypeUb[event_id], kvElems), kvParams);
 
             if constexpr (!COSSIN_FP32 && !std::is_same_v<Dtype, bfloat16_t>) {
                 // [LEGACY fp16 direct math] TODO(deprecate-isFp32)
-                calc_cossin(gm_query, queryDtypeUb[event_id], queryCalcDtypeUb,
-                            sinDtypeUb[event_id], cosDtypeUb[event_id], sinMropeHUb[event_id],
-                            cosMropeHUb[event_id], sinMropeWUb[event_id], cosMropeWUb[event_id],
-                            embed_dim, rot_dim, event_id, num_heads, head_size, pos_dim,
-                            mrope_mask_h, mrope_mask_w, qParams);
+                calc_cossin(GmView(gm_query), UbView(queryDtypeUb[event_id], qElems),
+                            UbView(queryCalcDtypeUb, queryCalcElems),
+                            UbView(sinDtypeUb[event_id], cossin_elems),
+                            UbView(cosDtypeUb[event_id], cossin_elems),
+                            UbView(sinMropeHUb[event_id], cossin_elems),
+                            UbView(cosMropeHUb[event_id], cossin_elems),
+                            UbView(sinMropeWUb[event_id], cossin_elems),
+                            UbView(cosMropeWUb[event_id], cossin_elems), embed_dim, rot_dim,
+                            event_id, num_heads, head_size, pos_dim, mrope_mask_h, mrope_mask_w,
+                            qParams);
                 // Level-0 repeats keep the envelope: q_repeat repeats of full
                 // VECTOR_MAX_NUM_OF_FP16 lanes under the pinned full mask
                 // (calc_cossin restores it on exit).
-                Muls<Dtype, false>(queryDtypeUb[event_id], queryDtypeUb[event_id], scale, fullMask,
+                Muls<Dtype, false>(UbView(queryDtypeUb[event_id], qElems),
+                                   UbView(queryDtypeUb[event_id], qElems), scale, fullMask,
                                    (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             } else {
                 calc_cossin_cast<Dtype, COSSIN_FP32>(
-                    gm_query, queryDtypeUb[event_id], queryCalcDtypeUb, queryFp32Ub[event_id],
-                    queryCalcFp32Ub, sinFp32Ub[event_id], cosFp32Ub[event_id],
-                    sinFp32MropeHUb[event_id], cosFp32MropeHUb[event_id], sinFp32MropeWUb[event_id],
-                    cosFp32MropeWUb[event_id], embed_dim, rot_dim, event_id, num_heads, head_size,
-                    pos_dim, mrope_mask_h, mrope_mask_w, qParams);
+                    GmView(gm_query), UbView(queryDtypeUb[event_id], qElems),
+                    UbView(queryCalcDtypeUb, queryCalcElems), UbView(queryFp32Ub[event_id], qElems),
+                    UbView(queryCalcFp32Ub, qElems), UbView(sinFp32Ub[event_id], cossinF32Elems),
+                    UbView(cosFp32Ub[event_id], cossinF32Elems),
+                    UbView(sinFp32MropeHUb[event_id], cossinF32Elems),
+                    UbView(cosFp32MropeHUb[event_id], cossinF32Elems),
+                    UbView(sinFp32MropeWUb[event_id], cossinF32Elems),
+                    UbView(cosFp32MropeWUb[event_id], cossinF32Elems), embed_dim, rot_dim, event_id,
+                    num_heads, head_size, pos_dim, mrope_mask_h, mrope_mask_w, qParams);
                 if constexpr (COSSIN_FP32) {
                     // fp32 scale, then the single final rounding back to Dtype
-                    Muls<float, false>(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
-                                       fullMask, (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
+                    Muls<float, false>(UbView(queryFp32Ub[event_id], qElems),
+                                       UbView(queryFp32Ub[event_id], qElems), scale_fp32, fullMask,
+                                       (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
-                        Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                        Cast<Dtype, float, false>(UbView(queryDtypeUb[event_id], qElems),
+                                                  UbView(queryFp32Ub[event_id], qElems),
                                                   RoundMode::CAST_NONE, fullMask, (uint8_t)q_repeat,
                                                   UnaryRepeatParams(1, 1, 4, 8));
                     } else {
-                        Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                        Cast<Dtype, float, false>(UbView(queryDtypeUb[event_id], qElems),
+                                                  UbView(queryFp32Ub[event_id], qElems),
                                                   RoundMode::CAST_RINT, fullMask, (uint8_t)q_repeat,
                                                   UnaryRepeatParams(1, 1, 4, 8));
                     }
@@ -767,14 +793,17 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                 } else {
                     // [LEGACY bf16] re-expand the rounded rotation, scale in
                     // fp32, round again (torch_npu per-op parity)
-                    Cast<float, Dtype, false>(queryFp32Ub[event_id], queryDtypeUb[event_id],
+                    Cast<float, Dtype, false>(UbView(queryFp32Ub[event_id], qElems),
+                                              UbView(queryDtypeUb[event_id], qElems),
                                               RoundMode::CAST_NONE, fullMask, (uint8_t)q_repeat,
                                               UnaryRepeatParams(1, 1, 8, 4));
                     PipeBarrier<PIPE_V>();
-                    Muls<float, false>(queryFp32Ub[event_id], queryFp32Ub[event_id], scale_fp32,
-                                       fullMask, (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
+                    Muls<float, false>(UbView(queryFp32Ub[event_id], qElems),
+                                       UbView(queryFp32Ub[event_id], qElems), scale_fp32, fullMask,
+                                       (uint8_t)q_repeat, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Cast<Dtype, float, false>(queryDtypeUb[event_id], queryFp32Ub[event_id],
+                    Cast<Dtype, float, false>(UbView(queryDtypeUb[event_id], qElems),
+                                              UbView(queryFp32Ub[event_id], qElems),
                                               RoundMode::CAST_RINT, fullMask, (uint8_t)q_repeat,
                                               UnaryRepeatParams(1, 1, 4, 8));
                     PipeBarrier<PIPE_V>();
@@ -782,7 +811,7 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             }
             SetFlag<HardEvent::V_MTE3>(event_id);
             WaitFlag<HardEvent::V_MTE3>(event_id);
-            DataCopy(gm_query, queryDtypeUb[event_id], qParams);
+            DataCopy(GmView(gm_query), UbView(queryDtypeUb[event_id], qElems), qParams);
 
             SetFlag<HardEvent::MTE3_MTE2>(event_id);
             ping = 1 - ping;
