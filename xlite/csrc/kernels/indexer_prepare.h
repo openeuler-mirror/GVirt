@@ -89,27 +89,25 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         off += ROUND_UP(ub_pos_num * sizeof(uint32_t), UB_BANKGROUP_ROW_SIZE);
     }
 
-    // in/out buffers with Dtype, and copy in buffer for freqs with float
+    // in/out buffers with Dtype, and copy in buffer for freqs with float. The
+    // ping-pong windows keep raw __ubuf__ pointers (rebound via UbView at each
+    // use site) so the tensor position stays compile-time under --cce-auto-sync;
+    // the u32 views of the freqs windows are derived the same way at the
+    // GatherMask call sites.
     uint32_t col_size_row = ROUND_UP(col_size + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
     uint32_t rope_size_row =
         ROUND_UP(rope_dim * sizeof(float) + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
-    LocalTensor<Dtype> inUb0(TPosition::VECCALC, (uint32_t)off, col_size_row / sizeof(Dtype));
+    __ubuf__ Dtype *in0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += col_size_row;
-    LocalTensor<Dtype> outUb0(TPosition::VECCALC, (uint32_t)off, col_size_row / sizeof(Dtype));
+    __ubuf__ Dtype *out0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += col_size_row;
-    LocalTensor<Dtype> inUb1(TPosition::VECCALC, (uint32_t)off, col_size_row / sizeof(Dtype));
+    __ubuf__ Dtype *in1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += col_size_row;
-    LocalTensor<Dtype> outUb1(TPosition::VECCALC, (uint32_t)off, col_size_row / sizeof(Dtype));
+    __ubuf__ Dtype *out1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += col_size_row;
-    LocalTensor<float> freqsUb0(TPosition::VECCALC, (uint32_t)off, rope_size_row / sizeof(float));
-    // u32 views of the freqs windows: GatherMask consumes the fp32 bit patterns
-    // as u32 (pattern form). Built once here, never inside the row loop.
-    LocalTensor<uint32_t> freqsU32Ub0(TPosition::VECCALC, (uint32_t)off,
-                                      rope_repeat * VECTOR_MAX_NUM_OF_FP32);
+    __ubuf__ float *ub_freqs0 = reinterpret_cast<__ubuf__ float *>(off);
     off += rope_size_row;
-    LocalTensor<float> freqsUb1(TPosition::VECCALC, (uint32_t)off, rope_size_row / sizeof(float));
-    LocalTensor<uint32_t> freqsU32Ub1(TPosition::VECCALC, (uint32_t)off,
-                                      rope_repeat * VECTOR_MAX_NUM_OF_FP32);
+    __ubuf__ float *ub_freqs1 = reinterpret_cast<__ubuf__ float *>(off);
     off += rope_size_row;
     LocalTensor<float> calcEvenCosUb(
         TPosition::VECCALC, (uint32_t)off,
@@ -186,10 +184,15 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
                                       rope_repeat * VECTOR_MAX_NUM_OF_FP32);
     assert(off <= invoff);
 
-    LocalTensor<Dtype> inUb[2] = {inUb0, inUb1};
-    LocalTensor<Dtype> outUb[2] = {outUb0, outUb1};
-    LocalTensor<float> freqsUb[2] = {freqsUb0, freqsUb1};
-    LocalTensor<uint32_t> freqsU32Ub[2] = {freqsU32Ub0, freqsU32Ub1};
+    // Ping-pong arrays keep the a6d raw-pointer form: a LocalTensor array
+    // indexed by the runtime `curr` washes the position to a runtime load at
+    // every use, arming --cce-auto-sync around each annotated call.
+    __ubuf__ Dtype *in[2] = {in0, in1};
+    __ubuf__ Dtype *out[2] = {out0, out1};
+    __ubuf__ float *ub_freqs[2] = {ub_freqs0, ub_freqs1};
+    // Element counts for the use-site UbView bindings (col / rope windows).
+    uint32_t col_elems = col_size_row / sizeof(Dtype);
+    uint32_t freqs_elems = rope_size_row / sizeof(float);
 
     uint32_t len_burst_calc = DIV_ROUND_UP(calc_dim, BLOCK_SIZE / sizeof(Dtype));
     uint32_t calc_repeat = DIV_ROUND_UP(calc_dim, VECTOR_REPEAT_BYTESIZE / sizeof(float));
@@ -206,37 +209,30 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     // vgather below keeps it inside the low mask register).
     uint64_t rope_mask = ((uint64_t)1 << (rope_dim / 2)) - 1;
 
-    GlobalTensor<Dtype> kwGm;
-    GlobalTensor<float> weightFp32Gm;
-    GlobalTensor<Dtype> weightDtypeGm;
-    GlobalTensor<float> biasFp32Gm;
-    GlobalTensor<Dtype> biasDtypeGm;
-    GlobalTensor<float> freqsGm;
-    GlobalTensor<uint64_t> positionGm;
-    GlobalTensor<uint32_t> slotMappingGm;
-    GlobalTensor<Dtype> kcacheGm;
-    // Null GM formals are bound as-is: the views are only dereferenced behind the
-    // matching `if (weight)` / `if (bias)` / needs_cache guards.
-    kwGm.SetGlobalBuffer((__gm__ Dtype *)kw);
-    weightFp32Gm.SetGlobalBuffer((__gm__ float *)weight);
-    weightDtypeGm.SetGlobalBuffer((__gm__ Dtype *)weight);
-    biasFp32Gm.SetGlobalBuffer((__gm__ float *)bias);
-    biasDtypeGm.SetGlobalBuffer((__gm__ Dtype *)bias);
-    freqsGm.SetGlobalBuffer((__gm__ float *)freqs);
-    positionGm.SetGlobalBuffer((__gm__ uint64_t *)position);
-    slotMappingGm.SetGlobalBuffer((__gm__ uint32_t *)slot_mapping);
-    kcacheGm.SetGlobalBuffer((__gm__ Dtype *)kcache);
+    // GM address book: raw __gm__ pointers, rebound via GmView at each use
+    // site (the a6d form). Null GM formals are bound as-is: the pointers are
+    // only dereferenced behind the matching `if (weight)` / `if (bias)` /
+    // needs_cache guards.
+    __gm__ Dtype *kwGm = (__gm__ Dtype *)kw;
+    __gm__ float *weightFp32Gm = (__gm__ float *)weight;
+    __gm__ Dtype *weightDtypeGm = (__gm__ Dtype *)weight;
+    __gm__ float *biasFp32Gm = (__gm__ float *)bias;
+    __gm__ Dtype *biasDtypeGm = (__gm__ Dtype *)bias;
+    __gm__ float *freqsGm = (__gm__ float *)freqs;
+    __gm__ uint64_t *positionGm = (__gm__ uint64_t *)position;
+    __gm__ uint32_t *slotMappingGm = (__gm__ uint32_t *)slot_mapping;
+    __gm__ Dtype *kcacheGm = (__gm__ Dtype *)kcache;
 
     uint32_t curr = 0;
     // whether to load weights/biases from GM to UB, only load once per core
     if (norm_in_fp32) {
         uint32_t len_burst_norm = DIV_ROUND_UP(norm_dim, BLOCK_SIZE / sizeof(float));
         if (weight) {
-            DataCopy(weightUb, weightFp32Gm, len_burst_norm * BLOCK_SIZE / sizeof(float));
+            DataCopy(weightUb, GmView(weightFp32Gm), len_burst_norm * BLOCK_SIZE / sizeof(float));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         }
         if (bias) {
-            DataCopy(biasUb, biasFp32Gm, len_burst_norm * BLOCK_SIZE / sizeof(float));
+            DataCopy(biasUb, GmView(biasFp32Gm), len_burst_norm * BLOCK_SIZE / sizeof(float));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
         }
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -244,17 +240,19 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     } else {
         uint32_t len_burst_norm = DIV_ROUND_UP(norm_dim, BLOCK_SIZE / sizeof(Dtype));
         if (weight) {
-            DataCopy(inUb[curr], weightDtypeGm, len_burst_norm * BLOCK_SIZE / sizeof(Dtype));
+            DataCopy(UbView(in[curr], col_elems), GmView(weightDtypeGm),
+                     len_burst_norm * BLOCK_SIZE / sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            ConvertInput(weightUb, inUb[curr], norm_repeat);
+            ConvertInput(weightUb, UbView(in[curr], col_elems), norm_repeat);
             curr = 1 - curr;
         }
         if (bias) {
-            DataCopy(inUb[curr], biasDtypeGm, len_burst_norm * BLOCK_SIZE / sizeof(Dtype));
+            DataCopy(UbView(in[curr], col_elems), GmView(biasDtypeGm),
+                     len_burst_norm * BLOCK_SIZE / sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            ConvertInput(biasUb, inUb[curr], norm_repeat);
+            ConvertInput(biasUb, UbView(in[curr], col_elems), norm_repeat);
             curr = 1 - curr;
         }
         PipeBarrier<PIPE_V>();
@@ -291,9 +289,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
             uint32_t n_rows_pos = ub_pos_end - ub_pos_start;
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-            CopyGmToUbufAligned(ubPosUb, positionGm[ub_pos_start], n_rows_pos * sizeof(uint64_t));
+            CopyGmToUbufAligned(ubPosUb, GmView(positionGm + ub_pos_start),
+                                n_rows_pos * sizeof(uint64_t));
             if (needs_cache) {
-                CopyGmToUbufAligned(ubSlotMappingUb, slotMappingGm[ub_pos_start],
+                CopyGmToUbufAligned(ubSlotMappingUb, GmView(slotMappingGm + ub_pos_start),
                                     n_rows_pos * sizeof(uint32_t));
             }
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -302,11 +301,12 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 
         // copy in: GM -> UB
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // acquire in[curr]
-        GlobalTensor<Dtype> inputGm = kwGm[(uint64_t)irow * n_cols];
-        DataCopy(inUb[curr], inputGm, len_burst_calc * BLOCK_SIZE / sizeof(Dtype));
+        __gm__ Dtype *inputGm = kwGm + (uint64_t)irow * n_cols;
+        DataCopy(UbView(in[curr], col_elems), GmView(inputGm),
+                 len_burst_calc * BLOCK_SIZE / sizeof(Dtype));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-        ConvertInput(inFloatUb, inUb[curr], calc_repeat);
+        ConvertInput(inFloatUb, UbView(in[curr], col_elems), calc_repeat);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release in[curr]
 
         // scalar unit fetches position/slot_mapping from UB. Raw UB deref:
@@ -315,19 +315,21 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // window stays stable between reloads).
         uint64_t ipos =
             *(reinterpret_cast<__ubuf__ uint64_t *>(ubPosUb.GetPhyAddr()) + (irow - ub_pos_start));
-        GlobalTensor<float> freqsRowGm = freqsGm[(uint64_t)ipos * rope_dim];
-        GlobalTensor<Dtype> outputNormGm = inputGm;
+        __gm__ float *freqsRowGm = freqsGm + (uint64_t)ipos * rope_dim;
+        __gm__ Dtype *outputNormGm = inputGm;
         if (needs_cache) {
             uint32_t slot = *(reinterpret_cast<__ubuf__ uint32_t *>(ubSlotMappingUb.GetPhyAddr()) +
                               (irow - ub_pos_start));
             outputNormGm =
-                kcacheGm[(uint64_t)(slot / block_size) * MAX(kcache_stride, block_size * norm_dim) +
-                         (slot % block_size) * norm_dim];
+                kcacheGm +
+                (uint64_t)(slot / block_size) * MAX(kcache_stride, block_size * norm_dim) +
+                (uint64_t)(slot % block_size) * norm_dim;
         }
 
         // ub_freqs[curr]: GM -> UB
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // acquire ub_freqs[curr]
-        DataCopy(freqsUb[curr], freqsRowGm, rope_blocks * BLOCK_SIZE / sizeof(float));
+        DataCopy(UbView(ub_freqs[curr], freqs_elems), GmView(freqsRowGm),
+                 rope_blocks * BLOCK_SIZE / sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         // freqs: separate into sin/cos
@@ -340,16 +342,19 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv.
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);
-        KmGatherMask(cosFloatU32, freqsU32Ub[curr], (uint8_t)1,
-                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+        KmGatherMask(
+            cosFloatU32,
+            UbView((__ubuf__ uint32_t *)ub_freqs[curr], rope_repeat * VECTOR_MAX_NUM_OF_FP32),
+            (uint8_t)1, GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
         // [sin(k/(theta^(2t/dim)]
-        KmGatherMask(sinFloatU32, freqsU32Ub[curr], (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+        KmGatherMask(
+            sinFloatU32,
+            UbView((__ubuf__ uint32_t *)ub_freqs[curr], rope_repeat * VECTOR_MAX_NUM_OF_FP32),
+            (uint8_t)2, GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
 #else  // __DAV_C310_VEC__
         KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)cosFloatU32.GetPhyAddr(),
                                        (__ubuf__ uint32_t *)sinFloatU32.GetPhyAddr(),
-                                       (__ubuf__ uint32_t *)freqsU32Ub[curr].GetPhyAddr(),
-                                       (uint16_t)rope_repeat);
+                                       (__ubuf__ uint32_t *)ub_freqs[curr], (uint16_t)rope_repeat);
 #endif
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // release ub_freqs[curr]
 
@@ -504,19 +509,21 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 
         // out_float -> out[curr] ith row
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // acquire out[curr]
-        ConvertOutput(outUb[curr], outFloatUb, calc_repeat);
+        ConvertOutput(UbView(out[curr], col_elems), outFloatUb, calc_repeat);
         PipeBarrier<PIPE_V>();
 
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
         // copy out: UB -> GM
         if (needs_cache) {
-            CopyUbufToGmAligned(outputNormGm, outUb[curr], norm_size);
+            CopyUbufToGmAligned(GmView(outputNormGm), UbView(out[curr], col_elems), norm_size);
             if (need_muls) {
-                CopyUbufToGmAligned(inputGm[norm_dim], outUb[curr][norm_dim], scale_size);
+                CopyUbufToGmAligned(GmView(inputGm + norm_dim),
+                                    UbView(out[curr], col_elems)[norm_dim], scale_size);
             }
         } else {
-            DataCopy(inputGm, outUb[curr], len_burst_calc * BLOCK_SIZE / sizeof(Dtype));
+            DataCopy(GmView(inputGm), UbView(out[curr], col_elems),
+                     len_burst_calc * BLOCK_SIZE / sizeof(Dtype));
         }
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // release out[curr]
         curr = 1 - curr;
