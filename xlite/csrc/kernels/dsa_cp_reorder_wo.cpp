@@ -12,20 +12,20 @@ extern "C" __global__ __aicore__ void dsa_cp_reorder_wo(GM_ADDR input, GM_ADDR o
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     SetAtomicNone();
-    GlobalTensor<uint8_t> inputGm;
-    inputGm.SetGlobalBuffer((__gm__ uint8_t *)input);
-    GlobalTensor<uint8_t> outputGm;
-    outputGm.SetGlobalBuffer((__gm__ uint8_t *)output);
+    // GM bases as raw __gm__ pointers; views are pinned at each use site
+    // (GmView). The staging halves stay raw __ubuf__ pointers (a6d49217 form)
+    // with the tensor view bound at each use site (UbView) so the position
+    // stays compile-time.
+    __gm__ uint8_t *inputGm = (__gm__ uint8_t *)input;
+    __gm__ uint8_t *outputGm = (__gm__ uint8_t *)output;
     // Split UB into two staging halves so the MTE2 (GM->UB) load of task k+1
     // overlaps the MTE3 (UB->GM) store of task k (split.cpp protocol). NZ
     // blockBytes is always a whole multiple of 32 bytes (16 rows x 32B column
     // bytes), and bufBytes is 32B-aligned, so every sub-chunk copy stays on
     // the block-count DMA path.
     const uint32_t bufBytes = ROUND_DOWN(UB_SIZE / 2, BLOCK_SIZE);
-    LocalTensor<uint8_t> buffer[2] = {
-        LocalTensor<uint8_t>(TPosition::VECCALC, 0, bufBytes),
-        LocalTensor<uint8_t>(TPosition::VECCALC, bufBytes, bufBytes),
-    };
+    __ubuf__ uint8_t *buffer[2] = {(__ubuf__ uint8_t *)(uintptr_t)0,
+                                   (__ubuf__ uint8_t *)(uintptr_t)bufBytes};
     const uint64_t tilesPerBlock = DIV_ROUND_UP(blockBytes, bufBytes);
     const uint64_t tasks = uint64_t(ranks) * columnBlocks * tilesPerBlock;
     // Seed both halves' MTE3->MTE2 flags so the first wait of each can consume.
@@ -48,14 +48,16 @@ extern "C" __global__ __aicore__ void dsa_cp_reorder_wo(GM_ADDR input, GM_ADDR o
         if (hasPending) {
             const uint32_t wbuf = 1 - curr;
             WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-            CopyUbufToGmAligned(outputGm[pendDstOff], buffer[wbuf], pendBytes);
+            CopyUbufToGmAligned(GmView(outputGm + pendDstOff), UbView(buffer[wbuf], bufBytes),
+                                pendBytes);
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
         }
         // Load this task's sub-chunk into the current half. The deferred store
         // crosses task boundaries: input is only read and output only written
         // (disjoint GM tensors), so the event flags alone guard UB reuse.
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
-        CopyGmToUbufAligned(buffer[curr], inputGm[srcBlock * blockBytes + offset], copyBytes);
+        CopyGmToUbufAligned(UbView(buffer[curr], bufBytes),
+                            GmView(inputGm + srcBlock * blockBytes + offset), copyBytes);
         SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
         pendDstOff = dstBlock * blockBytes + offset;
         pendBytes = copyBytes;
@@ -66,7 +68,8 @@ extern "C" __global__ __aicore__ void dsa_cp_reorder_wo(GM_ADDR input, GM_ADDR o
     if (hasPending) {
         const uint32_t wbuf = 1 - curr;
         WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned(outputGm[pendDstOff], buffer[wbuf], pendBytes);
+        CopyUbufToGmAligned(GmView(outputGm + pendDstOff), UbView(buffer[wbuf], bufBytes),
+                            pendBytes);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
     // Drain both staging halves before kernel exit.
