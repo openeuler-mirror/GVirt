@@ -11,6 +11,17 @@
 #include "ring_sync.h"
 #include "mla_aic_helper.h"
 
+// kernel_macro.h's GmView lives in its vec-only section, while this kernel's
+// Init and RunAic also compile on the cube side; raw GM members bind to
+// GlobalTensor views through this file-local twin instead.
+template <typename T>
+__aicore__ inline GlobalTensor<T> GmTensor(__gm__ T *gmPtr)
+{
+    GlobalTensor<T> t;
+    t.SetGlobalBuffer(gmPtr);
+    return t;
+}
+
 template <typename Dtype>
 class FLASHMLAV2
 {
@@ -31,13 +42,13 @@ public:
                                 uint32_t dense = 0, GM_ADDR zeroGm = 0)
     {
         KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-        this->qAbsorb.SetGlobalBuffer((__gm__ Dtype *)qAbsorb);
-        this->qr.SetGlobalBuffer((__gm__ Dtype *)qr);
-        this->kCache.SetGlobalBuffer((__gm__ Dtype *)kCache);
-        this->peCache.SetGlobalBuffer((__gm__ Dtype *)peCache);
+        this->qAbsorb = (__gm__ Dtype *)qAbsorb;
+        this->qr = (__gm__ Dtype *)qr;
+        this->kCache = (__gm__ Dtype *)kCache;
+        this->peCache = (__gm__ Dtype *)peCache;
         this->topkIndices = (__gm__ int32_t *)topkIndices;
-        this->oAbsorb.SetGlobalBuffer((__gm__ Dtype *)oAbsorb);
-        this->zeroGm.SetGlobalBuffer((__gm__ Dtype *)zeroGm);
+        this->oAbsorb = (__gm__ Dtype *)oAbsorb;
+        this->zeroGm = (__gm__ Dtype *)zeroGm;
 
         this->queryStartLoc = (__gm__ int32_t *)queryStartLoc;
         this->queryLens = (__gm__ int32_t *)queryLens;
@@ -63,27 +74,26 @@ public:
         // subblock-flattened id on the AIV but the raw block id on the AIC;
         // the task split and the qk/sv ping-pong workspace addressing must
         // agree on the raw id on both sides.
-        this->qk[0].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride);
-        this->qk[1].SetGlobalBuffer((__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
-                                    block_num * XLITE_MAX_M0 * qkStride);
-        this->sv[0].SetGlobalBuffer(((__gm__ Dtype *)sv) + block_idx * XLITE_MAX_M0 * kvLoraRank);
-        this->sv[1].SetGlobalBuffer(((__gm__ Dtype *)sv) + block_idx * XLITE_MAX_M0 * kvLoraRank +
-                                    block_num * XLITE_MAX_M0 * kvLoraRank);
-        this->max[0].SetGlobalBuffer(((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 +
-                                     GetSubBlockIdx() * XLITE_MAX_M0);
-        this->max[1].SetGlobalBuffer(((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 +
-                                     GetSubBlockIdx() * XLITE_MAX_M0 +
-                                     block_num * XLITE_MAX_M0 * 2);
-        this->sum[0].SetGlobalBuffer(((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 +
-                                     GetSubBlockIdx() * XLITE_MAX_M0);
-        this->sum[1].SetGlobalBuffer(((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 +
-                                     GetSubBlockIdx() * XLITE_MAX_M0 +
-                                     block_num * XLITE_MAX_M0 * 2);
-        this->lastMax.SetGlobalBuffer((__gm__ float *)lastMax);
-        this->lastSum.SetGlobalBuffer((__gm__ float *)lastSum);
+        this->qk[0] = (__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride;
+        this->qk[1] = (__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
+                      block_num * XLITE_MAX_M0 * qkStride;
+        this->sv[0] = ((__gm__ Dtype *)sv) + block_idx * XLITE_MAX_M0 * kvLoraRank;
+        this->sv[1] = ((__gm__ Dtype *)sv) + block_idx * XLITE_MAX_M0 * kvLoraRank +
+                      block_num * XLITE_MAX_M0 * kvLoraRank;
+        this->max[0] =
+            ((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 + GetSubBlockIdx() * XLITE_MAX_M0;
+        this->max[1] = ((__gm__ float *)max) + block_idx * XLITE_MAX_M0 * 2 +
+                       GetSubBlockIdx() * XLITE_MAX_M0 + block_num * XLITE_MAX_M0 * 2;
+        this->sum[0] =
+            ((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 + GetSubBlockIdx() * XLITE_MAX_M0;
+        this->sum[1] = ((__gm__ float *)sum) + block_idx * XLITE_MAX_M0 * 2 +
+                       GetSubBlockIdx() * XLITE_MAX_M0 + block_num * XLITE_MAX_M0 * 2;
+        this->lastMax = (__gm__ float *)lastMax;
+        this->lastSum = (__gm__ float *)lastSum;
 
         svk0 = aicHelper.Init(nHeads, ropeHeadDim, kvLoraRank, this->dense ? 0 : blockSize,
-                              kCacheStride, peCacheStride, qkStride, this->dense, this->zeroGm);
+                              kCacheStride, peCacheStride, qkStride, this->dense,
+                              GmTensor(this->zeroGm));
     }
 
     __aicore__ inline void RunAic()
@@ -116,12 +126,12 @@ public:
         for (int batchIdx = 0; batchIdx < batch; batchIdx++) {
             int queryLen = queryLens[batchIdx];
             int cachedLen = cachedLens[batchIdx];
-            GlobalTensor<Dtype> batchKCache = kCache;
-            GlobalTensor<Dtype> batchPeCache = peCache;
+            GlobalTensor<Dtype> batchKCache = GmTensor(kCache);
+            GlobalTensor<Dtype> batchPeCache = GmTensor(peCache);
             __gm__ uint32_t *blockTable = nullptr;
             if (dense) {
-                batchKCache = kCache[(uint64_t)batchIdx * kCacheStride];
-                batchPeCache = peCache[(uint64_t)batchIdx * peCacheStride];
+                batchKCache = GmTensor(kCache + (uint64_t)batchIdx * kCacheStride);
+                batchPeCache = GmTensor(peCache + (uint64_t)batchIdx * peCacheStride);
             } else {
                 blockTable = (__gm__ uint32_t *)((uint64_t)blockTables +
                                                  batchIdx * blockTableStride * sizeof(uint32_t));
@@ -168,8 +178,9 @@ public:
                            "kv [%u - %u)} use %d temp buf: QK\n",
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, kvOffset, kvOffset + kvLen, curr);
-                aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], batchKCache, batchPeCache,
-                                   queryTaskLen, blockTable, kvOffset, kvLen, qk[curr]);
+                aicHelper.RunAicQK(GmTensor(qAbsorb + (uint64_t)absorbOffset),
+                                   GmTensor(qr + (uint64_t)qrOffset), batchKCache, batchPeCache,
+                                   queryTaskLen, blockTable, kvOffset, kvLen, GmTensor(qk[curr]));
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
@@ -181,8 +192,8 @@ public:
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, kvOffset,
                                kvOffset + kvLen, last);
-                    aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable,
-                                       lastKvOffset, lastKvLen, sv[last]);
+                    aicHelper.RunAicSV(GmTensor(qk[last]), lastKCache, lastQueryTaskLen,
+                                       lastBlockTable, lastKvOffset, lastKvLen, GmTensor(sv[last]));
                     CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
@@ -209,8 +220,8 @@ public:
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
-            aicHelper.RunAicSV(qk[last], lastKCache, lastQueryTaskLen, lastBlockTable, lastKvOffset,
-                               lastKvLen, sv[last]);
+            aicHelper.RunAicSV(GmTensor(qk[last]), lastKCache, lastQueryTaskLen, lastBlockTable,
+                               lastKvOffset, lastKvLen, GmTensor(sv[last]));
             CrossCoreSetFlag<2, PIPE_FIX>(1);
         }
     }
@@ -328,10 +339,11 @@ public:
                 if (calcLen > topK && topK > 0) {
                     topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
                 }
-                RunAivSoftmaxPingPong(qk[curr][qkOffset], nWorkCurCore, qkStride,
+                RunAivSoftmaxPingPong(GmTensor(qk[curr] + qkOffset), nWorkCurCore, qkStride,
                                       actualCalcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                                      max[curr][nWorkStart], sum[curr][nWorkStart], true, scale,
-                                      kvOffset, calcLen > topK ? topkStride : 0, topkIndicesGm);
+                                      GmTensor(max[curr] + nWorkStart),
+                                      GmTensor(sum[curr] + nWorkStart), true, scale, kvOffset,
+                                      calcLen > topK ? topkStride : 0, topkIndicesGm);
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {
@@ -351,12 +363,13 @@ public:
                                lastKvOffset + lastKvLen, last);
                     // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
                     // max[last]
-                    RunAivSoftmaxUpdate(sv[last][lastWorkStart * kvLoraRank],
-                                        max[last][lastWorkStart], sum[last][lastWorkStart],
-                                        oAbsorb[lastOutOffset * kvLoraRank], lastMax[lastOutOffset],
-                                        lastSum[lastOutOffset], lastWorkCurCore, nHeads, kvLoraRank,
-                                        lastKvOffset == 0, lastActualCalcSoftmaxLen, true,
-                                        lastWorkStart, nHeads);
+                    RunAivSoftmaxUpdate(
+                        GmTensor(sv[last] + (uint64_t)lastWorkStart * kvLoraRank),
+                        GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
+                        GmTensor(oAbsorb + (uint64_t)lastOutOffset * kvLoraRank),
+                        GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
+                        lastWorkCurCore, nHeads, kvLoraRank, lastKvOffset == 0,
+                        lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads);
                     if (!lastIsLastKvTile) {
                         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -399,11 +412,13 @@ public:
                        last);
             // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
             // max[last]
-            RunAivSoftmaxUpdate(sv[last][lastWorkStart * kvLoraRank], max[last][lastWorkStart],
-                                sum[last][lastWorkStart], oAbsorb[lastOutOffset * kvLoraRank],
-                                lastMax[lastOutOffset], lastSum[lastOutOffset], lastWorkCurCore,
-                                nHeads, kvLoraRank, lastKvOffset == 0, lastActualCalcSoftmaxLen,
-                                true, lastWorkStart, nHeads);
+            RunAivSoftmaxUpdate(
+                GmTensor(sv[last] + (uint64_t)lastWorkStart * kvLoraRank),
+                GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
+                GmTensor(oAbsorb + (uint64_t)lastOutOffset * kvLoraRank),
+                GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
+                lastWorkCurCore, nHeads, kvLoraRank, lastKvOffset == 0, lastActualCalcSoftmaxLen,
+                true, lastWorkStart, nHeads);
             if (!lastIsLastKvTile) {
                 SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -427,19 +442,21 @@ public:
 
 private:
     RingSync<Dtype> ringSync;
-    GlobalTensor<Dtype> qAbsorb;
-    GlobalTensor<Dtype> qr;
-    GlobalTensor<Dtype> kCache;
-    GlobalTensor<Dtype> peCache;
+    // GM bindings stay raw pointers; views are bound at each use site via the
+    // file-local GmTensor helper above so the tensor positions stay compile-time.
+    __gm__ Dtype *qAbsorb;
+    __gm__ Dtype *qr;
+    __gm__ Dtype *kCache;
+    __gm__ Dtype *peCache;
     __gm__ int32_t *topkIndices;
-    GlobalTensor<Dtype> oAbsorb;
-    GlobalTensor<Dtype> qk[PINGPONG_BUF_NUM];
-    GlobalTensor<Dtype> sv[PINGPONG_BUF_NUM];
-    GlobalTensor<float> max[PINGPONG_BUF_NUM];
-    GlobalTensor<float> sum[PINGPONG_BUF_NUM];
-    GlobalTensor<float> lastMax;
-    GlobalTensor<float> lastSum;
-    GlobalTensor<Dtype> zeroGm;
+    __gm__ Dtype *oAbsorb;
+    __gm__ Dtype *qk[PINGPONG_BUF_NUM];
+    __gm__ Dtype *sv[PINGPONG_BUF_NUM];
+    __gm__ float *max[PINGPONG_BUF_NUM];
+    __gm__ float *sum[PINGPONG_BUF_NUM];
+    __gm__ float *lastMax;
+    __gm__ float *lastSum;
+    __gm__ Dtype *zeroGm;
 
     MlaAicHelper<Dtype> aicHelper;
 
