@@ -902,6 +902,16 @@ __inline__ __aicore__ void ReduceSum(const LocalTensor<Dtype> &dst, const LocalT
     ResetMask();
 }
 
+// LocalTensor view over a member-held __ubuf__ pointer: constant position,
+// runtime address. A tensor object stored as a class member would turn the
+// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
+// position dispatch alive and arms --cce-auto-sync around every call.
+template <typename T>
+__aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
+{
+    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)(uintptr_t)ubPtr, elemCount);
+}
+
 /** Merge sort
  * @brief Merge sort the results from `vbitsort` to get the final `topK` results.
  *
@@ -940,8 +950,16 @@ __inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalT
         uint64_t remainedLen = sortLen - fullRepeat * lenPerRepeat * 4;
         sortRepeat = fullRepeat + (remainedLen > 0 ? 1 : 0);  // sortRepeat for the next iteration
         LocalTensor<float> srcAddr = (bufIdx == 0) ? sort0 : sort1;
+        // The preferred arm rebinds through a constant-position view instead of
+        // copying the pointee: a phi over the loaded object keeps the position
+        // runtime, and the begin_pipe(V)-annotated AscendC MrgSort wrapper
+        // calls below arm --cce-auto-sync in every MIX caller that passes a
+        // live preferredDst (40 sync words in indexer_topk_int8). The fresh
+        // VECCALC view keeps the ternary a phi of constants.
         LocalTensor<float> dstAddr =
-            sortRepeat <= 1 && preferredDst ? *preferredDst : ((bufIdx == 0) ? sort1 : sort0);
+            sortRepeat <= 1 && preferredDst
+                ? UbView((__ubuf__ float *)preferredDst->GetPhyAddr(), preferredDst->GetSize())
+                : ((bufIdx == 0) ? sort1 : sort0);
 
         uint64_t topLen = MIN(lenPerRepeat, topK);
         if (fullRepeat > 0) {
@@ -975,8 +993,16 @@ __inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalT
                                          8)];  // 8 = 4 * 2 (4 RPs to 1 RP, 2 floats per element)
             dstAddr = dstAddr[(uint32_t)(fullRepeat * lenPerRepeatNext * 2)];
             if (remainedRepeat == 1) {  // `fullRepeat > 0` is guaranteed here
+                // Rebind both operands through constant-position views. The
+                // ping-pong phi above is foldable for the position-blind MrgSort
+                // primitives (GetPhyAddr never reads the position), but the public
+                // DataCopy's GetPhyType dispatch keeps the phi-selected position
+                // runtime, and --cce-auto-sync wraps this copy in set/wait flag
+                // pairs (10 sync words in topk_float alone). Fresh VECCALC views
+                // fold the dispatch back to the UB->UB arm.
                 DataCopy(
-                    dstAddr, srcAddr,
+                    UbView((__ubuf__ float *)dstAddr.GetPhyAddr(), dstAddr.GetSize()),
+                    UbView((__ubuf__ float *)srcAddr.GetPhyAddr(), srcAddr.GetSize()),
                     DataCopyParams(1, DIV_ROUND_UP(lastLen * 2 * sizeof(float), BLOCK_SIZE), 0, 0));
             } else if (remainedRepeat == 2) {
                 // Unused source slots bind src0/src1 same-address views: the
@@ -1014,7 +1040,11 @@ __inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalT
         PipeBarrier<PIPE_V>();
 
         if (sortRepeat <= 1) {
-            dst = dstAddr;
+            // Same rebind for the out-param: writing the phi-selected object
+            // through the caller reference leaves its position runtime for the
+            // callers' own annotated sites (indexer_topk merges the returned
+            // window with its own DataCopy/DataCopyPad calls).
+            dst = UbView((__ubuf__ float *)dstAddr.GetPhyAddr(), dstAddr.GetSize());
             return;
         }
     }
@@ -1033,16 +1063,6 @@ inline __aicore__ int bitmapTest(__ubuf__ uint64_t *addr, uint32_t id)
 {
     __ubuf__ uint64_t *p = addr + BIT_DWORD(id);
     return ((*p) & (1ULL << (id % BITS_PER_DWORD))) ? 1 : 0;
-}
-
-// LocalTensor view over a member-held __ubuf__ pointer: constant position,
-// runtime address. A tensor object stored as a class member would turn the
-// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
-// position dispatch alive and arms --cce-auto-sync around every call.
-template <typename T>
-__aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
-{
-    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)(uintptr_t)ubPtr, elemCount);
 }
 
 // GlobalTensor view over a member-held __gm__ pointer, symmetric with UbView;
