@@ -81,12 +81,11 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
-    GlobalTensor<uint8_t> routingGm;
-    routingGm.SetGlobalBuffer((__gm__ uint8_t *)routing_map);
-    GlobalTensor<uint32_t> unpIdxGm;
-    unpIdxGm.SetGlobalBuffer((__gm__ uint32_t *)unp_idx);
-    GlobalTensor<uint32_t> countsGm;
-    countsGm.SetGlobalBuffer((__gm__ uint32_t *)counts);
+    // GM bases as raw __gm__ pointers; views are pinned at each use site
+    // (GmView).
+    __gm__ uint8_t *routingGm = (__gm__ uint8_t *)routing_map;
+    __gm__ uint32_t *unpIdxGm = (__gm__ uint32_t *)unp_idx;
+    __gm__ uint32_t *countsGm = (__gm__ uint32_t *)counts;
 
     for (uint32_t token_start = 0; token_start < n_tokens; token_start += max_token_tile) {
         uint32_t token_tile =
@@ -94,7 +93,7 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
         // Block-rounded GM read (32B blocks); the last tile's tail over-read is
         // deliberate.
         DataCopy(
-            routingUb, routingGm[token_start * n_routed_experts / 8],
+            routingUb, GmView(routingGm + token_start * n_routed_experts / 8),
             DataCopyParams(1, (uint16_t)DIV_ROUND_UP(token_tile * n_routed_experts / 8, BLOCK_SIZE),
                            0, 0));
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -115,7 +114,8 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
             }
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            DataCopyPad(unpIdxGm[(uint64_t)curr_expert * n_tokens + token_start], routingCountUb,
+            DataCopyPad(GmView(unpIdxGm + (uint64_t)curr_expert * n_tokens + token_start),
+                        routingCountUb,
                         DataCopyExtParams(1, token_tile * sizeof(uint32_t), 0, 0, 0));
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         }
@@ -125,7 +125,7 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     if (local_end > local_start) {
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(countsGm[local_start], cUb,
+        DataCopyPad(GmView(countsGm + local_start), cUb,
                     DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0));
     }
 
@@ -147,12 +147,10 @@ __aicore__ inline void permutation2(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     LocalTensor<uint32_t> sUb(TPosition::VECCALC, sOff, n_routed_experts);
     LocalTensor<uint32_t> psumUb(TPosition::VECCALC, 2 * sOff, 1);
 
-    GlobalTensor<uint32_t> countsGm;
-    countsGm.SetGlobalBuffer((__gm__ uint32_t *)counts);
-    GlobalTensor<uint32_t> unpIdxGm;
-    unpIdxGm.SetGlobalBuffer((__gm__ uint32_t *)unp_idx);
+    __gm__ uint32_t *countsGm = (__gm__ uint32_t *)counts;
+    __gm__ uint32_t *unpIdxGm = (__gm__ uint32_t *)unp_idx;
 
-    DataCopy(cUb, countsGm,
+    DataCopy(cUb, GmView(countsGm),
              DataCopyParams(
                  1, (uint16_t)DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), BLOCK_SIZE), 0, 0));
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -168,9 +166,9 @@ __aicore__ inline void permutation2(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
 
     SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-    DataCopyPad(unpIdxGm[(uint64_t)n_routed_experts * n_tokens], sUb,
+    DataCopyPad(GmView(unpIdxGm + (uint64_t)n_routed_experts * n_tokens), sUb,
                 DataCopyExtParams(1, n_routed_experts * sizeof(uint32_t), 0, 0, 0));
-    DataCopyPad(unpIdxGm[0], psumUb, DataCopyExtParams(1, sizeof(uint32_t), 0, 0, 0));
+    DataCopyPad(GmView(unpIdxGm), psumUb, DataCopyExtParams(1, sizeof(uint32_t), 0, 0, 0));
 
     PipeBarrier<PIPE_ALL>();
 }
@@ -186,23 +184,17 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    GlobalTensor<uint8_t> inputGm;
-    inputGm.SetGlobalBuffer((__gm__ uint8_t *)input);
-    GlobalTensor<uint8_t> routingGm;
-    routingGm.SetGlobalBuffer((__gm__ uint8_t *)routing_map);
-    GlobalTensor<uint8_t> outputGm;
-    outputGm.SetGlobalBuffer((__gm__ uint8_t *)output);
-    GlobalTensor<uint32_t> unpIdxGm;
-    unpIdxGm.SetGlobalBuffer((__gm__ uint32_t *)unp_idx);
-    GlobalTensor<uint32_t> startsGm;
-    startsGm.SetGlobalBuffer(
-        (__gm__ uint32_t *)(unp_idx + (uint64_t)n_routed_experts * n_tokens * sizeof(uint32_t)));
-    // Null bases are never dereferenced: the copies below are guarded by the
-    // scale_in / scale_out null checks.
-    GlobalTensor<float> scaleInGm;
-    scaleInGm.SetGlobalBuffer((__gm__ float *)scale_in);
-    GlobalTensor<float> scaleOutGm;
-    scaleOutGm.SetGlobalBuffer((__gm__ float *)scale_out);
+    // GM bases as raw __gm__ pointers; views are pinned at each use site
+    // (GmView). Null bases are never dereferenced: the copies below are
+    // guarded by the scale_in / scale_out null checks.
+    __gm__ uint8_t *inputGm = (__gm__ uint8_t *)input;
+    __gm__ uint8_t *routingGm = (__gm__ uint8_t *)routing_map;
+    __gm__ uint8_t *outputGm = (__gm__ uint8_t *)output;
+    __gm__ uint32_t *unpIdxGm = (__gm__ uint32_t *)unp_idx;
+    __gm__ uint32_t *startsGm =
+        (__gm__ uint32_t *)(unp_idx + (uint64_t)n_routed_experts * n_tokens * sizeof(uint32_t));
+    __gm__ float *scaleInGm = (__gm__ float *)scale_in;
+    __gm__ float *scaleOutGm = (__gm__ float *)scale_out;
 
     DataCopyParams routingParams(1, (uint16_t)DIV_ROUND_UP(n_routed_experts / 8, BLOCK_SIZE), 0, 0);
     DataCopyParams rowParams(1, (uint16_t)DIV_ROUND_UP(dim * elem_bytes, BLOCK_SIZE), 0, 0);
@@ -211,8 +203,11 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     int curr = 0;
 
     // s keeps a raw pointer for the scalar reads and routing[] keeps raw
-    // pointers for bitmapTest; the LocalTensors bind the same addresses for
-    // the MTE calls (same-address dual binding).
+    // pointers for bitmapTest; the token-loop ping-pong arrays (routingUb /
+    // rowUb / scaleSlotUb) are raw pointers too - a6d49217 form, views are
+    // pinned at each use site (UbView) so the tensor position stays
+    // compile-time. sUb keeps the same-address LocalTensor for its MTE call
+    // (same-address dual binding).
     uint32_t routingBytes = ROUND_UP(n_routed_experts / 8, BLOCK_SIZE);
     uint32_t rowBytes = ROUND_UP(dim * elem_bytes, BLOCK_SIZE);
     uint32_t routing1Off = n_routed_experts * sizeof(uint32_t);
@@ -226,15 +221,15 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     __ubuf__ uint64_t *routing[2] = {(__ubuf__ uint64_t *)(uintptr_t)routing1Off,
                                      (__ubuf__ uint64_t *)(uintptr_t)routing2Off};
     LocalTensor<uint32_t> sUb(TPosition::VECCALC, 0, n_routed_experts);
-    LocalTensor<uint8_t> routingUb[2] = {
-        LocalTensor<uint8_t>(TPosition::VECCALC, routing1Off, routingBytes),
-        LocalTensor<uint8_t>(TPosition::VECCALC, routing2Off, routingBytes)};
-    LocalTensor<uint8_t> rowUb[2] = {LocalTensor<uint8_t>(TPosition::VECCALC, row1Off, rowBytes),
-                                     LocalTensor<uint8_t>(TPosition::VECCALC, row2Off, rowBytes)};
-    LocalTensor<float> scaleSlotUb[2] = {LocalTensor<float>(TPosition::VECCALC, scaleSlot0Off, 1),
-                                         LocalTensor<float>(TPosition::VECCALC, scaleSlot1Off, 1)};
+    __ubuf__ uint8_t *routingUb[2] = {(__ubuf__ uint8_t *)(uintptr_t)routing1Off,
+                                      (__ubuf__ uint8_t *)(uintptr_t)routing2Off};
+    __ubuf__ uint8_t *rowUb[2] = {(__ubuf__ uint8_t *)(uintptr_t)row1Off,
+                                  (__ubuf__ uint8_t *)(uintptr_t)row2Off};
+    __ubuf__ float *scaleSlotUb[2] = {(__ubuf__ float *)(uintptr_t)scaleSlot0Off,
+                                      (__ubuf__ float *)(uintptr_t)scaleSlot1Off};
 
-    DataCopyPad(sUb, startsGm, DataCopyExtParams(1, n_routed_experts * sizeof(uint32_t), 0, 0, 0),
+    DataCopyPad(sUb, GmView(startsGm),
+                DataCopyExtParams(1, n_routed_experts * sizeof(uint32_t), 0, 0, 0),
                 DataCopyPadExtParams<uint32_t>());
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -243,7 +238,8 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     for (curr_token = block_idx; curr_token < n_tokens; curr_token += block_num) {
         WaitFlag<HardEvent::MTE3_MTE2>(curr);
-        DataCopy(routingUb[curr], routingGm[curr_token * n_routed_experts / 8], routingParams);
+        DataCopy(UbView(routingUb[curr], routingBytes),
+                 GmView(routingGm + curr_token * n_routed_experts / 8), routingParams);
         SetFlag<HardEvent::MTE2_S>(curr);
         WaitFlag<HardEvent::MTE2_S>(curr);
 
@@ -253,9 +249,10 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
                 continue;
             }
             if (first_iter) {
-                DataCopy(rowUb[curr], inputGm[(uint64_t)curr_token * dim * elem_bytes], rowParams);
+                DataCopy(UbView(rowUb[curr], rowBytes),
+                         GmView(inputGm + (uint64_t)curr_token * dim * elem_bytes), rowParams);
                 if (scale_in != nullptr) {
-                    DataCopyPad(scaleSlotUb[curr], scaleInGm[curr_token],
+                    DataCopyPad(UbView(scaleSlotUb[curr], 1), GmView(scaleInGm + curr_token),
                                 DataCopyExtParams(1, sizeof(float), 0, 0, 0),
                                 DataCopyPadExtParams<float>());
                 }
@@ -265,11 +262,12 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
             }
             uint64_t off_T =
                 (uint64_t)curr_expert * n_tokens * sizeof(uint32_t) + curr_token * sizeof(uint32_t);
-            uint32_t j = off_T == 0 ? 0 : unpIdxGm.GetValue(off_T / sizeof(uint32_t));
+            uint32_t j = off_T == 0 ? 0 : GmView(unpIdxGm).GetValue(off_T / sizeof(uint32_t));
             uint64_t rowOff = (uint64_t)(s[curr_expert] + j) * dim * elem_bytes;
-            DataCopy(outputGm[rowOff], rowUb[curr], rowParams);
+            DataCopy(GmView(outputGm + rowOff), UbView(rowUb[curr], rowBytes), rowParams);
             if (scale_out != nullptr) {
-                DataCopyPad(scaleOutGm[s[curr_expert] + j], scaleSlotUb[curr],
+                DataCopyPad(GmView(scaleOutGm + (uint64_t)(s[curr_expert] + j)),
+                            UbView(scaleSlotUb[curr], 1),
                             DataCopyExtParams(1, sizeof(float), 0, 0, 0));
             }
         }
