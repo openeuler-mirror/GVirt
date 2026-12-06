@@ -16,28 +16,15 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    // Each direction instantiation only runs its own branch; the four typed views
-    // keep the inactive branches well-typed.
-    GlobalTensor<bfloat16_t> xBf16Gm;
-    GlobalTensor<float> xFloatGm;
-    GlobalTensor<float> yFloatGm;
-    GlobalTensor<bfloat16_t> yBf16Gm;
-    xBf16Gm.SetGlobalBuffer((__gm__ bfloat16_t *)x);
-    xFloatGm.SetGlobalBuffer((__gm__ float *)x);
-    yFloatGm.SetGlobalBuffer((__gm__ float *)y);
-    yBf16Gm.SetGlobalBuffer((__gm__ bfloat16_t *)y);
-
     uint32_t max_num = MAX_REPEAT_TIMES * VECTOR_MAX_BYTESIZE / sizeof(float);
     // Two UB segments: t1 stages the source, t2 holds the converted result. The
-    // same address carries one LocalTensor view per dtype; each direction
-    // instantiation only touches its own views.
-    uint32_t t1_addr = 0;
-    uint32_t t2_addr =
-        max_num * ((std::is_same<SrcType, bfloat16_t>::value) ? sizeof(__bf16) : sizeof(float));
-    LocalTensor<bfloat16_t> t1_bf16(TPosition::VECCALC, t1_addr, max_num);
-    LocalTensor<float> t1_float(TPosition::VECCALC, t1_addr, max_num);
-    LocalTensor<float> t2_float(TPosition::VECCALC, t2_addr, max_num);
-    LocalTensor<bfloat16_t> t2_bf16(TPosition::VECCALC, t2_addr, max_num);
+    // segments stay raw __ubuf__ pointers; each direction reinterprets them to its
+    // own dtype at the use sites and binds a constant-position view (kernel_macro.h
+    // UbView). The GM operands keep their raw __gm__ pointers with GmView addressing.
+    __ubuf__ uint8_t *t1 = reinterpret_cast<__ubuf__ uint8_t *>((uintptr_t)0);
+    __ubuf__ uint8_t *t2 = reinterpret_cast<__ubuf__ uint8_t *>(
+        (uintptr_t)(max_num *
+                    ((std::is_same<SrcType, bfloat16_t>::value) ? sizeof(__bf16) : sizeof(float))));
 
     // tile_size must align to 32B in output granularity; unaligned interior splits make the
     // block-rounded GM write spill stale UB tail lanes into the next core's region (16B corruption)
@@ -48,7 +35,7 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    for (uint32_t process = block_idx; process < process_num; process += block_num) {
+    for (uint32_t process = block_idx; process < process_num; process += uint32_t(block_num)) {
         uint32_t actual_len =
             length - process * tile_size >= tile_size ? tile_size : length - process * tile_size;
         // The cast spans the full repeat envelope (cast_repeat x 64 fp32 lanes
@@ -61,7 +48,8 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
         if ((std::is_same<SrcType, bfloat16_t>::value) && (std::is_same<TarType, float>::value)) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             DataCopy(
-                t1_bf16, xBf16Gm[process * tile_size],
+                UbView(reinterpret_cast<__ubuf__ bfloat16_t *>(t1), max_num),
+                GmView((__gm__ bfloat16_t *)x + process * tile_size),
                 DataCopyParams(1, DIV_ROUND_UP(actual_len * sizeof(__bf16), BLOCK_SIZE), 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -70,14 +58,17 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
             // Level-0 isSetMask=false: reads the pinned full mask instead of
             // the count form's per-call set_mask_count + set_vector_mask +
             // full-mask restore.
-            Cast<float, bfloat16_t, false>(t2_float, t1_bf16, RoundMode::CAST_NONE, (uint64_t)-1,
-                                           (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 8, 4));
+            Cast<float, bfloat16_t, false>(
+                UbView(reinterpret_cast<__ubuf__ float *>(t2), max_num),
+                UbView(reinterpret_cast<__ubuf__ bfloat16_t *>(t1), max_num), RoundMode::CAST_NONE,
+                (uint64_t)-1, (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 8, 4));
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
-            DataCopy(yFloatGm[process * tile_size], t2_float,
+            DataCopy(GmView((__gm__ float *)y + process * tile_size),
+                     UbView(reinterpret_cast<__ubuf__ float *>(t2), max_num),
                      DataCopyParams(1, DIV_ROUND_UP(actual_len * sizeof(float), BLOCK_SIZE), 0, 0));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
@@ -91,21 +82,25 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
         if ((std::is_same<SrcType, float>::value) && (std::is_same<TarType, bfloat16_t>::value)) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             DataCopy(
-                t1_float, xFloatGm[process * tile_size],
+                UbView(reinterpret_cast<__ubuf__ float *>(t1), max_num),
+                GmView((__gm__ float *)x + process * tile_size),
                 DataCopyParams(1, 2 * DIV_ROUND_UP(actual_len * sizeof(__bf16), BLOCK_SIZE), 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            Cast<bfloat16_t, float, false>(t2_bf16, t1_float, RoundMode::CAST_RINT, (uint64_t)-1,
-                                           (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 4, 8));
+            Cast<bfloat16_t, float, false>(
+                UbView(reinterpret_cast<__ubuf__ bfloat16_t *>(t2), max_num),
+                UbView(reinterpret_cast<__ubuf__ float *>(t1), max_num), RoundMode::CAST_RINT,
+                (uint64_t)-1, (uint8_t)cast_repeat, UnaryRepeatParams(1, 1, 4, 8));
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
             DataCopy(
-                yBf16Gm[process * tile_size], t2_bf16,
+                GmView((__gm__ bfloat16_t *)y + process * tile_size),
+                UbView(reinterpret_cast<__ubuf__ bfloat16_t *>(t2), max_num),
                 DataCopyParams(1, DIV_ROUND_UP(actual_len * sizeof(__bf16), BLOCK_SIZE), 0, 0));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
