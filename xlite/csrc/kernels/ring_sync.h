@@ -17,8 +17,11 @@ template <typename Dtype>
 class RingSync
 {
 public:
-    GlobalTensor<int32_t> setNextSync;
-    GlobalTensor<int32_t> waitPrevSync;
+    // Raw __gm__ pointer members (a6d49217 storage form), re-viewed via
+    // GmView at the DataCopyPad call sites: the GM position is type-level
+    // either way, but the member stays the baseline pointer shape.
+    __gm__ int32_t *setNextSync;
+    __gm__ int32_t *waitPrevSync;
     int blockIdx;
     int subBlockIdx;
     int nextBlockIdx;
@@ -41,8 +44,8 @@ public:
         prevBlockIdx = blockIdx == 0 ? (block_num - 1) : (blockIdx - 1);
         setNextGeneration = 1;
         waitPrevGeneration = 1;
-        setNextSync.SetGlobalBuffer((__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx);
-        waitPrevSync.SetGlobalBuffer((__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx);
+        setNextSync = (__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx;
+        waitPrevSync = (__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx;
     }
 
     __aicore__ inline void SetNextCore()
@@ -58,7 +61,12 @@ public:
         val.SetValue(0, (int32_t)setNextGeneration);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(setNextSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        // Inline GmView equivalent: the shared kernel_macro.h helper sits in
+        // a VEC-only guard, and this header is parsed in the MIX host's AIC
+        // pass too (see the DataCopyPad note above).
+        GlobalTensor<int32_t> setNextGm;
+        setNextGm.SetGlobalBuffer(setNextSync);
+        DataCopyPad(setNextGm, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
         PipeBarrier<PIPE_ALL>();
         setNextGeneration++;
     }
@@ -74,7 +82,9 @@ public:
         // GetValue, neutral at large shapes; the old R1 +24.5% was a
         // device0-only msprof apparent value with no wall-clock change.
         do {
-            DataCopyPad(val, waitPrevSync, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
+            GlobalTensor<int32_t> waitPrevGm;
+            waitPrevGm.SetGlobalBuffer(waitPrevSync);
+            DataCopyPad(val, waitPrevGm, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -90,6 +100,8 @@ public:
         val.SetValue(0, 0);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(waitPrevSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        GlobalTensor<int32_t> waitPrevGm;
+        waitPrevGm.SetGlobalBuffer(waitPrevSync);
+        DataCopyPad(waitPrevGm, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
     }
 };
