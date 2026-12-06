@@ -1030,6 +1030,26 @@ inline __aicore__ int bitmapTest(__ubuf__ uint64_t *addr, uint32_t id)
     return ((*p) & (1ULL << (id % BITS_PER_DWORD))) ? 1 : 0;
 }
 
+// LocalTensor view over a member-held __ubuf__ pointer: constant position,
+// runtime address. A tensor object stored as a class member would turn the
+// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
+// position dispatch alive and arms --cce-auto-sync around every call.
+template <typename T>
+__aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
+{
+    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)(uintptr_t)ubPtr, elemCount);
+}
+
+// GlobalTensor view over a member-held __gm__ pointer, symmetric with UbView;
+// the GM position is type-level, so there is nothing to fold.
+template <typename T>
+__aicore__ inline GlobalTensor<T> GmView(__gm__ T *gmPtr)
+{
+    GlobalTensor<T> t;
+    t.SetGlobalBuffer(gmPtr);
+    return t;
+}
+
 // Byte-granular GM<->UB staging with automatic alignment handling: 32B
 // multiples go through the block-count DataCopy, everything else through
 // DataCopyPad, which selects the byte-granular align primitive by

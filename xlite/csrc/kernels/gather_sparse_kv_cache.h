@@ -88,28 +88,31 @@ public:
         this->burstCopyCnt = CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u,
                                    MIN(this->tokensPerTask, blockSize));
 
-        // UB layout: `off` offsets accumulate from 0 (C8 groups 512B-aligned
-        // first); the rotating buffers bind LocalTensor views via the 3-arg ctor.
+        // UB layout: `off` byte addresses accumulate from 0 (C8 groups
+        // 512B-aligned first). Views over the stored pointers are pinned at
+        // each use site (UbView) so the tensor position stays compile-time.
+        this->kBufElems = kHeadBytesPad / sizeof(OutDtype);
+        this->int8BufElems = inputBufBytes;
+        this->halfBufElems = this->tokensPerTask * kvLoraRank;
+        this->xBufElems = this->tokensPerTask * kvLoraRank;
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        this->peBufElems = peHeadBytesPad / sizeof(OutDtype);
+#endif
         uint64_t off = 0;
         for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
             if (isInt8Cache) {
                 off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
-                kInt8Bufs[b] =
-                    LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, inputBufBytes);
+                inputBuf[b] = reinterpret_cast<__ubuf__ int8_t *>(off);
                 off += inputBufBytes;
-                halfBufs[b] = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off,
-                                                this->tokensPerTask * kvLoraRank);
+                halfBuf[b] = reinterpret_cast<__ubuf__ half *>(off);
                 off += this->tokensPerTask * kvLoraRank * sizeof(half);
-                xBufs[b] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                              this->tokensPerTask * kvLoraRank);
+                xBuf[b] = reinterpret_cast<__ubuf__ float *>(off);
                 off += this->tokensPerTask * kvLoraRank * sizeof(float);
             }
-            kBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
-                                             kHeadBytesPad / sizeof(OutDtype));
+            kBufs[b] = reinterpret_cast<__ubuf__ OutDtype *>(off);
             off += kHeadBytesPad;
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-            peBufs[b] = LocalTensor<OutDtype>(TPosition::VECCALC, (uint32_t)off,
-                                              peHeadBytesPad / sizeof(OutDtype));
+            peBufs[b] = reinterpret_cast<__ubuf__ OutDtype *>(off);
             off += peHeadBytesPad;
 #endif
         }
@@ -120,14 +123,12 @@ public:
         // the block is the margin that keeps the assert true for every shape.
         uint32_t windowBytes = ROUND_DOWN((UB_SIZE - off - BLOCK_SIZE) / 3u, BLOCK_SIZE);
         this->maxBatchSize = windowBytes / sizeof(int32_t);
-        this->queryStartLocUb =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        this->windowElems = windowBytes / sizeof(int32_t);
+        this->queryStartLocUb = reinterpret_cast<__ubuf__ int32_t *>(off);
         off += windowBytes;
-        this->queryLensUb =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        this->queryLensUb = reinterpret_cast<__ubuf__ int32_t *>(off);
         off += windowBytes;
-        this->cachedLensUb =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, windowBytes / sizeof(int32_t));
+        this->cachedLensUb = reinterpret_cast<__ubuf__ int32_t *>(off);
         off += windowBytes;
         // The reserve above guarantees headroom, so this is a pure invariant
         // (it also catches a (UB_SIZE - off) underflow blow-up). Pure
@@ -163,23 +164,23 @@ public:
                                             GM_ADDR kDenseCache, GM_ADDR peDenseCache,
                                             uint32_t batch, GM_ADDR scaleCache = nullptr)
     {
-        kCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(kCache));
-        blockTablesGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(blockTables));
+        kCacheGm = reinterpret_cast<__gm__ Dtype *>(kCache);
+        blockTablesGm = reinterpret_cast<__gm__ int32_t *>(blockTables);
         // topkIndices holds the kernel's uint32_t token positions; the uint32
         // binding pairs with the uint32 reads below (int32 at GM level, same
         // bytes). Null base for sequential (C8-only): bound but never
         // dereferenced.
-        topkIndicesGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(topkIndices));
-        kDenseGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(kDenseCache));
+        topkIndicesGm = reinterpret_cast<__gm__ uint32_t *>(topkIndices);
+        kDenseGm = reinterpret_cast<__gm__ OutDtype *>(kDenseCache);
         // null base for the non-C8 instantiations: bound but never dereferenced
         // (every use sits under the int8_t branch).
-        scaleCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scaleCache));
-        queryStartLocGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(queryStartLoc));
-        queryLensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(queryLens));
-        cachedLensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cachedLens));
+        scaleCacheGm = reinterpret_cast<__gm__ float *>(scaleCache);
+        queryStartLocGm = reinterpret_cast<__gm__ int32_t *>(queryStartLoc);
+        queryLensGm = reinterpret_cast<__gm__ int32_t *>(queryLens);
+        cachedLensGm = reinterpret_cast<__gm__ int32_t *>(cachedLens);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        peCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(peCache));
-        peDenseGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutDtype *>(peDenseCache));
+        peCacheGm = reinterpret_cast<__gm__ OutDtype *>(peCache);
+        peDenseGm = reinterpret_cast<__gm__ OutDtype *>(peDenseCache);
 #endif
         this->batch = batch;
         this->sequential = topkIndices == nullptr;
@@ -195,7 +196,8 @@ public:
                 // R3 experiment: this UB read stays on GetValue -- msprof
                 // showed gather avg +26% with only the GM side reverted, so
                 // the UB raw-deref form is held back here.
-                uint32_t rows = (uint32_t)queryLensUb.GetValue(curBatch - batchStart);
+                uint32_t rows =
+                    (uint32_t)UbView(queryLensUb, windowElems).GetValue(curBatch - batchStart);
                 tiles += (int64_t)rows * indexCnt;
             }
         }
@@ -270,7 +272,8 @@ private:
                 // pair inside PrefetchLensWindow keeps the ordering) -- msprof
                 // showed gather avg +26% with only the GM side reverted.
                 int64_t rowTiles =
-                    (int64_t)queryLensUb.GetValue(curBatchLoc - batchStart) * indexCnt;
+                    (int64_t)UbView(queryLensUb, windowElems).GetValue(curBatchLoc - batchStart) *
+                    indexCnt;
                 if (idx < tileCursor + rowTiles) {
                     break;
                 }
@@ -289,14 +292,15 @@ private:
         // MTE2_S pair inside PrefetchLensWindow keeps the ordering) -- msprof
         // showed gather avg +26% with only the GM side reverted, so the UB
         // raw-deref form is held back here.
-        int32_t qStart = queryStartLocUb.GetValue(curBatch - batchStart);
-        int32_t cachedLen = cachedLensUb.GetValue(curBatch - batchStart);
+        int32_t qStart = UbView(queryStartLocUb, windowElems).GetValue(curBatch - batchStart);
+        int32_t cachedLen = UbView(cachedLensUb, windowElems).GetValue(curBatch - batchStart);
         // +1: the current query token's own KV is a candidate (causal
         // self-attention), matching the indexer's per-query range
         // MapPosToKv(cachedLen + offsetInQuery) + 1.
         int32_t candidates =
             sequential
-                ? (cachedLen + queryLensUb.GetValue(curBatch - batchStart)) / (int32_t)compressRatio
+                ? (cachedLen + UbView(queryLensUb, windowElems).GetValue(curBatch - batchStart)) /
+                      (int32_t)compressRatio
                 : (cachedLen + (int32_t)offsetInQuery + 1) / (int32_t)compressRatio;
         queryStart = qStart;
         denseRow = sequential || candidates <= (int32_t)topK;
@@ -367,14 +371,15 @@ private:
     {
         CopyGmToUbufAligned(
             kInput[i * kvLoraRank],
-            kCacheGm[(uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
-                     (uint64_t)srcTok * kvLoraRank],
+            GmView(kCacheGm + (uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
+                   (uint64_t)srcTok * kvLoraRank),
             iBurst * perKBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
         CopyGmToUbufAligned(
-            peBufs[curr][i * ropeHeadDim],
-            peCacheGm[(uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
-                      (uint64_t)srcTok * ropeHeadDim],
+            UbView(peBufs[curr], peBufElems)[i * ropeHeadDim],
+            GmView(peCacheGm +
+                   (uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
+                   (uint64_t)srcTok * ropeHeadDim),
             iBurst * perPeBytes);
 #endif
         if (isInt8Cache) {
@@ -384,11 +389,12 @@ private:
             // its own 32B UB slot at i * scaleStride, the pitch KCacheDequant
             // reads back (GM rows are groupNum-float packed; the shared helper
             // cannot express a multi-burst copy).
-            DataCopyPad(kInt8Bufs[curr][(uint32_t)(splitScaleOffset + i * scaleStride)]
-                            .ReinterpretCast<float>(),
-                        scaleCacheGm[slot * groupNum],
-                        DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
-                        DataCopyPadExtParams<float>());
+            DataCopyPad(
+                UbView(inputBuf[curr], int8BufElems)[(uint32_t)(splitScaleOffset + i * scaleStride)]
+                    .template ReinterpretCast<float>(),
+                GmView(scaleCacheGm + slot * groupNum),
+                DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
+                DataCopyPadExtParams<float>());
         }
     }
 
@@ -418,9 +424,9 @@ private:
         // Compile-time per-Dtype selection: the dead arm's tensor type would
         // not otherwise instantiate (int8 staging vs OutDtype chunk buffer).
         if constexpr (std::is_same<Dtype, int8_t>::value) {
-            kInput = kInt8Bufs[curr];
+            kInput = UbView(inputBuf[curr], int8BufElems);
         } else {
-            kInput = kBufs[curr];
+            kInput = UbView(kBufs[curr], kBufElems);
         }
 
         // Burst copy-in: runs are fetched in ascending order; a descending run
@@ -440,7 +446,8 @@ private:
             // the vector side is fenced by MTE2_V above.
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
-            KCacheDequant(kBufs[curr], kInt8Bufs[curr], halfBufs[curr], xBufs[curr], cnt,
+            KCacheDequant(UbView(kBufs[curr], kBufElems), UbView(inputBuf[curr], int8BufElems),
+                          UbView(halfBuf[curr], halfBufElems), UbView(xBuf[curr], xBufElems), cnt,
                           kvLoraRank, splitScaleOffset);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
@@ -450,9 +457,11 @@ private:
         }
 
         // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst
-        CopyUbufToGmAligned(kDenseGm[outputOffset * kvLoraRank], kBufs[curr], cnt * outKBytes);
+        CopyUbufToGmAligned(GmView(kDenseGm + outputOffset * kvLoraRank),
+                            UbView(kBufs[curr], kBufElems), cnt * outKBytes);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        CopyUbufToGmAligned(peDenseGm[outputOffset * ropeHeadDim], peBufs[curr], cnt * perPeBytes);
+        CopyUbufToGmAligned(GmView(peDenseGm + outputOffset * ropeHeadDim),
+                            UbView(peBufs[curr], peBufElems), cnt * perPeBytes);
 #endif
 
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
@@ -464,7 +473,8 @@ private:
                                                uint64_t outputOffset, int32_t cnt, bool denseRow)
     {
         // Address computation (scalar core)
-        GlobalTensor<int32_t> blkTbGm = blockTablesGm[(uint64_t)(blockTableStride * curBatch)];
+        GlobalTensor<int32_t> blkTbGm =
+            GmView(blockTablesGm + (uint64_t)(blockTableStride * curBatch));
         if (denseRow) {
             // Identity template: a dense row's topk result is [0, pos] + dummies, so
             // slot i maps to token offsetInTopk + i and topkIndices is not read.
@@ -479,7 +489,7 @@ private:
             // GM direct scalar reads of the topk indices, same access pattern as
             // blkTbGm below (DCache absorbs the reuse); no UB staging.
             for (int i = 0; i < cnt; i++) {
-                uint32_t tokPos = topkIndicesGm.GetValue(outputOffset + i);
+                uint32_t tokPos = GmView(topkIndicesGm).GetValue(outputOffset + i);
                 physBlock[i] =
                     blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
                 physInBlockOffset[i] = tokPos % blockSize;
@@ -528,11 +538,12 @@ private:
             uint32_t windowLen = batchEnd - batchStart;
             SetFlag<HardEvent::S_MTE2>(EVENT_ID4);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID4);
-            CopyGmToUbufAligned(queryStartLocUb, queryStartLocGm[batchStart],
+            CopyGmToUbufAligned(UbView(queryStartLocUb, windowElems),
+                                GmView(queryStartLocGm + batchStart), windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(UbView(queryLensUb, windowElems), GmView(queryLensGm + batchStart),
                                 windowLen * sizeof(int32_t));
-            CopyGmToUbufAligned(queryLensUb, queryLensGm[batchStart], windowLen * sizeof(int32_t));
-            CopyGmToUbufAligned(cachedLensUb, cachedLensGm[batchStart],
-                                windowLen * sizeof(int32_t));
+            CopyGmToUbufAligned(UbView(cachedLensUb, windowElems),
+                                GmView(cachedLensGm + batchStart), windowLen * sizeof(int32_t));
             SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         }
@@ -564,28 +575,37 @@ private:
     int64_t tileCursor = 0;
     // chunk buffer rotation (standalone BUF_NUM ping-pong)
     uint32_t curr = 0;
-    GlobalTensor<Dtype> kCacheGm;
-    GlobalTensor<float> scaleCacheGm;  // C8: per-token scale groups
-    GlobalTensor<int32_t> blockTablesGm;
-    GlobalTensor<uint32_t> topkIndicesGm;
-    GlobalTensor<OutDtype> kDenseGm;
-    GlobalTensor<int32_t> queryStartLocGm;
-    GlobalTensor<int32_t> queryLensGm;
-    GlobalTensor<int32_t> cachedLensGm;
+    __gm__ Dtype *kCacheGm;
+    __gm__ float *scaleCacheGm;  // C8: per-token scale groups
+    __gm__ int32_t *blockTablesGm;
+    __gm__ uint32_t *topkIndicesGm;
+    __gm__ OutDtype *kDenseGm;
+    __gm__ int32_t *queryStartLocGm;
+    __gm__ int32_t *queryLensGm;
+    __gm__ int32_t *cachedLensGm;
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    GlobalTensor<OutDtype> peCacheGm;
-    GlobalTensor<OutDtype> peDenseGm;
+    __gm__ OutDtype *peCacheGm;
+    __gm__ OutDtype *peDenseGm;
 #endif
-    LocalTensor<int32_t> queryStartLocUb;
-    LocalTensor<int32_t> queryLensUb;
-    LocalTensor<int32_t> cachedLensUb;
-    LocalTensor<OutDtype> kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<int8_t> kInt8Bufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<half> halfBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    LocalTensor<float> xBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    // Rotating chunk buffers and lens windows; views are bound at each use
+    // site via UbView (kernel_macro.h) to keep positions compile-time.
+    __ubuf__ OutDtype *kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ int8_t *inputBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ half *halfBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ float *xBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    LocalTensor<OutDtype> peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ OutDtype *peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
 #endif
+    __ubuf__ int32_t *queryStartLocUb;
+    __ubuf__ int32_t *queryLensUb;
+    __ubuf__ int32_t *cachedLensUb;
+    // Element counts for the UbView bindings above.
+    uint32_t kBufElems = 0;
+    uint32_t int8BufElems = 0;
+    uint32_t halfBufElems = 0;
+    uint32_t xBufElems = 0;
+    uint32_t peBufElems = 0;
+    uint32_t windowElems = 0;
     uint32_t physBlock[CNT_ONE_LOOP];  // per-chunk source-token maps, scalar-core scratch
     uint32_t physInBlockOffset[CNT_ONE_LOOP];
 };
