@@ -34,64 +34,48 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
     const uint64_t residualFp32Len = ROUND_UP(hcMult * dTile * sizeof(float), UB_BUF_ALIGN_SIZE);
     const uint64_t residualDtypeLen = ROUND_UP(hcMult * dTile * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
 
-    // GM tensors: one SetGlobalBuffer per operand, row addressing via gm[elemOffset] views.
-    GlobalTensor<Dtype> xGm;
-    GlobalTensor<float> postGm;
-    GlobalTensor<float> combGm;
-    GlobalTensor<Dtype> residualGm;
-    GlobalTensor<Dtype> yGm;
-    xGm.SetGlobalBuffer(x);
-    postGm.SetGlobalBuffer(post);
-    combGm.SetGlobalBuffer(comb);
-    residualGm.SetGlobalBuffer(residual);
-    yGm.SetGlobalBuffer(y);
-
-    // UB layout byte-identical to the legacy __ubuf__ pointer plan (raw 0-based offsets).
-    // LocalTensors bind those offsets via the official (TPosition, addr, size) ctor, which
-    // fills address_.bufferAddr/logicPos/dataLen without a TPipe; the ping-pong arrays carry
-    // release-copy-constructed elements (same slot addresses as the legacy pointer arrays).
+    // GM operands stay raw __gm__ pointers (the function parameters); row addressing
+    // goes through GmView(ptr + offset) at each use site. The UB layout keeps the legacy
+    // 0-based byte-offset plan with raw __ubuf__ pointers; the ping-pong pairs aggregate
+    // into two-element pointer arrays and views are bound at each use site via UbView
+    // (kernel_macro.h) so the tensor position stays compile-time.
+    const uint32_t postElems = (uint32_t)(postLen / sizeof(float));
+    const uint32_t combElems = (uint32_t)(combLen / sizeof(float));
+    const uint32_t fp32Elems = (uint32_t)(fp32Len / sizeof(float));
+    const uint32_t dtypeElems = (uint32_t)(dtypeLen / sizeof(Dtype));
+    const uint32_t residFp32Elems = (uint32_t)(residualFp32Len / sizeof(float));
+    const uint32_t residDtypeElems = (uint32_t)(residualDtypeLen / sizeof(Dtype));
     uint64_t off = 0;
-    LocalTensor<float> postU(TPosition::VECCALC, (uint32_t)off,
-                             (uint32_t)(postLen / sizeof(float)));
+    __ubuf__ float *postU = reinterpret_cast<__ubuf__ float *>(off);
     off += postLen;
-    LocalTensor<float> combU(TPosition::VECCALC, (uint32_t)off,
-                             (uint32_t)(combLen / sizeof(float)));
+    __ubuf__ float *combU = reinterpret_cast<__ubuf__ float *>(off);
     off += combLen;
 
-    LocalTensor<float> residualFp32(TPosition::VECCALC, (uint32_t)off,
-                                    (uint32_t)(residualFp32Len / sizeof(float)));
+    __ubuf__ float *residualFp32 = reinterpret_cast<__ubuf__ float *>(off);
     off += residualFp32Len;
-    LocalTensor<float> xFp32(TPosition::VECCALC, (uint32_t)off,
-                             (uint32_t)(fp32Len / sizeof(float)));
+    __ubuf__ float *xFp32 = reinterpret_cast<__ubuf__ float *>(off);
     off += fp32Len;
-    LocalTensor<float> outFp32(TPosition::VECCALC, (uint32_t)off,
-                               (uint32_t)(fp32Len / sizeof(float)));
+    __ubuf__ float *outFp32 = reinterpret_cast<__ubuf__ float *>(off);
     off += fp32Len;
 
     // IO slot 0
-    LocalTensor<Dtype> inXDtype_0(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inXDtype_0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += dtypeLen;
-    LocalTensor<Dtype> inResidDtype_0(TPosition::VECCALC, (uint32_t)off,
-                                      (uint32_t)(residualDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inResidDtype_0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += residualDtypeLen;
-    LocalTensor<Dtype> outDtype_0(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *outDtype_0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += dtypeLen;
     // IO slot 1
-    LocalTensor<Dtype> inXDtype_1(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inXDtype_1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += dtypeLen;
-    LocalTensor<Dtype> inResidDtype_1(TPosition::VECCALC, (uint32_t)off,
-                                      (uint32_t)(residualDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inResidDtype_1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += residualDtypeLen;
-    LocalTensor<Dtype> outDtype_1(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(dtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *outDtype_1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += dtypeLen;
 
-    LocalTensor<Dtype> inXDtypeArr[2] = {inXDtype_0, inXDtype_1};
-    LocalTensor<Dtype> inResidDtypeArr[2] = {inResidDtype_0, inResidDtype_1};
-    LocalTensor<Dtype> outDtypeArr[2] = {outDtype_0, outDtype_1};
+    __ubuf__ Dtype *inXDtypeArr[2] = {inXDtype_0, inXDtype_1};
+    __ubuf__ Dtype *inResidDtypeArr[2] = {inResidDtype_0, inResidDtype_1};
+    __ubuf__ Dtype *outDtypeArr[2] = {outDtype_0, outDtype_1};
     assert(off <= UB_SIZE);
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -101,8 +85,10 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
     int curr = 0;
     for (uint32_t tok = block_idx; tok < m; tok += uint32_t(block_num)) {
         // Load per-token scalar tables post[H]/comb[H*H].
-        CopyGmToUbufAligned(postU, postGm[tok * hcMult], postBytes);
-        CopyGmToUbufAligned(combU, combGm[tok * hcMult * hcMult], combBytes);
+        CopyGmToUbufAligned(UbView(postU, postElems), GmView(post + (uint64_t)tok * hcMult),
+                            postBytes);
+        CopyGmToUbufAligned(UbView(combU, combElems),
+                            GmView(comb + (uint64_t)tok * hcMult * hcMult), combBytes);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID5);
 
         // D-tile loop: split hidden, pipeline one dTile per tile.
@@ -114,10 +100,12 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             // IN: MTE2 loads x + H residual -> V casts to fp32. (cross-tile guard: wait V read
             // done)
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-            CopyGmToUbufAligned(inXDtypeArr[curr], xGm[tok * hidden + d], dBytes);
+            CopyGmToUbufAligned(UbView(inXDtypeArr[curr], dtypeElems),
+                                GmView(x + (uint64_t)tok * hidden + d), dBytes);
             for (uint32_t h = 0; h < hcMult; h++) {
-                CopyGmToUbufAligned(inResidDtypeArr[curr][h * dTile],
-                                    residualGm[tok * hcMult * hidden + h * hidden + d], dBytes);
+                CopyGmToUbufAligned(
+                    UbView(inResidDtypeArr[curr], residDtypeElems)[h * dTile],
+                    GmView(residual + (uint64_t)tok * hcMult * hidden + h * hidden + d), dBytes);
             }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
@@ -130,9 +118,11 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             // then reads the polluted lanes) for hidden < 2048 with hidden % 64 != 0;
             // the Muls/Axpy envelopes would likewise spill into the ping-pong neighbor
             // slots. Do not convert this file to Level-0 false forms (device-verified).
-            Cast(xFp32, inXDtypeArr[curr], RoundMode::CAST_NONE, dCur);
+            Cast(UbView(xFp32, fp32Elems), UbView(inXDtypeArr[curr], dtypeElems),
+                 RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {
-                Cast(residualFp32[h * dTile], inResidDtypeArr[curr][h * dTile],
+                Cast(UbView(residualFp32, residFp32Elems)[h * dTile],
+                     UbView(inResidDtypeArr[curr], residDtypeElems)[h * dTile],
                      RoundMode::CAST_NONE, dCur);
             }
             PipeBarrier<PIPE_V>();
@@ -147,13 +137,14 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
                 // pipe handling; the MTE2_S fence above (d == 0 tile) orders the
                 // table loads, and the tables stay resident for the token.
-                float postK = *(reinterpret_cast<__ubuf__ float *>(postU.GetPhyAddr()) + k);
-                Muls(outFp32, xFp32, postK, (int32_t)dCur);
+                float postK = postU[k];
+                Muls(UbView(outFp32, fp32Elems), UbView(xFp32, fp32Elems), postK, (int32_t)dCur);
                 PipeBarrier<PIPE_V>();
                 for (uint32_t h = 0; h < hcMult; h++) {
-                    float combHK =
-                        *(reinterpret_cast<__ubuf__ float *>(combU.GetPhyAddr()) + h * hcMult + k);
-                    Axpy(outFp32, residualFp32[h * dTile], combHK, (int32_t)dCur);
+                    // Raw UB deref: same GetValue holdback as postK above.
+                    float combHK = combU[h * hcMult + k];
+                    Axpy(UbView(outFp32, fp32Elems),
+                         UbView(residualFp32, residFp32Elems)[h * dTile], combHK, (int32_t)dCur);
                     PipeBarrier<PIPE_V>();
                 }
 
@@ -165,12 +156,13 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                 // 32B-only UB layout cannot absorb a 64-lane envelope here).
                 constexpr RoundMode kRound =
                     std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
-                Cast(outDtypeArr[curr], outFp32, kRound, dCur);
+                Cast(UbView(outDtypeArr[curr], dtypeElems), UbView(outFp32, fp32Elems), kRound,
+                     dCur);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
-                CopyUbufToGmAligned(yGm[tok * hcMult * hidden + k * hidden + d], outDtypeArr[curr],
-                                    dBytes);
+                CopyUbufToGmAligned(GmView(y + (uint64_t)tok * hcMult * hidden + k * hidden + d),
+                                    UbView(outDtypeArr[curr], dtypeElems), dBytes);
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             }
             curr = 1 - curr;
