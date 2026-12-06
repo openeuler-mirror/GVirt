@@ -41,18 +41,21 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     float descale = rotateScale / float(127);
 
     // UB layout: byte offsets from 0, each segment advanced by its
-    // VECTOR_MAX_BYTESIZE-rounded size; every segment is consumed only
-    // through its LocalTensor.
+    // VECTOR_MAX_BYTESIZE-rounded size. The ping-pong slots are raw __ubuf__
+    // pointer arrays (a runtime-indexed LocalTensor array washes the tensor
+    // position) rebound at each use site via UbView (kernel_macro.h); the
+    // single segments bind constant positions through the (TPosition, addr,
+    // size) ctor.
     uintptr_t off = 0;
-    uintptr_t qRowOff[2];
-    qRowOff[0] = off;
+    __ubuf__ dtype *qRowUb[2];
+    qRowUb[0] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE);
-    qRowOff[1] = off;
+    qRowUb[1] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE);
-    uintptr_t headWeightHalfOff[2];
-    headWeightHalfOff[0] = off;
+    __ubuf__ dtype *headWeightHalfUb[2];
+    headWeightHalfUb[0] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += VECTOR_MAX_BYTESIZE;
-    headWeightHalfOff[1] = off;
+    headWeightHalfUb[1] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += VECTOR_MAX_BYTESIZE;
     uintptr_t qRowF32Off = off;
     off += ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
@@ -62,10 +65,10 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     off += ROUND_UP(dim * sizeof(int32_t), VECTOR_MAX_BYTESIZE);
     uintptr_t halfValuesOff = off;
     off += ROUND_UP(dim * sizeof(half), VECTOR_MAX_BYTESIZE);
-    uintptr_t quantOff[2];
-    quantOff[0] = off;
+    __ubuf__ int8_t *quantUb[2];
+    quantUb[0] = reinterpret_cast<__ubuf__ int8_t *>(off);
     off += ROUND_UP(dim, VECTOR_MAX_BYTESIZE);
-    quantOff[1] = off;
+    quantUb[1] = reinterpret_cast<__ubuf__ int8_t *>(off);
     off += ROUND_UP(dim, VECTOR_MAX_BYTESIZE);
     uintptr_t headWeightF32Off = off;
     off += VECTOR_MAX_BYTESIZE;
@@ -73,10 +76,10 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     off += VECTOR_MAX_BYTESIZE;
     uintptr_t scaledWeightsF32Off = off;
     off += VECTOR_MAX_BYTESIZE;
-    uintptr_t scaledWeightsF16Off[2];
-    scaledWeightsF16Off[0] = off;
+    __ubuf__ half *scaledWeightsF16Ub[2];
+    scaledWeightsF16Ub[0] = reinterpret_cast<__ubuf__ half *>(off);
     off += VECTOR_MAX_BYTESIZE;
-    scaledWeightsF16Off[1] = off;
+    scaledWeightsF16Ub[1] = reinterpret_cast<__ubuf__ half *>(off);
     off += VECTOR_MAX_BYTESIZE;
     assert(off <= UB_SIZE);
 
@@ -94,27 +97,15 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     uint32_t stageDtypeSlots = VECTOR_MAX_BYTESIZE / sizeof(dtype);
     uint32_t stageF32Slots = VECTOR_MAX_BYTESIZE / sizeof(float);
     uint32_t stageHalfSlots = VECTOR_MAX_BYTESIZE / sizeof(half);
-    LocalTensor<dtype> qRowUb[2] = {
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)qRowOff[0], dimDtypeSlots),
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)qRowOff[1], dimDtypeSlots)};
-    LocalTensor<dtype> headWeightHalfUb[2] = {
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)headWeightHalfOff[0], stageDtypeSlots),
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)headWeightHalfOff[1], stageDtypeSlots)};
     LocalTensor<float> qRowF32Ub(TPosition::VECCALC, (uint32_t)qRowF32Off, dimF32Slots);
     LocalTensor<float> absValuesUb(TPosition::VECCALC, (uint32_t)absValuesOff, dimF32Slots);
     LocalTensor<int32_t> roundedUb(TPosition::VECCALC, (uint32_t)roundedOff, dimS32Slots);
     LocalTensor<half> halfValuesUb(TPosition::VECCALC, (uint32_t)halfValuesOff, dimHalfSlots);
-    LocalTensor<int8_t> quantUb[2] = {
-        LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)quantOff[0], dimS8Slots),
-        LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)quantOff[1], dimS8Slots)};
     LocalTensor<float> headWeightF32Ub(TPosition::VECCALC, (uint32_t)headWeightF32Off,
                                        stageF32Slots);
     LocalTensor<float> scaleF32Ub(TPosition::VECCALC, (uint32_t)scaleF32Off, stageF32Slots);
     LocalTensor<float> scaledWeightsF32Ub(TPosition::VECCALC, (uint32_t)scaledWeightsF32Off,
                                           stageF32Slots);
-    LocalTensor<half> scaledWeightsF16Ub[2] = {
-        LocalTensor<half>(TPosition::VECCALC, (uint32_t)scaledWeightsF16Off[0], stageHalfSlots),
-        LocalTensor<half>(TPosition::VECCALC, (uint32_t)scaledWeightsF16Off[1], stageHalfSlots)};
 
     GlobalTensor<dtype> qGm;
     GlobalTensor<dtype> headWeightGm;
@@ -133,13 +124,15 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     for (uint32_t row = (uint32_t)block_idx; row < rows; row += (uint32_t)block_num) {
         // row + headWeight GM -> UB (slot curr returned two rows back)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-        CopyGmToUbufAligned(qRowUb[curr], qGm[(uint64_t)row * dim], dim * sizeof(dtype));
-        CopyGmToUbufAligned(headWeightHalfUb[curr], headWeightGm[row], sizeof(dtype));
+        CopyGmToUbufAligned(UbView(qRowUb[curr], dimDtypeSlots), qGm[(uint64_t)row * dim],
+                            dim * sizeof(dtype));
+        CopyGmToUbufAligned(UbView(headWeightHalfUb[curr], stageDtypeSlots), headWeightGm[row],
+                            sizeof(dtype));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        ConvertInput(qRowF32Ub, qRowUb[curr], calcRepeat);
-        ConvertInput(headWeightF32Ub, headWeightHalfUb[curr], 1);
+        ConvertInput(qRowF32Ub, UbView(qRowUb[curr], dimDtypeSlots), calcRepeat);
+        ConvertInput(headWeightF32Ub, UbView(headWeightHalfUb[curr], stageDtypeSlots), 1);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // load slot free two rows ahead
 
@@ -174,20 +167,23 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
-        ConvertOutput(scaledWeightsF16Ub[curr], scaledWeightsF32Ub, 1);
+        ConvertOutput(UbView(scaledWeightsF16Ub[curr], stageHalfSlots), scaledWeightsF32Ub, 1);
         // Envelope quantRepeat * 128: tail lanes in [dim, ROUND_UP(dim, 128))
         // read halfValues residue and write quant residue but never leave UB
         // (the store writes only dim bytes).
-        Cast<int8_t, half, false>(quantUb[curr], halfValuesUb, RoundMode::CAST_NONE, fullMask,
-                                  (uint8_t)quantRepeat, UnaryRepeatParams(1, 1, 4, 8));
+        Cast<int8_t, half, false>(UbView(quantUb[curr], dimS8Slots), halfValuesUb,
+                                  RoundMode::CAST_NONE, fullMask, (uint8_t)quantRepeat,
+                                  UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
 
         // dense stores: the q8 row is 32B-aligned (dim % 64 == 0); the fp16
         // scaledWeights at row goes through the helper's b16 path.
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        CopyUbufToGmAligned(q8Gm[(uint64_t)row * dim], quantUb[curr], dim * sizeof(int8_t));
-        CopyUbufToGmAligned(scaledWeightsGm[row], scaledWeightsF16Ub[curr], sizeof(half));
+        CopyUbufToGmAligned(q8Gm[(uint64_t)row * dim], UbView(quantUb[curr], dimS8Slots),
+                            dim * sizeof(int8_t));
+        CopyUbufToGmAligned(scaledWeightsGm[row], UbView(scaledWeightsF16Ub[curr], stageHalfSlots),
+                            sizeof(half));
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // store slots free two rows ahead
 
         curr = 1 - curr;
