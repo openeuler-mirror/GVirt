@@ -43,16 +43,17 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // --- load counts into UB ---
     uint32_t countsBytes = moeEpSize * nRoutedExperts * sizeof(int32_t);
 
-    GlobalTensor<int32_t> countsGm;
-    countsGm.SetGlobalBuffer((__gm__ int32_t *)counts);
-    GlobalTensor<int8_t> inputGm;
-    inputGm.SetGlobalBuffer((__gm__ int8_t *)input);
-    GlobalTensor<int8_t> outputGm;
-    outputGm.SetGlobalBuffer((__gm__ int8_t *)output);
+    // GM bases as raw __gm__ pointers; views are pinned at each use site
+    // (GmView).
+    __gm__ int32_t *countsGm = (__gm__ int32_t *)counts;
+    __gm__ int8_t *inputGm = (__gm__ int8_t *)input;
+    __gm__ int8_t *outputGm = (__gm__ int8_t *)output;
 
     // The offset tables keep raw __ubuf__ pointers for the scalar (S-pipe)
-    // reads/writes; the MTE-touched buffers (counts staging load and the data
-    // ping-pong halves) bind LocalTensors at the same addresses.
+    // reads/writes; the counts staging load keeps a LocalTensor at the same
+    // address, and the data ping-pong halves stay raw __ubuf__ pointers
+    // (a6d49217 form) with the tensor view pinned at each use site (UbView) so
+    // the position stays compile-time.
     uint64_t off = 0;
     __ubuf__ int32_t *countsBuf = (__ubuf__ int32_t *)((uintptr_t)off);
     LocalTensor<int32_t> countsLocal(TPosition::VECCALC, (uint32_t)off,
@@ -64,7 +65,6 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // chunkOffsets[0..moeEpSize): token offset of each source chunk in source-grouped layout
     __ubuf__ int32_t *chunkOffsets = (__ubuf__ int32_t *)((uintptr_t)off);
     off += ROUND_UP(moeEpSize * sizeof(int32_t), VECTOR_MAX_BYTESIZE);
-    LocalTensor<int8_t> dataBuf[2];
     // The three offset tables above must leave room for the copy staging area;
     // otherwise UB_SIZE - off would underflow uint32 and the staging copy would
     // run past UB.
@@ -74,11 +74,10 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     // MTE2 load of sub-chunk k+1 can overlap the MTE3 store of sub-chunk k.
     uint32_t chunkBufSize = ROUND_DOWN(dataBufSize / 2, BLOCK_SIZE);
     assert(chunkBufSize >= BLOCK_SIZE);
-    dataBuf[0] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, chunkBufSize);
-    dataBuf[1] =
-        LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off + chunkBufSize, chunkBufSize);
+    __ubuf__ int8_t *dataBuf[2] = {(__ubuf__ int8_t *)((uintptr_t)off),
+                                   (__ubuf__ int8_t *)((uintptr_t)(off + chunkBufSize))};
 
-    DataCopy(countsLocal, countsGm,
+    DataCopy(countsLocal, GmView(countsGm),
              DataCopyParams(1, (uint16_t)DIV_ROUND_UP(countsBytes, BLOCK_SIZE), 0, 0));
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -147,13 +146,15 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
                     if (hasPending) {
                         uint32_t wbuf = 1 - curr;
                         WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-                        CopyUbufToGmAligned(outputGm[pendDstOff], dataBuf[wbuf], pendBytes);
+                        CopyUbufToGmAligned(GmView(outputGm + pendDstOff),
+                                            UbView(dataBuf[wbuf], chunkBufSize), pendBytes);
                         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
                     }
 
                     // Load this sub-chunk into dataBuf[curr].
                     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
-                    CopyGmToUbufAligned(dataBuf[curr], inputGm[srcByteOff + bo], chunk);
+                    CopyGmToUbufAligned(UbView(dataBuf[curr], chunkBufSize),
+                                        GmView(inputGm + srcByteOff + bo), chunk);
                     SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
                     pendDstOff = dstByteOff + bo;
@@ -173,7 +174,8 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
         WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned(outputGm[pendDstOff], dataBuf[wbuf], pendBytes);
+        CopyUbufToGmAligned(GmView(outputGm + pendDstOff), UbView(dataBuf[wbuf], chunkBufSize),
+                            pendBytes);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
