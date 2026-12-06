@@ -14,20 +14,15 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    GlobalTensor<Dtype> xGm;
-    GlobalTensor<Dtype> yGm;
-    GlobalTensor<Dtype> zGm;
-    xGm.SetGlobalBuffer((__gm__ Dtype *)x);
-    yGm.SetGlobalBuffer((__gm__ Dtype *)y);
-    zGm.SetGlobalBuffer((__gm__ Dtype *)z);
-
     // t2_out aliases t2_float (same UB address): after the result is cast back to
-    // Dtype the buffer doubles as the MTE3 staging window.
-    LocalTensor<Dtype> t1_dtype(TPosition::VECCALC, 0, y_numel);
-    LocalTensor<Dtype> t2_dtype(TPosition::VECCALC, y_numel * 2, y_numel);
-    LocalTensor<float> t1_float(TPosition::VECCALC, y_numel * 4, y_numel);
-    LocalTensor<float> t2_float(TPosition::VECCALC, y_numel * 8, y_numel);
-    LocalTensor<Dtype> t2_out(TPosition::VECCALC, y_numel * 8, y_numel);
+    // Dtype the buffer doubles as the MTE3 staging window. The segments stay raw
+    // __ubuf__ pointers and the GM operands keep their raw __gm__ pointers; views
+    // are bound at each use site via UbView/GmView (kernel_macro.h) so the tensor
+    // position stays compile-time.
+    __ubuf__ Dtype *t1_dtype = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)0);
+    __ubuf__ Dtype *t2_dtype = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)(y_numel * 2));
+    __ubuf__ float *t1_float = reinterpret_cast<__ubuf__ float *>((uintptr_t)(y_numel * 4));
+    __ubuf__ float *t2_float = reinterpret_cast<__ubuf__ float *>((uintptr_t)(y_numel * 8));
 
     uint32_t process_num = x_numel;
     // DataCopy bursts must be 32B multiples; Cast/Add count exact y_numel, so the
@@ -48,27 +43,31 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);  // t1_dtype is free (initial)
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);  // t2_dtype is free (initial)
 
-    for (uint32_t process = block_idx; process < process_num; process += block_num) {
+    for (uint32_t process = block_idx; process < process_num; process += uint32_t(block_num)) {
         // --- MTE2 pipeline: load x from GM to UB ---
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);  // wait for V to release t1_dtype
-        DataCopy(t1_dtype, xGm[process * y_numel], copy_len);
+        DataCopy(UbView(t1_dtype, y_numel), GmView((__gm__ Dtype *)x + process * y_numel),
+                 copy_len);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);  // notify V: t1_dtype is loaded
 
         // --- MTE2 pipeline: load y from GM to UB ---
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);  // wait for V to release t2_dtype
-        DataCopy(t2_dtype, yGm[process * y_numel], copy_len);
+        DataCopy(UbView(t2_dtype, y_numel), GmView((__gm__ Dtype *)y + process * y_numel),
+                 copy_len);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID1);  // notify V: t2_dtype is loaded
 
         // --- V pipeline: convert x to float32 ---
         // This overlaps with MTE2 loading y (different pipelines, flag-based sync)
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);  // wait for x to be loaded
         if (fullRep > 0) {
-            Cast<float, Dtype, false>(t1_float, t1_dtype, RoundMode::CAST_NONE, (uint64_t)-1,
-                                      (uint8_t)fullRep, UnaryRepeatParams(1, 1, 8, 4));
+            Cast<float, Dtype, false>(UbView(t1_float, y_numel), UbView(t1_dtype, y_numel),
+                                      RoundMode::CAST_NONE, (uint64_t)-1, (uint8_t)fullRep,
+                                      UnaryRepeatParams(1, 1, 8, 4));
         }
         if (tail > 0) {
             SetMask((int32_t)tail);
-            Cast<float, Dtype, false>(t1_float[tailOff], t1_dtype[tailOff], RoundMode::CAST_NONE,
+            Cast<float, Dtype, false>(UbView(t1_float, y_numel)[tailOff],
+                                      UbView(t1_dtype, y_numel)[tailOff], RoundMode::CAST_NONE,
                                       (uint64_t)-1, 1, UnaryRepeatParams(1, 1, 8, 4));
             ResetMask();
         }
@@ -79,12 +78,14 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);  // wait for t2_float to be free from previous store
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);  // wait for y to be loaded
         if (fullRep > 0) {
-            Cast<float, Dtype, false>(t2_float, t2_dtype, RoundMode::CAST_NONE, (uint64_t)-1,
-                                      (uint8_t)fullRep, UnaryRepeatParams(1, 1, 8, 4));
+            Cast<float, Dtype, false>(UbView(t2_float, y_numel), UbView(t2_dtype, y_numel),
+                                      RoundMode::CAST_NONE, (uint64_t)-1, (uint8_t)fullRep,
+                                      UnaryRepeatParams(1, 1, 8, 4));
         }
         if (tail > 0) {
             SetMask((int32_t)tail);
-            Cast<float, Dtype, false>(t2_float[tailOff], t2_dtype[tailOff], RoundMode::CAST_NONE,
+            Cast<float, Dtype, false>(UbView(t2_float, y_numel)[tailOff],
+                                      UbView(t2_dtype, y_numel)[tailOff], RoundMode::CAST_NONE,
                                       (uint64_t)-1, 1, UnaryRepeatParams(1, 1, 8, 4));
             ResetMask();
         }
@@ -93,26 +94,32 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
 
         // --- V pipeline: add ---
         if (fullRep > 0) {
-            Add<float, false>(t1_float, t1_float, t2_float, (uint64_t)-1, (uint8_t)fullRep,
+            Add<float, false>(UbView(t1_float, y_numel), UbView(t1_float, y_numel),
+                              UbView(t2_float, y_numel), (uint64_t)-1, (uint8_t)fullRep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
         if (tail > 0) {
             SetMask((int32_t)tail);
-            Add<float, false>(t1_float[tailOff], t1_float[tailOff], t2_float[tailOff], (uint64_t)-1,
-                              1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Add<float, false>(UbView(t1_float, y_numel)[tailOff],
+                              UbView(t1_float, y_numel)[tailOff],
+                              UbView(t2_float, y_numel)[tailOff], (uint64_t)-1, 1,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             ResetMask();
         }
         PipeBarrier<PIPE_V>();  // ensure Add completes before Cast back
 
         // --- V pipeline: convert result back to dtype ---
         if (fullRep > 0) {
-            Cast<Dtype, float, false>(t2_out, t1_float, RoundMode::CAST_RINT, (uint64_t)-1,
+            Cast<Dtype, float, false>(UbView(reinterpret_cast<__ubuf__ Dtype *>(t2_float), y_numel),
+                                      UbView(t1_float, y_numel), RoundMode::CAST_RINT, (uint64_t)-1,
                                       (uint8_t)fullRep, UnaryRepeatParams(1, 1, 4, 8));
         }
         if (tail > 0) {
             SetMask((int32_t)tail);
-            Cast<Dtype, float, false>(t2_out[tailOff], t1_float[tailOff], RoundMode::CAST_RINT,
-                                      (uint64_t)-1, 1, UnaryRepeatParams(1, 1, 4, 8));
+            Cast<Dtype, float, false>(
+                UbView(reinterpret_cast<__ubuf__ Dtype *>(t2_float), y_numel)[tailOff],
+                UbView(t1_float, y_numel)[tailOff], RoundMode::CAST_RINT, (uint64_t)-1, 1,
+                UnaryRepeatParams(1, 1, 4, 8));
             ResetMask();
         }
         PipeBarrier<PIPE_V>();  // ensure Cast completes before MTE3 stores
@@ -120,7 +127,8 @@ __aicore__ void add(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t x_numel, uint32_t 
         // --- MTE3 pipeline: store z from UB to GM ---
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);   // notify MTE3: t2_out is ready
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);  // MTE3 waits for V
-        DataCopy(zGm[process * y_numel], t2_out, copy_len);
+        DataCopy(GmView((__gm__ Dtype *)z + process * y_numel),
+                 UbView(reinterpret_cast<__ubuf__ Dtype *>(t2_float), y_numel), copy_len);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);  // notify V: t2_out is free for next iter
     }
 
