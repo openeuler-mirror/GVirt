@@ -367,7 +367,7 @@ public:
 #if defined(__DAV_C220_VEC__)
         SetMask(nTopkGroup);
         KmGatherMask(UbView(groupIndicesUb, VECTOR_MAX_BYTESIZE / sizeof(uint32_t)),
-                     KmUbView((__ubuf__ uint32_t *)sortTmpUb, 64), (uint8_t)2,
+                     UbView((__ubuf__ uint32_t *)sortTmpUb, 64), (uint8_t)2,
                      GatherMaskParams(1, 1, 8, 0));
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 #else  // __DAV_C310_VEC__

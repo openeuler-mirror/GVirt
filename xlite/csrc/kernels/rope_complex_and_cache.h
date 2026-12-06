@@ -92,7 +92,7 @@ __aicore__ __inline__ void rope_complex_and_cache(
     // The token-loop ping-pong buffers stay raw __ubuf__ pointers (a6d49217
     // form); views are pinned at each use site (UbView) so the tensor position
     // stays compile-time. Buffers consumed by the GatherMask primitives keep
-    // their __ubuf__ pointers (the KmUbView hoist below dereferences them);
+    // their __ubuf__ pointers (the UbView hoist below dereferences them);
     // everything else binds a LocalTensor at that address.
     __ubuf__ Dtype *inputUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
@@ -165,12 +165,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
     const uint32_t freqsElems = (uint32_t)(freqsBytes / sizeof(float));
 
     // GatherMask u32 views over the raw fp32 buffers, constructed once here
-    // (KmUbView stays out of the token loop); the gathers below reuse them.
-    LocalTensor<uint32_t> cosU32 = KmUbView((__ubuf__ uint32_t *)cos, repeat * 64);
-    LocalTensor<uint32_t> sinU32 = KmUbView((__ubuf__ uint32_t *)sin, repeat * 64);
-    LocalTensor<uint32_t> xEvenU32 = KmUbView((__ubuf__ uint32_t *)x_even, totalRepeat * 64);
-    LocalTensor<uint32_t> xOddU32 = KmUbView((__ubuf__ uint32_t *)x_odd, totalRepeat * 64);
-    LocalTensor<uint32_t> inOutU32View = KmUbView((__ubuf__ uint32_t *)inOutFP32, totalRepeat * 64);
+    // (UbView stays out of the token loop); the gathers below reuse them.
+    LocalTensor<uint32_t> cosU32 = UbView((__ubuf__ uint32_t *)cos, repeat * 64);
+    LocalTensor<uint32_t> sinU32 = UbView((__ubuf__ uint32_t *)sin, repeat * 64);
+    LocalTensor<uint32_t> xEvenU32 = UbView((__ubuf__ uint32_t *)x_even, totalRepeat * 64);
+    LocalTensor<uint32_t> xOddU32 = UbView((__ubuf__ uint32_t *)x_odd, totalRepeat * 64);
+    LocalTensor<uint32_t> inOutU32View = UbView((__ubuf__ uint32_t *)inOutFP32, totalRepeat * 64);
     __ubuf__ uint32_t *freqsU32[2] = {(__ubuf__ uint32_t *)freqs[0], (__ubuf__ uint32_t *)freqs[1]};
 
     // ropeDim == 64 aligns the flat table rows with heads, so one multi-repeat vgather
@@ -350,9 +350,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
 #if defined(__DAV_C220_VEC__)
         // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);
-        KmGatherMask(cosU32, KmUbView(freqsU32[curr], repeat * 64), (uint8_t)1,
+        KmGatherMask(cosU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)1,
                      GatherMaskParams(1, (uint16_t)repeat, 8, 0));
-        KmGatherMask(sinU32, KmUbView(freqsU32[curr], repeat * 64), (uint8_t)2,
+        KmGatherMask(sinU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)2,
                      GatherMaskParams(1, (uint16_t)repeat, 8, 0));
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 

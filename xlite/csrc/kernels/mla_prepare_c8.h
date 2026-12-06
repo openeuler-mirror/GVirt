@@ -83,7 +83,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     // Ping-pong UB windows (byte offsets from the window start) held as raw
     // __ubuf__ pointers; the LocalTensor views over them are pinned at each use
     // site (UbView) so the tensor positions stay compile-time. The raw pointers
-    // also feed the retained raw-signature helpers (KmUbView for the dav_c220
+    // also feed the retained raw-signature helpers (UbView for the dav_c220
     // GatherMask views, raw pointers for the dav_c310 DINTLV de-interleave,
     // norm.h reduce_sum/duplicate_item). packed holds [latent int8 | pe Dtype |
     // scale float]; pe/scale bind its interior slots.
@@ -152,16 +152,16 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
 
     // Loop-invariant GatherMask operands, built once instead of per task
-    // (KmUbView stays out of the hot loop): even/odd de-interleave x, cos/sin
+    // (UbView stays out of the hot loop): even/odd de-interleave x, cos/sin
     // de-interleave trig[curr].
-    LocalTensor<uint32_t> ropeEvenKm = KmUbView((__ubuf__ uint32_t *)ropeBase, ropeRepeat * 64);
+    LocalTensor<uint32_t> ropeEvenKm = UbView((__ubuf__ uint32_t *)ropeBase, ropeRepeat * 64);
     LocalTensor<uint32_t> ropeOddKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), ropeRepeat * 64);
+        UbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), ropeRepeat * 64);
     LocalTensor<uint32_t> ropeCosKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), ropeRepeat * 64);
+        UbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), ropeRepeat * 64);
     LocalTensor<uint32_t> ropeSinKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), ropeRepeat * 64);
-    LocalTensor<uint32_t> xKm = KmUbView((__ubuf__ uint32_t *)x, ropeRepeat * 64);
+        UbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), ropeRepeat * 64);
+    LocalTensor<uint32_t> xKm = UbView((__ubuf__ uint32_t *)x, ropeRepeat * 64);
     __ubuf__ uint32_t *trigKm[PINGPONG_BUF_NUM];
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
         trigKm[curr] = (__ubuf__ uint32_t *)trig[curr];
@@ -303,9 +303,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
             KmGatherMask(ropeOddKm, xKm, (uint8_t)2,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeCosKm, KmUbView(trigKm[curr], ropeRepeat * 64), (uint8_t)1,
+            KmGatherMask(ropeCosKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)1,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeSinKm, KmUbView(trigKm[curr], ropeRepeat * 64), (uint8_t)2,
+            KmGatherMask(ropeSinKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)2,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
 #else  // __DAV_C310_VEC__
             KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)ropeBase,

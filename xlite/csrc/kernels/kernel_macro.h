@@ -343,16 +343,30 @@ inline __aicore__ void DataCacheCleanAndInvalid(__gm__ void *__restrict__ gm)
     __asm__ __volatile__("");
 }
 
-#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-// Bridge a raw __ubuf__ pointer (its uint64 cast is the UB byte offset) to a
-// same-address LocalTensor: the entry point for call sites that still hold raw
-// pointers. elemNum only feeds debug-side tensor checks on device release
-// builds.
+// Views are defined unguarded so both the vector (VEC) and cube (CUBE/AIC)
+// passes see them: MIX kernels' Init/RunAic also compile on the cube side and
+// bind raw GM members through GmView.
+// LocalTensor view over a member-held __ubuf__ pointer: constant position,
+// runtime address. A tensor object stored as a class member would turn the
+// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
+// position dispatch alive and arms --cce-auto-sync around every call.
 template <typename T>
-__aicore__ inline LocalTensor<T> KmUbView(__ubuf__ T *ptr, uint32_t elemNum)
+__aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
 {
-    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(ptr), elemNum);
+    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)(uintptr_t)ubPtr, elemCount);
 }
+
+// GlobalTensor view over a member-held __gm__ pointer, symmetric with UbView;
+// the GM position is type-level, so there is nothing to fold.
+template <typename T>
+__aicore__ inline GlobalTensor<T> GmView(__gm__ T *gmPtr)
+{
+    GlobalTensor<T> t;
+    t.SetGlobalBuffer(gmPtr);
+    return t;
+}
+
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #if defined(__DAV_C220_VEC__)
 // dav_c220 GatherMask, deprecated 1:1 immediate form (the ONLY in-tree caller
@@ -902,16 +916,6 @@ __inline__ __aicore__ void ReduceSum(const LocalTensor<Dtype> &dst, const LocalT
     ResetMask();
 }
 
-// LocalTensor view over a member-held __ubuf__ pointer: constant position,
-// runtime address. A tensor object stored as a class member would turn the
-// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
-// position dispatch alive and arms --cce-auto-sync around every call.
-template <typename T>
-__aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
-{
-    return LocalTensor<T>(TPosition::VECCALC, (uint32_t)(uintptr_t)ubPtr, elemCount);
-}
-
 /** Merge sort
  * @brief Merge sort the results from `vbitsort` to get the final `topK` results.
  *
@@ -1063,16 +1067,6 @@ inline __aicore__ int bitmapTest(__ubuf__ uint64_t *addr, uint32_t id)
 {
     __ubuf__ uint64_t *p = addr + BIT_DWORD(id);
     return ((*p) & (1ULL << (id % BITS_PER_DWORD))) ? 1 : 0;
-}
-
-// GlobalTensor view over a member-held __gm__ pointer, symmetric with UbView;
-// the GM position is type-level, so there is nothing to fold.
-template <typename T>
-__aicore__ inline GlobalTensor<T> GmView(__gm__ T *gmPtr)
-{
-    GlobalTensor<T> t;
-    t.SetGlobalBuffer(gmPtr);
-    return t;
 }
 
 // Byte-granular GM<->UB staging with automatic alignment handling: 32B

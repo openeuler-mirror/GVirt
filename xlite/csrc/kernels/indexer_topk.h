@@ -659,20 +659,20 @@ public:
 
         // Same-address views over the mrgSortBuf1 sub-buffer family: the f32/s32
         // dual views bind their own windows; `scratch` serves both dtype families.
-        LocalTensor<float> groupMaxUb = KmUbView(groupMax, groupsPerChunk);
-        LocalTensor<int32_t> idxVecUb = KmUbView(idxVec, groupsPerChunk);
-        LocalTensor<uint32_t> idxVecU32 = KmUbView((__ubuf__ uint32_t *)idxVec, groupsPerChunk);
-        LocalTensor<int32_t> rampIUb = KmUbView(rampI, groupsPerChunk);
-        LocalTensor<float> rampFUb = KmUbView(rampF, groupsPerChunk);
-        LocalTensor<float> onesFUb = KmUbView(onesF, groupsPerChunk);
-        LocalTensor<float> scratchUb = KmUbView(scratch, groupsPerChunk);
-        LocalTensor<int32_t> scratchS32Ub = KmUbView((__ubuf__ int32_t *)scratch, groupsPerChunk);
-        LocalTensor<int32_t> zeroSUb = KmUbView(zeroS, groupsPerChunk);
-        LocalTensor<int32_t> onesSUb = KmUbView(onesS, groupsPerChunk);
-        LocalTensor<int32_t> isPadSUb = KmUbView(isPadS, groupsPerChunk);
-        LocalTensor<float> localPairsUb = KmUbView(localPairs, groupsPerChunk * 2);
-        LocalTensor<float> mrgScratchUb = KmUbView(mrgScratch, groupsPerChunk * 2);
-        LocalTensor<float> mergeOutUb = KmUbView(mergeOut, (candTopkBlocks + groupsPerChunk) * 2);
+        LocalTensor<float> groupMaxUb = UbView(groupMax, groupsPerChunk);
+        LocalTensor<int32_t> idxVecUb = UbView(idxVec, groupsPerChunk);
+        LocalTensor<uint32_t> idxVecU32 = UbView((__ubuf__ uint32_t *)idxVec, groupsPerChunk);
+        LocalTensor<int32_t> rampIUb = UbView(rampI, groupsPerChunk);
+        LocalTensor<float> rampFUb = UbView(rampF, groupsPerChunk);
+        LocalTensor<float> onesFUb = UbView(onesF, groupsPerChunk);
+        LocalTensor<float> scratchUb = UbView(scratch, groupsPerChunk);
+        LocalTensor<int32_t> scratchS32Ub = UbView((__ubuf__ int32_t *)scratch, groupsPerChunk);
+        LocalTensor<int32_t> zeroSUb = UbView(zeroS, groupsPerChunk);
+        LocalTensor<int32_t> onesSUb = UbView(onesS, groupsPerChunk);
+        LocalTensor<int32_t> isPadSUb = UbView(isPadS, groupsPerChunk);
+        LocalTensor<float> localPairsUb = UbView(localPairs, groupsPerChunk * 2);
+        LocalTensor<float> mrgScratchUb = UbView(mrgScratch, groupsPerChunk * 2);
+        LocalTensor<float> mergeOutUb = UbView(mergeOut, (candTopkBlocks + groupsPerChunk) * 2);
 
         if (*candMte3Hold) {
             // the previous row's emit deferred its trailing MTE3 read; drain before
@@ -845,8 +845,8 @@ public:
             // key is the id half alone.
             if (totalLen < candTopkBlocks) {
                 Duplicate<int32_t, false>(
-                    KmUbView((__ubuf__ int32_t *)(mergeOut + totalLen * 2),
-                             (candTopkBlocks - totalLen) * 2),
+                    UbView((__ubuf__ int32_t *)(mergeOut + totalLen * 2),
+                           (candTopkBlocks - totalLen) * 2),
                     -1, fullMask, (uint8_t)DIV_ROUND_UP((candTopkBlocks - totalLen) * 2, calcPad),
                     (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
@@ -857,7 +857,7 @@ public:
         // b32 primitive (same bytes); mergeOut's u32 view matches candidateRelay's
         // dtype.
         DataCopyPad(GmView(candidateRelay + (uint64_t)(tokenRowBase + idx) * 2 * candTopkBlocks),
-                    KmUbView((__ubuf__ uint32_t *)mergeOut, (candTopkBlocks + groupsPerChunk) * 2),
+                    UbView((__ubuf__ uint32_t *)mergeOut, (candTopkBlocks + groupsPerChunk) * 2),
                     DataCopyExtParams(
                         1,
                         (uint32_t)(((isFinal ? (uint64_t)candTopkBlocks : (uint64_t)totalLen) * 2 *
@@ -1047,13 +1047,13 @@ public:
         __ubuf__ float *isOut = mrgSortBuf1 + 4096;  // 4096 lanes [16KB, 32KB)
         __ubuf__ float *d = mrgSortBuf1;             // degrade temp [0, 16KB), phase-A dead
         // Same-address views over the mrgSortBuf1 sub-buffer family.
-        LocalTensor<int32_t> rampIUb = KmUbView(rampI, groupsPerChunk);
-        LocalTensor<float> rampFUb = KmUbView(rampF, groupsPerChunk);
-        LocalTensor<float> distUb = KmUbView(dist, groupsPerChunk);
-        LocalTensor<float> accUb = KmUbView(acc, groupsPerChunk);
-        LocalTensor<float> onesFUb = KmUbView(onesF, groupsPerChunk);
-        LocalTensor<float> isOutUb = KmUbView(isOut, 4096);
-        LocalTensor<float> dUb = KmUbView(d, 4096);
+        LocalTensor<int32_t> rampIUb = UbView(rampI, groupsPerChunk);
+        LocalTensor<float> rampFUb = UbView(rampF, groupsPerChunk);
+        LocalTensor<float> distUb = UbView(dist, groupsPerChunk);
+        LocalTensor<float> accUb = UbView(acc, groupsPerChunk);
+        LocalTensor<float> onesFUb = UbView(onesF, groupsPerChunk);
+        LocalTensor<float> isOutUb = UbView(isOut, 4096);
+        LocalTensor<float> dUb = UbView(d, 4096);
         Adds<int32_t, false>(
             rampIUb, UbView((__ubuf__ int32_t *)sortIndices, MAX_INDEXER_KV_TILE_LEN),
             -(int32_t)sortIndicesStart, fullMask, (uint8_t)gRep, UnaryRepeatParams(1, 1, 8, 8));
@@ -1088,8 +1088,8 @@ public:
         // broadcast to positions: posDist[8j+i] = acc[j] (isOut per position)
         // Brcb scatters acc's per-group values to the positions (dstBlk/dstRep pass
         // through); the impl's entry ResetMask is a no-op under the full mask.
-        Brcb(KmUbView((__ubuf__ uint32_t *)isOut, 4096),
-             KmUbView((__ubuf__ uint32_t *)acc, groupsPerChunk), (uint8_t)(groupsPerChunk / 8),
+        Brcb(UbView((__ubuf__ uint32_t *)isOut, 4096),
+             UbView((__ubuf__ uint32_t *)acc, groupsPerChunk), (uint8_t)(groupsPerChunk / 8),
              BrcbRepeatParams(1, 8));
         PipeBarrier<PIPE_V>();
         // degrade valid lanes: score += (NEG_HUGE - score) * isOut (== NEG_HUGE exactly).

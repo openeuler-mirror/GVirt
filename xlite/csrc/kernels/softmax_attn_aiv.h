@@ -26,38 +26,6 @@ inline __aicore__ GlobalTensor<T> NullGmTensor()
 }
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-// File-local raw-intrinsic twins of the shared CopyGmToUbufAligned /
-// CopyUbufToGmAligned helpers, used by the first-chunk fast path of
-// RunAivSoftmaxUpdate and the row copies of RunAivSoftmaxLong. The AscendC
-// DataCopy/DataCopyPad wrappers carry __inout_pipe__(MTE2/MTE3) annotations,
-// and in the flash-family TUs that inline those paths --cce-auto-sync arms
-// extra set_flag/wait_flag words (the 0x40000005 family) around the annotated
-// calls that the raw CCE copy intrinsics never get; the flash/long-path
-// pipeline ordering stays fully covered by the explicit SetFlag/WaitFlag
-// pairs at each call site. The size/alignment contract mirrors the a6d49217
-// helper: 32B multiples go through the block-count form, every even size
-// (both element sizes here are even) through the b16 align primitive.
-template <typename T>
-__aicore__ inline void RawCopyGmToUbuf(__ubuf__ T *dst, __gm__ T *src, uint32_t byteSize)
-{
-    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "element sizes 2B/4B only");
-    if (byteSize % BLOCK_SIZE == 0) {
-        copy_gm_to_ubuf(dst, src, 0, 1, byteSize / BLOCK_SIZE, 0, 0);
-    } else {
-        copy_gm_to_ubuf_align_b16(dst, src, 0, 1, byteSize, 0, 0, 0, 0);
-    }
-}
-
-template <typename T>
-__aicore__ inline void RawCopyUbufToGm(__gm__ T *dst, __ubuf__ T *src, uint32_t byteSize)
-{
-    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "element sizes 2B/4B only");
-    if (byteSize % BLOCK_SIZE == 0) {
-        copy_ubuf_to_gm(dst, src, 0, 1, byteSize / BLOCK_SIZE, 0, 0);
-    } else {
-        copy_ubuf_to_gm_align_b16(dst, src, 0, 1, byteSize, 0, 0, 0, 0);
-    }
-}
 
 // kernel_param.h hardcodes VECTOR_MAX_REPEAT - 1 (no include cycle allowed);
 // pin the two so the shared long-path capacity bound cannot drift.
@@ -160,7 +128,7 @@ static_assert(
     "MAX_TOPK_NUM or MAX_SWA_SEG_WIDTH too large (calc in float16_t)");
 // The raw __ubuf__ windows below stay alive where the sub-32B-aligned scalar
 // block in the topK scatter loop still consumes them; every other access goes
-// through same-address LocalTensor views built once via the shared KmUbView
+// through same-address LocalTensor views built once via the shared UbView
 // helper.
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
@@ -287,28 +255,28 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     // parameter is non-const for these APIs.
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
 
-    LocalTensor<float> calLt = KmUbView<float>(cal, calCap);
-    LocalTensor<float> tempLt = KmUbView<float>(temp, tempCap);
+    LocalTensor<float> calLt = UbView<float>(cal, calCap);
+    LocalTensor<float> tempLt = UbView<float>(temp, tempCap);
     LocalTensor<uint32_t> tempU32 =
-        KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(temp), tempCap);
-    LocalTensor<Dtype> inTopKLt = KmUbView<Dtype>(inTopK, inTopKCap);
+        UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(temp), tempCap);
+    LocalTensor<Dtype> inTopKLt = UbView<Dtype>(inTopK, inTopKCap);
     LocalTensor<uint16_t> inTopKU16 =
-        KmUbView<uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(inTopK), inTopKCap);
-    LocalTensor<float> indicesFp32Lt = KmUbView<float>(indicesFp32, indicesCap);
-    LocalTensor<int32_t> cmp0Lt = KmUbView<int32_t>(cmp0, 2 * VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<int32_t> cmp1Lt = KmUbView<int32_t>(cmp1, 2 * VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> cmpFp320Lt = KmUbView<float>(cmpFp320, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> cmpFp321Lt = KmUbView<float>(cmpFp321, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<uint8_t> topkMask0Lt = KmUbView<uint8_t>(topkMask0, maskCapBytes);
-    LocalTensor<uint8_t> topkMask1Lt = KmUbView<uint8_t>(topkMask1, maskCapBytes);
+        UbView<uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(inTopK), inTopKCap);
+    LocalTensor<float> indicesFp32Lt = UbView<float>(indicesFp32, indicesCap);
+    LocalTensor<int32_t> cmp0Lt = UbView<int32_t>(cmp0, 2 * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<int32_t> cmp1Lt = UbView<int32_t>(cmp1, 2 * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> cmpFp320Lt = UbView<float>(cmpFp320, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> cmpFp321Lt = UbView<float>(cmpFp321, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<uint8_t> topkMask0Lt = UbView<uint8_t>(topkMask0, maskCapBytes);
+    LocalTensor<uint8_t> topkMask1Lt = UbView<uint8_t>(topkMask1, maskCapBytes);
     LocalTensor<int16_t> topkMask0U16 =
-        KmUbView<int16_t>(reinterpret_cast<__ubuf__ int16_t *>(topkMask0), maskCapBytes / 2);
+        UbView<int16_t>(reinterpret_cast<__ubuf__ int16_t *>(topkMask0), maskCapBytes / 2);
     LocalTensor<int16_t> topkMask1U16 =
-        KmUbView<int16_t>(reinterpret_cast<__ubuf__ int16_t *>(topkMask1), maskCapBytes / 2);
+        UbView<int16_t>(reinterpret_cast<__ubuf__ int16_t *>(topkMask1), maskCapBytes / 2);
     LocalTensor<uint64_t> topkMask0U64 =
-        KmUbView<uint64_t>(reinterpret_cast<__ubuf__ uint64_t *>(topkMask0), maskCapBytes / 8);
-    LocalTensor<int32_t> currIndicesLt = KmUbView<int32_t>(currIndices, indicesCap);
-    LocalTensor<float> sinkLt = KmUbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
+        UbView<uint64_t>(reinterpret_cast<__ubuf__ uint64_t *>(topkMask0), maskCapBytes / 8);
+    LocalTensor<int32_t> currIndicesLt = UbView<int32_t>(currIndices, indicesCap);
+    LocalTensor<float> sinkLt = UbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
 
     // The optional GM tensor parameters may be null (NullGmTensor) and are
     // dereferenced only under their enabling flags (maxBuf/sumBuf under
@@ -343,14 +311,14 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             // Count form's DIV_ROUND_UP(outN, pad) full repeats as Level-0: reads the
             // entry-pinned full mask instead of re-emitting the count-mask dance per
             // call.
-            Duplicate<Dtype, false>(KmUbView<Dtype>(out[curr], dtypeCap), Dtype(0), (uint64_t)-1,
+            Duplicate<Dtype, false>(UbView<Dtype>(out[curr], dtypeCap), Dtype(0), (uint64_t)-1,
                                     (uint8_t)DIV_ROUND_UP(outN, pad), (uint16_t)1, (uint8_t)8);
             // no max/sum written: Update folds identically and skips this row too.
             PipeBarrier<PIPE_V>();
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n], KmUbView<Dtype>(out[curr], dtypeCap),
+            CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
                                 outN * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         } else {
@@ -362,7 +330,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
-            CopyGmToUbufAligned(KmUbView<Dtype>(in[curr], dtypeCap), buf[(uint64_t)idx * n],
+            CopyGmToUbufAligned(UbView<Dtype>(in[curr], dtypeCap), buf[(uint64_t)idx * n],
                                 actualCalcLen * sizeof(Dtype));
 
             int origActualCalcLen = actualCalcLen;
@@ -373,7 +341,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             constexpr int kMaxMaskEntries = 2 * DIV_ROUND_UP(MAX_TOPK_RUN_NUM, 128);
             uint64_t maskCache[kMaxMaskEntries];
             if (topK > 0) {
-                CopyGmToUbufAligned(KmUbView<int32_t>(indices[curr], indicesCap),
+                CopyGmToUbufAligned(UbView<int32_t>(indices[curr], indicesCap),
                                     topkIndices[(uint64_t)seqIdx * topK], topK * sizeof(int32_t));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -392,17 +360,16 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
 
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast<float, int32_t, false>(indicesFp32Lt,
-                                            KmUbView<int32_t>(indices[curr], indicesCap),
-                                            RoundMode::CAST_NONE, (uint64_t)-1,
-                                            (uint8_t)indicesRepeat, UnaryRepeatParams(1, 1, 8, 8));
+                Cast<float, int32_t, false>(
+                    indicesFp32Lt, UbView<int32_t>(indices[curr], indicesCap), RoundMode::CAST_NONE,
+                    (uint64_t)-1, (uint8_t)indicesRepeat, UnaryRepeatParams(1, 1, 8, 8));
                 // cmp0 repeat-broadcast (src1RepStride=0); isSetMask=false reads
                 // the caller's mask env instead of re-emitting maskFull.
-                Sub<int32_t, false>(currIndicesLt, KmUbView<int32_t>(indices[curr], indicesCap),
+                Sub<int32_t, false>(currIndicesLt, UbView<int32_t>(indices[curr], indicesCap),
                                     cmp0Lt, maskFull, (uint8_t)indicesRepeat,
                                     BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
-                Muls<int32_t, false>(KmUbView<int32_t>(indices[curr], indicesCap), currIndicesLt,
+                Muls<int32_t, false>(UbView<int32_t>(indices[curr], indicesCap), currIndicesLt,
                                      (int32_t)2, (uint64_t)-1, (uint8_t)indicesRepeat,
                                      UnaryRepeatParams(1, 1, 8, 8));
 
@@ -440,7 +407,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 firstHitBlock = -1;
                 lastHitBlock = -1;
                 if (swaSegWidth > 0) {
-                    DataCopy(inTopKLt, KmUbView<Dtype>(in[curr], dtypeCap),
+                    DataCopy(inTopKLt, UbView<Dtype>(in[curr], dtypeCap),
                              DataCopyParams(
                                  1, (uint16_t)DIV_ROUND_UP(swaSegWidth * sizeof(Dtype), BLOCK_SIZE),
                                  1, 1));
@@ -468,10 +435,10 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                         uint64_t gatherMaskArr[2] = {mask0, mask1};
                         Gather(
                             inTopKU16[swaSegWidth + topLoop * 128],
-                            KmUbView<uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(in[curr]),
-                                               dtypeCap)[swaSegWidth],
-                            KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(indices[curr]),
-                                               indicesCap)[topLoop * 128],
+                            UbView<uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(in[curr]),
+                                             dtypeCap)[swaSegWidth],
+                            UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(indices[curr]),
+                                             indicesCap)[topLoop * 128],
                             0, gatherMaskArr, (uint8_t)1, (uint16_t)0);
                         needCalc = true;
                         if (firstHitBlock < 0) {
@@ -490,29 +457,29 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
                 if (!needCalc && swaSegWidth == 0) {
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                    Duplicate<Dtype, false>(KmUbView<Dtype>(out[curr], dtypeCap), Dtype(0),
+                    Duplicate<Dtype, false>(UbView<Dtype>(out[curr], dtypeCap), Dtype(0),
                                             (uint64_t)-1, (uint8_t)DIV_ROUND_UP(outN, pad),
                                             (uint16_t)1, (uint8_t)8);
                     if (saveMaxSum) {
-                        Duplicate<float, false>(
-                            KmUbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32), min,
-                            (uint64_t)-1, (uint8_t)1, (uint16_t)1, (uint8_t)8);
-                        Duplicate<float, false>(
-                            KmUbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32), float(0),
-                            (uint64_t)-1, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+                        Duplicate<float, false>(UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                                min, (uint64_t)-1, (uint8_t)1, (uint16_t)1,
+                                                (uint8_t)8);
+                        Duplicate<float, false>(UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                                float(0), (uint64_t)-1, (uint8_t)1, (uint16_t)1,
+                                                (uint8_t)8);
                     }
                     PipeBarrier<PIPE_V>();
 
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    CopyUbufToGmAligned(buf[(uint64_t)idx * n],
-                                        KmUbView<Dtype>(out[curr], dtypeCap), outN * sizeof(Dtype));
+                    CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
+                                        outN * sizeof(Dtype));
                     if (saveMaxSum) {
                         CopyUbufToGmAligned(maxBuf[idx],
-                                            KmUbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                            UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                             sizeof(float));
                         CopyUbufToGmAligned(sumBuf[idx],
-                                            KmUbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                            UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                             sizeof(float));
                     }
                     SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
@@ -536,7 +503,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             __ubuf__ Dtype *softmaxIn = (topK > 0) ? inTopK : in[curr];
             const uint32_t softmaxCap = topK > 0 ? inTopKCap : dtypeCap;
 
-            ConvertInput(calLt, KmUbView<Dtype>(softmaxIn, softmaxCap), (uint16_t)repeat);
+            ConvertInput(calLt, UbView<Dtype>(softmaxIn, softmaxCap), (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             if (topK == 0) {
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
@@ -629,7 +596,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             if (saveMaxSum) {
-                DataCopy(KmUbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32), tempLt,
+                DataCopy(UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32), tempLt,
                          DataCopyParams(1, 1, 1, 1));
                 PipeBarrier<PIPE_V>();
             }
@@ -673,7 +640,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             if (saveMaxSum) {
-                DataCopy(KmUbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32), tempLt,
+                DataCopy(UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32), tempLt,
                          DataCopyParams(1, 1, 1, 1));
                 PipeBarrier<PIPE_V>();
             }
@@ -686,17 +653,17 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
 
-            ConvertOutput(KmUbView<Dtype>(softmaxOut, softmaxCap), calLt, (uint16_t)repeat);
+            ConvertOutput(UbView<Dtype>(softmaxOut, softmaxCap), calLt, (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
 
             if (topK > 0) {
-                Duplicate<Dtype, false>(KmUbView<Dtype>(out[curr], dtypeCap), Dtype(0),
-                                        (uint64_t)-1, (uint8_t)DIV_ROUND_UP(origActualCalcLen, pad),
-                                        (uint16_t)1, (uint8_t)8);
+                Duplicate<Dtype, false>(UbView<Dtype>(out[curr], dtypeCap), Dtype(0), (uint64_t)-1,
+                                        (uint8_t)DIV_ROUND_UP(origActualCalcLen, pad), (uint16_t)1,
+                                        (uint8_t)8);
                 PipeBarrier<PIPE_V>();
                 if (swaSegWidth > 0) {
-                    DataCopy(KmUbView<Dtype>(out[curr], dtypeCap),
-                             KmUbView<Dtype>(softmaxOut, softmaxCap),
+                    DataCopy(UbView<Dtype>(out[curr], dtypeCap),
+                             UbView<Dtype>(softmaxOut, softmaxCap),
                              DataCopyParams(
                                  1, (uint16_t)DIV_ROUND_UP(swaSegWidth * sizeof(Dtype), BLOCK_SIZE),
                                  1, 1));
@@ -770,13 +737,13 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     uint64_t fillMask = ~(((uint64_t)1 << (64 - fillLen % 64)) - 1);
                     uint64_t fillMaskArr[2] = {fillLen > 64 ? fillMask : 0,
                                                fillLen > 64 ? (uint64_t)-1 : fillMask};
-                    Duplicate(KmUbView<Dtype>(out[curr], dtypeCap)[ROUND_DOWN(actualCalcLen, pad)],
+                    Duplicate(UbView<Dtype>(out[curr], dtypeCap)[ROUND_DOWN(actualCalcLen, pad)],
                               Dtype(0), fillMaskArr, (uint8_t)1, (uint16_t)1, (uint8_t)8);
                     set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 }
                 int last = ROUND_UP(actualCalcLen, pad);
                 if (outN > last) {
-                    Duplicate<Dtype, false>(KmUbView<Dtype>(out[curr], dtypeCap)[last], Dtype(0),
+                    Duplicate<Dtype, false>(UbView<Dtype>(out[curr], dtypeCap)[last], Dtype(0),
                                             (uint64_t)-1, (uint8_t)DIV_ROUND_UP(outN - last, pad),
                                             (uint16_t)1, (uint8_t)8);
                 }
@@ -785,14 +752,14 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n], KmUbView<Dtype>(out[curr], dtypeCap),
+            CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
                                 outN * sizeof(Dtype));
             if (saveMaxSum) {
                 CopyUbufToGmAligned(maxBuf[idx],
-                                    KmUbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                    UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                     sizeof(float));
                 CopyUbufToGmAligned(sumBuf[idx],
-                                    KmUbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
+                                    UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                     sizeof(float));
             }
             SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
@@ -955,26 +922,26 @@ inline __aicore__ void RunAivSoftmaxUpdate(
     const uint32_t dtypeRowCap = nBytes / sizeof(Dtype);
     const uint32_t floatRowCap = nFloatBytes / sizeof(float);
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
-    LocalTensor<float> scalePrevLt = KmUbView<float>(scalePrevUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> scaleCurrLt = KmUbView<float>(scaleCurrUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> tempLt = KmUbView<float>(tempUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> newSumLt = KmUbView<float>(newSumUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> newMaxLt = KmUbView<float>(newMaxUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> sumPrevCalLt = KmUbView<float>(sumPrevCalUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> sumCurrCalLt = KmUbView<float>(sumCurrCalUb, VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> svPrevFloatLt = KmUbView<float>(svPrevFloatUb, floatRowCap);
-    LocalTensor<float> svCurrFloatLt = KmUbView<float>(svCurrFloatUb, floatRowCap);
-    LocalTensor<float> svOutFloatLt = KmUbView<float>(svOutFloatUb, floatRowCap);
-    LocalTensor<uint32_t> scalePrevU32 = KmUbView<uint32_t>(
+    LocalTensor<float> scalePrevLt = UbView<float>(scalePrevUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> scaleCurrLt = UbView<float>(scaleCurrUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> tempLt = UbView<float>(tempUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> newSumLt = UbView<float>(newSumUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> newMaxLt = UbView<float>(newMaxUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sumPrevCalLt = UbView<float>(sumPrevCalUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sumCurrCalLt = UbView<float>(sumCurrCalUb, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> svPrevFloatLt = UbView<float>(svPrevFloatUb, floatRowCap);
+    LocalTensor<float> svCurrFloatLt = UbView<float>(svCurrFloatUb, floatRowCap);
+    LocalTensor<float> svOutFloatLt = UbView<float>(svOutFloatUb, floatRowCap);
+    LocalTensor<uint32_t> scalePrevU32 = UbView<uint32_t>(
         reinterpret_cast<__ubuf__ uint32_t *>(scalePrevUb), VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<uint32_t> scaleCurrU32 = KmUbView<uint32_t>(
+    LocalTensor<uint32_t> scaleCurrU32 = UbView<uint32_t>(
         reinterpret_cast<__ubuf__ uint32_t *>(scaleCurrUb), VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<uint32_t> sumPrevCalU32 = KmUbView<uint32_t>(
+    LocalTensor<uint32_t> sumPrevCalU32 = UbView<uint32_t>(
         reinterpret_cast<__ubuf__ uint32_t *>(sumPrevCalUb), VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<uint32_t> sumCurrCalU32 = KmUbView<uint32_t>(
+    LocalTensor<uint32_t> sumCurrCalU32 = UbView<uint32_t>(
         reinterpret_cast<__ubuf__ uint32_t *>(sumCurrCalUb), VECTOR_MAX_NUM_OF_FP32);
     LocalTensor<uint32_t> newSumU32 =
-        KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(newSumUb), VECTOR_MAX_NUM_OF_FP32);
+        UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(newSumUb), VECTOR_MAX_NUM_OF_FP32);
 
     // Pipeline synchronization initialization using event flags
     // These flags coordinate between different pipeline stages to ensure correct execution order
@@ -1015,52 +982,60 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // No merge needed since there's no previous data to combine with
             // Load current chunk data from GM to UB
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
-            RawCopyGmToUbuf(svCurrUb[curr], currSv.GetPhyAddr((uint64_t)mIdx * headSize),
-                            headSize * sizeof(Dtype));
-            RawCopyGmToUbuf(maxCurrUb[curr], currMax.GetPhyAddr(mIdx), sizeof(float));
-            RawCopyGmToUbuf(sumCurrUb[curr], currSum.GetPhyAddr(mIdx), sizeof(float));
+            CopyGmToUbufAligned(UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
+                                GmView(currSv.GetPhyAddr((uint64_t)mIdx * headSize)),
+                                headSize * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                GmView(currMax.GetPhyAddr(mIdx)), sizeof(float));
+            CopyGmToUbufAligned(UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                GmView(currSum.GetPhyAddr(mIdx)), sizeof(float));
 
             SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
             WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
 
             // Store current results directly to output (first chunk initialization)
-            RawCopyUbufToGm(output.GetPhyAddr(offset * headSize), svCurrUb[curr],
-                            headSize * sizeof(Dtype));
-            RawCopyUbufToGm(lastMax.GetPhyAddr(offset), maxCurrUb[curr], sizeof(float));
-            RawCopyUbufToGm(lastSum.GetPhyAddr(offset), sumCurrUb[curr], sizeof(float));
+            CopyUbufToGmAligned(GmView(output.GetPhyAddr(offset * headSize)),
+                                UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
+                                headSize * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(lastMax.GetPhyAddr(offset)),
+                                UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                sizeof(float));
+            CopyUbufToGmAligned(GmView(lastSum.GetPhyAddr(offset)),
+                                UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                sizeof(float));
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
         } else {
             // Non-first chunk: merge with previous results using online softmax algorithm
             // Step 1: Load previous and current statistics from GM
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-            CopyGmToUbufAligned(KmUbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            CopyGmToUbufAligned(UbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 lastMax[offset], sizeof(float));
-            CopyGmToUbufAligned(KmUbView<float>(sumPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            CopyGmToUbufAligned(UbView<float>(sumPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 lastSum[offset], sizeof(float));
-            CopyGmToUbufAligned(KmUbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            CopyGmToUbufAligned(UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 currMax[mIdx], sizeof(float));
-            CopyGmToUbufAligned(KmUbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            CopyGmToUbufAligned(UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 currSum[mIdx], sizeof(float));
             // Step 2: Load previous and current sv values
-            CopyGmToUbufAligned(KmUbView<Dtype>(svPrevUb[curr], dtypeRowCap),
+            CopyGmToUbufAligned(UbView<Dtype>(svPrevUb[curr], dtypeRowCap),
                                 output[offset * headSize], headSize * sizeof(Dtype));
-            CopyGmToUbufAligned(KmUbView<Dtype>(svCurrUb[curr], dtypeRowCap),
-                                currSv[mIdx * headSize], headSize * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView<Dtype>(svCurrUb[curr], dtypeRowCap), currSv[mIdx * headSize],
+                                headSize * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
             // Step 3: Compute new_max = max(max_prev, max_curr)
-            Max<float, false>(newMaxLt, KmUbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                              KmUbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                              (uint64_t)-1, (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            Max<float, false>(newMaxLt, UbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                              UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32), (uint64_t)-1,
+                              (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // Step 4: Compute scale_prev = exp(max_prev - new_max)
             // Step 5: Compute scale_curr = exp(max_curr - new_max)
-            Sub<float, false>(scalePrevLt, KmUbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            Sub<float, false>(scalePrevLt, UbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
                               newMaxLt, (uint64_t)-1, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            Sub<float, false>(scaleCurrLt, KmUbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            Sub<float, false>(scaleCurrLt, UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                               newMaxLt, (uint64_t)-1, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
@@ -1071,23 +1046,23 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             PipeBarrier<PIPE_V>();
 
             // Step 6: Compute new_sum = sum_prev * scale_prev + sum_curr * scale_curr
-            Mul<float, false>(tempLt, KmUbView<float>(sumPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            Mul<float, false>(tempLt, UbView<float>(sumPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
                               scalePrevLt, (uint64_t)-1, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            Mul<float, false>(newSumLt, KmUbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
+            Mul<float, false>(newSumLt, UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                               scaleCurrLt, (uint64_t)-1, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             Brcb(sumPrevCalU32,
-                 KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sumPrevUb[curr]),
-                                    VECTOR_MAX_NUM_OF_FP32),
+                 UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sumPrevUb[curr]),
+                                  VECTOR_MAX_NUM_OF_FP32),
                  (uint8_t)1, BrcbRepeatParams(0, 0));
             Brcb(sumCurrCalU32,
-                 KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sumCurrUb[curr]),
-                                    VECTOR_MAX_NUM_OF_FP32),
+                 UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sumCurrUb[curr]),
+                                  VECTOR_MAX_NUM_OF_FP32),
                  (uint8_t)1, BrcbRepeatParams(0, 0));
-            ConvertInput(svPrevFloatLt, KmUbView<Dtype>(svPrevUb[curr], dtypeRowCap),
+            ConvertInput(svPrevFloatLt, UbView<Dtype>(svPrevUb[curr], dtypeRowCap),
                          (uint16_t)repeat);
-            ConvertInput(svCurrFloatLt, KmUbView<Dtype>(svCurrUb[curr], dtypeRowCap),
+            ConvertInput(svCurrFloatLt, UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
                          (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
@@ -1121,10 +1096,10 @@ inline __aicore__ void RunAivSoftmaxUpdate(
 
             // Step 10: Normalize by new_sum (always performed for numerical stability)
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-            DataCopy(KmUbView<float>(newMaxOutUb[curr], VECTOR_MAX_NUM_OF_FP32), newMaxLt,
+            DataCopy(UbView<float>(newMaxOutUb[curr], VECTOR_MAX_NUM_OF_FP32), newMaxLt,
                      DataCopyParams(1, 1, 1, 1));
-            Brcb(KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(newSumOutUb[curr]),
-                                    VECTOR_MAX_NUM_OF_FP32),
+            Brcb(UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(newSumOutUb[curr]),
+                                  VECTOR_MAX_NUM_OF_FP32),
                  newSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
             // newSumOutUb is written on PIPE_V; the scalar read below runs on
@@ -1144,19 +1119,19 @@ inline __aicore__ void RunAivSoftmaxUpdate(
                 Duplicate<float, false>(svOutFloatLt, float(0), (uint64_t)-1, (uint8_t)repeat,
                                         (uint16_t)1, (uint8_t)8);
                 // Only [0] is consumed, by the Step 12 lastSum store.
-                Duplicate<float, false>(KmUbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                Duplicate<float, false>(UbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                         float(0), (uint64_t)-1, (uint8_t)1, (uint16_t)1,
                                         (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             } else {
                 Div<float, false>(svOutFloatLt, svOutFloatLt,
-                                  KmUbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                  UbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                   maskFull, (uint8_t)repeat, BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
             }
 
             // Step 11: Convert result back from float32 to Dtype
-            ConvertOutput(KmUbView<Dtype>(svOutUb[curr], dtypeRowCap), svOutFloatLt,
+            ConvertOutput(UbView<Dtype>(svOutUb[curr], dtypeRowCap), svOutFloatLt,
                           (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
@@ -1164,13 +1139,13 @@ inline __aicore__ void RunAivSoftmaxUpdate(
 
             // Step 12: Write merged output to GM
             CopyUbufToGmAligned(output[offset * headSize],
-                                KmUbView<Dtype>(svOutUb[curr], dtypeRowCap),
+                                UbView<Dtype>(svOutUb[curr], dtypeRowCap),
                                 headSize * sizeof(Dtype));
             CopyUbufToGmAligned(lastMax[offset],
-                                KmUbView<float>(newMaxOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                UbView<float>(newMaxOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
             CopyUbufToGmAligned(lastSum[offset],
-                                KmUbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
+                                UbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         }
@@ -1269,23 +1244,21 @@ inline __aicore__ void RunAivSoftmaxLong(
     // Same-address tensor views over the UB plan above; per-block sub-windows
     // are addressed as offsets of these views.
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
-    LocalTensor<Dtype> inLt = KmUbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE);
-    LocalTensor<Dtype> outLt = KmUbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE);
-    LocalTensor<float> calcLt = KmUbView<float>(calc, MAX_SUB_CONTEXT_SIZE);
+    LocalTensor<Dtype> inLt = UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE);
+    LocalTensor<Dtype> outLt = UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE);
+    LocalTensor<float> calcLt = UbView<float>(calc, MAX_SUB_CONTEXT_SIZE);
     const uint32_t calcDstBytes =
         useV2 ? (uint32_t)((VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE)
               : (uint32_t)(DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE);
-    LocalTensor<float> calcDstLt = KmUbView<float>(calcDst, calcDstBytes / sizeof(float));
-    LocalTensor<uint32_t> calcDstU32 = KmUbView<uint32_t>(
+    LocalTensor<float> calcDstLt = UbView<float>(calcDst, calcDstBytes / sizeof(float));
+    LocalTensor<uint32_t> calcDstU32 = UbView<uint32_t>(
         reinterpret_cast<__ubuf__ uint32_t *>(calcDst), calcDstBytes / sizeof(float));
-    LocalTensor<float> maxLt =
-        KmUbView<float>(max, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> sumLt =
-        KmUbView<float>(sum, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
-    LocalTensor<float> sinkLt = KmUbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> maxLt = UbView<float>(max, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sumLt = UbView<float>(sum, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sinkLt = UbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
     LocalTensor<uint32_t> sumU32 =
-        KmUbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sum),
-                           (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+        UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sum),
+                         (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);  // for MTE2 in
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);  // for MTE2 calc
@@ -1340,7 +1313,9 @@ inline __aicore__ void RunAivSoftmaxLong(
             float curMaxVal, totalMaxVal;
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            RawCopyGmToUbuf(in, buf.GetPhyAddr((uint64_t)idx * n + offset), curLen * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE),
+                                GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
+                                curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1519,7 +1494,9 @@ inline __aicore__ void RunAivSoftmaxLong(
                 DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
 
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-                RawCopyUbufToGm(expBuf.GetPhyAddr(offset), calc, curLen * sizeof(float));
+                CopyUbufToGmAligned(GmView(expBuf.GetPhyAddr(offset)),
+                                    UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
+                                    curLen * sizeof(float));
             }
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             DataCopy(totalSumLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
@@ -1561,7 +1538,8 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             if (subBlockNum > 1) {
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                RawCopyGmToUbuf(calc, expBuf.GetPhyAddr(offset), curLen * sizeof(float));
+                CopyGmToUbufAligned(UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
+                                    GmView(expBuf.GetPhyAddr(offset)), curLen * sizeof(float));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1614,8 +1592,8 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-            RawCopyUbufToGm(buf.GetPhyAddr((uint64_t)idx * n + offset), out,
-                            curLen * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
+                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         }
 
@@ -1634,8 +1612,8 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (block == totalSubBlockNum - 1) {
                 curLen = outN - offset;
             }
-            RawCopyUbufToGm(buf.GetPhyAddr((uint64_t)idx * n + offset), out,
-                            curLen * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
+                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
             if (block == totalSubBlockNum - 1) {
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
             }

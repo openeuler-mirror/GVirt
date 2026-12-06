@@ -15,17 +15,6 @@
 #include "ring_sync.h"
 #include "cxa_aic_helper.h"
 
-// kernel_macro.h's GmView lives in its vec-only section, while this kernel's
-// Init and RunAic also compile on the cube side; raw GM members bind to
-// GlobalTensor views through this file-local twin instead.
-template <typename T>
-__aicore__ inline GlobalTensor<T> GmTensor(__gm__ T *gmPtr)
-{
-    GlobalTensor<T> t;
-    t.SetGlobalBuffer(gmPtr);
-    return t;
-}
-
 // FlashCXA: flash (online-softmax) variant of CXA. Tiles the compress-token
 // dimension into tileSizeOfCachedKV chunks merged online.
 //
@@ -102,7 +91,7 @@ public:
 
         svk0 = aicHelper.Init(nHeads, headDim, swaBlockSize, compressBlockSize, swaKCacheStride,
                               compressKCacheStride, windowSize, compressRatio, qkStride,
-                              swaSegWidth, false, GmTensor(this->zeroGm));
+                              swaSegWidth, false, GmView(this->zeroGm));
     }
 
     __aicore__ inline void RunAic()
@@ -193,10 +182,10 @@ public:
                            "kv [%u - %u)} use %d temp buf: QK\n",
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, kvOffset, kvOffset + kvLen, curr);
-                aicHelper.RunAicQK(GmTensor(q + (uint64_t)mhOffset), GmTensor(swaKCache),
-                                   GmTensor(compressKCache), swaBt, compressBt, absQueryStart,
+                aicHelper.RunAicQK(GmView(q + (uint64_t)mhOffset), GmView(swaKCache),
+                                   GmView(compressKCache), swaBt, compressBt, absQueryStart,
                                    queryTaskLen, kvOffset, kvLen, calcLen, calcLen,
-                                   GmTensor(qk[curr]), hasSwa);
+                                   GmView(qk[curr]), hasSwa);
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
@@ -207,10 +196,10 @@ public:
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
-                    aicHelper.RunAicSV(GmTensor(qk[last]), GmTensor(swaKCache), lastCompressKCache,
+                    aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache), lastCompressKCache,
                                        lastSwaBt, lastCompressBt, lastAbsQueryStart,
                                        lastQueryTaskLen, lastKvOffset, lastKvLen, lastCalcLen,
-                                       lastCalcLen, GmTensor(sv[last]), lastHasSwa != 0);
+                                       lastCalcLen, GmView(sv[last]), lastHasSwa != 0);
                     CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
@@ -219,7 +208,7 @@ public:
                 lastQueryTaskLen = queryTaskLen;
                 lastSwaBt = swaBt;
                 lastCompressBt = compressBt;
-                lastCompressKCache = GmTensor(compressKCache);
+                lastCompressKCache = GmView(compressKCache);
                 lastKvOffset = kvOffset;
                 lastKvLen = kvLen;
                 lastCalcLen = calcLen;
@@ -241,10 +230,10 @@ public:
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
-            aicHelper.RunAicSV(GmTensor(qk[last]), GmTensor(swaKCache), lastCompressKCache,
-                               lastSwaBt, lastCompressBt, lastAbsQueryStart, lastQueryTaskLen,
-                               lastKvOffset, lastKvLen, lastCalcLen, lastCalcLen,
-                               GmTensor(sv[last]), lastHasSwa != 0);
+            aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache), lastCompressKCache, lastSwaBt,
+                               lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, lastKvOffset,
+                               lastKvLen, lastCalcLen, lastCalcLen, GmView(sv[last]),
+                               lastHasSwa != 0);
             CrossCoreSetFlag<2, PIPE_FIX>(1);
         }
     }
@@ -372,10 +361,10 @@ public:
                 if (kvIdx == 0) {
                     sinkGm.SetGlobalBuffer(attnSink);
                 }
-                RunAivSoftmaxPingPong(GmTensor(qk[curr] + qkOffset), nWorkCurCore, qkStride,
+                RunAivSoftmaxPingPong(GmView(qk[curr] + qkOffset), nWorkCurCore, qkStride,
                                       actualCalcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                                      GmTensor(max[curr] + nWorkStart),
-                                      GmTensor(sum[curr] + nWorkStart), true, scale, kvOffset,
+                                      GmView(max[curr] + nWorkStart),
+                                      GmView(sum[curr] + nWorkStart), true, scale, kvOffset,
                                       (calcCompressLen > indexTopK) ? indexTopK : 0, topkIndicesGm,
                                       hasSwa ? windowSize : 0, hasSwa ? winCalcLen : 0,
                                       compressRatio, sinkGm, swaSegWidthEff);
@@ -397,10 +386,10 @@ public:
                                lastWorkStart + lastWorkCurCore, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
                     RunAivSoftmaxUpdate(
-                        GmTensor(sv[last] + (uint64_t)lastWorkStart * headDim),
-                        GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
-                        GmTensor(output + (uint64_t)lastOutOffset * headDim),
-                        GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
+                        GmView(sv[last] + (uint64_t)lastWorkStart * headDim),
+                        GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
+                        GmView(output + (uint64_t)lastOutOffset * headDim),
+                        GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
                         lastWorkCurCore, nHeads, headDim, lastKvOffset == 0,
                         lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads, compressRatio,
                         ((windowSize != 0) && (lastKvOffset == 0)) ? swaSegWidth : 0);
@@ -444,13 +433,12 @@ public:
                        lastWorkStart + lastWorkCurCore, lastKvOffset, lastKvOffset + lastKvLen,
                        last);
             RunAivSoftmaxUpdate(
-                GmTensor(sv[last] + (uint64_t)lastWorkStart * headDim),
-                GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
-                GmTensor(output + (uint64_t)lastOutOffset * headDim),
-                GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
-                lastWorkCurCore, nHeads, headDim, lastKvOffset == 0, lastActualCalcSoftmaxLen, true,
-                lastWorkStart, nHeads, compressRatio,
-                ((windowSize != 0) && (lastKvOffset == 0)) ? swaSegWidth : 0);
+                GmView(sv[last] + (uint64_t)lastWorkStart * headDim),
+                GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
+                GmView(output + (uint64_t)lastOutOffset * headDim), GmView(lastMax + lastOutOffset),
+                GmView(lastSum + lastOutOffset), lastWorkCurCore, nHeads, headDim,
+                lastKvOffset == 0, lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads,
+                compressRatio, ((windowSize != 0) && (lastKvOffset == 0)) ? swaSegWidth : 0);
             if (!lastIsLastKvTile) {
                 SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -475,7 +463,7 @@ public:
 private:
     RingSync<Dtype> ringSync;
     // GM bindings stay raw pointers; views are bound at each use site via the
-    // file-local GmTensor helper above so the tensor positions stay compile-time.
+    // shared GmView helper (kernel_macro.h) so the tensor positions stay compile-time.
     __gm__ Dtype *q;
     __gm__ Dtype *swaKCache;
     __gm__ Dtype *compressKCache;

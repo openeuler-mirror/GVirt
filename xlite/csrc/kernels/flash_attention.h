@@ -11,17 +11,6 @@
 #include "ring_sync.h"
 #include "attention_aic_helper.h"
 
-// kernel_macro.h's GmView lives in its vec-only section, while this kernel's
-// Init and RunAic also compile on the cube side; raw GM members bind to
-// GlobalTensor views through this file-local twin instead.
-template <typename T>
-__aicore__ inline GlobalTensor<T> GmTensor(__gm__ T *gmPtr)
-{
-    GlobalTensor<T> t;
-    t.SetGlobalBuffer(gmPtr);
-    return t;
-}
-
 template <typename Dtype>
 class FlashAttention
 {
@@ -86,7 +75,7 @@ public:
         this->lastSum = (__gm__ float *)lastSum;
 
         aicHelper.Init(nHeads, nKVHeads, headNumInGroup, headSize, blockSize, kCacheStride,
-                       vCacheStride, tileSizeOfCachedKV, GmTensor(this->zeroGm));
+                       vCacheStride, tileSizeOfCachedKV, GmView(this->zeroGm));
     }
 
     __aicore__ inline void RunAic()
@@ -166,9 +155,9 @@ public:
                            "kv [%u - %u)} use %d temp buf: QK\n",
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            kvHeadIdx, kvOffset, kvOffset + kvLen, curr);
-                aicHelper.RunAicQK(GmTensor(input + (uint64_t)qOffset), GmTensor(this->kCache),
+                aicHelper.RunAicQK(GmView(input + (uint64_t)qOffset), GmView(this->kCache),
                                    queryTaskLen, kvHeadIdx, blockTable, kvOffset, kvLen,
-                                   GmTensor(qk[curr]));
+                                   GmView(qk[curr]));
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
@@ -180,9 +169,9 @@ public:
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, lastkvHeadIdx, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
-                    aicHelper.RunAicSV(GmTensor(qk[last]), GmTensor(this->vCache), lastQueryTaskLen,
+                    aicHelper.RunAicSV(GmView(qk[last]), GmView(this->vCache), lastQueryTaskLen,
                                        lastkvHeadIdx, lastBlockTable, lastKvOffset, lastKvLen,
-                                       GmTensor(sv[last]), false, GmTensor(this->zeroGm));
+                                       GmView(sv[last]), false, GmView(this->zeroGm));
                     CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
@@ -209,9 +198,9 @@ public:
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, lastkvHeadIdx, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
-            aicHelper.RunAicSV(GmTensor(qk[last]), GmTensor(this->vCache), lastQueryTaskLen,
+            aicHelper.RunAicSV(GmView(qk[last]), GmView(this->vCache), lastQueryTaskLen,
                                lastkvHeadIdx, lastBlockTable, lastKvOffset, lastKvLen,
-                               GmTensor(sv[last]), false, GmTensor(this->zeroGm));
+                               GmView(sv[last]), false, GmView(this->zeroGm));
             CrossCoreSetFlag<2, PIPE_FIX>(1);
         }
     }
@@ -320,10 +309,9 @@ public:
                     queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore,
                     kvHeadIdx, kvOffset, kvOffset + kvLen, curr);
                 RunAivSoftmaxPingPong(
-                    GmTensor(qk[curr] + (uint64_t)nWorkStart * tileSizeOfCachedKV), nWorkCurCore,
+                    GmView(qk[curr] + (uint64_t)nWorkStart * tileSizeOfCachedKV), nWorkCurCore,
                     tileSizeOfCachedKV, actualCalcSoftmaxLen, outN, true, nWorkStart,
-                    headNumInGroup, GmTensor(max[curr] + nWorkStart),
-                    GmTensor(sum[curr] + nWorkStart));
+                    headNumInGroup, GmView(max[curr] + nWorkStart), GmView(sum[curr] + nWorkStart));
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {
@@ -344,10 +332,10 @@ public:
                     // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
                     // max[last]
                     RunAivSoftmaxUpdate(
-                        GmTensor(sv[last] + (uint64_t)lastWorkStart * headSize),
-                        GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
-                        GmTensor(output + (uint64_t)lastOutOffset * headSize),
-                        GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
+                        GmView(sv[last] + (uint64_t)lastWorkStart * headSize),
+                        GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
+                        GmView(output + (uint64_t)lastOutOffset * headSize),
+                        GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
                         lastWorkCurCore, nHeads, headSize, lastKvOffset == 0,
                         lastActualCalcSoftmaxLen, true, lastWorkStart, headNumInGroup);
                     if (!lastIsLastKvTile) {
@@ -392,13 +380,13 @@ public:
                 lastWorkStart + lastWorkCurCore, lastkvHeadIdx, lastKvOffset,
                 lastKvOffset + lastKvLen, last);
             // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] & max[last]
-            RunAivSoftmaxUpdate(
-                GmTensor(sv[last] + (uint64_t)lastWorkStart * headSize),
-                GmTensor(max[last] + lastWorkStart), GmTensor(sum[last] + lastWorkStart),
-                GmTensor(output + (uint64_t)lastOutOffset * headSize),
-                GmTensor(lastMax + lastOutOffset), GmTensor(lastSum + lastOutOffset),
-                lastWorkCurCore, nHeads, headSize, lastKvOffset == 0, lastActualCalcSoftmaxLen,
-                true, lastWorkStart, headNumInGroup);
+            RunAivSoftmaxUpdate(GmView(sv[last] + (uint64_t)lastWorkStart * headSize),
+                                GmView(max[last] + lastWorkStart),
+                                GmView(sum[last] + lastWorkStart),
+                                GmView(output + (uint64_t)lastOutOffset * headSize),
+                                GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
+                                lastWorkCurCore, nHeads, headSize, lastKvOffset == 0,
+                                lastActualCalcSoftmaxLen, true, lastWorkStart, headNumInGroup);
             if (!lastIsLastKvTile) {
                 SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -423,7 +411,7 @@ public:
 private:
     RingSync<Dtype> ringSync;
     // GM bindings stay raw pointers; views are bound at each use site via the
-    // file-local GmTensor helper above so the tensor positions stay compile-time.
+    // shared GmView helper (kernel_macro.h) so the tensor positions stay compile-time.
     __gm__ Dtype *input;
     __gm__ Dtype *kCache;
     __gm__ Dtype *vCache;

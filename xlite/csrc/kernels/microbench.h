@@ -364,7 +364,7 @@
         };                                                                                   \
         uint64_t half = BENCH_MTE_TILE;                                                      \
         uint32_t segCnt = 0;                                                                 \
-        LocalTensor<uint8_t> ringUb = KmUbView(ring[0], 2 * BENCH_MTE_TILE);                 \
+        LocalTensor<uint8_t> ringUb = UbView(ring[0], 2 * BENCH_MTE_TILE);                   \
         GlobalTensor<uint8_t> srcGm;                                                         \
         srcGm.SetGlobalBuffer(p0);                                                           \
         BENCH_TICK(0);                                                                       \
@@ -403,7 +403,7 @@
         __ubuf__ uint8_t *pat = (__ubuf__ uint8_t *)((uintptr_t)0);           \
         uint64_t half = BENCH_MTE_TILE;                                       \
         uint64_t fillLen = sz0 < half ? sz0 : half;                           \
-        LocalTensor<uint8_t> patUb = KmUbView(pat, BENCH_MTE_TILE);           \
+        LocalTensor<uint8_t> patUb = UbView(pat, BENCH_MTE_TILE);             \
         GlobalTensor<uint8_t> srcGm;                                          \
         srcGm.SetGlobalBuffer(p0);                                            \
         GlobalTensor<uint8_t> dstGm;                                          \
@@ -443,7 +443,7 @@
             (__ubuf__ uint8_t *)((uintptr_t)BENCH_MTE_TILE),                                    \
         };                                                                                      \
         uint64_t half = BENCH_MTE_TILE;                                                         \
-        LocalTensor<uint8_t> bufUb = KmUbView(buf[0], 2 * BENCH_MTE_TILE);                      \
+        LocalTensor<uint8_t> bufUb = UbView(buf[0], 2 * BENCH_MTE_TILE);                        \
         GlobalTensor<uint8_t> srcGm;                                                            \
         srcGm.SetGlobalBuffer(p0);                                                              \
         GlobalTensor<uint8_t> dstGm;                                                            \
@@ -502,7 +502,7 @@
         __ubuf__ uint32_t *ptr = (__ubuf__ uint32_t *)((uintptr_t)0);            \
         uint32_t acc = 0;                                                        \
         uint64_t cur = 0;                                                        \
-        LocalTensor<uint8_t> ptrUb = KmUbView((__ubuf__ uint8_t *)ptr, 64);      \
+        LocalTensor<uint8_t> ptrUb = UbView((__ubuf__ uint8_t *)ptr, 64);        \
         GlobalTensor<uint8_t> srcGm;                                             \
         srcGm.SetGlobalBuffer(p0);                                               \
         BENCH_TICK(0);                                                           \
@@ -597,87 +597,87 @@
 // Binary chain body: dst = dst op cst over all elems per iteration, chunked
 // into <= VECTOR_MAX_REPEAT-repeat intrinsic calls. T = float / int32_t / half,
 // OP = vadd / vmul. Used by add_f32 / mul_f32 / add_i32 / add_f16.
-#define BENCH_VEC_BIN_BODY(T, OP)                                                           \
-    do {                                                                                    \
-        SetAtomicNone();                                                                    \
-        set_mask_norm();                                                                    \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                        \
-        BENCH_TICKS_DECL;                                                                   \
-        __ubuf__ T *dst = (__ubuf__ T *)((uintptr_t)0);                                     \
-        __ubuf__ T *cst = (__ubuf__ T *)((uintptr_t)(sz0 * sizeof(T)));                     \
-        uint32_t bytes = (uint32_t)(sz0 * sizeof(T));                                       \
-        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(T);                           \
-        uint32_t repTotal = (uint32_t)(sz0 / epr);                                          \
-        GlobalTensor<uint8_t> srcGm;                                                        \
-        srcGm.SetGlobalBuffer(p0);                                                          \
-        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
-        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                              \
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                             \
-        BENCH_TICK(0);                                                                      \
-        for (uint32_t i = 0; i < iters; i++) {                                              \
-            uint32_t off = 0;                                                               \
-            uint32_t rem = repTotal;                                                        \
-            while (rem > 0) {                                                               \
-                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;             \
-                OP(dst + off, dst + off, cst + off, r, 1, 1, 1, 8, 8, 8);                   \
-                PipeBarrier<PIPE_V>();                                                      \
-                off += r * epr;                                                             \
-                rem -= r;                                                                   \
-            }                                                                               \
-        }                                                                                   \
-        BENCH_TICK(1);                                                                      \
-        PipeBarrier<PIPE_ALL>();                                                            \
-        BENCH_TICK(2);                                                                      \
-        GlobalTensor<uint8_t> outGm;                                                        \
-        outGm.SetGlobalBuffer(p1);                                                          \
-        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                             \
-                            KmUbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);               \
+#define BENCH_VEC_BIN_BODY(T, OP)                                                         \
+    do {                                                                                  \
+        SetAtomicNone();                                                                  \
+        set_mask_norm();                                                                  \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                      \
+        BENCH_TICKS_DECL;                                                                 \
+        __ubuf__ T *dst = (__ubuf__ T *)((uintptr_t)0);                                   \
+        __ubuf__ T *cst = (__ubuf__ T *)((uintptr_t)(sz0 * sizeof(T)));                   \
+        uint32_t bytes = (uint32_t)(sz0 * sizeof(T));                                     \
+        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(T);                         \
+        uint32_t repTotal = (uint32_t)(sz0 / epr);                                        \
+        GlobalTensor<uint8_t> srcGm;                                                      \
+        srcGm.SetGlobalBuffer(p0);                                                        \
+        CopyGmToUbufAligned(UbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
+        CopyGmToUbufAligned(UbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                            \
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                           \
+        BENCH_TICK(0);                                                                    \
+        for (uint32_t i = 0; i < iters; i++) {                                            \
+            uint32_t off = 0;                                                             \
+            uint32_t rem = repTotal;                                                      \
+            while (rem > 0) {                                                             \
+                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;           \
+                OP(dst + off, dst + off, cst + off, r, 1, 1, 1, 8, 8, 8);                 \
+                PipeBarrier<PIPE_V>();                                                    \
+                off += r * epr;                                                           \
+                rem -= r;                                                                 \
+            }                                                                             \
+        }                                                                                 \
+        BENCH_TICK(1);                                                                    \
+        PipeBarrier<PIPE_ALL>();                                                          \
+        BENCH_TICK(2);                                                                    \
+        GlobalTensor<uint8_t> outGm;                                                      \
+        outGm.SetGlobalBuffer(p1);                                                        \
+        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                           \
+                            UbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);             \
     } while (0)
 
 // Transcendental carrier body: tmp = op(cst chunk); dst chunk = dst chunk *
 // tmp (UOP is vsqrt / vexp, fp32 only - see the section comment for why the
 // chain is carried by the mul and how cost(op) is recovered).
-#define BENCH_VEC_CARRIER_BODY(UOP)                                                         \
-    do {                                                                                    \
-        SetAtomicNone();                                                                    \
-        set_mask_norm();                                                                    \
-        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                        \
-        BENCH_TICKS_DECL;                                                                   \
-        __ubuf__ float *dst = (__ubuf__ float *)((uintptr_t)0);                             \
-        __ubuf__ float *cst = (__ubuf__ float *)((uintptr_t)(sz0 * sizeof(float)));         \
-        __ubuf__ float *tmp = (__ubuf__ float *)((uintptr_t)(2 * sz0 * sizeof(float)));     \
-        uint32_t bytes = (uint32_t)(sz0 * sizeof(float));                                   \
-        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);                       \
-        uint32_t repTotal = (uint32_t)(sz0 / epr);                                          \
-        GlobalTensor<uint8_t> srcGm;                                                        \
-        srcGm.SetGlobalBuffer(p0);                                                          \
-        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
-        CopyGmToUbufAligned(KmUbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                              \
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                             \
-        BENCH_TICK(0);                                                                      \
-        for (uint32_t i = 0; i < iters; i++) {                                              \
-            uint32_t off = 0;                                                               \
-            uint32_t rem = repTotal;                                                        \
-            while (rem > 0) {                                                               \
-                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;             \
-                UOP(tmp, cst + off, r, 1, 1, 8, 8);                                         \
-                PipeBarrier<PIPE_V>();                                                      \
-                vmul(dst + off, dst + off, tmp, r, 1, 1, 1, 8, 8, 8);                       \
-                off += r * epr;                                                             \
-                rem -= r;                                                                   \
-            }                                                                               \
-        }                                                                                   \
-        BENCH_TICK(1);                                                                      \
-        PipeBarrier<PIPE_ALL>();                                                            \
-        BENCH_TICK(2);                                                                      \
-        GlobalTensor<uint8_t> outGm;                                                        \
-        outGm.SetGlobalBuffer(p1);                                                          \
-        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                             \
-                            KmUbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
-        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);               \
+#define BENCH_VEC_CARRIER_BODY(UOP)                                                       \
+    do {                                                                                  \
+        SetAtomicNone();                                                                  \
+        set_mask_norm();                                                                  \
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);                                      \
+        BENCH_TICKS_DECL;                                                                 \
+        __ubuf__ float *dst = (__ubuf__ float *)((uintptr_t)0);                           \
+        __ubuf__ float *cst = (__ubuf__ float *)((uintptr_t)(sz0 * sizeof(float)));       \
+        __ubuf__ float *tmp = (__ubuf__ float *)((uintptr_t)(2 * sz0 * sizeof(float)));   \
+        uint32_t bytes = (uint32_t)(sz0 * sizeof(float));                                 \
+        uint32_t epr = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);                     \
+        uint32_t repTotal = (uint32_t)(sz0 / epr);                                        \
+        GlobalTensor<uint8_t> srcGm;                                                      \
+        srcGm.SetGlobalBuffer(p0);                                                        \
+        CopyGmToUbufAligned(UbView((__ubuf__ uint8_t *)dst, bytes), srcGm, bytes);        \
+        CopyGmToUbufAligned(UbView((__ubuf__ uint8_t *)cst, bytes), srcGm[bytes], bytes); \
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);                                            \
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);                                           \
+        BENCH_TICK(0);                                                                    \
+        for (uint32_t i = 0; i < iters; i++) {                                            \
+            uint32_t off = 0;                                                             \
+            uint32_t rem = repTotal;                                                      \
+            while (rem > 0) {                                                             \
+                uint32_t r = rem > VECTOR_MAX_REPEAT ? VECTOR_MAX_REPEAT : rem;           \
+                UOP(tmp, cst + off, r, 1, 1, 8, 8);                                       \
+                PipeBarrier<PIPE_V>();                                                    \
+                vmul(dst + off, dst + off, tmp, r, 1, 1, 1, 8, 8, 8);                     \
+                off += r * epr;                                                           \
+                rem -= r;                                                                 \
+            }                                                                             \
+        }                                                                                 \
+        BENCH_TICK(1);                                                                    \
+        PipeBarrier<PIPE_ALL>();                                                          \
+        BENCH_TICK(2);                                                                    \
+        GlobalTensor<uint8_t> outGm;                                                      \
+        outGm.SetGlobalBuffer(p1);                                                        \
+        CopyUbufToGmAligned(outGm[(uint64_t)block_idx * bytes],                           \
+                            UbView((__ubuf__ uint8_t *)dst, bytes), bytes);               \
+        BENCH_TICKS_FLUSH(ticks + (uint64_t)block_idx * BENCH_MTE_STRIDE, 3);             \
     } while (0)
 
 #define BENCH_VEC_ADD_F32_BODY() BENCH_VEC_BIN_BODY(float, vadd)

@@ -10,17 +10,6 @@
 #include "softmax_attn_aiv.h"
 #include "mla_aic_helper.h"
 
-// kernel_macro.h's GmView lives in its vec-only section, while this kernel's
-// Init and RunAic also compile on the cube side; raw GM members bind to
-// GlobalTensor views through this file-local twin instead.
-template <typename T>
-__aicore__ inline GlobalTensor<T> GmTensor(__gm__ T *gmPtr)
-{
-    GlobalTensor<T> t;
-    t.SetGlobalBuffer(gmPtr);
-    return t;
-}
-
 // Unified MLA decode kernel covering both KV cache layouts (dense flag):
 //   - sparse : paged KV cache walked via
 //     blockTables, with optional top-k token selection (DSA) driven by
@@ -83,7 +72,7 @@ public:
 
         svk0 = aicHelper.Init(nHeads, ropeHeadDim, kvLoraRank, this->dense ? 0 : blockSize,
                               kCacheStride, peCacheStride, qkStride, this->dense,
-                              GmTensor(this->zeroGm));
+                              GmView(this->zeroGm));
     }
 
     __aicore__ inline void RunAic()
@@ -156,10 +145,9 @@ public:
 
                 uint32_t cacheRow = densePerQuery ? queryTaskOffset : batchIdx;
                 GlobalTensor<Dtype> batchKCache =
-                    dense ? GmTensor(kCache + (uint64_t)cacheRow * kCacheStride) : GmTensor(kCache);
+                    dense ? GmView(kCache + (uint64_t)cacheRow * kCacheStride) : GmView(kCache);
                 GlobalTensor<Dtype> batchPeCache =
-                    dense ? GmTensor(peCache + (uint64_t)cacheRow * peCacheStride)
-                          : GmTensor(peCache);
+                    dense ? GmView(peCache + (uint64_t)cacheRow * peCacheStride) : GmView(peCache);
 
                 // QK for queryIdx across heads [0, nHeads).
                 uint32_t mhOffset = queryTaskOffset * nHeads;
@@ -170,9 +158,9 @@ public:
                            " use %d temp buf: QK\n",
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, calcLen, curr);
-                aicHelper.RunAicQK(GmTensor(qAbsorb + (uint64_t)absorbOffset),
-                                   GmTensor(qr + (uint64_t)qrOffset), batchKCache, batchPeCache,
-                                   queryTaskLen, blockTable, 0, calcLen, GmTensor(qk[curr]));
+                aicHelper.RunAicQK(GmView(qAbsorb + (uint64_t)absorbOffset),
+                                   GmView(qr + (uint64_t)qrOffset), batchKCache, batchPeCache,
+                                   queryTaskLen, blockTable, 0, calcLen, GmView(qk[curr]));
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
@@ -183,9 +171,9 @@ public:
                                " use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastCalcLen, last);
-                    aicHelper.RunAicSV(GmTensor(qk[last]), lastKCache, lastQueryTaskLen,
+                    aicHelper.RunAicSV(GmView(qk[last]), lastKCache, lastQueryTaskLen,
                                        lastBlockTable, 0, lastCalcLen,
-                                       GmTensor(oAbsorb + (uint64_t)lastAbsorbOffset));
+                                       GmView(oAbsorb + (uint64_t)lastAbsorbOffset));
                 }
 
                 lastBatchIdx = batchIdx;
@@ -212,8 +200,8 @@ public:
                        " use %d temp buf: SV\n",
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastCalcLen, last);
-            aicHelper.RunAicSV(GmTensor(qk[last]), lastKCache, lastQueryTaskLen, lastBlockTable, 0,
-                               lastCalcLen, GmTensor(oAbsorb + (uint64_t)lastAbsorbOffset));
+            aicHelper.RunAicSV(GmView(qk[last]), lastKCache, lastQueryTaskLen, lastBlockTable, 0,
+                               lastCalcLen, GmView(oAbsorb + (uint64_t)lastAbsorbOffset));
         }
     }
 
@@ -316,14 +304,14 @@ public:
                         expBufGm.SetGlobalBuffer(
                             (__gm__ float *)(qk[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride));
                     }
-                    RunAivSoftmax(GmTensor(qk[curr] + qkOffset), expBufGm, nWorkCurCore, qkStride,
+                    RunAivSoftmax(GmView(qk[curr] + qkOffset), expBufGm, nWorkCurCore, qkStride,
                                   calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale);
                 } else {
                     GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
                     if (calcLen > topK && topK > 0) {
                         topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
                     }
-                    RunAivSoftmaxPingPong(GmTensor(qk[curr] + qkOffset), nWorkCurCore, qkStride,
+                    RunAivSoftmaxPingPong(GmView(qk[curr] + qkOffset), nWorkCurCore, qkStride,
                                           calcSoftmaxLen, outN, true, nWorkStart, nHeads,
                                           NullGmTensor<float>(), NullGmTensor<float>(), true, scale,
                                           0, calcLen > topK ? topkStride : 0, topkIndicesGm);
@@ -349,7 +337,7 @@ public:
 
 private:
     // GM bindings stay raw pointers; views are bound at each use site via the
-    // file-local GmTensor helper above so the tensor positions stay compile-time.
+    // shared GmView helper (kernel_macro.h) so the tensor positions stay compile-time.
     __gm__ Dtype *qAbsorb;
     __gm__ Dtype *qr;
     __gm__ Dtype *kCache;
