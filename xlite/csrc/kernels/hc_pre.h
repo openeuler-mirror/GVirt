@@ -31,46 +31,41 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
     const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
 
     // UB layout keeps the legacy 0-based byte-offset plan (segments are 32B-aligned after
-    // ROUND_UP); one LocalTensor per segment via the (TPosition, addr, size) ctor, no TPipe.
-    // Ping-pong pairs (in/out, preStage, xFp32) aggregate into two-element arrays.
+    // ROUND_UP); the segments stay raw __ubuf__ pointers and the ping-pong pairs aggregate
+    // into two-element pointer arrays. Views are bound at each use site via UbView
+    // (kernel_macro.h) so the tensor position stays compile-time; the GM operands keep
+    // their __gm__ parameter pointers with GmView(ptr + offset) addressing.
+    const uint32_t preElems = (uint32_t)(lenPre / sizeof(float));
+    const uint32_t residElems = (uint32_t)(residDtypeLen / sizeof(Dtype));
+    const uint32_t yElems = (uint32_t)(yDtypeLen / sizeof(Dtype));
+    const uint32_t rowF32Elems = (uint32_t)(rowFp32Len / sizeof(float));
+    const uint32_t mergeF32Elems = (uint32_t)(mergeFp32Len / sizeof(float));
     uint64_t off = 0;
-    LocalTensor<Dtype> inDtype0(TPosition::VECCALC, (uint32_t)off,
-                                (uint32_t)(residDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inDtype0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += residDtypeLen;
-    LocalTensor<Dtype> outDtype0(TPosition::VECCALC, (uint32_t)off,
-                                 (uint32_t)(yDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *outDtype0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += yDtypeLen;
-    LocalTensor<Dtype> inDtype1(TPosition::VECCALC, (uint32_t)off,
-                                (uint32_t)(residDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *inDtype1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += residDtypeLen;
-    LocalTensor<Dtype> outDtype1(TPosition::VECCALC, (uint32_t)off,
-                                 (uint32_t)(yDtypeLen / sizeof(Dtype)));
+    __ubuf__ Dtype *outDtype1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += yDtypeLen;
-    LocalTensor<float> preStage0(TPosition::VECCALC, (uint32_t)off,
-                                 (uint32_t)(lenPre / sizeof(float)));
+    __ubuf__ float *preStage0 = reinterpret_cast<__ubuf__ float *>(off);
     off += lenPre;
-    LocalTensor<float> preStage1(TPosition::VECCALC, (uint32_t)off,
-                                 (uint32_t)(lenPre / sizeof(float)));
+    __ubuf__ float *preStage1 = reinterpret_cast<__ubuf__ float *>(off);
     off += lenPre;
-    LocalTensor<float> preStage[2] = {preStage0, preStage1};
-    LocalTensor<float> preCalc(
-        TPosition::VECCALC, (uint32_t)off,
-        (uint32_t)(lenPre / sizeof(float)));  // ub2ub target; scalar-read by Axpy
+    __ubuf__ float *preStage[2] = {preStage0, preStage1};
+    __ubuf__ float *preCalc = reinterpret_cast<__ubuf__ float *>(off);  // ub2ub target; scalar-read
     off += lenPre;
     // xFp32 ping-pong: two single-row [hidden] fp32 slots.
-    LocalTensor<float> xFp32_0(TPosition::VECCALC, (uint32_t)off,
-                               (uint32_t)(rowFp32Len / sizeof(float)));
+    __ubuf__ float *xFp32_0 = reinterpret_cast<__ubuf__ float *>(off);
     off += rowFp32Len;
-    LocalTensor<float> xFp32_1(TPosition::VECCALC, (uint32_t)off,
-                               (uint32_t)(rowFp32Len / sizeof(float)));
+    __ubuf__ float *xFp32_1 = reinterpret_cast<__ubuf__ float *>(off);
     off += rowFp32Len;
-    LocalTensor<float> xFp32[2] = {xFp32_0, xFp32_1};
-    LocalTensor<float> yCalc(
-        TPosition::VECCALC, (uint32_t)off,
-        (uint32_t)(mergeFp32Len / sizeof(float)));  // accumulator: Σ_h pre[h]*x
+    __ubuf__ float *xFp32[2] = {xFp32_0, xFp32_1};
+    __ubuf__ float *yCalc = reinterpret_cast<__ubuf__ float *>(off);  // accumulator: Σ_h pre[h]*x
     off += mergeFp32Len;
-    LocalTensor<Dtype> inDtypeArr[2] = {inDtype0, inDtype1};
-    LocalTensor<Dtype> outDtypeArr[2] = {outDtype0, outDtype1};
+    __ubuf__ Dtype *inDtypeArr[2] = {inDtype0, inDtype1};
+    __ubuf__ Dtype *outDtypeArr[2] = {outDtype0, outDtype1};
     assert(off <= UB_SIZE);
 
     const int vecRep = DIV_ROUND_UP(hidden, calcPad);  // vector repeats over one hidden row
@@ -80,13 +75,6 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
     const uint32_t dBytes = hidden * sizeof(Dtype);
     const uint32_t preBlocks = lenPre / BLOCK_SIZE;  // ub2ub burst count (b32)
 
-    GlobalTensor<float> preGm;
-    GlobalTensor<Dtype> xGm;
-    GlobalTensor<Dtype> yGm;
-    preGm.SetGlobalBuffer(pre);
-    xGm.SetGlobalBuffer(xResid);
-    yGm.SetGlobalBuffer(yOut);
-
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
@@ -94,22 +82,26 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
 
     int curr = 0;
     for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
-        GlobalTensor<Dtype> xBase = xGm[(uint64_t)process * hcMult * hidden];
-        GlobalTensor<Dtype> yRow = yGm[(uint64_t)process * hidden];
+        const uint64_t xBase = (uint64_t)process * hcMult * hidden;
+        const uint64_t yRow = (uint64_t)process * hidden;
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-        CopyGmToUbufAligned(preStage[curr], preGm[process * hcMult], preBytes);
+        CopyGmToUbufAligned(UbView(preStage[curr], preElems),
+                            GmView(pre + (uint64_t)process * hcMult), preBytes);
         for (uint32_t h = 0; h < hcMult; h++) {
-            CopyGmToUbufAligned(inDtypeArr[curr][h * hidden], xBase[h * hidden], dBytes);
+            CopyGmToUbufAligned(UbView(inDtypeArr[curr], residElems)[h * hidden],
+                                GmView(xResid + xBase + h * hidden), dBytes);
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
-        DataCopy(preCalc, preStage[curr], DataCopyParams(1, (uint16_t)preBlocks, 0, 0));
+        DataCopy(UbView(preCalc, preElems), UbView(preStage[curr], preElems),
+                 DataCopyParams(1, (uint16_t)preBlocks, 0, 0));
         // Level-0 under the ambient full window (Init pins it; ConvertInput
         // below also reads it): count = vecRep x 64-lane envelope.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Duplicate<float, false>(yCalc, 0.0f, fullMask, (uint8_t)vecRep, (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(UbView(yCalc, mergeF32Elems), 0.0f, fullMask, (uint8_t)vecRep,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
 
         // Ping-pong xFp32 so convert of row h+1 overlaps Axpy of row h within V.
@@ -118,13 +110,15 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         WaitFlag<HardEvent::V_S>(EVENT_ID4);
         int xfp = 0;
         for (uint32_t h = 0; h < hcMult; h++) {
-            ConvertInput(xFp32[xfp], inDtypeArr[curr][h * hidden], (uint16_t)vecRep);
+            ConvertInput(UbView(xFp32[xfp], rowF32Elems),
+                         UbView(inDtypeArr[curr], residElems)[h * hidden], (uint16_t)vecRep);
             PipeBarrier<PIPE_V>();
             // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
             // pipe handling; the V_S pair above orders the ub2ub relay into
             // preCalc (V-pipe copy) before this scalar read.
-            float preH = *(reinterpret_cast<__ubuf__ float *>(preCalc.GetPhyAddr()) + h);
-            Axpy<float, float, false>(yCalc, xFp32[xfp], preH, fullMask, (uint8_t)vecRep,
+            float preH = preCalc[h];
+            Axpy<float, float, false>(UbView(yCalc, mergeF32Elems), UbView(xFp32[xfp], rowF32Elems),
+                                      preH, fullMask, (uint8_t)vecRep,
                                       UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             xfp = 1 - xfp;
@@ -135,11 +129,12 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         // y fp32 -> bf16 -> GM.
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         // Down-cast rounds to nearest even for bf16 (ConvertOutput picks CAST_RINT).
-        ConvertOutput(outDtypeArr[curr], yCalc, (uint16_t)vecRep);
+        ConvertOutput(UbView(outDtypeArr[curr], yElems), UbView(yCalc, mergeF32Elems),
+                      (uint16_t)vecRep);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
-        CopyUbufToGmAligned(yRow, outDtypeArr[curr], dBytes);
+        CopyUbufToGmAligned(GmView(yOut + yRow), UbView(outDtypeArr[curr], yElems), dBytes);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
 
         curr = 1 - curr;
