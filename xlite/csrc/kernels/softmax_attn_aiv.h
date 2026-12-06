@@ -26,6 +26,39 @@ inline __aicore__ GlobalTensor<T> NullGmTensor()
 }
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+// File-local raw-intrinsic twins of the shared CopyGmToUbufAligned /
+// CopyUbufToGmAligned helpers, used by the first-chunk fast path of
+// RunAivSoftmaxUpdate and the row copies of RunAivSoftmaxLong. The AscendC
+// DataCopy/DataCopyPad wrappers carry __inout_pipe__(MTE2/MTE3) annotations,
+// and in the flash-family TUs that inline those paths --cce-auto-sync arms
+// extra set_flag/wait_flag words (the 0x40000005 family) around the annotated
+// calls that the raw CCE copy intrinsics never get; the flash/long-path
+// pipeline ordering stays fully covered by the explicit SetFlag/WaitFlag
+// pairs at each call site. The size/alignment contract mirrors the a6d49217
+// helper: 32B multiples go through the block-count form, every even size
+// (both element sizes here are even) through the b16 align primitive.
+template <typename T>
+__aicore__ inline void RawCopyGmToUbuf(__ubuf__ T *dst, __gm__ T *src, uint32_t byteSize)
+{
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "element sizes 2B/4B only");
+    if (byteSize % BLOCK_SIZE == 0) {
+        copy_gm_to_ubuf(dst, src, 0, 1, byteSize / BLOCK_SIZE, 0, 0);
+    } else {
+        copy_gm_to_ubuf_align_b16(dst, src, 0, 1, byteSize, 0, 0, 0, 0);
+    }
+}
+
+template <typename T>
+__aicore__ inline void RawCopyUbufToGm(__gm__ T *dst, __ubuf__ T *src, uint32_t byteSize)
+{
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "element sizes 2B/4B only");
+    if (byteSize % BLOCK_SIZE == 0) {
+        copy_ubuf_to_gm(dst, src, 0, 1, byteSize / BLOCK_SIZE, 0, 0);
+    } else {
+        copy_ubuf_to_gm_align_b16(dst, src, 0, 1, byteSize, 0, 0, 0, 0);
+    }
+}
+
 // kernel_param.h hardcodes VECTOR_MAX_REPEAT - 1 (no include cycle allowed);
 // pin the two so the shared long-path capacity bound cannot drift.
 static_assert(SOFTMAX_LONG_SUB_CONTEXT_SIZE ==
@@ -982,26 +1015,19 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // No merge needed since there's no previous data to combine with
             // Load current chunk data from GM to UB
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
-            CopyGmToUbufAligned(KmUbView<Dtype>(svCurrUb[curr], dtypeRowCap),
-                                currSv[mIdx * headSize], headSize * sizeof(Dtype));
-            CopyGmToUbufAligned(KmUbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                currMax[mIdx], sizeof(float));
-            CopyGmToUbufAligned(KmUbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                currSum[mIdx], sizeof(float));
+            RawCopyGmToUbuf(svCurrUb[curr], currSv.GetPhyAddr((uint64_t)mIdx * headSize),
+                            headSize * sizeof(Dtype));
+            RawCopyGmToUbuf(maxCurrUb[curr], currMax.GetPhyAddr(mIdx), sizeof(float));
+            RawCopyGmToUbuf(sumCurrUb[curr], currSum.GetPhyAddr(mIdx), sizeof(float));
 
             SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
             WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
 
             // Store current results directly to output (first chunk initialization)
-            CopyUbufToGmAligned(output[offset * headSize],
-                                KmUbView<Dtype>(svCurrUb[curr], dtypeRowCap),
-                                headSize * sizeof(Dtype));
-            CopyUbufToGmAligned(lastMax[offset],
-                                KmUbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                sizeof(float));
-            CopyUbufToGmAligned(lastSum[offset],
-                                KmUbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                sizeof(float));
+            RawCopyUbufToGm(output.GetPhyAddr(offset * headSize), svCurrUb[curr],
+                            headSize * sizeof(Dtype));
+            RawCopyUbufToGm(lastMax.GetPhyAddr(offset), maxCurrUb[curr], sizeof(float));
+            RawCopyUbufToGm(lastSum.GetPhyAddr(offset), sumCurrUb[curr], sizeof(float));
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
         } else {
             // Non-first chunk: merge with previous results using online softmax algorithm
@@ -1314,7 +1340,7 @@ inline __aicore__ void RunAivSoftmaxLong(
             float curMaxVal, totalMaxVal;
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            CopyGmToUbufAligned(inLt, buf[(uint64_t)idx * n + offset], curLen * sizeof(Dtype));
+            RawCopyGmToUbuf(in, buf.GetPhyAddr((uint64_t)idx * n + offset), curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1493,7 +1519,7 @@ inline __aicore__ void RunAivSoftmaxLong(
                 DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
 
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-                CopyUbufToGmAligned(expBuf[offset], calcLt, curLen * sizeof(float));
+                RawCopyUbufToGm(expBuf.GetPhyAddr(offset), calc, curLen * sizeof(float));
             }
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             DataCopy(totalSumLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
@@ -1535,7 +1561,7 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             if (subBlockNum > 1) {
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                CopyGmToUbufAligned(calcLt, expBuf[offset], curLen * sizeof(float));
+                RawCopyGmToUbuf(calc, expBuf.GetPhyAddr(offset), curLen * sizeof(float));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1588,7 +1614,8 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n + offset], outLt, curLen * sizeof(Dtype));
+            RawCopyUbufToGm(buf.GetPhyAddr((uint64_t)idx * n + offset), out,
+                            curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         }
 
@@ -1607,7 +1634,8 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (block == totalSubBlockNum - 1) {
                 curLen = outN - offset;
             }
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n + offset], outLt, curLen * sizeof(Dtype));
+            RawCopyUbufToGm(buf.GetPhyAddr((uint64_t)idx * n + offset), out,
+                            curLen * sizeof(Dtype));
             if (block == totalSubBlockNum - 1) {
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
             }
