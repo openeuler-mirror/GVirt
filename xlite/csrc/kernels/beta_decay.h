@@ -35,17 +35,16 @@ public:
         SetAtomicNone();
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        bGm.SetGlobalBuffer((__gm__ Dtype *)b);
-        aGm.SetGlobalBuffer((__gm__ Dtype *)a);
-        A_logGm.SetGlobalBuffer((__gm__ Dtype *)A_log);
-        dt_biasGm.SetGlobalBuffer((__gm__ Dtype *)dt_bias);
-        betaGm.SetGlobalBuffer((__gm__ Dtype *)beta);
-        gGm.SetGlobalBuffer((__gm__ Dtype *)g);
-        // A_log/dt_bias/g additionally carry float views: the fp32-gated paths
-        // read/write them as real float.
-        A_logF32Gm.SetGlobalBuffer((__gm__ float *)A_log);
-        dt_biasF32Gm.SetGlobalBuffer((__gm__ float *)dt_bias);
-        gF32Gm.SetGlobalBuffer((__gm__ float *)g);
+        // The members hold raw __gm__/__ubuf__ pointers; the fp32-gated paths read
+        // A_log/dt_bias/g as float through reinterpret casts of the same bases.
+        // Views are bound at each use site via UbView/GmView (kernel_macro.h) so the
+        // tensor position stays compile-time.
+        this->b = reinterpret_cast<__gm__ Dtype *>(b);
+        this->a = reinterpret_cast<__gm__ Dtype *>(a);
+        this->A_log = reinterpret_cast<__gm__ Dtype *>(A_log);
+        this->dt_bias = reinterpret_cast<__gm__ Dtype *>(dt_bias);
+        this->beta = reinterpret_cast<__gm__ Dtype *>(beta);
+        this->g = reinterpret_cast<__gm__ Dtype *>(g);
 
         this->bsz = bsz;
         this->seqlen = seqlen;
@@ -60,41 +59,32 @@ public:
         // UB layout: zero-based slot offsets, every slot 256B-aligned.
         uint64_t off = 0;
         uint64_t stride = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 256) * 256;
+        convElems = (uint32_t)(stride / sizeof(Dtype));
         if constexpr (!(std::is_same<Dtype, float>::value)) {
-            conv_b = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                        (uint32_t)(stride / sizeof(Dtype)));
+            conv_b = reinterpret_cast<__ubuf__ Dtype *>(off);
             off += stride;
-            conv_a = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                        (uint32_t)(stride / sizeof(Dtype)));
+            conv_a = reinterpret_cast<__ubuf__ Dtype *>(off);
             off += stride;
-            conv_A_log = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                            (uint32_t)(stride / sizeof(Dtype)));
+            conv_A_log = reinterpret_cast<__ubuf__ Dtype *>(off);
             off += stride;
-            conv_dt_bias = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                              (uint32_t)(stride / sizeof(Dtype)));
+            conv_dt_bias = reinterpret_cast<__ubuf__ Dtype *>(off);
             off += stride;
         }
         stride = DIV_ROUND_UP(num_v_heads * sizeof(float), 256) * 256;
-        b_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                   (uint32_t)(stride / sizeof(float)));
+        bufElems = (uint32_t)(stride / sizeof(float));
+        b_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        a_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                   (uint32_t)(stride / sizeof(float)));
+        a_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        A_log_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                       (uint32_t)(stride / sizeof(float)));
+        A_log_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        dt_bias_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                         (uint32_t)(stride / sizeof(float)));
+        dt_bias_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        beta_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                      (uint32_t)(stride / sizeof(float)));
+        beta_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        g_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                   (uint32_t)(stride / sizeof(float)));
+        g_buf = reinterpret_cast<__ubuf__ float *>(off);
         off += stride;
-        ones_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                      (uint32_t)(stride / sizeof(float)));
+        ones_buf = reinterpret_cast<__ubuf__ float *>(off);
     }
 
     __aicore__ inline void Beta()
@@ -110,7 +100,7 @@ public:
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // Level-0 under the ambient full window (kernel entry pins it; no
         // partial-window op runs in this kernel).
-        Duplicate<float, false>(ones_buf, (float)1.0, fullMask,
+        Duplicate<float, false>(UbView(ones_buf, bufElems), (float)1.0, fullMask,
                                 (uint8_t)(onesCount / lanesPerRepeat), (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
@@ -121,18 +111,21 @@ public:
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                DataCopy(b_buf, bGm[bOffset], DataCopyParams(num, 1, 0, 0));
+                DataCopy(UbView(b_buf, bufElems), GmView(b + bOffset),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                DataCopy(conv_b, bGm[bOffset], DataCopyParams(num, 1, 0, 0));
+                DataCopy(UbView(conv_b, convElems), GmView(b + bOffset),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast<float, Dtype, false>(b_buf, conv_b, RoundMode::CAST_NONE, fullMask, castRepeat,
+                Cast<float, Dtype, false>(UbView(b_buf, bufElems), UbView(conv_b, convElems),
+                                          RoundMode::CAST_NONE, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
             }
@@ -141,28 +134,31 @@ public:
             // forms re-emitted the mask dance per call (envelope = castRepeat x
             // 64 lanes).
             // -x
-            Muls<float, false>(b_buf, b_buf, (float)-1.0, fullMask, castRepeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), (float)-1.0,
+                               fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // e^-x
-            Exp<float, false>(b_buf, b_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
+            Exp<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), fullMask,
+                              castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // 1 + e^-x
-            Adds<float, false>(b_buf, b_buf, (float)1.0, fullMask, castRepeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Adds<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), (float)1.0,
+                               fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // sigmoid(x) = 1 / (1 + e^-x)
-            Div<float, false>(b_buf, ones_buf, b_buf, fullMask, castRepeat,
+            Div<float, false>(UbView(b_buf, bufElems), UbView(ones_buf, bufElems),
+                              UbView(b_buf, bufElems), fullMask, castRepeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if constexpr (std::is_same<Dtype, float>::value) {
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(betaGm[bOffset], b_buf, DataCopyParams(num, 1, 0, 0));
+                DataCopy(GmView(beta + bOffset), UbView(b_buf, bufElems),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
             } else {
                 // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for
@@ -172,12 +168,14 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast<Dtype, float, false>(conv_b, b_buf, kRound, fullMask, castRepeat,
+                Cast<Dtype, float, false>(UbView(conv_b, convElems), UbView(b_buf, bufElems),
+                                          kRound, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(betaGm[bOffset], conv_b, DataCopyParams(num, 1, 0, 0));
+                DataCopy(GmView(beta + bOffset), UbView(conv_b, convElems),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
             }
         }
@@ -190,40 +188,45 @@ public:
         const uint32_t gateBytes = num_v_heads * sizeof(float);
         // load A_log
         if (logFp32 || std::is_same<Dtype, float>::value) {
-            CopyGmToUbufAligned(A_log_buf, A_logF32Gm, gateBytes);
+            CopyGmToUbufAligned(UbView(A_log_buf, bufElems),
+                                GmView(reinterpret_cast<__gm__ float *>(A_log)), gateBytes);
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         } else {
-            DataCopy(conv_A_log, A_logGm, DataCopyParams(num, 1, 0, 0));
+            DataCopy(UbView(conv_A_log, convElems), GmView(A_log), DataCopyParams(num, 1, 0, 0));
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast<float, Dtype, false>(A_log_buf, conv_A_log, RoundMode::CAST_NONE, fullMask,
-                                      castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+            Cast<float, Dtype, false>(UbView(A_log_buf, bufElems), UbView(conv_A_log, convElems),
+                                      RoundMode::CAST_NONE, fullMask, castRepeat,
+                                      UnaryRepeatParams{1, 1, 8, 8});
             PipeBarrier<PIPE_V>();
         }
         // e^x; Level-0 under the ambient full window.
-        Exp<float, false>(A_log_buf, A_log_buf, fullMask, castRepeat,
-                          UnaryRepeatParams(1, 1, 8, 8));
+        Exp<float, false>(UbView(A_log_buf, bufElems), UbView(A_log_buf, bufElems), fullMask,
+                          castRepeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // -(e^x); Level-0 under the ambient full window.
-        Muls<float, false>(A_log_buf, A_log_buf, (float)-1.0, fullMask, castRepeat,
-                           UnaryRepeatParams(1, 1, 8, 8));
+        Muls<float, false>(UbView(A_log_buf, bufElems), UbView(A_log_buf, bufElems), (float)-1.0,
+                           fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // load dt_bias
         if (biasFp32 || std::is_same<Dtype, float>::value) {
-            CopyGmToUbufAligned(dt_bias_buf, dt_biasF32Gm, gateBytes);
+            CopyGmToUbufAligned(UbView(dt_bias_buf, bufElems),
+                                GmView(reinterpret_cast<__gm__ float *>(dt_bias)), gateBytes);
             PipeBarrier<PIPE_MTE2>();
         } else {
-            DataCopy(conv_dt_bias, dt_biasGm, DataCopyParams(num, 1, 0, 0));
+            DataCopy(UbView(conv_dt_bias, convElems), GmView(dt_bias),
+                     DataCopyParams(num, 1, 0, 0));
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Cast<float, Dtype, false>(dt_bias_buf, conv_dt_bias, RoundMode::CAST_NONE, fullMask,
-                                      castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+            Cast<float, Dtype, false>(UbView(dt_bias_buf, bufElems),
+                                      UbView(conv_dt_bias, convElems), RoundMode::CAST_NONE,
+                                      fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
             PipeBarrier<PIPE_V>();
         }
         // load a and calc decay
@@ -234,16 +237,19 @@ public:
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                DataCopy(a_buf, aGm[aOffset], DataCopyParams(num, 1, 0, 0));
+                DataCopy(UbView(a_buf, bufElems), GmView(a + aOffset),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
-                DataCopy(conv_a, aGm[aOffset], DataCopyParams(num, 1, 0, 0));
+                DataCopy(UbView(conv_a, convElems), GmView(a + aOffset),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Cast<float, Dtype, false>(a_buf, conv_a, RoundMode::CAST_NONE, fullMask, castRepeat,
+                Cast<float, Dtype, false>(UbView(a_buf, bufElems), UbView(conv_a, convElems),
+                                          RoundMode::CAST_NONE, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
             }
@@ -252,32 +258,37 @@ public:
             // forms re-emitted the mask dance per call (envelope = castRepeat x
             // 64 lanes).
             // x = a + dt_bias
-            Add<float, false>(a_buf, a_buf, dt_bias_buf, fullMask, castRepeat,
+            Add<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems),
+                              UbView(dt_bias_buf, bufElems), fullMask, castRepeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // e^x
-            Exp<float, false>(a_buf, a_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
+            Exp<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems), fullMask,
+                              castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // 1 + e^x
-            Adds<float, false>(a_buf, a_buf, (float)1.0, fullMask, castRepeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Adds<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems), (float)1.0,
+                               fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // softplus(x) = ln(1 + e^x)
-            Ln<float, false>(a_buf, a_buf, fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
+            Ln<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems), fullMask, castRepeat,
+                             UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // g = -e^A_log * softplus(x)
-            Mul<float, false>(a_buf, a_buf, A_log_buf, fullMask, castRepeat,
+            Mul<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems),
+                              UbView(A_log_buf, bufElems), fullMask, castRepeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (gFp32 || std::is_same<Dtype, float>::value) {
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                CopyUbufToGmAligned(gF32Gm[aOffset], a_buf, gateBytes);
+                CopyUbufToGmAligned(GmView(reinterpret_cast<__gm__ float *>(g) + aOffset),
+                                    UbView(a_buf, bufElems), gateBytes);
                 PipeBarrier<PIPE_MTE3>();
             } else {
                 // Same per-dtype round-mode pick as the Beta() output cast: the two
@@ -286,39 +297,41 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast<Dtype, float, false>(conv_a, a_buf, kRound, fullMask, castRepeat,
+                Cast<Dtype, float, false>(UbView(conv_a, convElems), UbView(a_buf, bufElems),
+                                          kRound, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(gGm[aOffset], conv_a, DataCopyParams(num, 1, 0, 0));
+                DataCopy(GmView(g + aOffset), UbView(conv_a, convElems),
+                         DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
             }
         }
     }
 
 private:
-    GlobalTensor<Dtype> bGm;
-    GlobalTensor<Dtype> aGm;
-    GlobalTensor<Dtype> A_logGm;
-    GlobalTensor<Dtype> dt_biasGm;
-    GlobalTensor<Dtype> betaGm;
-    GlobalTensor<Dtype> gGm;
-    GlobalTensor<float> A_logF32Gm;
-    GlobalTensor<float> dt_biasF32Gm;
-    GlobalTensor<float> gF32Gm;
+    __gm__ Dtype *b;
+    __gm__ Dtype *a;
+    __gm__ Dtype *A_log;
+    __gm__ Dtype *dt_bias;
+    __gm__ Dtype *beta;
+    __gm__ Dtype *g;
 
-    LocalTensor<Dtype> conv_b;
-    LocalTensor<Dtype> conv_a;
-    LocalTensor<Dtype> conv_A_log;
-    LocalTensor<Dtype> conv_dt_bias;
-    LocalTensor<float> beta_buf;
-    LocalTensor<float> g_buf;
-    LocalTensor<float> b_buf;
-    LocalTensor<float> a_buf;
-    LocalTensor<float> A_log_buf;
-    LocalTensor<float> dt_bias_buf;
-    LocalTensor<float> ones_buf;
+    __ubuf__ Dtype *conv_b;
+    __ubuf__ Dtype *conv_a;
+    __ubuf__ Dtype *conv_A_log;
+    __ubuf__ Dtype *conv_dt_bias;
+    __ubuf__ float *beta_buf;
+    __ubuf__ float *g_buf;
+    __ubuf__ float *b_buf;
+    __ubuf__ float *a_buf;
+    __ubuf__ float *A_log_buf;
+    __ubuf__ float *dt_bias_buf;
+    __ubuf__ float *ones_buf;
+    // Element counts for the UbView bindings above (256B-aligned slot extents).
+    uint32_t convElems;
+    uint32_t bufElems;
 
     uint32_t bsz;
     uint32_t seqlen;
