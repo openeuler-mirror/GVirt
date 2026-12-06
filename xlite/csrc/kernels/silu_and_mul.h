@@ -25,9 +25,7 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     if (pnum_tokens) {
-        GlobalTensor<uint32_t> pnumTokensGm;
-        pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnum_tokens);
-        uint32_t pnum_tokens_val = pnumTokensGm.GetValue(0);
+        uint32_t pnum_tokens_val = *(reinterpret_cast<__gm__ uint32_t *>(pnum_tokens));
         num_tokens = pnum_tokens_val < num_tokens ? pnum_tokens_val : num_tokens;
     }
 
@@ -49,19 +47,22 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
 
     int32_t x_offset = tokens_copied * dim * 2;
     int32_t y_offset = tokens_copied * dim;
-    GlobalTensor<SrcType> xGm;
-    GlobalTensor<SrcType> yGm;
-    xGm.SetGlobalBuffer((__gm__ SrcType *)x);
-    yGm.SetGlobalBuffer((__gm__ SrcType *)y);
 
     // Double buffer, each needs 2 sub-buffer and needs 5 buffer in total. UB
-    // five-segment layout at byte offsets 0/1x/2x/3x/4x MAX_HIDDENSIZE_PER_PIECE.
+    // five-segment layout at byte offsets 0/1x/2x/3x/4x MAX_HIDDENSIZE_PER_PIECE;
+    // the segments stay raw __ubuf__ pointers and views are bound at each use site
+    // via UbView (kernel_macro.h) so the tensor position stays compile-time (the GM
+    // operands keep their raw __gm__ pointers with GmView addressing).
     uint32_t slot_elems = MAX_HIDDENSIZE_PER_PIECE / sizeof(CalType);
-    LocalTensor<CalType> ubuf0(TPosition::VECCALC, 0, slot_elems);
-    LocalTensor<CalType> ubuf1(TPosition::VECCALC, MAX_HIDDENSIZE_PER_PIECE, slot_elems);
-    LocalTensor<CalType> ubuf2(TPosition::VECCALC, MAX_HIDDENSIZE_PER_PIECE * 2, slot_elems);
-    LocalTensor<CalType> ubuf3(TPosition::VECCALC, MAX_HIDDENSIZE_PER_PIECE * 3, slot_elems);
-    LocalTensor<CalType> cal_ubuf(TPosition::VECCALC, MAX_HIDDENSIZE_PER_PIECE * 4, slot_elems);
+    __ubuf__ CalType *ubuf0 = reinterpret_cast<__ubuf__ CalType *>((uintptr_t)0);
+    __ubuf__ CalType *ubuf1 =
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)MAX_HIDDENSIZE_PER_PIECE);
+    __ubuf__ CalType *ubuf2 =
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 2));
+    __ubuf__ CalType *ubuf3 =
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 3));
+    __ubuf__ CalType *cal_ubuf =
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 4));
 
     int32_t token_len = dim * sizeof(CalType);
     int32_t tokens_per_tile = MAX_HIDDENSIZE_PER_PIECE / token_len;
@@ -86,8 +87,8 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     for (int32_t copied = 0, ping = 1; copied < tokens_to_copy; copied += tokens_per_tile) {
-        LocalTensor<CalType> &x_ubuf = ping ? ubuf0 : ubuf2;
-        LocalTensor<CalType> &y_ubuf = ping ? ubuf1 : ubuf3;
+        __ubuf__ CalType *x_ubuf = ping ? ubuf0 : ubuf2;
+        __ubuf__ CalType *y_ubuf = ping ? ubuf1 : ubuf3;
         auto event_id = ping ? EVENT_ID0 : EVENT_ID1;
 
         int32_t to_copy = tokens_per_tile;
@@ -99,8 +100,10 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
 
         WaitFlag<HardEvent::MTE3_MTE2>(event_id);
 
-        DataCopy(x_ubuf, xGm[x_offset], token_copy_config);
-        DataCopy(y_ubuf, xGm[x_offset + dim], token_copy_config);
+        DataCopy(UbView(x_ubuf, slot_elems), GmView((__gm__ SrcType *)x + x_offset),
+                 token_copy_config);
+        DataCopy(UbView(y_ubuf, slot_elems), GmView((__gm__ SrcType *)x + x_offset + dim),
+                 token_copy_config);
 
         x_offset += 2 * dim * to_copy;
         SetFlag<HardEvent::MTE2_V>(event_id);
@@ -109,45 +112,53 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         // x_ubuf = gate, y_ubuf = up.
         if (swiglu_limit > 0.0f) {
-            Mins<CalType, false>(x_ubuf, x_ubuf, (CalType)swiglu_limit, fullMask,
-                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
-            Mins<CalType, false>(y_ubuf, y_ubuf, (CalType)swiglu_limit, fullMask,
-                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
+            Mins<CalType, false>(UbView(x_ubuf, slot_elems), UbView(x_ubuf, slot_elems),
+                                 (CalType)swiglu_limit, fullMask, (uint8_t)repeat_dtype,
+                                 UnaryRepeatParams(1, 1, 8, 8));
+            Mins<CalType, false>(UbView(y_ubuf, slot_elems), UbView(y_ubuf, slot_elems),
+                                 (CalType)swiglu_limit, fullMask, (uint8_t)repeat_dtype,
+                                 UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Maxs<CalType, false>(y_ubuf, y_ubuf, (CalType)(-swiglu_limit), fullMask,
-                                 (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
+            Maxs<CalType, false>(UbView(y_ubuf, slot_elems), UbView(y_ubuf, slot_elems),
+                                 (CalType)(-swiglu_limit), fullMask, (uint8_t)repeat_dtype,
+                                 UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
         // -x
-        Muls<CalType, false>(cal_ubuf, x_ubuf, (CalType)-1.0, fullMask, (uint8_t)repeat_dtype,
+        Muls<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(x_ubuf, slot_elems),
+                             (CalType)-1.0, fullMask, (uint8_t)repeat_dtype,
                              UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // e^-x
-        Exp<CalType, false>(cal_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
-                            UnaryRepeatParams(1, 1, 8, 8));
+        Exp<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(cal_ubuf, slot_elems), fullMask,
+                            (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 + e^-x
-        Adds<CalType, false>(cal_ubuf, cal_ubuf, (CalType)1.0, fullMask, (uint8_t)repeat_dtype,
+        Adds<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(cal_ubuf, slot_elems),
+                             (CalType)1.0, fullMask, (uint8_t)repeat_dtype,
                              UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // silu = x / (1 + e^-x)
-        Div<CalType, false>(cal_ubuf, x_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
+        Div<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(x_ubuf, slot_elems),
+                            UbView(cal_ubuf, slot_elems), fullMask, (uint8_t)repeat_dtype,
                             BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // x * silu(x) = y * x / (1 + e^-x)
-        Mul<CalType, false>(x_ubuf, y_ubuf, cal_ubuf, fullMask, (uint8_t)repeat_dtype,
+        Mul<CalType, false>(UbView(x_ubuf, slot_elems), UbView(y_ubuf, slot_elems),
+                            UbView(cal_ubuf, slot_elems), fullMask, (uint8_t)repeat_dtype,
                             BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         SetFlag<HardEvent::V_MTE3>(event_id);
         WaitFlag<HardEvent::V_MTE3>(event_id);
 
-        DataCopy(yGm[y_offset], x_ubuf, out_copy_config);
+        DataCopy(GmView((__gm__ SrcType *)y + y_offset), UbView(x_ubuf, slot_elems),
+                 out_copy_config);
         SetFlag<HardEvent::MTE3_MTE2>(event_id);
 
         ping = 1 - ping;
