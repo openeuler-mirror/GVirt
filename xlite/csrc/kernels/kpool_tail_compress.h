@@ -65,17 +65,17 @@ public:
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-        this->tailCache.SetGlobalBuffer((__gm__ float *)tailCache);
-        this->indexerCache.SetGlobalBuffer((__gm__ Dtype *)indexerCache);
-        this->k.SetGlobalBuffer((__gm__ float *)k);
-        this->gate.SetGlobalBuffer((__gm__ float *)gate);
-        this->ape.SetGlobalBuffer((__gm__ float *)ape);
-        this->positions.SetGlobalBuffer((__gm__ int64_t *)positions);
-        this->queryStartLoc.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
-        this->lens.SetGlobalBuffer((__gm__ int32_t *)lens);
-        this->cachedLens.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
-        this->slotMapping.SetGlobalBuffer((__gm__ int32_t *)slotMapping);
-        this->tailBlockTable.SetGlobalBuffer((__gm__ int32_t *)tailBlockTable);
+        this->tailCache = reinterpret_cast<__gm__ float *>(tailCache);
+        this->indexerCache = reinterpret_cast<__gm__ Dtype *>(indexerCache);
+        this->k = reinterpret_cast<__gm__ float *>(k);
+        this->gate = reinterpret_cast<__gm__ float *>(gate);
+        this->ape = reinterpret_cast<__gm__ float *>(ape);
+        this->positions = reinterpret_cast<__gm__ int64_t *>(positions);
+        this->queryStartLoc = reinterpret_cast<__gm__ int32_t *>(queryStartLoc);
+        this->lens = reinterpret_cast<__gm__ int32_t *>(lens);
+        this->cachedLens = reinterpret_cast<__gm__ int32_t *>(cachedLens);
+        this->slotMapping = reinterpret_cast<__gm__ int32_t *>(slotMapping);
+        this->tailBlockTable = reinterpret_cast<__gm__ int32_t *>(tailBlockTable);
         this->numReqs = numReqs;
         this->numTokens = numTokens;
         this->headDim = headDim;
@@ -99,34 +99,30 @@ public:
         headRepeat = DIV_ROUND_UP(headDim, VECTOR_MAX_NUM_OF_FP32);
         numIndexerSlots = idxBlocks * indexerBlockSize;
 
-        // UB layout: contiguous 256B-aligned sections from offset 0, each bound
-        // via the (TPosition, addr, size) ctor.
+        // UB layout: contiguous 256B-aligned sections from offset 0 as raw
+        // __ubuf__ pointers; use sites rebind constant-position views via
+        // UbView (kernel_macro.h).
         uint64_t off = 0;
-        apeF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
+        apeF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(poolBytesF, 256);
-        kF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
+        kF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(poolBytesF, 256);
-        gF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float)));
+        gF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(poolBytesF, 256);
-        maxF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
+        maxF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(headBytesF, 256);
-        sumF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
+        sumF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(headBytesF, 256);
-        accF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
+        accF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(headBytesF, 256);
-        tmpF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
+        tmpF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(headBytesF, 256);
-        gTmpD = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                   (uint32_t)(ROUND_UP(headBytesD, 256) / sizeof(Dtype)));
+        gTmpD = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += ROUND_UP(headBytesD, 256);
         assert(off <= UB_SIZE);
+        poolElems = (uint32_t)(ROUND_UP(poolBytesF, 256) / sizeof(float));
+        headF32Elems = (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float));
+        headDElems = (uint32_t)(ROUND_UP(headBytesD, 256) / sizeof(Dtype));
     }
 
     __aicore__ inline void ConvFloatToHalf(const LocalTensor<Dtype> &dst,
@@ -179,7 +175,7 @@ public:
     {
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
-        int32_t physical = tailBlockTable.GetValue(reqId);
+        int32_t physical = GmView(this->tailBlockTable).GetValue(reqId);
         for (uint32_t p = 0; p < kpool; ++p) {
             int32_t poolPos = pos - static_cast<int32_t>(kpool - 1 - p);
             int32_t eff = poolPos > 0 ? poolPos : 0;
@@ -191,8 +187,10 @@ public:
                 srcRow = srcRow > static_cast<int32_t>(numTokens - 1)
                              ? static_cast<int32_t>(numTokens - 1)
                              : srcRow;
-                LoadRowF32(kF[p * headDim], k[static_cast<uint64_t>(srcRow) * kStrideT]);
-                LoadRowF32(gF[p * headDim], gate[static_cast<uint64_t>(srcRow) * gateStrideT]);
+                LoadRowF32(UbView(this->kF, poolElems)[p * headDim],
+                           GmView(this->k + static_cast<uint64_t>(srcRow) * kStrideT));
+                LoadRowF32(UbView(this->gF, poolElems)[p * headDim],
+                           GmView(this->gate + static_cast<uint64_t>(srcRow) * gateStrideT));
             } else if (poolPos >= 0) {
                 // Older row: read from the request-owned fp32 tail ring.
                 int32_t pageOffset = eff % static_cast<int32_t>(cap);
@@ -200,25 +198,27 @@ public:
                                     static_cast<uint64_t>(pageOffset) * 2 * headDim;
                 bool histValid = (physical >= 0) && (static_cast<uint32_t>(physical) < tailBlocks);
                 if (histValid) {
-                    LoadRowF32(kF[p * headDim], tailCache[histBase]);
-                    LoadRowF32(gF[p * headDim], tailCache[histBase + headDim]);
+                    LoadRowF32(UbView(this->kF, poolElems)[p * headDim],
+                               GmView(this->tailCache + histBase));
+                    LoadRowF32(UbView(this->gF, poolElems)[p * headDim],
+                               GmView(this->tailCache + histBase + headDim));
                 } else {
                     // Level-0 under the ambient full window (count form's mask
                     // dance dropped; count = headRepeat x 64-lane envelope).
-                    Duplicate<float, false>(kF[p * headDim], float(0), fullMask,
-                                            (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
+                    Duplicate<float, false>(UbView(this->kF, poolElems)[p * headDim], float(0),
+                                            fullMask, (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                     PipeBarrier<PIPE_V>();
-                    Duplicate<float, false>(gF[p * headDim], float(0), fullMask,
-                                            (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
+                    Duplicate<float, false>(UbView(this->gF, poolElems)[p * headDim], float(0),
+                                            fullMask, (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                     PipeBarrier<PIPE_V>();
                 }
             } else {
                 // Before position 0: masked load -> 0.
-                Duplicate<float, false>(kF[p * headDim], float(0), fullMask, (uint8_t)headRepeat,
-                                        (uint16_t)1, (uint8_t)8);
+                Duplicate<float, false>(UbView(this->kF, poolElems)[p * headDim], float(0),
+                                        fullMask, (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
-                Duplicate<float, false>(gF[p * headDim], float(0), fullMask, (uint8_t)headRepeat,
-                                        (uint16_t)1, (uint8_t)8);
+                Duplicate<float, false>(UbView(this->gF, poolElems)[p * headDim], float(0),
+                                        fullMask, (uint8_t)headRepeat, (uint16_t)1, (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -236,43 +236,59 @@ public:
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const uint8_t rep = (uint8_t)headRepeat;
         for (uint32_t p = 0; p < kpool; ++p) {
-            Add<float, false>(gF[p * headDim], gF[p * headDim], apeF[p * headDim], fullMask, rep,
+            Add<float, false>(UbView(this->gF, poolElems)[p * headDim],
+                              UbView(this->gF, poolElems)[p * headDim],
+                              UbView(this->apeF, poolElems)[p * headDim], fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Max<float, false>(maxF, gF, gF, fullMask, rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Max<float, false>(UbView(this->maxF, headF32Elems), UbView(this->gF, poolElems),
+                          UbView(this->gF, poolElems), fullMask, rep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 1; p < kpool; ++p) {
-            Max<float, false>(maxF, maxF, gF[p * headDim], fullMask, rep,
+            Max<float, false>(UbView(this->maxF, headF32Elems), UbView(this->maxF, headF32Elems),
+                              UbView(this->gF, poolElems)[p * headDim], fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         for (uint32_t p = 0; p < kpool; ++p) {
-            Sub<float, false>(gF[p * headDim], gF[p * headDim], maxF, fullMask, rep,
+            Sub<float, false>(UbView(this->gF, poolElems)[p * headDim],
+                              UbView(this->gF, poolElems)[p * headDim],
+                              UbView(this->maxF, headF32Elems), fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Exp<float, false>(gF[p * headDim], gF[p * headDim], fullMask, rep,
+            Exp<float, false>(UbView(this->gF, poolElems)[p * headDim],
+                              UbView(this->gF, poolElems)[p * headDim], fullMask, rep,
                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Duplicate<float, false>(sumF, float(0), fullMask, rep, (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(UbView(this->sumF, headF32Elems), float(0), fullMask, rep,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            Add<float, false>(sumF, sumF, gF[p * headDim], fullMask, rep,
+            Add<float, false>(UbView(this->sumF, headF32Elems), UbView(this->sumF, headF32Elems),
+                              UbView(this->gF, poolElems)[p * headDim], fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Duplicate<float, false>(accF, float(0), fullMask, rep, (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(UbView(this->accF, headF32Elems), float(0), fullMask, rep,
+                                (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         for (uint32_t p = 0; p < kpool; ++p) {
-            Mul<float, false>(tmpF, kF[p * headDim], gF[p * headDim], fullMask, rep,
+            Mul<float, false>(UbView(this->tmpF, headF32Elems),
+                              UbView(this->kF, poolElems)[p * headDim],
+                              UbView(this->gF, poolElems)[p * headDim], fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Add<float, false>(accF, accF, tmpF, fullMask, rep,
+            Add<float, false>(UbView(this->accF, headF32Elems), UbView(this->accF, headF32Elems),
+                              UbView(this->tmpF, headF32Elems), fullMask, rep,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
-        Div<float, false>(accF, accF, sumF, fullMask, rep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Div<float, false>(UbView(this->accF, headF32Elems), UbView(this->accF, headF32Elems),
+                          UbView(this->sumF, headF32Elems), fullMask, rep,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // Store into the paged indexer cache: slot -> (block, offset).
@@ -281,17 +297,20 @@ public:
         if constexpr (std::is_same<Dtype, float>::value) {
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(indexerCache[static_cast<uint64_t>(indexerBlock) * idxStrideT +
-                                  indexerOffset * headDim],
-                     accF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+            DataCopy(GmView(this->indexerCache + static_cast<uint64_t>(indexerBlock) * idxStrideT +
+                            indexerOffset * headDim),
+                     UbView(this->accF, headF32Elems),
+                     DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
             PipeBarrier<PIPE_MTE3>();
         } else {
-            ConvFloatToHalf(gTmpD, accF, headRepeat);
+            ConvFloatToHalf(UbView(this->gTmpD, headDElems), UbView(this->accF, headF32Elems),
+                            headRepeat);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(indexerCache[static_cast<uint64_t>(indexerBlock) * idxStrideT +
-                                  indexerOffset * headDim],
-                     gTmpD, DataCopyParams(1, (uint16_t)headBlocksD, 0, 0));
+            DataCopy(GmView(this->indexerCache + static_cast<uint64_t>(indexerBlock) * idxStrideT +
+                            indexerOffset * headDim),
+                     UbView(this->gTmpD, headDElems),
+                     DataCopyParams(1, (uint16_t)headBlocksD, 0, 0));
             PipeBarrier<PIPE_MTE3>();
         }
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -302,8 +321,8 @@ public:
     {
         // Pooled write slot derived from the main-KV token slot: pooled = mainSlot/kpool
         // (mainSlot = block*mainBlockSize + r -> block*(mainBlockSize/kpool) + r/kpool).
-        int32_t mainSlot = slotMapping.GetValue(ti);
-        int32_t pos = static_cast<int32_t>(positions.GetValue(ti));
+        int32_t mainSlot = GmView(this->slotMapping).GetValue(ti);
+        int32_t pos = static_cast<int32_t>(GmView(this->positions).GetValue(ti));
         int64_t slot = static_cast<int64_t>(mainSlot) >= 0
                            ? static_cast<int64_t>(mainSlot) / static_cast<int32_t>(kpool)
                            : -1;
@@ -319,14 +338,14 @@ public:
         // r with start <= ti owns the token.
         uint32_t reqId = 0;
         for (uint32_t r = 0; r < numReqs; ++r) {
-            if (ti >= static_cast<uint32_t>(queryStartLoc.GetValue(r))) {
+            if (ti >= static_cast<uint32_t>(GmView(this->queryStartLoc).GetValue(r))) {
                 reqId = r;
             }
         }
-        int32_t queryStart = queryStartLoc.GetValue(reqId);
-        int32_t queryLen = lens.GetValue(reqId);
+        int32_t queryStart = GmView(this->queryStartLoc).GetValue(reqId);
+        int32_t queryLen = GmView(this->lens).GetValue(reqId);
         // Full sequence length = cached prefix + current batch query tokens.
-        int32_t seqLen = cachedLens.GetValue(reqId) + queryLen;
+        int32_t seqLen = GmView(this->cachedLens).GetValue(reqId) + queryLen;
         int32_t reqStart = seqLen - queryLen;
 
         GatherWindow(pos, reqStart, seqLen, queryStart, reqId);
@@ -339,33 +358,36 @@ public:
             kpool == 0 || numTokens == 0 || numReqs == 0 || cap == 0) {
             return;
         }
-        LoadFloatVec(apeF, ape, poolBlocksF);
+        LoadFloatVec(UbView(this->apeF, poolElems), GmView(this->ape), poolBlocksF);
         for (uint32_t ti = block_idx; ti < numTokens; ti += block_num) {
             ProcessOneToken(ti);
         }
     }
 
 private:
-    GlobalTensor<float> tailCache;
-    GlobalTensor<Dtype> indexerCache;
-    GlobalTensor<float> k;
-    GlobalTensor<float> gate;
-    GlobalTensor<float> ape;
-    GlobalTensor<int64_t> positions;
-    GlobalTensor<int32_t> queryStartLoc;
-    GlobalTensor<int32_t> lens;
-    GlobalTensor<int32_t> cachedLens;
-    GlobalTensor<int32_t> slotMapping;
-    GlobalTensor<int32_t> tailBlockTable;
+    // GM row addressing goes through GmView views over the raw __gm__ members;
+    // the UB members below are raw __ubuf__ pointers bound in Init and rebound
+    // at each use site via UbView, so every tensor position stays compile-time.
+    __gm__ float *tailCache;
+    __gm__ Dtype *indexerCache;
+    __gm__ float *k;
+    __gm__ float *gate;
+    __gm__ float *ape;
+    __gm__ int64_t *positions;
+    __gm__ int32_t *queryStartLoc;
+    __gm__ int32_t *lens;
+    __gm__ int32_t *cachedLens;
+    __gm__ int32_t *slotMapping;
+    __gm__ int32_t *tailBlockTable;
 
-    LocalTensor<float> apeF;
-    LocalTensor<float> kF;
-    LocalTensor<float> gF;
-    LocalTensor<float> maxF;
-    LocalTensor<float> sumF;
-    LocalTensor<float> accF;
-    LocalTensor<float> tmpF;
-    LocalTensor<Dtype> gTmpD;
+    __ubuf__ float *apeF;
+    __ubuf__ float *kF;
+    __ubuf__ float *gF;
+    __ubuf__ float *maxF;
+    __ubuf__ float *sumF;
+    __ubuf__ float *accF;
+    __ubuf__ float *tmpF;
+    __ubuf__ Dtype *gTmpD;
 
     uint32_t numReqs;
     uint32_t numTokens;
@@ -388,6 +410,11 @@ private:
     uint32_t poolBlocksF;
     uint32_t numIndexerSlots;
     int headRepeat;
+    // Element capacities for the UbView bindings above (256B-rounded section
+    // bytes / sizeof(T)).
+    uint32_t poolElems;
+    uint32_t headF32Elems;
+    uint32_t headDElems;
 };
 
 // Spill has no Dtype-dependent storage (tailCache is FP32, k/gate are FP32); the
@@ -409,13 +436,13 @@ public:
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-        this->tailCache.SetGlobalBuffer((__gm__ float *)tailCache);
-        this->k.SetGlobalBuffer((__gm__ float *)k);
-        this->gate.SetGlobalBuffer((__gm__ float *)gate);
-        this->queryStartLoc.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
-        this->lens.SetGlobalBuffer((__gm__ int32_t *)lens);
-        this->tailBlockTable.SetGlobalBuffer((__gm__ int32_t *)tailBlockTable);
-        this->positions.SetGlobalBuffer((__gm__ int64_t *)positions);
+        this->tailCache = reinterpret_cast<__gm__ float *>(tailCache);
+        this->k = reinterpret_cast<__gm__ float *>(k);
+        this->gate = reinterpret_cast<__gm__ float *>(gate);
+        this->queryStartLoc = reinterpret_cast<__gm__ int32_t *>(queryStartLoc);
+        this->lens = reinterpret_cast<__gm__ int32_t *>(lens);
+        this->tailBlockTable = reinterpret_cast<__gm__ int32_t *>(tailBlockTable);
+        this->positions = reinterpret_cast<__gm__ int64_t *>(positions);
         this->numReqs = numReqs;
         this->numTokens = numTokens;
         this->headDim = headDim;
@@ -428,19 +455,20 @@ public:
         headBytesF = headDim * sizeof(float);
         headBlocksF = DIV_ROUND_UP(headBytesF, 32);
 
-        // UB layout: one 256B-aligned section from offset 0, bound via the
-        // (TPosition, addr, size) ctor.
+        // UB layout: one 256B-aligned section from offset 0 as a raw __ubuf__
+        // pointer; use sites rebind views via UbView (kernel_macro.h).
         uint64_t off = 0;
-        rowF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                  (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float)));
+        rowF = reinterpret_cast<__ubuf__ float *>(off);
         off += ROUND_UP(headBytesF, 256);
         assert(off <= UB_SIZE);
+        headF32Elems = (uint32_t)(ROUND_UP(headBytesF, 256) / sizeof(float));
     }
 
     // Load one headDim row (FP32) into rowF.
     __aicore__ inline void LoadRowF(const GlobalTensor<float> &src)
     {
-        DataCopy(rowF, src, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        DataCopy(UbView(this->rowF, headF32Elems), src,
+                 DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
         PipeBarrier<PIPE_MTE2>();
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -453,8 +481,8 @@ public:
         if (reqId >= numReqs) {
             return;
         }
-        int32_t start = queryStartLoc.GetValue(reqId);
-        int32_t end = start + lens.GetValue(reqId);
+        int32_t start = GmView(this->queryStartLoc).GetValue(reqId);
+        int32_t end = start + GmView(this->lens).GetValue(reqId);
         int32_t row = end - 1 - static_cast<int32_t>(retainedOffset);
         bool valid = (row >= start) && (row >= 0) && (row < static_cast<int32_t>(numTokens));
         if (!valid) {
@@ -462,8 +490,8 @@ public:
         }
         // Absolute ring slot derived from the per-request tail block + row position
         // (native tail builder slot formula: block*cap + pos%cap).
-        int64_t pos = positions.GetValue(row);
-        int32_t physical = tailBlockTable.GetValue(reqId);
+        int64_t pos = GmView(this->positions).GetValue(row);
+        int32_t physical = GmView(this->tailBlockTable).GetValue(reqId);
         valid = (pos >= 0) && (physical >= 0) && (static_cast<uint32_t>(physical) < tailBlocks);
         if (!valid) {
             return;
@@ -472,10 +500,11 @@ public:
         uint32_t offset = static_cast<uint32_t>(pos) % cap;
         uint64_t addr = static_cast<uint64_t>(block) * tailStrideT +
                         static_cast<uint64_t>(offset) * 2 * headDim;
-        LoadRowF(k[static_cast<uint64_t>(row) * kStrideT]);
+        LoadRowF(GmView(this->k + static_cast<uint64_t>(row) * kStrideT));
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(tailCache[addr], rowF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        DataCopy(GmView(this->tailCache + addr), UbView(this->rowF, headF32Elems),
+                 DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
         PipeBarrier<PIPE_MTE3>();
         // rowF is rewritten by the gate load/convert below; make sure the k
         // store above has drained first (MTE3 read vs V write / MTE2 write hazard).
@@ -483,10 +512,11 @@ public:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-        LoadRowF(gate[static_cast<uint64_t>(row) * gateStrideT]);
+        LoadRowF(GmView(this->gate + static_cast<uint64_t>(row) * gateStrideT));
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(tailCache[addr + headDim], rowF, DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
+        DataCopy(GmView(this->tailCache + addr + headDim), UbView(this->rowF, headF32Elems),
+                 DataCopyParams(1, (uint16_t)headBlocksF, 0, 0));
         PipeBarrier<PIPE_MTE3>();
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -504,15 +534,18 @@ public:
     }
 
 private:
-    GlobalTensor<float> tailCache;
-    GlobalTensor<float> k;
-    GlobalTensor<float> gate;
-    GlobalTensor<int32_t> queryStartLoc;
-    GlobalTensor<int32_t> lens;
-    GlobalTensor<int32_t> tailBlockTable;
-    GlobalTensor<int64_t> positions;
+    // GM row addressing goes through GmView views over the raw __gm__ members;
+    // the UB member below is a raw __ubuf__ pointer rebound at each use site
+    // via UbView, so every tensor position stays compile-time.
+    __gm__ float *tailCache;
+    __gm__ float *k;
+    __gm__ float *gate;
+    __gm__ int32_t *queryStartLoc;
+    __gm__ int32_t *lens;
+    __gm__ int32_t *tailBlockTable;
+    __gm__ int64_t *positions;
 
-    LocalTensor<float> rowF;
+    __ubuf__ float *rowF;
 
     uint32_t numReqs;
     uint32_t numTokens;
@@ -524,6 +557,9 @@ private:
     uint32_t tailStrideT;
     uint32_t headBytesF;
     uint32_t headBlocksF;
+    // Element capacity for the rowF UbView bindings (256B-rounded section
+    // bytes / sizeof(float)).
+    uint32_t headF32Elems;
 };
 
 #define KPOOL_TAIL_COMPRESS_FUNC_DEFINE(dtype)                                                     \
