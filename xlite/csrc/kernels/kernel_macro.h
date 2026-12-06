@@ -923,7 +923,12 @@ __inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalT
         dst = sort0;
         return;
     }
-    LocalTensor<float> mrgSortBuf[2] = {sort0, sort1};
+    // Ping-pong selection between the two caller views must stay a ternary:
+    // both arms carry the same compile-time position, so the phi folds. A
+    // LocalTensor[2] array indexed by the runtime bufIdx would turn the
+    // position into a memory load and re-arm --cce-auto-sync around every
+    // MrgSort/DataCopy below (a6d used a raw __ubuf__ pointer array, which
+    // has no position to launder).
     uint64_t sortRepeat = vbitsortRepeat;     // number of regional proposals to sort
     uint64_t lenPerRepeat = SORT_BLOCK_SIZE;  // number of elements per regional proposal (RP)
     uint64_t sortLen = vbitsortRepeat * SORT_BLOCK_SIZE;  // total number of elements to sort
@@ -934,9 +939,9 @@ __inline__ __aicore__ void MrgSort(const LocalTensor<float> &sort0, const LocalT
         uint64_t fullRepeat = sortLen / (lenPerRepeat * 4);  // full RPs for the next iteration
         uint64_t remainedLen = sortLen - fullRepeat * lenPerRepeat * 4;
         sortRepeat = fullRepeat + (remainedLen > 0 ? 1 : 0);  // sortRepeat for the next iteration
-        LocalTensor<float> srcAddr = mrgSortBuf[bufIdx];
+        LocalTensor<float> srcAddr = (bufIdx == 0) ? sort0 : sort1;
         LocalTensor<float> dstAddr =
-            sortRepeat <= 1 && preferredDst ? *preferredDst : mrgSortBuf[1 - bufIdx];
+            sortRepeat <= 1 && preferredDst ? *preferredDst : ((bufIdx == 0) ? sort1 : sort0);
 
         uint64_t topLen = MIN(lenPerRepeat, topK);
         if (fullRepeat > 0) {
