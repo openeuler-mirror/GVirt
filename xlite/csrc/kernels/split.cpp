@@ -34,24 +34,24 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
         outOff[i] = outOff[i - 1] + sizes[i - 1];
     }
 
-    // GM views of the input and every output, bound once at entry.
-    GlobalTensor<uint8_t> inGm;
-    inGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(in));
-    GlobalTensor<uint8_t> outGm[XLITE_CONCAT_SPLIT_MAX_INPUTS];
+    // GM bases of the input and every output as raw __gm__ pointers; views are
+    // pinned at each use site (GmView).
+    __gm__ uint8_t *inGm = reinterpret_cast<__gm__ uint8_t *>(in);
+    __gm__ uint8_t *outGm[XLITE_CONCAT_SPLIT_MAX_INPUTS];
     for (uint32_t i = 0; i < nOutputs; i++) {
-        outGm[i].SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(outputs[i]));
+        outGm[i] = reinterpret_cast<__gm__ uint8_t *>(outputs[i]);
     }
 
     // Ping-pong UB staging: two halves. Each sub-segment is read into one half
     // at UB offset 0 (MTE3 reads UB sources block-aligned, so we always start a
     // segment at offset 0 of its half), then written out from that half while
-    // the next segment is read into the other half.
+    // the next segment is read into the other half. The halves stay raw
+    // __ubuf__ pointers (a6d49217 form) with the tensor view bound at each use
+    // site (UbView) so the position stays compile-time.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
-    LocalTensor<uint8_t> dataBuf[PINGPONG] = {
-        LocalTensor<uint8_t>(TPosition::VECCALC, 0, halfBuf),
-        LocalTensor<uint8_t>(TPosition::VECCALC, halfBuf, halfBuf),
-    };
+    __ubuf__ uint8_t *dataBuf[PINGPONG] = {(__ubuf__ uint8_t *)(uintptr_t)0,
+                                           (__ubuf__ uint8_t *)(uintptr_t)halfBuf};
     uint32_t segBufSize = halfBuf;  // max bytes per sub-segment
 
     // Total bytes across all packets = numPackets * totalSize. Block-stride the
@@ -110,14 +110,14 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
                     wo++;
                 }
                 uint64_t wlocalOff = winPkt - outOff[wo];
-                CopyUbufToGmAligned(outGm[wo][(uint64_t)wpkt * sizes[wo] + wlocalOff],
-                                    dataBuf[wbuf], pendSize);
+                CopyUbufToGmAligned(GmView(outGm[wo] + (uint64_t)wpkt * sizes[wo] + wlocalOff),
+                                    UbView(dataBuf[wbuf], segBufSize), pendSize);
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
             }
 
             // Read this sub-segment into dataBuf[curr] at offset 0.
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
-            CopyGmToUbufAligned(dataBuf[curr], inGm[segGbo], take);
+            CopyGmToUbufAligned(UbView(dataBuf[curr], segBufSize), GmView(inGm + segGbo), take);
             SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
             pendGbo = segGbo;
@@ -141,8 +141,8 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
             wo++;
         }
         uint64_t wlocalOff = winPkt - outOff[wo];
-        CopyUbufToGmAligned(outGm[wo][(uint64_t)wpkt * sizes[wo] + wlocalOff], dataBuf[wbuf],
-                            pendSize);
+        CopyUbufToGmAligned(GmView(outGm[wo] + (uint64_t)wpkt * sizes[wo] + wlocalOff),
+                            UbView(dataBuf[wbuf], segBufSize), pendSize);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
