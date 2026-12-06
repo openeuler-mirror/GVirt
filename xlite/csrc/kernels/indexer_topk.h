@@ -58,9 +58,9 @@ public:
         this->queryLens = (__gm__ int32_t *)queryLens;
         this->cachedLens = (__gm__ int32_t *)cachedLens;
         this->blockTables = (__gm__ uint32_t *)blockTables;
-        this->lastTopk = (__gm__ uint32_t *)lastTopk;
+        this->lastTopkGm = (__gm__ uint32_t *)lastTopk;
         this->seqPositions = (__gm__ uint32_t *)seqPositions;
-        this->topkIndices = (__gm__ uint32_t *)topkIndices;
+        this->topkIndicesGm = (__gm__ uint32_t *)topkIndices;
         // kScaleCache may be null for the non-C8 instantiations; the pointer is
         // never dereferenced there (int8-only path).
         this->kScaleCache = (__gm__ half *)kScaleCache;
@@ -288,11 +288,9 @@ public:
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         // align_b16 form: DataCopyPad lands the b32 primitive for a 4-byte element
-        // (same bytes). The view is built here (constant position; GmView lives in
-        // the VEC-only kernel_macro.h section, and this relay compiles on cube too).
-        GlobalTensor<int32_t> setNextSyncV;
-        setNextSyncV.SetGlobalBuffer(setNextSync);
-        DataCopyPad(setNextSyncV, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        // (same bytes). GmView is unguarded in kernel_macro.h, so the cube pass
+        // sees it too.
+        DataCopyPad(GmView(setNextSync), val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
         PipeBarrier<PIPE_ALL>();
         setNextGeneration++;
     }
@@ -308,11 +306,8 @@ public:
         // equal-or-faster vs GetValue.
         do {
             // align_b16 form (GM->UB): DataCopyPad lands the b32 primitive (same
-            // bytes). The view is built per poll (constant position; GmView lives
-            // in the VEC-only kernel_macro.h section).
-            GlobalTensor<int32_t> waitPrevSyncV;
-            waitPrevSyncV.SetGlobalBuffer(waitPrevSync);
-            DataCopyPad(val, waitPrevSyncV, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
+            // bytes); GmView is unguarded in kernel_macro.h.
+            DataCopyPad(val, GmView(waitPrevSync), DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -328,12 +323,9 @@ public:
         val.SetValue(0, 0);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        // align_b16 form: DataCopyPad lands the b32 primitive (same bytes). The
-        // view is built here (constant position; GmView lives in the VEC-only
-        // kernel_macro.h section).
-        GlobalTensor<int32_t> waitPrevSyncV;
-        waitPrevSyncV.SetGlobalBuffer(waitPrevSync);
-        DataCopyPad(waitPrevSyncV, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        // align_b16 form: DataCopyPad lands the b32 primitive (same bytes);
+        // GmView is unguarded in kernel_macro.h.
+        DataCopyPad(GmView(waitPrevSync), val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
     }
 
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
@@ -1162,8 +1154,6 @@ public:
         // The GM params arrive as GlobalTensor sub-views; alias the names the body
         // already uses (pure address views, no per-call binding).
         const GlobalTensor<ScoreDtype> &scoresGm = scores;
-        const GlobalTensor<uint32_t> &lastTopkGm = lastTopk;
-        const GlobalTensor<uint32_t> &topkIndicesGm = topkIndices;
 
         int curr = 0;
         bool totalSortOnHold = false;
@@ -1336,7 +1326,8 @@ public:
                 // Mixed-dtype window (float* <- uint32_t*): lastSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    lastSortUb.ReinterpretCast<uint32_t>(), lastTopk[(uint32_t)(idx * 2 * topK)],
+                    lastSortUb.ReinterpretCast<uint32_t>(),
+                    GmView(lastTopkGm + (uint32_t)(idx * 2 * topK)),
                     DataCopyExtParams(1, (uint32_t)(lastSortLen * 2 * sizeof(uint32_t)), 0, 0, 0),
                     DataCopyPadExtParams<uint32_t>());
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
@@ -1370,7 +1361,8 @@ public:
                 // Mixed-dtype window (uint32_t* <- float*): totalSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    lastTopk[(uint32_t)(idx * topK * 2)], totalSortUb.ReinterpretCast<uint32_t>(),
+                    GmView(lastTopkGm + (uint32_t)(idx * topK * 2)),
+                    totalSortUb.ReinterpretCast<uint32_t>(),
                     DataCopyExtParams(1, (uint32_t)(MIN(topK, totalSortLen) * 2 * sizeof(uint32_t)),
                                       0, 0, 0));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2);  // release `totalSort`
@@ -1499,7 +1491,7 @@ public:
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
                 // b32 primitive (same bytes).
-                DataCopyPad(topkIndices[(uint32_t)(idx * outStride)], outUb,
+                DataCopyPad(GmView(topkIndicesGm + (uint32_t)(idx * outStride)), outUb,
                             DataCopyExtParams(1, outStride * sizeof(uint32_t), 0, 0, 0));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // release `out[curr]`
                 if (candidateMode == 1) {
@@ -1656,8 +1648,8 @@ public:
                    blockIdx, subBlockIdx, batchIdx, queryStart, queryOffset + nWorkStart,
                    queryOffset + nWorkStart + nWorkCurCore, kvOffset, kvOffset + kvLen, curr);
         RunAivTopk(scores[curr][nWorkStart * tileSizeOfCachedKV],
-                   GmView(lastTopk + (uint64_t)lastTopkRow * 2 * topK), nWorkCurCore, kvOffset,
-                   kvLen, topK, GmView(topkIndices + (uint64_t)lastTopkRow * outStride),
+                   GmView(lastTopkGm + (uint64_t)lastTopkRow * 2 * topK), nWorkCurCore, kvOffset,
+                   kvLen, topK, GmView(topkIndicesGm + (uint64_t)lastTopkRow * outStride),
                    queryPosBase + nWorkStart, lastTopkRow, blockTable);
         CrossCoreSetFlag<2, PIPE_MTE2>((uint16_t)v2aSyncFlag[curr]);
 #endif
@@ -1733,8 +1725,8 @@ public:
         CrossCoreSetFlag<2, PIPE_MTE2>((uint16_t)v2aSyncFlag[1]);
 #endif
         for (int batchIdx = 0; batchIdx < batch; batchIdx++) {  // each loop handles one sequence
-            // Raw GM scalar reads (the a6d form; compiles on the cube arm too,
-            // where kernel_macro.h's GmView is not available).
+            // Raw GM scalar reads (the a6d form; valid on both the vec and cube
+            // passes).
             int queryLen = queryLens[batchIdx];
             int cachedLen = cachedLens[batchIdx];
             int queryStart = queryStartLoc[batchIdx];
@@ -1769,7 +1761,7 @@ public:
                     if (assignedDefaultTopk && kvOffset == 0 &&
                         MapPosToKv(queryPosBase) < (int32_t)topK) {
                         StoreDefaultTopkRows(
-                            GmView(topkIndices + (uint32_t)queryTaskOffset * outStride),
+                            GmView(topkIndicesGm + (uint32_t)queryTaskOffset * outStride),
                             queryPosBase, queryTaskLen);
                     }
 #endif
@@ -1808,7 +1800,7 @@ public:
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
                     if (assignedDefaultTopk && MapPosToKv(queryPosBase) < (int32_t)topK) {
                         StoreDefaultTopkRows(
-                            GmView(topkIndices + (uint32_t)queryTaskOffset * outStride),
+                            GmView(topkIndicesGm + (uint32_t)queryTaskOffset * outStride),
                             queryPosBase, queryTaskLen);
                         if (candidateMode == 1) {
                             // every dense candidate row is emitted exactly once here:
@@ -1878,9 +1870,9 @@ private:
     __gm__ int32_t *queryLens;
     __gm__ int32_t *cachedLens;
     __gm__ uint32_t *blockTables;
-    __gm__ uint32_t *lastTopk;
+    __gm__ uint32_t *lastTopkGm;
     __gm__ uint32_t *seqPositions;
-    __gm__ uint32_t *topkIndices;
+    __gm__ uint32_t *topkIndicesGm;
     __gm__ int32_t *candidates;
     __gm__ uint32_t *candidateRelay;
     uint32_t nHeads;

@@ -97,7 +97,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | `vmul`/`vdiv`/`vadds`/`vsqrt`/`vconv_f322f16o`/`vconv_f162s8r` | `Mul`/`Div`/`Adds`/`Sqrt`/`Cast(ODD)`/`Cast(RINT)`，count 全部取原 repeat 包络（f162s8 用 `groupSize`，包络=精确） |
 | `CopyGmToUbufAligned` / `CopyUbufToGmAligned` | count 形态 `DataCopy`（latentDim/ropeDim*2/trig 恒 32B 整倍，原分派恒走块计数路径）；scale 写回字节粒度 → `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`（blockLen 字节语义，同 mla_cache_c8） |
 | GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | `slotsGm.GetValue(i)` / `positionGm.GetValue(i)`（`GlobalTensor` 入口绑定一次；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
-| UB 裸指针与 AscendC 视图双绑定 | `trig`/`x`/`tmp` 保留裸指针（供 dav_c220 GatherMask 的 KmUbView 同址绑定、dav_c310 DINTLV 解交织的裸指针实参与 norm.h 裸指针 helper）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（KmUbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
+| UB 裸指针与 AscendC 视图双绑定 | `trig`/`x`/`tmp` 保留裸指针（供 dav_c220 GatherMask 的 UbView 同址绑定、dav_c310 DINTLV 解交织的裸指针实参与 norm.h 裸指针 helper）并同址绑定 `LocalTensor` 视图；`inputs`/`normalized`/`weight`/`bias`/`halfValues` 仅保留视图；GatherMask 的 4 个目的视图与 `x`/`trig` 源视图在任务循环外一次构造（UbView 不进热循环），`rope` 8 窗仅存 `ropeUb[8]` 视图；打包行内部 `peUb`（+latentDim）与 `scaleUb`（+scaleOffset）按槽位偏移绑定 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`（MTE2_V/V_MTE2/MTE3_MTE2/V_MTE3/V_S，设置侧-等待侧与 CCE 参数序一致）/ `PipeBarrier<PIPE_V>()`，编排逐条平移 |
 

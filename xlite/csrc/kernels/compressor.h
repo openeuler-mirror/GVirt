@@ -349,8 +349,6 @@ __aicore__ inline void compressor_decode_token_state(
     qStartGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
     GlobalTensor<int32_t> qLensGm;
     qLensGm.SetGlobalBuffer((__gm__ int32_t *)queryLens);
-    GlobalTensor<int32_t> cachedGm;
-    cachedGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
 
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);

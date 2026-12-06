@@ -164,8 +164,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     const uint32_t headElems = (uint32_t)(totalInputBytes / sizeof(Dtype));
     const uint32_t freqsElems = (uint32_t)(freqsBytes / sizeof(float));
 
-    // GatherMask u32 views over the raw fp32 buffers, constructed once here
-    // (UbView stays out of the token loop); the gathers below reuse them.
+    // GatherMask u32 views over the raw fp32 buffers; cos/sin/x_even/x_odd
+    // are bound once here, the freqs pair is re-bound per token (see the
+    // in-loop gathers).
     LocalTensor<uint32_t> cosU32 = UbView((__ubuf__ uint32_t *)cos, repeat * 64);
     LocalTensor<uint32_t> sinU32 = UbView((__ubuf__ uint32_t *)sin, repeat * 64);
     LocalTensor<uint32_t> xEvenU32 = UbView((__ubuf__ uint32_t *)x_even, totalRepeat * 64);

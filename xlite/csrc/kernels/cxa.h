@@ -402,8 +402,7 @@ public:
     }
 
 private:
-    // GM bindings stay raw pointers; views are bound at each use site via the
-    // shared GmView helper (kernel_macro.h) so the tensor positions stay compile-time.
+    // GM bindings stay raw __gm__ pointers; use-site views: GmView (kernel_macro.h).
     __gm__ Dtype *q;
     __gm__ Dtype *swaKCache;
     __gm__ Dtype *compressKCache;

@@ -127,9 +127,9 @@ static_assert(
         UB_SIZE,
     "MAX_TOPK_NUM or MAX_SWA_SEG_WIDTH too large (calc in float16_t)");
 // The raw __ubuf__ windows below stay alive where the sub-32B-aligned scalar
-// block in the topK scatter loop still consumes them; every other access goes
-// through same-address LocalTensor views built once via the shared UbView
-// helper.
+// block in the topK scatter loop still consumes them; the plan-bound views are
+// built once via the shared UbView helper, the ping-pong windows are re-viewed
+// at each use site.
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
     const GlobalTensor<Dtype> &buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0,
@@ -913,12 +913,8 @@ inline __aicore__ void RunAivSoftmaxUpdate(
 
     // Same-address tensor views over the UB plan above; raw pointers stay for
     // the retained raw-pointer helpers and scalar reads. u32 views feed the
-    // vbrcb broadcasts. The ping-pong windows (svPrev/svCurr/svOut and the
-    // per-chunk statistics) stay raw pointer arrays and are re-viewed at each
-    // use site: a LocalTensor held in a runtime-indexed array turns its
-    // position into a runtime load, which keeps the DataCopy/GetValue
-    // position dispatch alive and arms --cce-auto-sync around every indexed
-    // call.
+    // vbrcb broadcasts. The ping-pong windows follow the storage-discipline
+    // note at the top of this file (raw pointer arrays, re-viewed per use).
     const uint32_t dtypeRowCap = nBytes / sizeof(Dtype);
     const uint32_t floatRowCap = nFloatBytes / sizeof(float);
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};

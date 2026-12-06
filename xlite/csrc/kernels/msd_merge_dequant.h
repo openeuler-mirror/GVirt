@@ -51,9 +51,7 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     if (pnum_tokens) {
-        GlobalTensor<uint32_t> pnumTokensGm;
-        pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnum_tokens);
-        uint32_t pnum_tokens_val = pnumTokensGm.GetValue(0);
+        uint32_t pnum_tokens_val = *((__gm__ uint32_t *)pnum_tokens);
         m = pnum_tokens_val < m ? pnum_tokens_val : m;
     }
 

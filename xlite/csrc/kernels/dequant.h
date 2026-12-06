@@ -87,9 +87,7 @@ public:
         this->eventId = 0;
         this->hasScale = (scale != nullptr);
         if (pnumTokens != nullptr) {
-            GlobalTensor<uint32_t> pnumTokensGm;
-            pnumTokensGm.SetGlobalBuffer((__gm__ uint32_t *)pnumTokens);
-            uint32_t pnumTokensValue = pnumTokensGm.GetValue(0);
+            uint32_t pnumTokensValue = *((__gm__ uint32_t *)pnumTokens);
             this->m = pnumTokensValue < m ? pnumTokensValue : m;
         }
         // fusion operator need AIC_tilecount:AIV_tilecount=1:2
