@@ -97,51 +97,52 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
     const uint64_t dtypeLen = ROUND_UP(tileDim * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
     const uint64_t fp32Len = ROUND_UP(tileDim * sizeof(float), UB_BUF_ALIGN_SIZE);
 
-    // Each UB section binds a LocalTensor at its integer window offset.
+    // Each UB slot binds a raw __ubuf__ pointer at its byte offset; views are
+    // pinned at each use site (UbView) so the tensor position stays
+    // compile-time.
     uint64_t off = 0;
-    LocalTensor<Dtype> inArr[2] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, (uint32_t)(dtypeLen / sizeof(Dtype))),
-        LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)(off + dtypeLen),
-                           (uint32_t)(dtypeLen / sizeof(Dtype)))};
-    off += 2 * dtypeLen;
-    LocalTensor<float> calc(TPosition::VECCALC, (uint32_t)off, (uint32_t)(fp32Len / sizeof(float)));
+    __ubuf__ Dtype *in0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    off += dtypeLen;
+    __ubuf__ Dtype *in1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    off += dtypeLen;
+    __ubuf__ Dtype *inArr[2] = {in0, in1};
+    const uint32_t inElems = (uint32_t)(dtypeLen / sizeof(Dtype));
+    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>(off);
     off += fp32Len;
+    const uint32_t calcElems = (uint32_t)(fp32Len / sizeof(float));
     // out buffer: fp32-sized when outFp32 (result staged as fp32 before GM
     // store), else Dtype-sized (cast path). Always ping-pong (ID2/ID3) so the
     // MTE3 GM store is decoupled from V's next-tile load+convert on calc.
     const uint64_t outLen = outFp32 ? fp32Len : dtypeLen;
-    LocalTensor<Dtype> outArr[2];
-    LocalTensor<float> outFpArr[2];
+    __ubuf__ Dtype *outArr[2] = {nullptr, nullptr};
+    __ubuf__ float *outFpArr[2] = {nullptr, nullptr};
+    uint32_t outElems = 0;
     if (outFp32) {
-        outFpArr[0] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                         (uint32_t)(outLen / sizeof(float)));
+        outFpArr[0] = reinterpret_cast<__ubuf__ float *>(off);
         off += outLen;
-        outFpArr[1] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                         (uint32_t)(outLen / sizeof(float)));
+        outFpArr[1] = reinterpret_cast<__ubuf__ float *>(off);
         off += outLen;
+        outElems = (uint32_t)(outLen / sizeof(float));
     } else {
-        outArr[0] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                       (uint32_t)(outLen / sizeof(Dtype)));
+        outArr[0] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += outLen;
-        outArr[1] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                       (uint32_t)(outLen / sizeof(Dtype)));
+        outArr[1] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += outLen;
+        outElems = (uint32_t)(outLen / sizeof(Dtype));
     }
-    LocalTensor<float> scalar(TPosition::VECCALC, (uint32_t)off,
-                              ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE) / sizeof(float));
+    // vector_dup/vsqrt landing (32B)
+    __ubuf__ float *scalar = reinterpret_cast<__ubuf__ float *>(off);
+    const uint32_t scalarElems = ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE) / sizeof(float);
     off += ROUND_UP(sizeof(float), UB_BUF_ALIGN_SIZE);
     assert(off <= UB_SIZE);
 
     const float inv_n = (float)1.0 / norm_dim;
 
-    // GM bindings: one per actual element type of the output buffer (the same
-    // GM base under two dtypes needs two GlobalTensors).
-    GlobalTensor<Dtype> inGm;
-    inGm.SetGlobalBuffer(input);
-    GlobalTensor<Dtype> outDtypeGm;
-    outDtypeGm.SetGlobalBuffer(output);
-    GlobalTensor<float> outFpGm;
-    outFpGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output));
+    // GM bases: one view per actual element type of the output buffer (the
+    // same GM base under two dtypes needs two element types); rows are
+    // addressed as raw __gm__ pointers and pinned at each use site (GmView).
+    // outFp32 writes fp32 (4B) rows, so the float-typed pointer lands on the
+    // right row for the same element offset.
 
     // Prime: ID0/ID1 -> in slots 0/1; ID2/ID3 -> out slots 0/1.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -170,24 +171,26 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
 
             // IN: MTE2 load -> V cast to fp32.
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-            CopyGmToUbufAligned(inArr[curr], inGm[inElemOff + tileOffset], dBytes);
+            CopyGmToUbufAligned(UbView(inArr[curr], inElems),
+                                GmView(input + inElemOff + tileOffset), dBytes);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            ConvertInput(calc, inArr[curr], (uint16_t)repeat);
+            ConvertInput(UbView(calc, calcElems), UbView(inArr[curr], inElems), (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             // CALC: x^2 -> in-place reduce to calc[0] -> S-pipe gather.
-            Mul<float, false>(calc, calc, calc, fullMask, (uint8_t)repeat,
+            Mul<float, false>(UbView(calc, calcElems), UbView(calc, calcElems),
+                              UbView(calc, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            ReduceSum(calc, calc, dCur);
+            ReduceSum(UbView(calc, calcElems), UbView(calc, calcElems), dCur);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
             // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
             // pipe handling; the V_S pair above orders the ReduceSum result.
-            sum_sq += *(reinterpret_cast<__ubuf__ float *>(calc.GetPhyAddr()));
+            sum_sq += *calc;
             curr = 1 - curr;
         }
 
@@ -199,17 +202,18 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
         // Level-2 per-call count-mask dance; ResetMask restores the full
         // ambient window the pass-2 vector calls below read.
         SetMask(1);
-        Duplicate<float, false>(scalar, sum_sq * inv_n + norm_eps, laneMask, (uint8_t)1,
-                                (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(UbView(scalar, scalarElems), sum_sq * inv_n + norm_eps, laneMask,
+                                (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
-        Sqrt<float, false>(scalar, scalar, laneMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+        Sqrt<float, false>(UbView(scalar, scalarElems), UbView(scalar, scalarElems), laneMask,
+                           (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
         // handling; the V_S pair above orders the Sqrt result.
-        float sqrt_val = *(reinterpret_cast<__ubuf__ float *>(scalar.GetPhyAddr()));
+        float sqrt_val = *scalar;
         float rsqrt = 1.0f / sqrt_val;
         PipeBarrier<PIPE_ALL>();
 
@@ -225,36 +229,40 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
 
             // IN: re-load x.
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-            CopyGmToUbufAligned(inArr[curr], inGm[inElemOff + tileOffset], dBytes);
+            CopyGmToUbufAligned(UbView(inArr[curr], inElems),
+                                GmView(input + inElemOff + tileOffset), dBytes);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            ConvertInput(calc, inArr[curr], (uint16_t)repeat);
+            ConvertInput(UbView(calc, calcElems), UbView(inArr[curr], inElems), (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 
             // CALC + OUT: x*rsqrt -> cast -> store.
-            Muls<float, false>(calc, calc, rsqrt, fullMask, (uint8_t)repeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(UbView(calc, calcElems), UbView(calc, calcElems), rsqrt, fullMask,
+                               (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (outFp32) {
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                DataCopy(outFpArr[curr], calc,
+                DataCopy(UbView(outFpArr[curr], outElems), UbView(calc, calcElems),
                          DataCopyParams(1, (uint16_t)DIV_ROUND_UP(dCur * sizeof(float), BLOCK_SIZE),
                                         0, 0));
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
-                CopyUbufToGmAligned(outFpGm[outElemOff + tileOffset], outFpArr[curr],
-                                    dCur * sizeof(float));
+                CopyUbufToGmAligned(
+                    GmView(reinterpret_cast<__gm__ float *>(output) + outElemOff + tileOffset),
+                    UbView(outFpArr[curr], outElems), dCur * sizeof(float));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             } else {
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                ConvertOutput(outArr[curr], calc, (uint16_t)repeat);
+                ConvertOutput(UbView(outArr[curr], outElems), UbView(calc, calcElems),
+                              (uint16_t)repeat);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
-                CopyUbufToGmAligned(outDtypeGm[outElemOff + tileOffset], outArr[curr], dBytes);
+                CopyUbufToGmAligned(GmView(output + outElemOff + tileOffset),
+                                    UbView(outArr[curr], outElems), dBytes);
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             }
             curr = 1 - curr;
@@ -320,20 +328,24 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     // re-emitting the Level-2 count dance per call.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
-    // Each UB section binds a LocalTensor at its integer window offset; calc1
-    // also keeps a raw __ubuf__ view for the raw-pointer reduce_sum /
-    // duplicate_item helpers.
+    // Each UB slot binds a raw __ubuf__ pointer at its byte offset; views are
+    // pinned at each use site (UbView) so the tensor position stays
+    // compile-time. calc1 feeds the raw-pointer reduce_sum / duplicate_item
+    // helpers directly.
     uint64_t off = 0;
-    LocalTensor<Dtype> in[2] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                           (uint32_t)(inout_blocksize / sizeof(Dtype))),
-        LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)(off + inout_blocksize),
-                           (uint32_t)(inout_blocksize / sizeof(Dtype)))};
-    off += 2 * inout_blocksize;
+    __ubuf__ Dtype *in0 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    off += inout_blocksize;
+    __ubuf__ Dtype *in1 = reinterpret_cast<__ubuf__ Dtype *>(off);
+    off += inout_blocksize;
+    __ubuf__ Dtype *in[2] = {in0, in1};
+    const uint32_t inElems = (uint32_t)(inout_blocksize / sizeof(Dtype));
 
-    LocalTensor<Dtype> out[2];
-    LocalTensor<float> out_float[2];
-    LocalTensor<float> in_variance_float[2];
+    __ubuf__ Dtype *out[2];
+    __ubuf__ float *out_float[2];
+    __ubuf__ float *in_variance_float[2];
+    uint32_t outElems = 0;
+    uint32_t outFloatElems = 0;
+    uint32_t inVarElems = 0;
 
     // When useNorm is set to false, only variance is calculated, so no need for bias or weight
     assert(useNorm || (!weight && !bias));
@@ -343,64 +355,49 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     assert(!(addInOut && outFp32));
 
     if (useNorm && !outFp32) {
-        out[0] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                    (uint32_t)(inout_blocksize / sizeof(Dtype)));
+        out[0] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += inout_blocksize;
-        out[1] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                    (uint32_t)(inout_blocksize / sizeof(Dtype)));
+        out[1] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += inout_blocksize;
+        outElems = (uint32_t)(inout_blocksize / sizeof(Dtype));
     } else {
-        out_float[0] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                          (uint32_t)(inout_blocksize_float / sizeof(float)));
+        out_float[0] = reinterpret_cast<__ubuf__ float *>(off);
         off += inout_blocksize_float;
-        out_float[1] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                          (uint32_t)(inout_blocksize_float / sizeof(float)));
+        out_float[1] = reinterpret_cast<__ubuf__ float *>(off);
         off += inout_blocksize_float;
+        outFloatElems = (uint32_t)(inout_blocksize_float / sizeof(float));
     }
     if (variance) {
-        in_variance_float[0] = LocalTensor<float>(
-            TPosition::VECCALC, (uint32_t)off, (uint32_t)(inout_blocksize_float / sizeof(float)));
+        in_variance_float[0] = reinterpret_cast<__ubuf__ float *>(off);
         off += inout_blocksize_float;
-        in_variance_float[1] = LocalTensor<float>(
-            TPosition::VECCALC, (uint32_t)off, (uint32_t)(inout_blocksize_float / sizeof(float)));
+        in_variance_float[1] = reinterpret_cast<__ubuf__ float *>(off);
         off += inout_blocksize_float;
+        inVarElems = (uint32_t)(inout_blocksize_float / sizeof(float));
     }
 
-    LocalTensor<float> calc0(TPosition::VECCALC, (uint32_t)off,
-                             (uint32_t)(calc_blocksize / sizeof(float)));
+    __ubuf__ float *calc0 = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
-    LocalTensor<float> calc1(TPosition::VECCALC, (uint32_t)off,
-                             (uint32_t)(calc_blocksize / sizeof(float)));
-    __ubuf__ float *calc1Raw = reinterpret_cast<__ubuf__ float *>(off);
+    __ubuf__ float *calc1 = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
-    LocalTensor<float> weight_calc(TPosition::VECCALC, (uint32_t)off,
-                                   (uint32_t)(calc_blocksize / sizeof(float)));
+    __ubuf__ float *weight_calc = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
-    LocalTensor<float> bias_calc(TPosition::VECCALC, (uint32_t)off,
-                                 (uint32_t)(calc_blocksize / sizeof(float)));
+    __ubuf__ float *bias_calc = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
+    const uint32_t calcElems = (uint32_t)(calc_blocksize / sizeof(float));
     assert(off <= UB_SIZE);
 
-    // GM bindings: one per actual element type (the fp32-storing views of
-    // output are bound separately from the Dtype view).
-    GlobalTensor<Dtype> inGm;
-    inGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(input));
-    GlobalTensor<Dtype> addInOutGm;
-    addInOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(addInOut));
-    GlobalTensor<Dtype> weightGm;
-    weightGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(weight));
-    GlobalTensor<Dtype> biasGm;
-    biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(bias));
-    GlobalTensor<Dtype> outGm;
-    outGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(output));
-    GlobalTensor<float> outFpGm;
-    outFpGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output));
-    GlobalTensor<float> varianceGm;
-    varianceGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(variance));
-    GlobalTensor<Dtype> kcacheGm;
-    kcacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ Dtype *>(kcache));
-    GlobalTensor<uint32_t> slotMappingGm;
-    slotMappingGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(slot_mapping));
+    // GM bindings: one raw pointer per actual element type (the fp32-storing
+    // views of output are typed separately from the Dtype view); views are
+    // pinned at each use site (GmView).
+    __gm__ Dtype *inGm = reinterpret_cast<__gm__ Dtype *>(input);
+    __gm__ Dtype *addInOutGm = reinterpret_cast<__gm__ Dtype *>(addInOut);
+    __gm__ Dtype *weightGm = reinterpret_cast<__gm__ Dtype *>(weight);
+    __gm__ Dtype *biasGm = reinterpret_cast<__gm__ Dtype *>(bias);
+    __gm__ Dtype *outGm = reinterpret_cast<__gm__ Dtype *>(output);
+    __gm__ float *outFpGm = reinterpret_cast<__gm__ float *>(output);
+    __gm__ float *varianceGm = reinterpret_cast<__gm__ float *>(variance);
+    __gm__ Dtype *kcacheGm = reinterpret_cast<__gm__ Dtype *>(kcache);
+    __gm__ uint32_t *slotMappingGm = reinterpret_cast<__gm__ uint32_t *>(slot_mapping);
 
     int inCurr = 0;
     int outCurr = 0;
@@ -408,24 +405,26 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     if (token_num >= block_num || (block_idx >= coreOffset && block_idx < coreOffset + token_num) ||
         (block_idx < coreOffset && block_idx < ((coreOffset + token_num) % block_num))) {
         if (weight) {
-            DataCopy(in[inCurr], weightGm, copy_count_per_norm);
+            DataCopy(UbView(in[inCurr], inElems), GmView(weightGm), copy_count_per_norm);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             if constexpr (std::is_same_v<Dtype, float>) {
-                DataCopy(weight_calc, in[inCurr],
+                DataCopy(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
                          DataCopyParams(1, (uint16_t)len_burst_per_norm, 0, 0));
             } else {
-                ConvertInput(weight_calc, in[inCurr], (uint16_t)repeat_per_norm);
+                ConvertInput(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
+                             (uint16_t)repeat_per_norm);
             }
             inCurr = 1 - inCurr;
         }
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
         if (bias) {
-            DataCopy(in[inCurr], biasGm, copy_count_per_norm);
+            DataCopy(UbView(in[inCurr], inElems), GmView(biasGm), copy_count_per_norm);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            ConvertInput(bias_calc, in[inCurr], (uint16_t)repeat_per_norm);
+            ConvertInput(UbView(bias_calc, calcElems), UbView(in[inCurr], inElems),
+                         (uint16_t)repeat_per_norm);
             inCurr = 1 - inCurr;
         }
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
@@ -435,11 +434,13 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         if (weight || bias) {
             for (uint32_t norm_idx = 1; norm_idx < cnt_per_token; norm_idx++) {
                 if (weight) {
-                    DataCopy(weight_calc[norm_idx * norm_dim], weight_calc,
+                    DataCopy(UbView(weight_calc, calcElems)[norm_idx * norm_dim],
+                             UbView(weight_calc, calcElems),
                              DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
                 }
                 if (bias) {
-                    DataCopy(bias_calc[norm_idx * norm_dim], bias_calc,
+                    DataCopy(UbView(bias_calc, calcElems)[norm_idx * norm_dim],
+                             UbView(bias_calc, calcElems),
                              DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
                 }
                 if (norm_idx == cnt_per_token - 1) {
@@ -466,7 +467,7 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     for (uint32_t loop = first; loop < token_num; loop += (uint32_t)block_num) {
         uint32_t block = 0, block_offset = 0;
         if (need_cache) {
-            uint32_t slot_idx = (uint32_t)slotMappingGm.GetValue(loop);
+            uint32_t slot_idx = (uint32_t)GmView(slotMappingGm).GetValue(loop);
             block = slot_idx / block_size;
             block_offset = slot_idx % block_size;
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
@@ -477,39 +478,41 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         uint32_t out_offset = out_start_offset + loop * out_step;
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-        DataCopy(in[inCurr], inGm[in_offset], copy_count);
+        DataCopy(UbView(in[inCurr], inElems), GmView(inGm + in_offset), copy_count);
 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
-        ConvertInput(calc0, in[inCurr], (uint16_t)repeat);
+        ConvertInput(UbView(calc0, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
         inCurr = 1 - inCurr;
 
         if (addInOut) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-            DataCopy(in[inCurr], addInOutGm[in_offset], copy_count);
+            DataCopy(UbView(in[inCurr], inElems), GmView(addInOutGm + in_offset), copy_count);
 
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
-            ConvertInput(calc1, in[inCurr], (uint16_t)repeat);
+            ConvertInput(UbView(calc1, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
             inCurr = 1 - inCurr;
-            Add<float, false>(calc0, calc1, calc0, fullMask, (uint8_t)repeat,
+            Add<float, false>(UbView(calc0, calcElems), UbView(calc1, calcElems),
+                              UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            ConvertOutput(out[outCurr], calc0, (uint16_t)repeat);
+            ConvertOutput(UbView(out[outCurr], outElems), UbView(calc0, calcElems),
+                          (uint16_t)repeat);
 
             PipeBarrier<PIPE_V>();
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
 
-            DataCopy(addInOutGm[in_offset], out[outCurr], copy_count);
+            DataCopy(GmView(addInOutGm + in_offset), UbView(out[outCurr], outElems), copy_count);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
             outCurr = 1 - outCurr;
         }
@@ -517,23 +520,24 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         // Compute (x - mean) if LayerNorm
         if (normKind == NormKind::Layer) {
             // x / n
-            Muls<float, false>(calc1, calc0, inv_n, fullMask, (uint8_t)repeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems), inv_n, fullMask,
+                               (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // mean = sum(x / n)
-            reduce_sum(calc1Raw, cnt_per_token, norm_dim);
+            reduce_sum(calc1, cnt_per_token, norm_dim);
             PipeBarrier<PIPE_V>();
 
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
             // duplicate item
-            duplicate_item(calc1Raw, cnt_per_token, repeat_per_norm, norm_dim);
+            duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
             PipeBarrier<PIPE_V>();
 
             // x - mean
-            Sub<float, false>(calc0, calc0, calc1, fullMask, (uint8_t)repeat,
+            Sub<float, false>(UbView(calc0, calcElems), UbView(calc0, calcElems),
+                              UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
@@ -542,31 +546,33 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
             // 4-byte scalar load: the float binding selects the b32
             // byte-granular primitive.
-            DataCopyPad(in_variance_float[inCurr], varianceGm[loop],
+            DataCopyPad(UbView(in_variance_float[inCurr], inVarElems), GmView(varianceGm + loop),
                         DataCopyExtParams(1, sizeof(float), 0, 0, 0),
                         DataCopyPadExtParams<float>());
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
             // count = one 64-lane fp32 vector.
-            Muls<float, false>(calc1, in_variance_float[inCurr], divTpSize, fullMask, (uint8_t)1,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(UbView(calc1, calcElems),
+                               UbView(in_variance_float[inCurr], inVarElems), divTpSize, fullMask,
+                               (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
         } else {
             // x ^ 2
-            Mul<float, false>(calc1, calc0, calc0, fullMask, (uint8_t)repeat,
+            Mul<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
+                              UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             if (normKind != NormKind::L2) {
                 // x ^ 2 / n
-                Muls<float, false>(calc1, calc1, inv_n, fullMask, (uint8_t)repeat,
-                                   UnaryRepeatParams(1, 1, 8, 8));
+                Muls<float, false>(UbView(calc1, calcElems), UbView(calc1, calcElems), inv_n,
+                                   fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
             // sum(x ^ 2)
-            reduce_sum(calc1Raw, cnt_per_token, norm_dim);
+            reduce_sum(calc1, cnt_per_token, norm_dim);
             PipeBarrier<PIPE_V>();
         }
 
@@ -581,13 +587,15 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             set_vector_mask(lane0Mask[1], lane0Mask[0]);
             // sum(x ^ 2) + eps
             Adds<float, false>(
-                calc1, calc1, norm_eps, lane0Mask, (uint8_t)cnt_per_token,
+                UbView(calc1, calcElems), UbView(calc1, calcElems), norm_eps, lane0Mask,
+                (uint8_t)cnt_per_token,
                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
 
             // sqrt(sum(x ^ 2) + eps)
             Sqrt<float, false>(
-                calc1, calc1, lane0Mask, (uint8_t)cnt_per_token,
+                UbView(calc1, calcElems), UbView(calc1, calcElems), lane0Mask,
+                (uint8_t)cnt_per_token,
                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
             // Restore the full ambient mask for the isSetMask=false chain below
@@ -599,24 +607,27 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
             // duplicate item
-            duplicate_item(calc1Raw, cnt_per_token, repeat_per_norm, norm_dim);
+            duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
             PipeBarrier<PIPE_V>();
 
             // x / sqrt(sum(x ^ 2) + eps)
-            Div<float, false>(calc1, calc0, calc1, fullMask, (uint8_t)repeat,
+            Div<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
+                              UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // x / sqrt(sum(x ^ 2) + eps) * weight
             if (weight) {
-                Mul<float, false>(calc1, weight_calc, calc1, fullMask, (uint8_t)repeat,
+                Mul<float, false>(UbView(calc1, calcElems), UbView(weight_calc, calcElems),
+                                  UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
             // x / sqrt(sum(x ^ 2) + eps) * weight + bias
             if (bias) {
-                Add<float, false>(calc1, bias_calc, calc1, fullMask, (uint8_t)repeat,
+                Add<float, false>(UbView(calc1, calcElems), UbView(bias_calc, calcElems),
+                                  UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
@@ -625,15 +636,16 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
             if (outFp32) {
                 // FP32 output contains every head/group, not only the first norm segment.
-                DataCopy(out_float[outCurr], calc1,
+                DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
                          DataCopyParams(1, (uint16_t)len_burst_float, 0, 0));
             } else {
-                ConvertOutput(out[outCurr], calc1, (uint16_t)repeat);
+                ConvertOutput(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
+                              (uint16_t)repeat);
             }
             PipeBarrier<PIPE_V>();
         } else {
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            DataCopy(out_float[outCurr], calc1,
+            DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
                      DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
             PipeBarrier<PIPE_V>();
         }
@@ -643,23 +655,23 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
 
         if (useNorm && !outFp32) {
             if (output) {
-                DataCopy(outGm[out_offset], out[outCurr], copy_count);
+                DataCopy(GmView(outGm + out_offset), UbView(out[outCurr], outElems), copy_count);
             }
             if (need_cache) {
                 const uint64_t kcacheOff =
                     (uint64_t)block * MAX(kcacheStride, block_size * total_dim) +
                     (uint64_t)block_offset * total_dim;
-                DataCopy(kcacheGm[kcacheOff], out[outCurr], copy_count);
+                DataCopy(GmView(kcacheGm + kcacheOff), UbView(out[outCurr], outElems), copy_count);
             }
         } else if (useNorm && outFp32) {
             if (output) {
                 // byte-granular store (b32 primitive)
-                DataCopyPad(outFpGm[out_offset], out_float[outCurr],
+                DataCopyPad(GmView(outFpGm + out_offset), UbView(out_float[outCurr], outFloatElems),
                             DataCopyExtParams(1, total_dim * sizeof(float), 0, 0, 0));
             }
         } else {
             if (output) {
-                DataCopyPad(outFpGm[out_offset], out_float[outCurr],
+                DataCopyPad(GmView(outFpGm + out_offset), UbView(out_float[outCurr], outFloatElems),
                             DataCopyExtParams(1, sizeof(float), 0, 0, 0));
             }
         }
