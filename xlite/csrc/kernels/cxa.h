@@ -14,6 +14,17 @@
 #include "softmax_attn_aiv.h"
 #include "cxa_aic_helper.h"
 
+// kernel_macro.h's GmView lives in its vec-only section, while this kernel's
+// Init and RunAic also compile on the cube side; raw GM members bind to
+// GlobalTensor views through this file-local twin instead.
+template <typename T>
+__aicore__ inline GlobalTensor<T> GmTensor(__gm__ T *gmPtr)
+{
+    GlobalTensor<T> t;
+    t.SetGlobalBuffer(gmPtr);
+    return t;
+}
+
 // CXA (C4A and C128A) attention kernel framework.
 //
 // Unified kernel covering two compress-KV cache layouts (dense flag); the SWA
@@ -64,11 +75,11 @@ public:
                                 uint32_t compressKCacheStride, uint32_t dense, GM_ADDR zeroGm)
     {
         KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-        this->q.SetGlobalBuffer((__gm__ Dtype *)q);
-        this->swaKCache.SetGlobalBuffer((__gm__ Dtype *)swaKCache);
-        this->compressKCache.SetGlobalBuffer((__gm__ Dtype *)compressKCache);
-        this->output.SetGlobalBuffer((__gm__ Dtype *)output);
-        this->zeroGm.SetGlobalBuffer((__gm__ Dtype *)zeroGm);
+        this->q = (__gm__ Dtype *)q;
+        this->swaKCache = (__gm__ Dtype *)swaKCache;
+        this->compressKCache = (__gm__ Dtype *)compressKCache;
+        this->output = (__gm__ Dtype *)output;
+        this->zeroGm = (__gm__ Dtype *)zeroGm;
 
         this->swaBlockTables = (__gm__ int32_t *)swaBlockTables;
         this->compressBlockTables = (__gm__ int32_t *)compressBlockTables;
@@ -107,16 +118,14 @@ public:
         // id on the AIC), so the AscendC form would desynchronize the
         // ping-pong scores split and the CrossCore (ffts) handshake.
         // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
-        this->scores[0].SetGlobalBuffer((__gm__ Dtype *)scores +
-                                        block_idx * XLITE_MAX_M0 * qkStride);
-        this->scores[1].SetGlobalBuffer((__gm__ Dtype *)scores +
-                                        block_idx * XLITE_MAX_M0 * qkStride +
-                                        block_num * XLITE_MAX_M0 * qkStride);
+        this->scores[0] = (__gm__ Dtype *)scores + block_idx * XLITE_MAX_M0 * qkStride;
+        this->scores[1] = (__gm__ Dtype *)scores + block_idx * XLITE_MAX_M0 * qkStride +
+                          block_num * XLITE_MAX_M0 * qkStride;
 
         this->svk0 =
             aicHelper.Init(nHeads, headDim, swaBlockSize, this->dense ? 0 : compressBlockSize,
                            swaKCacheStride, compressKCacheStride, windowSize, compressRatio,
-                           qkStride, swaSegWidth, this->dense, this->zeroGm);
+                           qkStride, swaSegWidth, this->dense, GmTensor(this->zeroGm));
     }
 
     __aicore__ inline void RunAic()
@@ -193,8 +202,9 @@ public:
                 int queryTaskOffset = queryStart + queryTaskStart;
 
                 GlobalTensor<Dtype> batchCompressKCache =
-                    dense ? compressKCache[(uint64_t)queryTaskOffset * compressKCacheStride]
-                          : compressKCache;
+                    dense ? GmTensor(compressKCache +
+                                     (uint64_t)queryTaskOffset * compressKCacheStride)
+                          : GmTensor(compressKCache);
 
                 // do queryIdx & (0, nHeads)'s QK
                 uint32_t mhOffset = queryTaskOffset * nHeads * headDim;
@@ -203,9 +213,10 @@ public:
                            " use %d temp buf: QK\n",
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, curr);
-                aicHelper.RunAicQK(q[mhOffset], swaKCache, batchCompressKCache, swaBt, compressBt,
-                                   absQueryStart, queryTaskLen, 0, calcLen, calcLen, maxSeqLen,
-                                   scores[curr], windowSize != 0);
+                aicHelper.RunAicQK(GmTensor(q + (uint64_t)mhOffset), GmTensor(swaKCache),
+                                   batchCompressKCache, swaBt, compressBt, absQueryStart,
+                                   queryTaskLen, 0, calcLen, calcLen, maxSeqLen,
+                                   GmTensor(scores[curr]), windowSize != 0);
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
 
                 if (needDoSV != 0) {
@@ -216,10 +227,11 @@ public:
                                " use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
-                    aicHelper.RunAicSV(scores[last], swaKCache, lastCompressKCache, lastSwaBt,
-                                       lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0,
-                                       lastCalcLen, lastCalcLen, maxSeqLen, output[lastMhOffset],
-                                       windowSize != 0);
+                    aicHelper.RunAicSV(GmTensor(scores[last]), GmTensor(swaKCache),
+                                       lastCompressKCache, lastSwaBt, lastCompressBt,
+                                       lastAbsQueryStart, lastQueryTaskLen, 0, lastCalcLen,
+                                       lastCalcLen, maxSeqLen,
+                                       GmTensor(output + (uint64_t)lastMhOffset), windowSize != 0);
                 }
 
                 lastBatchIdx = batchIdx;
@@ -248,9 +260,10 @@ public:
                        " use %d temp buf: SV\n",
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
-            aicHelper.RunAicSV(scores[last], swaKCache, lastCompressKCache, lastSwaBt,
-                               lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0, lastCalcLen,
-                               lastCalcLen, maxSeqLen, output[lastMhOffset], windowSize != 0);
+            aicHelper.RunAicSV(GmTensor(scores[last]), GmTensor(swaKCache), lastCompressKCache,
+                               lastSwaBt, lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0,
+                               lastCalcLen, lastCalcLen, maxSeqLen,
+                               GmTensor(output + (uint64_t)lastMhOffset), windowSize != 0);
         }
     }
 
@@ -358,15 +371,14 @@ public:
                     // expBuf aliases the Dtype scores buffer as fp32.
                     GlobalTensor<float> expBufGm = NullGmTensor<float>();
                     if (m0 <= (XLITE_MAX_M0 - 4)) {
-                        expBufGm.SetGlobalBuffer(
-                            (__gm__ float *)scores[curr][(m0 + subIdx * 2) * qkStride]
-                                .GetPhyAddr());
+                        expBufGm.SetGlobalBuffer((
+                            __gm__ float *)(scores[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride));
                     }
                     GlobalTensor<float> sinkGm;
                     sinkGm.SetGlobalBuffer(attnSink);
-                    RunAivSoftmax(scores[curr][qkOffset], expBufGm, nWorkCurCore, qkStride,
-                                  calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale, 0, 0,
-                                  NullGmTensor<int32_t>(), windowSize, winCalcLen,
+                    RunAivSoftmax(GmTensor(scores[curr] + qkOffset), expBufGm, nWorkCurCore,
+                                  qkStride, calcSoftmaxLen, outN, true, nWorkStart, nHeads, true,
+                                  scale, 0, 0, NullGmTensor<int32_t>(), windowSize, winCalcLen,
                                   compressRatio == 0 ? 1 : compressRatio, sinkGm, swaSegWidth);
                 } else {
                     GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
@@ -376,9 +388,10 @@ public:
                     GlobalTensor<float> sinkGm;
                     sinkGm.SetGlobalBuffer(attnSink);
                     RunAivSoftmaxPingPong(
-                        scores[curr][qkOffset], nWorkCurCore, qkStride, calcSoftmaxLen, outN, true,
-                        nWorkStart, nHeads, NullGmTensor<float>(), NullGmTensor<float>(), true,
-                        scale, 0, ncCalcLen > indexTopK ? indexTopK : 0, topkIndicesGm, windowSize,
+                        GmTensor(scores[curr] + qkOffset), nWorkCurCore, qkStride, calcSoftmaxLen,
+                        outN, true, nWorkStart, nHeads, NullGmTensor<float>(),
+                        NullGmTensor<float>(), true, scale, 0,
+                        ncCalcLen > indexTopK ? indexTopK : 0, topkIndicesGm, windowSize,
                         winCalcLen, compressRatio == 0 ? 1 : compressRatio, sinkGm, swaSegWidth);
                 }
 
@@ -401,12 +414,14 @@ public:
     }
 
 private:
-    GlobalTensor<Dtype> q;
-    GlobalTensor<Dtype> swaKCache;
-    GlobalTensor<Dtype> compressKCache;
-    GlobalTensor<Dtype> scores[PINGPONG_BUF_NUM];
-    GlobalTensor<Dtype> output;
-    GlobalTensor<Dtype> zeroGm;
+    // GM bindings stay raw pointers; views are bound at each use site via the
+    // file-local GmTensor helper above so the tensor positions stay compile-time.
+    __gm__ Dtype *q;
+    __gm__ Dtype *swaKCache;
+    __gm__ Dtype *compressKCache;
+    __gm__ Dtype *scores[PINGPONG_BUF_NUM];
+    __gm__ Dtype *output;
+    __gm__ Dtype *zeroGm;
 
     __gm__ int32_t *queryStartLoc;
     __gm__ int32_t *queryLens;
