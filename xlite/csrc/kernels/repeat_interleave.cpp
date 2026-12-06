@@ -42,20 +42,19 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     uint64_t nvRowBytes = (uint64_t)nVHeads * headBytes;
     uint64_t totalSegs = (uint64_t)numTokens * nVHeads;  // one segment per output head
 
-    // GM byte addressing rides on uint8_t element views (element == byte).
-    GlobalTensor<uint8_t> inGm;
-    GlobalTensor<uint8_t> outGm;
-    inGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(in));
-    outGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(out));
+    // GM byte addressing rides on raw __gm__ uint8_t pointers (element ==
+    // byte); views are pinned at each use site (GmView). The ping-pong staging
+    // halves stay raw __ubuf__ pointers (a6d49217 form) with the tensor view
+    // bound at each use site (UbView) so the position stays compile-time.
+    __gm__ uint8_t *inGm = reinterpret_cast<__gm__ uint8_t *>(in);
+    __gm__ uint8_t *outGm = reinterpret_cast<__gm__ uint8_t *>(out);
 
     // UB ping-pong staging. headBytes is small (<=512B), so a single segment
     // always fits; we keep two halves for read/write overlap.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
-    LocalTensor<uint8_t> dataBuf[PINGPONG] = {
-        LocalTensor<uint8_t>(TPosition::VECCALC, 0, halfBuf),
-        LocalTensor<uint8_t>(TPosition::VECCALC, halfBuf, halfBuf),
-    };
+    __ubuf__ uint8_t *dataBuf[PINGPONG] = {(__ubuf__ uint8_t *)(uintptr_t)0,
+                                           (__ubuf__ uint8_t *)(uintptr_t)halfBuf};
     // Cap a segment copy at halfBuf (defensive; headBytes <= halfBuf normally).
     uint32_t segBytes = headBytes;
     if (segBytes > halfBuf) {
@@ -82,13 +81,13 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
         if (hasPending) {
             uint32_t wbuf = 1 - curr;
             WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-            CopyUbufToGmAligned(outGm[pendDst], dataBuf[wbuf], pendSize);
+            CopyUbufToGmAligned(GmView(outGm + pendDst), UbView(dataBuf[wbuf], halfBuf), pendSize);
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
         }
 
         // Read this segment into dataBuf[curr] at offset 0.
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
-        CopyGmToUbufAligned(dataBuf[curr], inGm[src], segBytes);
+        CopyGmToUbufAligned(UbView(dataBuf[curr], halfBuf), GmView(inGm + src), segBytes);
         SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
 
         pendDst = dst;
@@ -101,7 +100,7 @@ __aicore__ inline void repeat_interleave_kernel(GM_ADDR in, GM_ADDR out, uint32_
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
         WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-        CopyUbufToGmAligned(outGm[pendDst], dataBuf[wbuf], pendSize);
+        CopyUbufToGmAligned(GmView(outGm + pendDst), UbView(dataBuf[wbuf], halfBuf), pendSize);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 
