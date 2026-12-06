@@ -77,19 +77,24 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     uint32_t fp32_rep = DIV_ROUND_UP(n_pad, VECTOR_MAX_NUM_OF_FP32);
 
     // UB layout: raw 0-based byte offsets, counts_buf additionally 32B
-    // aligned; each LocalTensor binds its offset through the (TPosition,
-    // addr, size) ctor without a TPipe. low0/low1 span [low | high] of their
-    // slot and low_fp32_buf spans [low_fp32_buf | merged_fp32], so the
-    // one-shot upcast below converts both halves (and fills both fp32
-    // destinations) in a single Cast.
+    // aligned; the single segments bind their offset through the (TPosition,
+    // addr, size) ctor with a constant position, while the ping-pong slots
+    // are raw __ubuf__ pointer arrays (a runtime-indexed LocalTensor array
+    // washes the tensor position) rebound at each use site via UbView
+    // (kernel_macro.h). No TPipe. low0/low1 span [low | high] of their slot
+    // and low_fp32_buf spans [low_fp32_buf | merged_fp32], so the one-shot
+    // upcast below converts both halves (and fills both fp32 destinations) in
+    // a single Cast.
     uint64_t off = 0;
-    LocalTensor<half> low0(TPosition::VECCALC, (uint32_t)off, 2 * n_pad);
+    __ubuf__ half *low_bufs[PINGPONG];
+    low_bufs[0] = reinterpret_cast<__ubuf__ half *>(off);
     off += n_pad * sizeof(half);
-    LocalTensor<half> high0(TPosition::VECCALC, (uint32_t)off, n_pad);
+    __ubuf__ half *high_bufs[PINGPONG];
+    high_bufs[0] = reinterpret_cast<__ubuf__ half *>(off);
     off += n_pad * sizeof(half);
-    LocalTensor<half> low1(TPosition::VECCALC, (uint32_t)off, 2 * n_pad);
+    low_bufs[1] = reinterpret_cast<__ubuf__ half *>(off);
     off += n_pad * sizeof(half);
-    LocalTensor<half> high1(TPosition::VECCALC, (uint32_t)off, n_pad);
+    high_bufs[1] = reinterpret_cast<__ubuf__ half *>(off);
     off += n_pad * sizeof(half);
     LocalTensor<float> low_fp32_buf(TPosition::VECCALC, (uint32_t)off, 2 * n_pad);
     off += n_pad * sizeof(float);
@@ -97,9 +102,10 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     off += n_pad * sizeof(float);
     LocalTensor<float> bias_buf(TPosition::VECCALC, (uint32_t)off, n_pad);
     off += n_pad * sizeof(float);
-    LocalTensor<bfloat16_t> out0(TPosition::VECCALC, (uint32_t)off, n_pad);
+    __ubuf__ bfloat16_t *out_bufs[PINGPONG];
+    out_bufs[0] = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
     off += n_pad * sizeof(bfloat16_t);
-    LocalTensor<bfloat16_t> out1(TPosition::VECCALC, (uint32_t)off, n_pad);
+    out_bufs[1] = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
     off += n_pad * sizeof(bfloat16_t);
     off = ROUND_UP(off, 32);
     uint32_t counts_pad = ROUND_UP(numExperts * sizeof(uint32_t), 32);
@@ -110,10 +116,6 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     // Single-row layout: 24B/elem on n_pad + the counts slice; the host mirrors
     // this as MSD_MERGE_DEQUANT_MAX_N (XliteOpMSDMergeDequant).
     assert(off <= UB_SIZE);
-
-    LocalTensor<half> low_bufs[PINGPONG] = {low0, low1};
-    LocalTensor<half> high_bufs[PINGPONG] = {high0, high1};
-    LocalTensor<bfloat16_t> out_bufs[PINGPONG] = {out0, out1};
 
     int event_id = 0;
 
@@ -164,16 +166,19 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         // two row copies.
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + event_id);
         if (n % VECTOR_MAX_NUM_OF_FP16 == 0) {  // n_pad(for cast) == n, only need one copy
-            CopyGmToUbufAligned(low_bufs[event_id], mergedGm[low_row_offset], 2 * n * sizeof(half));
+            CopyGmToUbufAligned(UbView(low_bufs[event_id], 2 * n_pad), mergedGm[low_row_offset],
+                                2 * n * sizeof(half));
         } else {
-            CopyGmToUbufAligned(low_bufs[event_id], mergedGm[low_row_offset], n * sizeof(half));
-            CopyGmToUbufAligned(high_bufs[event_id], mergedGm[high_row_offset], n * sizeof(half));
+            CopyGmToUbufAligned(UbView(low_bufs[event_id], 2 * n_pad), mergedGm[low_row_offset],
+                                n * sizeof(half));
+            CopyGmToUbufAligned(UbView(high_bufs[event_id], n_pad), mergedGm[high_row_offset],
+                                n * sizeof(half));
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
 
         // cast(Y_low, Y_high), fp16 -> fp32: one shot fills [low_fp32_buf | merged]
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
-        ConvertInput(low_fp32_buf, low_bufs[event_id], fp32_rep * 2);
+        ConvertInput(low_fp32_buf, UbView(low_bufs[event_id], 2 * n_pad), fp32_rep * 2);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + event_id);
         PipeBarrier<PIPE_V>();
 
@@ -213,13 +218,14 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
 
         // cast(merged) -> out_bufs (f32 -> bf16, round-to-nearest-even)
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + event_id);
-        ConvertOutput(out_bufs[event_id], merged_fp32, fp32_rep);
+        ConvertOutput(UbView(out_bufs[event_id], n_pad), merged_fp32, fp32_rep);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + event_id);
         PipeBarrier<PIPE_V>();
 
         // out_buf UB -> GM (output is [m, n]: write the merged result to row r).
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + event_id);
-        CopyUbufToGmAligned(outGm[row * n], out_bufs[event_id], n * sizeof(bfloat16_t));
+        CopyUbufToGmAligned(outGm[row * n], UbView(out_bufs[event_id], n_pad),
+                            n * sizeof(bfloat16_t));
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + event_id);
 
         event_id = 1 - event_id;
