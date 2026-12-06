@@ -54,13 +54,13 @@ public:
         // leave a count-mode/partial mask residue (mask state never self-restores).
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        stateGm.SetGlobalBuffer((__gm__ Dtype *)state);
-        inputGm.SetGlobalBuffer((__gm__ Dtype *)input);
-        weightGm.SetGlobalBuffer((__gm__ Dtype *)weight);
-        outputGm.SetGlobalBuffer((__gm__ Dtype *)output);
+        stateGm = (__gm__ Dtype *)state;
+        inputGm = (__gm__ Dtype *)input;
+        weightGm = (__gm__ Dtype *)weight;
+        outputGm = (__gm__ Dtype *)output;
         // cachedLens stays a raw __gm__ pointer (GdnStatePage consumes it); the
-        // page table is read through the stateIndicesGm tensor view.
-        stateIndicesGm.SetGlobalBuffer((__gm__ int32_t *)stateIndices);
+        // page table is read through GmView bindings.
+        stateIndicesGm = (__gm__ int32_t *)stateIndices;
         this->batch = batch;
         this->channels = channels;
         this->kernelDim = kernelDim;
@@ -75,55 +75,56 @@ public:
         this->stateBlockSize = stateBlockSize;
         this->aligned = aligned;
 
-        // UB slots bind via the (TPosition, addr, size) LocalTensor ctor at
-        // cumulative byte offsets.
+        // UB slots are raw __ubuf__ pointers at cumulative byte offsets; use
+        // sites pin constant-position views (UbView) so the tensor position
+        // stays compile-time.
         uint64_t off = 0;
-        w_raw = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        w_raw = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kMaxWin * sizeof(Dtype);
-        s_raw = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kRawLen);
+        s_raw = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kRawLen * sizeof(Dtype);
-        s_raw2 = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kRawLen);
+        s_raw2 = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kRawLen * sizeof(Dtype);
         if (off % 32 != 0) {
             off = (off + 31) / 32 * 32;
         }
-        w_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        w_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kMaxWin * sizeof(float);
-        s_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kRawLen);
+        s_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kRawLen * sizeof(float);
-        s_f2 = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kRawLen);
+        s_f2 = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kRawLen * sizeof(float);
-        win_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        win_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kMaxWin * sizeof(float);
-        acc_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        acc_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kMaxWin * sizeof(float);
-        r_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kBlock);
+        r_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kBlock * sizeof(float);
-        calc_buf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kBlock);
+        calc_buf = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kBlock * sizeof(float);
-        out_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kBlock);
+        out_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kBlock * sizeof(float);
-        out_buf = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kChanTile);
+        out_buf = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kChanTile * sizeof(Dtype);
         if (off % 32 != 0) {
             off = (off + 31) / 32 * 32;
         }
-        st_stage = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        st_stage = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kMaxWin * sizeof(Dtype);
         if (off % 32 != 0) {
             off = (off + 31) / 32 * 32;
         }
-        off_win = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, kMaxWin);
+        off_win = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += kMaxWin * sizeof(uint32_t);
-        off_k = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, kBlock);
+        off_k = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += kBlock * sizeof(uint32_t);
-        y_f = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kPrefillWin);
+        y_f = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kPrefillWin * sizeof(float);
-        inp_raw = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, kPrefillTile);
+        inp_raw = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += kPrefillT * kChanTile * sizeof(Dtype);
-        pre_acc = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kPrefillTile);
+        pre_acc = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kPrefillTile * sizeof(float);
-        pre_calc = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, kPrefillTile);
+        pre_calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += kPrefillTile * sizeof(float);
     }
 
@@ -134,15 +135,17 @@ public:
         // Shifted-window gather table: lane p = c*K+j reads
         //   j < K-1 -> s_f[p+1]      (state tap, shift by one lane in group)
         //   j = K-1 -> s_f[winLen+c] (appended input row)
+        // Raw UB stores: SetValue on a tensor view would re-arm the implicit
+        // per-write pipe handling around every element of the table.
         for (int p = 0; p < winLen; ++p) {
             int c = p / K;
             int j = p % K;
-            off_win.SetValue(p, (uint32_t)((j < K - 1) ? (uint32_t)(p + 1) * sizeof(float)
-                                                       : (uint32_t)(winLen + c) * sizeof(float)));
+            off_win[p] = (j < K - 1) ? (uint32_t)(p + 1) * sizeof(float)
+                                     : (uint32_t)(winLen + c) * sizeof(float);
         }
         // Tap-reduction table: lane c reads acc_f[c*K] (base advanced by j*4).
         for (int p = 0; p < kBlock; ++p) {
-            off_k.SetValue(p, (uint32_t)((uint32_t)(p * K) * sizeof(float)));
+            off_k[p] = (uint32_t)((uint32_t)(p * K) * sizeof(float));
         }
         // Hand the scalar-written tables to the V pipe.
         SetFlag<HardEvent::S_V>(EVENT_ID1);
@@ -196,32 +199,36 @@ public:
     // silu(out_f) -> 64 Dtype lanes at out_buf (out_f/calc_buf are 64-lane fp32).
     __aicore__ inline void SiLU64(bool roundConv = false)
     {
+        LocalTensor<float> outFUb = UbView(out_f, kBlock);
+        LocalTensor<float> calcBufUb = UbView(calc_buf, kBlock);
+        LocalTensor<Dtype> outBufUb = UbView(out_buf, kChanTile);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         if constexpr (!std::is_same<Dtype, float>::value) {
             if (roundConv) {
                 // Native Prefill uses conv1d followed by SiLU: the conv output
                 // is an activation-dtype tensor before evaluating SiLU.
-                ConvertOutput(out_buf, out_f, 1);
+                ConvertOutput(outBufUb, outFUb, 1);
                 XLITE_V_FENCE();
-                ConvertInput(out_f, out_buf, 1);
+                ConvertInput(outFUb, outBufUb, 1);
                 XLITE_V_FENCE();
             }
         }
         // Level-0 under the ambient full window: the count forms re-emitted the
         // mask dance per call (count=64 = one full 64-lane repeat).
-        Muls<float, false>(calc_buf, out_f, (float)-1.0, fullMask, (uint8_t)1,
+        Muls<float, false>(calcBufUb, outFUb, (float)-1.0, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp<float, false>(calc_buf, calc_buf, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+        Exp<float, false>(calcBufUb, calcBufUb, fullMask, (uint8_t)1,
+                          UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Adds<float, false>(calc_buf, calc_buf, (float)1.0, fullMask, (uint8_t)1,
+        Adds<float, false>(calcBufUb, calcBufUb, (float)1.0, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         if constexpr (std::is_same<Dtype, float>::value) {
-            Div<float, false>(out_buf, out_f, calc_buf, fullMask, (uint8_t)1,
+            Div<float, false>(outBufUb, outFUb, calcBufUb, fullMask, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         } else {
-            Div<float, false>(calc_buf, out_f, calc_buf, fullMask, (uint8_t)1,
+            Div<float, false>(calcBufUb, outFUb, calcBufUb, fullMask, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             // f32->Dtype downcast: CAST_NONE and CAST_RINT both denote
@@ -230,7 +237,7 @@ public:
             // CAST_RINT spelling.
             constexpr RoundMode kRound =
                 std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
-            Cast<Dtype, float, false>(out_buf, calc_buf, kRound, fullMask, (uint8_t)1,
+            Cast<Dtype, float, false>(outBufUb, calcBufUb, kRound, fullMask, (uint8_t)1,
                                       UnaryRepeatParams(1, 1, 4, 8));
         }
         PipeBarrier<PIPE_V>();
@@ -249,8 +256,10 @@ public:
     __aicore__ inline void GatherWeightCols(const LocalTensor<float> &dst)
     {
         int K = (int)kernelDim;
+        LocalTensor<float> wFUb = UbView(w_f, kMaxWin);
+        LocalTensor<uint32_t> offKUb = UbView(off_k, kBlock);
         for (int j = 0; j < K; ++j) {
-            Gather(dst[j * kBlock], w_f, off_k, (uint32_t)(j * sizeof(float)), kBlock);
+            Gather(dst[j * kBlock], wFUb, offKUb, (uint32_t)(j * sizeof(float)), kBlock);
         }
         PipeBarrier<PIPE_V>();
     }
@@ -263,8 +272,10 @@ public:
         int K = (int)kernelDim;
         int rows = K - 1;
         int id = buf == 0 ? EVENT_ID3 : EVENT_ID4;
-        LocalTensor<float> &sf = buf == 0 ? s_f : s_f2;
-        LocalTensor<Dtype> &sr = buf == 0 ? s_raw : s_raw2;
+        __ubuf__ float *sf = buf == 0 ? s_f : s_f2;
+        __ubuf__ Dtype *sr = buf == 0 ? s_raw : s_raw2;
+        LocalTensor<float> sfUb = UbView(sf, kRawLen);
+        LocalTensor<Dtype> srUb = UbView(sr, kRawLen);
 
         // Wait for the b-2 compute/writeback to release this buffer to MTE2.
         WaitFlag<HardEvent::MTE3_MTE2>(id);
@@ -274,29 +285,31 @@ public:
         // acceptance row; legacy/narrow tables retain resolved col0, row0.
         uint64_t rowBase = (uint64_t)b * tableRowStride;
         bool widened = cachedLens == nullptr && tableColumns > 4;
-        int32_t page = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 3)
-                               : GdnStatePage(stateIndicesGm, cachedLens, b, tableRowStride,
+        int32_t page = widened ? GmView(stateIndicesGm).GetValue(rowBase + tableColumns - 3)
+                               : GdnStatePage(GmView(stateIndicesGm), cachedLens, b, tableRowStride,
                                               tableColumns, stateBlockSize, aligned != 0);
-        int32_t readRow = widened ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
+        int32_t readRow = widened ? GmView(stateIndicesGm).GetValue(rowBase + tableColumns - 2) : 0;
         if (page > 0 && (uint32_t)page < numPages) {
             uint64_t pageBase = (uint64_t)page * statePageStride;
             if constexpr (std::is_same<Dtype, float>::value) {
                 for (int r = 0; r < rows; ++r) {
                     CopyGmToUbufAligned(
-                        sf[r * kChanTile],
-                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        sfUb[r * kChanTile],
+                        GmView(stateGm + pageBase + (uint64_t)(readRow + r) * stateRowStride + c0),
                         kChanTile * sizeof(float));
                 }
-                CopyGmToUbufAligned(sf[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
+                CopyGmToUbufAligned(sfUb[rows * kChanTile],
+                                    GmView(inputGm + (uint64_t)b * channels + c0),
                                     kChanTile * sizeof(float));
             } else {
                 for (int r = 0; r < rows; ++r) {
                     CopyGmToUbufAligned(
-                        sr[r * kChanTile],
-                        stateGm[pageBase + (uint64_t)(readRow + r) * stateRowStride + c0],
+                        srUb[r * kChanTile],
+                        GmView(stateGm + pageBase + (uint64_t)(readRow + r) * stateRowStride + c0),
                         kChanTile * sizeof(Dtype));
                 }
-                CopyGmToUbufAligned(sr[rows * kChanTile], inputGm[(uint64_t)b * channels + c0],
+                CopyGmToUbufAligned(srUb[rows * kChanTile],
+                                    GmView(inputGm + (uint64_t)b * channels + c0),
                                     kChanTile * sizeof(Dtype));
             }
         }
@@ -313,8 +326,15 @@ public:
         int K = (int)kernelDim;
         int rows = K - 1;
         int id = buf == 0 ? EVENT_ID3 : EVENT_ID4;
-        LocalTensor<float> &sf = buf == 0 ? s_f : s_f2;
-        LocalTensor<Dtype> &sr = buf == 0 ? s_raw : s_raw2;
+        __ubuf__ float *sf = buf == 0 ? s_f : s_f2;
+        __ubuf__ Dtype *sr = buf == 0 ? s_raw : s_raw2;
+        LocalTensor<float> sfUb = UbView(sf, kRawLen);
+        LocalTensor<Dtype> srUb = UbView(sr, kRawLen);
+        LocalTensor<float> winFUb = UbView(win_f, kMaxWin);
+        LocalTensor<float> calcBufUb = UbView(calc_buf, kBlock);
+        LocalTensor<float> outFUb = UbView(out_f, kBlock);
+        LocalTensor<Dtype> outBufUb = UbView(out_buf, kChanTile);
+        LocalTensor<Dtype> stStageUb = UbView(st_stage, kMaxWin);
 
         WaitFlag<HardEvent::MTE2_V>(id);  // staging loaded
 
@@ -322,10 +342,10 @@ public:
             assert(page <= 0 || (uint32_t)page < numPages);
             // Null/corrupt page: zero output, never touch cache storage. Level-0
             // under the ambient full window (count=64 = one full repeat).
-            Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+            Duplicate<float, false>(outFUb, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
             SiLU64();
-            CopyUbufToGmAligned(outputGm[(uint64_t)b * channels + c0], out_buf,
+            CopyUbufToGmAligned(GmView(outputGm + (uint64_t)b * channels + c0), outBufUb,
                                 kChanTile * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_MTE2>(id);  // buffer free (unused)
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
@@ -335,7 +355,7 @@ public:
 
         uint64_t pageBase = (uint64_t)page * statePageStride;
         if constexpr (!std::is_same<Dtype, float>::value) {
-            ConvUbToFloat(sr, kChanTile * K, sf);
+            ConvUbToFloat(srUb, kChanTile * K, sfUb);
             XLITE_V_FENCE();
         }
 
@@ -343,29 +363,29 @@ public:
         // ambient full window (count=64 = one full repeat per tap).
         for (int j = 0; j < K; ++j) {
             if (j == 0) {
-                Mul<float, false>(out_f, sf, win_f, fullMask, (uint8_t)1,
+                Mul<float, false>(outFUb, sfUb, winFUb, fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             } else {
-                Mul<float, false>(calc_buf, sf[j * kBlock], win_f[j * kBlock], fullMask, (uint8_t)1,
-                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Mul<float, false>(calcBufUb, sfUb[j * kBlock], winFUb[j * kBlock], fullMask,
+                                  (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Add<float, false>(out_f, out_f, calc_buf, fullMask, (uint8_t)1,
+                Add<float, false>(outFUb, outFUb, calcBufUb, fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
             PipeBarrier<PIPE_V>();
         }
 
         SiLU64();
-        CopyUbufToGmAligned(outputGm[(uint64_t)b * channels + c0], out_buf,
+        CopyUbufToGmAligned(GmView(outputGm + (uint64_t)b * channels + c0), outBufUb,
                             (uint32_t)(kChanTile * sizeof(Dtype)));
 
         if (updateState) {
             // New page rows are sf[kChanTile .. K*kChanTile) = [row1..,input].
             if constexpr (std::is_same<Dtype, float>::value) {
                 for (int r = 0; r < rows; ++r) {
-                    CopyUbufToGmAligned(stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        sf[(r + 1) * kChanTile],
-                                        (uint32_t)(kChanTile * sizeof(float)));
+                    CopyUbufToGmAligned(
+                        GmView(stateGm + pageBase + (uint64_t)r * stateRowStride + c0),
+                        sfUb[(r + 1) * kChanTile], (uint32_t)(kChanTile * sizeof(float)));
                 }
             } else {
                 // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
@@ -375,15 +395,15 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast<Dtype, float, false>(st_stage, sf[kChanTile], kRound, fullMask, (uint8_t)rows,
-                                          UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(stStageUb, sfUb[kChanTile], kRound, fullMask,
+                                          (uint8_t)rows, UnaryRepeatParams(1, 1, 4, 8));
                 XLITE_V_FENCE();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 for (int r = 0; r < rows; ++r) {
-                    CopyUbufToGmAligned(stateGm[pageBase + (uint64_t)r * stateRowStride + c0],
-                                        st_stage[r * kChanTile],
-                                        (uint32_t)(kChanTile * sizeof(Dtype)));
+                    CopyUbufToGmAligned(
+                        GmView(stateGm + pageBase + (uint64_t)r * stateRowStride + c0),
+                        stStageUb[r * kChanTile], (uint32_t)(kChanTile * sizeof(Dtype)));
                 }
             }
         }
@@ -408,9 +428,11 @@ public:
             return;
         }
         int totalTiles = (int)(channels / kChanTile);
-        // Weight column-gather table: column j lives at w_f[c*K + j].
+        // Weight column-gather table: column j lives at w_f[c*K + j]. Raw UB
+        // stores keep the S-pipe table writes free of SetValue's implicit
+        // per-write pipe handling.
         for (int c = 0; c < kBlock; ++c) {
-            off_k.SetValue(c, (uint32_t)((uint32_t)(c * K) * sizeof(float)));
+            off_k[c] = (uint32_t)((uint32_t)(c * K) * sizeof(float));
         }
         SetFlag<HardEvent::S_V>(EVENT_ID1);
         WaitFlag<HardEvent::S_V>(EVENT_ID1);
@@ -419,13 +441,15 @@ public:
             uint64_t c0 = (uint64_t)t * kChanTile;
             // Weight tile [64][K] -> w_f, loaded once per tile, reused across batch.
             if constexpr (std::is_same<Dtype, float>::value) {
-                DmaIn(weightGm[c0 * (uint64_t)K], w_f, (uint32_t)(kChanTile * K * sizeof(float)));
+                DmaIn(GmView(weightGm + c0 * (uint64_t)K), UbView(w_f, kMaxWin),
+                      (uint32_t)(kChanTile * K * sizeof(float)));
             } else {
-                DmaIn(weightGm[c0 * (uint64_t)K], w_raw, (uint32_t)(kChanTile * K * sizeof(Dtype)));
-                ConvUbToFloat(w_raw, kChanTile * K, w_f);
+                DmaIn(GmView(weightGm + c0 * (uint64_t)K), UbView(w_raw, kMaxWin),
+                      (uint32_t)(kChanTile * K * sizeof(Dtype)));
+                ConvUbToFloat(UbView(w_raw, kMaxWin), kChanTile * K, UbView(w_f, kMaxWin));
                 XLITE_V_FENCE();
             }
-            GatherWeightCols(win_f);
+            GatherWeightCols(UbView(win_f, kMaxWin));
 
             // Ping-pong staging: prefetch row b+1's history+input (MTE2) while
             // row b computes (V) and stores (MTE3). EVENT_ID3/ID4 gate the two
@@ -458,8 +482,10 @@ public:
         boundsGm.SetGlobalBuffer((__gm__ int32_t *)starts);
         hasInitialGm.SetGlobalBuffer((__gm__ int32_t *)initial);
         uint32_t K = kernelDim, rows = K - 1, tiles = channels / kChanTile;
+        // Raw UB stores keep the S-pipe table writes free of SetValue's implicit
+        // per-write pipe handling.
         for (int c = 0; c < kBlock; ++c) {
-            off_k.SetValue(c, (uint32_t)(c * K * sizeof(float)));
+            off_k[c] = (uint32_t)(c * K * sizeof(float));
         }
         // Hand the scalar-written table to V once for the whole prefill task loop.
         SetFlag<HardEvent::S_V>(EVENT_ID1);
@@ -476,12 +502,10 @@ public:
             const uint32_t convPageCol = tableColumns > 4 ? tableColumns - 3 : 0;
             int32_t start = boundsGm.GetValue(b);
             int32_t end = boundsGm.GetValue(b + 1);
-            int32_t page = stateIndicesGm.GetValue(rowBase + convPageCol);
-            int32_t readRow =
-                tableColumns > 1 ? stateIndicesGm.GetValue(rowBase + tableColumns - 2) : 0;
-            int32_t writeRows = tableColumns > 1
-                                    ? stateIndicesGm.GetValue(rowBase + tableColumns - 1)
-                                    : (int32_t)(K - 1);
+            int32_t page = stateIndicesGm[rowBase + convPageCol];
+            int32_t readRow = tableColumns > 1 ? stateIndicesGm[rowBase + tableColumns - 2] : 0;
+            int32_t writeRows =
+                tableColumns > 1 ? stateIndicesGm[rowBase + tableColumns - 1] : (int32_t)(K - 1);
             assert(start >= 0 && end >= start && (uint32_t)end <= tokens);
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
@@ -490,7 +514,8 @@ public:
                 assert(page <= 0 || (uint32_t)page < numPages);
                 // Null rows are exactly zero, independent of prior tile contents.
                 // Level-0 under the ambient full window (count=64 = one repeat).
-                Duplicate<float, false>(out_f, 0.0f, fullMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+                Duplicate<float, false>(UbView(out_f, kBlock), 0.0f, fullMask, (uint8_t)1,
+                                        (uint16_t)1, (uint8_t)8);
                 XLITE_V_FENCE();
                 if constexpr (!std::is_same<Dtype, float>::value) {
                     // f32->Dtype downcast: dav_c220 implements the CAST_NONE
@@ -498,18 +523,19 @@ public:
                     constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                      ? RoundMode::CAST_NONE
                                                      : RoundMode::CAST_RINT;
-                    Cast<Dtype, float, false>(out_buf, out_f, kRound, fullMask, (uint8_t)1,
+                    Cast<Dtype, float, false>(UbView(out_buf, kChanTile), UbView(out_f, kBlock),
+                                              kRound, fullMask, (uint8_t)1,
                                               UnaryRepeatParams(1, 1, 4, 8));
                 }
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 for (int32_t t = start; t < end; ++t) {
                     if constexpr (std::is_same<Dtype, float>::value) {
-                        CopyUbufToGmAligned(outputGm[(uint64_t)t * channels + c0], out_f,
-                                            kChanTile * sizeof(float));
+                        CopyUbufToGmAligned(GmView(outputGm + (uint64_t)t * channels + c0),
+                                            UbView(out_f, kBlock), kChanTile * sizeof(float));
                     } else {
-                        CopyUbufToGmAligned(outputGm[(uint64_t)t * channels + c0], out_buf,
-                                            kChanTile * sizeof(Dtype));
+                        CopyUbufToGmAligned(GmView(outputGm + (uint64_t)t * channels + c0),
+                                            UbView(out_buf, kChanTile), kChanTile * sizeof(Dtype));
                     }
                 }
                 // All stores read the same unchanged zero tile. Wait once,
@@ -519,33 +545,41 @@ public:
                 continue;
             }
             uint64_t pageBase = (uint64_t)page * statePageStride;
+            LocalTensor<float> yFUb = UbView(y_f, kPrefillWin);
+            LocalTensor<float> winFUb = UbView(win_f, kMaxWin);
+            LocalTensor<Dtype> inpRawUb = UbView(inp_raw, kPrefillTile);
+            LocalTensor<float> preAccUb = UbView(pre_acc, kPrefillTile);
+            LocalTensor<float> preCalcUb = UbView(pre_calc, kPrefillTile);
+            LocalTensor<Dtype> stStageUb = UbView(st_stage, kMaxWin);
             if constexpr (std::is_same<Dtype, float>::value) {
-                DmaIn(weightGm[c0 * K], w_f, kChanTile * K * sizeof(float));
+                DmaIn(GmView(weightGm + c0 * K), UbView(w_f, kMaxWin),
+                      kChanTile * K * sizeof(float));
             } else {
-                DmaIn(weightGm[c0 * K], w_raw, kChanTile * K * sizeof(Dtype));
-                ConvUbToFloat(w_raw, kChanTile * K, w_f);
+                DmaIn(GmView(weightGm + c0 * K), UbView(w_raw, kMaxWin),
+                      kChanTile * K * sizeof(Dtype));
+                ConvUbToFloat(UbView(w_raw, kMaxWin), kChanTile * K, UbView(w_f, kMaxWin));
                 XLITE_V_FENCE();
             }
-            GatherWeightCols(win_f);
+            GatherWeightCols(UbView(win_f, kMaxWin));
             // Initial history: y_f[0..rows-1] = x[start-(K-1)..start-1].
             if (hasInitialGm.GetValue(b)) {
                 if constexpr (std::is_same<Dtype, float>::value) {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
-                              y_f[r * kChanTile], kChanTile * sizeof(float));
+                        DmaIn(GmView(stateGm + pageBase + (readRow + r) * stateRowStride + c0),
+                              yFUb[r * kChanTile], kChanTile * sizeof(float));
                     }
                 } else {
                     for (uint32_t r = 0; r < rows; ++r) {
-                        DmaIn(stateGm[pageBase + (readRow + r) * stateRowStride + c0],
-                              s_raw[r * kChanTile], kChanTile * sizeof(Dtype));
+                        DmaIn(GmView(stateGm + pageBase + (readRow + r) * stateRowStride + c0),
+                              UbView(s_raw, kRawLen)[r * kChanTile], kChanTile * sizeof(Dtype));
                     }
-                    ConvUbToFloat(s_raw, rows * kChanTile, y_f);
+                    ConvUbToFloat(UbView(s_raw, kRawLen), rows * kChanTile, yFUb);
                     XLITE_V_FENCE();
                 }
             } else {
                 // Level-0 under the ambient full window (count = rows x 64-lane
                 // envelope).
-                Duplicate<float, false>(y_f, 0.0f, fullMask, (uint8_t)rows, (uint16_t)1,
+                Duplicate<float, false>(yFUb, 0.0f, fullMask, (uint8_t)rows, (uint16_t)1,
                                         (uint8_t)8);
                 PipeBarrier<PIPE_V>();
             }
@@ -564,14 +598,14 @@ public:
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
                 if constexpr (std::is_same<Dtype, float>::value) {
                     for (int i = 0; i < T; ++i) {
-                        CopyGmToUbufAligned(y_f[(rows + i) * kChanTile],
-                                            inputGm[(uint64_t)(t0 + i) * channels + c0],
+                        CopyGmToUbufAligned(yFUb[(rows + i) * kChanTile],
+                                            GmView(inputGm + (uint64_t)(t0 + i) * channels + c0),
                                             kChanTile * sizeof(float));
                     }
                 } else {
                     for (int i = 0; i < T; ++i) {
-                        CopyGmToUbufAligned(inp_raw[i * kChanTile],
-                                            inputGm[(uint64_t)(t0 + i) * channels + c0],
+                        CopyGmToUbufAligned(inpRawUb[i * kChanTile],
+                                            GmView(inputGm + (uint64_t)(t0 + i) * channels + c0),
                                             kChanTile * sizeof(Dtype));
                     }
                 }
@@ -579,7 +613,7 @@ public:
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
                 if constexpr (!std::is_same<Dtype, float>::value) {
-                    ConvUbToFloat(inp_raw, T * kChanTile, y_f[rows * kChanTile]);
+                    ConvUbToFloat(inpRawUb, T * kChanTile, yFUb[rows * kChanTile]);
                     XLITE_V_FENCE();
                 }
 
@@ -594,13 +628,14 @@ public:
                 uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
                 for (uint32_t j = 0; j < K; ++j) {
                     if (j == 0) {
-                        Mul<float, false>(pre_acc, y_f, win_f, maskFull, (uint8_t)T,
+                        Mul<float, false>(preAccUb, yFUb, winFUb, maskFull, (uint8_t)T,
                                           BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                     } else {
-                        Mul<float, false>(pre_calc, y_f[j * kChanTile], win_f[j * kBlock], maskFull,
-                                          (uint8_t)T, BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                        Mul<float, false>(preCalcUb, yFUb[j * kChanTile], winFUb[j * kBlock],
+                                          maskFull, (uint8_t)T,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 0));
                         PipeBarrier<PIPE_V>();
-                        Add<float, false>(pre_acc, pre_acc, pre_calc, maskFull, (uint8_t)T,
+                        Add<float, false>(preAccUb, preAccUb, preCalcUb, maskFull, (uint8_t)T,
                                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     }
                     PipeBarrier<PIPE_V>();
@@ -609,25 +644,25 @@ public:
                 // Prefill computes conv1d then SiLU on the activation dtype, so
                 // round-trip pre_acc through Dtype for non-float numerics parity.
                 if constexpr (!std::is_same<Dtype, float>::value) {
-                    ConvertOutput(inp_raw, pre_acc, (uint16_t)T);
+                    ConvertOutput(inpRawUb, preAccUb, (uint16_t)T);
                     XLITE_V_FENCE();
-                    ConvertInput(pre_acc, inp_raw, (uint16_t)T);
+                    ConvertInput(preAccUb, inpRawUb, (uint16_t)T);
                     XLITE_V_FENCE();
                 }
 
                 // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
                 // over the T*kChanTile lane envelope. Level-0 under the ambient
                 // full window (T repeats x 64 lanes; one repeat per token row).
-                Muls<float, false>(pre_calc, pre_acc, (float)-1.0, maskFull, (uint8_t)T,
+                Muls<float, false>(preCalcUb, preAccUb, (float)-1.0, maskFull, (uint8_t)T,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Exp<float, false>(pre_calc, pre_calc, maskFull, (uint8_t)T,
+                Exp<float, false>(preCalcUb, preCalcUb, maskFull, (uint8_t)T,
                                   UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Adds<float, false>(pre_calc, pre_calc, (float)1.0, maskFull, (uint8_t)T,
+                Adds<float, false>(preCalcUb, preCalcUb, (float)1.0, maskFull, (uint8_t)T,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Div<float, false>(pre_acc, pre_acc, pre_calc, maskFull, (uint8_t)T,
+                Div<float, false>(preAccUb, preAccUb, preCalcUb, maskFull, (uint8_t)T,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
 
@@ -636,17 +671,17 @@ public:
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     for (int i = 0; i < T; ++i) {
-                        CopyUbufToGmAligned(outputGm[(uint64_t)(t0 + i) * channels + c0],
-                                            pre_acc[i * kChanTile], kChanTile * sizeof(float));
+                        CopyUbufToGmAligned(GmView(outputGm + (uint64_t)(t0 + i) * channels + c0),
+                                            preAccUb[i * kChanTile], kChanTile * sizeof(float));
                     }
                 } else {
-                    ConvertOutput(inp_raw, pre_acc, (uint16_t)T);
+                    ConvertOutput(inpRawUb, preAccUb, (uint16_t)T);
                     XLITE_V_FENCE();
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     for (int i = 0; i < T; ++i) {
-                        CopyUbufToGmAligned(outputGm[(uint64_t)(t0 + i) * channels + c0],
-                                            inp_raw[i * kChanTile], kChanTile * sizeof(Dtype));
+                        CopyUbufToGmAligned(GmView(outputGm + (uint64_t)(t0 + i) * channels + c0),
+                                            inpRawUb[i * kChanTile], kChanTile * sizeof(Dtype));
                     }
                 }
                 // All output stores read pre_acc/inp_raw; wait once before the
@@ -660,20 +695,22 @@ public:
                 if (writeRows > (int32_t)rows) {
                     int32_t count = (int32_t)rows + T - 1;
                     for (int32_t i = 0; i < count; ++i) {
-                        const auto src = y_f[(i + 1) * kChanTile];
+                        const LocalTensor<float> src = yFUb[(i + 1) * kChanTile];
                         if constexpr (!std::is_same<Dtype, float>::value) {
-                            ConvertOutput(st_stage, src, 1);
+                            ConvertOutput(stStageUb, src, 1);
                             XLITE_V_FENCE();
                         }
                         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         uint64_t dstRow = (uint64_t)(t0 - start + i);
                         if constexpr (std::is_same<Dtype, float>::value) {
-                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
-                                                src, kChanTile * sizeof(float));
+                            CopyUbufToGmAligned(
+                                GmView(stateGm + pageBase + dstRow * stateRowStride + c0), src,
+                                kChanTile * sizeof(float));
                         } else {
-                            CopyUbufToGmAligned(stateGm[pageBase + dstRow * stateRowStride + c0],
-                                                st_stage, kChanTile * sizeof(Dtype));
+                            CopyUbufToGmAligned(
+                                GmView(stateGm + pageBase + dstRow * stateRowStride + c0),
+                                stStageUb, kChanTile * sizeof(Dtype));
                         }
                         FinishStore();
                     }
@@ -683,8 +720,8 @@ public:
                 // y_f[0..rows-1] = y_f[T .. T+rows-1]. Level-0 under the ambient
                 // full window (count=64 = one full repeat).
                 for (uint32_t r = 0; r < rows; ++r) {
-                    Adds<float, false>(y_f[r * kChanTile], y_f[((uint32_t)T + r) * kChanTile], 0.0f,
-                                       maskFull, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+                    Adds<float, false>(yFUb[r * kChanTile], yFUb[((uint32_t)T + r) * kChanTile],
+                                       0.0f, maskFull, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
             }
@@ -701,7 +738,7 @@ public:
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
-                Cast<Dtype, float, false>(st_stage, y_f, kRound, fullMask, (uint8_t)rows,
+                Cast<Dtype, float, false>(stStageUb, yFUb, kRound, fullMask, (uint8_t)rows,
                                           UnaryRepeatParams(1, 1, 4, 8));
                 XLITE_V_FENCE();
             }
@@ -709,11 +746,11 @@ public:
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             for (uint32_t r = 0; r < rows; ++r) {
                 if constexpr (std::is_same<Dtype, float>::value) {
-                    CopyUbufToGmAligned(stateGm[pageBase + r * stateRowStride + c0],
-                                        y_f[r * kChanTile], kChanTile * sizeof(float));
+                    CopyUbufToGmAligned(GmView(stateGm + pageBase + r * stateRowStride + c0),
+                                        yFUb[r * kChanTile], kChanTile * sizeof(float));
                 } else {
-                    CopyUbufToGmAligned(stateGm[pageBase + r * stateRowStride + c0],
-                                        st_stage[r * kChanTile], kChanTile * sizeof(Dtype));
+                    CopyUbufToGmAligned(GmView(stateGm + pageBase + r * stateRowStride + c0),
+                                        stStageUb[r * kChanTile], kChanTile * sizeof(Dtype));
                 }
             }
             FinishStore();
@@ -726,37 +763,40 @@ public:
     }
 
 private:
-    GlobalTensor<Dtype> stateGm;
-    GlobalTensor<Dtype> inputGm;
-    GlobalTensor<Dtype> weightGm;
-    GlobalTensor<Dtype> outputGm;
+    __gm__ Dtype *stateGm;
+    __gm__ Dtype *inputGm;
+    __gm__ Dtype *weightGm;
+    __gm__ Dtype *outputGm;
     // Paged state (vLLM GDN pages), request b at stateIndices[b] * statePageStride.
     // Layout 1: per-page [stateRows, channels] (stateRows = kernelDim-1). Layout 2: vLLM
     // SD merged page [stateRows, 3*channels], q|k|v interleaved per timestep row.
-    GlobalTensor<int32_t> stateIndicesGm;
+    __gm__ int32_t *stateIndicesGm;
     __gm__ int32_t *cachedLens;
     uint64_t tableRowStride;
     uint32_t tableColumns, stateBlockSize, aligned;
 
-    LocalTensor<Dtype> w_raw;
-    LocalTensor<Dtype> s_raw;
-    LocalTensor<Dtype> s_raw2;
-    LocalTensor<float> w_f;
-    LocalTensor<float> s_f;
-    LocalTensor<float> s_f2;
-    LocalTensor<float> win_f;
-    LocalTensor<float> acc_f;
-    LocalTensor<float> r_f;
-    LocalTensor<float> calc_buf;
-    LocalTensor<float> out_f;
-    LocalTensor<Dtype> out_buf;
-    LocalTensor<Dtype> st_stage;
-    LocalTensor<uint32_t> off_win;
-    LocalTensor<uint32_t> off_k;
-    LocalTensor<float> y_f;
-    LocalTensor<Dtype> inp_raw;
-    LocalTensor<float> pre_acc;
-    LocalTensor<float> pre_calc;
+    // UB slots as raw __ubuf__ pointers; use sites pin constant-position views
+    // (UbView) so the tensor position stays compile-time. off_win/off_k are
+    // scalar-written tables and use raw stores/loads.
+    __ubuf__ Dtype *w_raw;
+    __ubuf__ Dtype *s_raw;
+    __ubuf__ Dtype *s_raw2;
+    __ubuf__ float *w_f;
+    __ubuf__ float *s_f;
+    __ubuf__ float *s_f2;
+    __ubuf__ float *win_f;
+    __ubuf__ float *acc_f;
+    __ubuf__ float *r_f;
+    __ubuf__ float *calc_buf;
+    __ubuf__ float *out_f;
+    __ubuf__ Dtype *out_buf;
+    __ubuf__ Dtype *st_stage;
+    __ubuf__ uint32_t *off_win;
+    __ubuf__ uint32_t *off_k;
+    __ubuf__ float *y_f;
+    __ubuf__ Dtype *inp_raw;
+    __ubuf__ float *pre_acc;
+    __ubuf__ float *pre_calc;
 
     uint32_t batch;
     uint32_t channels;
