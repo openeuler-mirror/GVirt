@@ -89,22 +89,22 @@ __aicore__ __inline__ void rope_complex_and_cache(
 
     int maxCnt = 256;
     uint64_t off = 0;
-    // Buffers consumed by the GatherMask primitives keep their __ubuf__
-    // pointers (the KmUbView hoist below dereferences them); everything else
-    // binds a LocalTensor at that address.
-    LocalTensor<Dtype> inputUb0(TPosition::VECCALC, (uint32_t)off, totalInputBytes / sizeof(Dtype));
+    // The token-loop ping-pong buffers stay raw __ubuf__ pointers (a6d49217
+    // form); views are pinned at each use site (UbView) so the tensor position
+    // stays compile-time. Buffers consumed by the GatherMask primitives keep
+    // their __ubuf__ pointers (the KmUbView hoist below dereferences them);
+    // everything else binds a LocalTensor at that address.
+    __ubuf__ Dtype *inputUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
-    LocalTensor<Dtype> inputUb1(TPosition::VECCALC, (uint32_t)off, totalInputBytes / sizeof(Dtype));
+    __ubuf__ Dtype *inputUb1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
     __ubuf__ float *freqs0 = reinterpret_cast<UBA(float)>(off);
-    LocalTensor<float> freqsUb0(TPosition::VECCALC, (uint32_t)off, freqsBytes / sizeof(float));
     off += ROUND_UP(freqsBytes, VECTOR_MAX_BYTESIZE);
     __ubuf__ float *freqs1 = reinterpret_cast<UBA(float)>(off);
-    LocalTensor<float> freqsUb1(TPosition::VECCALC, (uint32_t)off, freqsBytes / sizeof(float));
     off += ROUND_UP(freqsBytes, VECTOR_MAX_BYTESIZE);
-    LocalTensor<Dtype> outUb0(TPosition::VECCALC, (uint32_t)off, totalInputBytes / sizeof(Dtype));
+    __ubuf__ Dtype *outUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
-    LocalTensor<Dtype> outUb1(TPosition::VECCALC, (uint32_t)off, totalInputBytes / sizeof(Dtype));
+    __ubuf__ Dtype *outUb1 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
     LocalTensor<Dtype> vRemainUb(TPosition::VECCALC, (uint32_t)off,
                                  totalVRemainBytes / sizeof(Dtype));
@@ -156,10 +156,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
     // layout below the guard line (UB_GATHERMASK_GUARD, kernel_macro.h).
     assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
 
-    LocalTensor<Dtype> inputUb[2] = {inputUb0, inputUb1};
-    LocalTensor<Dtype> outUb[2] = {outUb0, outUb1};
-    LocalTensor<float> freqsUb[2] = {freqsUb0, freqsUb1};
+    // Token-loop ping-pong arrays as raw pointers; the element counts feed the
+    // use-site UbView bindings.
+    __ubuf__ Dtype *inputUb[2] = {inputUb0, inputUb1};
+    __ubuf__ Dtype *outUb[2] = {outUb0, outUb1};
     __ubuf__ float *freqs[2] = {freqs0, freqs1};
+    const uint32_t headElems = (uint32_t)(totalInputBytes / sizeof(Dtype));
+    const uint32_t freqsElems = (uint32_t)(freqsBytes / sizeof(float));
 
     // GatherMask u32 views over the raw fp32 buffers, constructed once here
     // (KmUbView stays out of the token loop); the gathers below reuse them.
@@ -168,8 +171,7 @@ __aicore__ __inline__ void rope_complex_and_cache(
     LocalTensor<uint32_t> xEvenU32 = KmUbView((__ubuf__ uint32_t *)x_even, totalRepeat * 64);
     LocalTensor<uint32_t> xOddU32 = KmUbView((__ubuf__ uint32_t *)x_odd, totalRepeat * 64);
     LocalTensor<uint32_t> inOutU32View = KmUbView((__ubuf__ uint32_t *)inOutFP32, totalRepeat * 64);
-    LocalTensor<uint32_t> freqsU32[2] = {KmUbView((__ubuf__ uint32_t *)freqs[0], repeat * 64),
-                                         KmUbView((__ubuf__ uint32_t *)freqs[1], repeat * 64)};
+    __ubuf__ uint32_t *freqsU32[2] = {(__ubuf__ uint32_t *)freqs[0], (__ubuf__ uint32_t *)freqs[1]};
 
     // ropeDim == 64 aligns the flat table rows with heads, so one multi-repeat vgather
     // plus one vconv interleaves the whole token, replacing the per-head
@@ -198,18 +200,15 @@ __aicore__ __inline__ void rope_complex_and_cache(
     LocalTensor<uint32_t> interleavedU32(TPosition::VECCALC, (uint32_t)interleavedAddr,
                                          totalRopeFPBytes / sizeof(uint32_t));
 
-    GlobalTensor<Dtype> inputGm, outputGm, vcacheGm;
-    GlobalTensor<float> freqsGm;
-    GlobalTensor<uint64_t> positionGm;
-    GlobalTensor<uint32_t> slotMappingGm;
-    // Null GM formals are bound as-is (dequant precedent): the views are only
+    // GM bases: raw __gm__ pointers; views are pinned at each use site (GmView).
+    // Null GM formals are bound as-is (dequant precedent): the pointers are only
     // dereferenced behind the matching need_v_cache / output_ptr guards below.
-    inputGm.SetGlobalBuffer((__gm__ Dtype *)input_ptr);
-    outputGm.SetGlobalBuffer((__gm__ Dtype *)output_ptr);
-    freqsGm.SetGlobalBuffer((__gm__ float *)freqs_ptr);
-    positionGm.SetGlobalBuffer((__gm__ uint64_t *)position);
-    vcacheGm.SetGlobalBuffer((__gm__ Dtype *)vcache);
-    slotMappingGm.SetGlobalBuffer((__gm__ uint32_t *)slot_mapping);
+    __gm__ Dtype *inputGm = reinterpret_cast<__gm__ Dtype *>(input_ptr);
+    __gm__ Dtype *outputGm = reinterpret_cast<__gm__ Dtype *>(output_ptr);
+    __gm__ float *freqsGm = reinterpret_cast<__gm__ float *>(freqs_ptr);
+    __gm__ uint64_t *positionGm = reinterpret_cast<__gm__ uint64_t *>(position);
+    __gm__ Dtype *vcacheGm = reinterpret_cast<__gm__ Dtype *>(vcache);
+    __gm__ uint32_t *slotMappingGm = reinterpret_cast<__gm__ uint32_t *>(slot_mapping);
 
     int taskNum = nTokens;
     if (nextCoreOffset) {
@@ -277,10 +276,10 @@ __aicore__ __inline__ void rope_complex_and_cache(
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
             uint32_t posBytes = (uint32_t)(remain * sizeof(uint64_t));
-            CopyGmToUbufAligned(positionUb, positionGm[token_idx], posBytes);
+            CopyGmToUbufAligned(positionUb, GmView(positionGm + token_idx), posBytes);
             if (need_v_cache) {
                 uint32_t slotBytes = (uint32_t)(remain * sizeof(uint32_t));
-                CopyGmToUbufAligned(slotMappingUb, slotMappingGm[token_idx], slotBytes);
+                CopyGmToUbufAligned(slotMappingUb, GmView(slotMappingGm + token_idx), slotBytes);
             }
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -295,23 +294,23 @@ __aicore__ __inline__ void rope_complex_and_cache(
         }
 
         // rope source/output point at the rope region within the head.
-        LocalTensor<Dtype> ropeIn = fullHeadLoad ? inputUb[curr][offset] : inputUb[curr];
-        LocalTensor<Dtype> ropeOut = fullHeadLoad ? outUb[curr][offset] : outUb[curr];
-        GlobalTensor<Dtype> inputView =
-            inputGm[(uint64_t)token_idx * totalShape1 + (fullHeadLoad ? 0 : offset)];
-        GlobalTensor<Dtype> outputView = outputGm[(uint64_t)token_idx * totalOutShape1 + outOffset];
-        GlobalTensor<float> freqsView = freqsGm[pos_per_row * ropeDim];
+        __ubuf__ Dtype *ropeIn = fullHeadLoad ? inputUb[curr] + offset : inputUb[curr];
+        __ubuf__ Dtype *ropeOut = fullHeadLoad ? outUb[curr] + offset : outUb[curr];
+        __gm__ Dtype *inputView =
+            inputGm + (uint64_t)token_idx * totalShape1 + (fullHeadLoad ? 0 : offset);
+        __gm__ Dtype *outputView = outputGm + (uint64_t)token_idx * totalOutShape1 + outOffset;
+        __gm__ float *freqsView = freqsGm + pos_per_row * ropeDim;
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         // input GM -> UB (nBurst = nLocalHeads, per-head srcGap = srcStride)
         DataCopy(
-            inputUb[curr], inputView,
+            UbView(inputUb[curr], headElems), GmView(inputView),
             DataCopyParams((uint16_t)nLocalHeads, (uint16_t)input_blocks, (uint16_t)srcStride, 0));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
         // freqs GM -> UB
-        CopyGmToUbufAligned(freqsUb[curr], freqsView, freqsBytes);
+        CopyGmToUbufAligned(UbView(freqs[curr], freqsElems), GmView(freqsView), freqsBytes);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
 
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
@@ -322,16 +321,17 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // restore / full-mask sets on later ones - no vector op between the
         // loop top and here re-programs the register).
         Cast<float, Dtype, false>(
-            inOutUb, ropeIn, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
+            inOutUb, UbView(ropeIn, headElems), RoundMode::CAST_NONE, fullMask,
+            (uint8_t)nLocalHeads,
             UnaryRepeatParams{1, 1, (uint8_t)rope_blocks, (uint8_t)input_blocks});
         // stash remain (rope-after when offset!=0, rope-before when offset==0) for writeback.
         if (fullHeadLoad) {
             if (offset == 0) {
-                DataCopy(vRemainUb, inputUb[curr][ropeDim],
+                DataCopy(vRemainUb, UbView(inputUb[curr], headElems)[ropeDim],
                          DataCopyParams((uint16_t)nLocalHeads, (uint16_t)remain_blocks,
                                         (uint16_t)remainStride, 0));
             } else {
-                DataCopy(vRemainUb, inputUb[curr],
+                DataCopy(vRemainUb, UbView(inputUb[curr], headElems),
                          DataCopyParams((uint16_t)nLocalHeads, (uint16_t)remain_blocks,
                                         (uint16_t)remainStride, 0));
             }
@@ -350,9 +350,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
 #if defined(__DAV_C220_VEC__)
         // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);
-        KmGatherMask(cosU32, freqsU32[curr], (uint8_t)1,
+        KmGatherMask(cosU32, KmUbView(freqsU32[curr], repeat * 64), (uint8_t)1,
                      GatherMaskParams(1, (uint16_t)repeat, 8, 0));
-        KmGatherMask(sinU32, freqsU32[curr], (uint8_t)2,
+        KmGatherMask(sinU32, KmUbView(freqsU32[curr], repeat * 64), (uint8_t)2,
                      GatherMaskParams(1, (uint16_t)repeat, 8, 0));
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 
@@ -458,12 +458,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
                 PipeBarrier<PIPE_V>();
                 if constexpr (std::is_same_v<Dtype, float16_t>) {
                     Cast<Dtype, float, false>(
-                        ropeOut, interleavedUb, RoundMode::CAST_NONE, fullMask,
+                        UbView(ropeOut, headElems), interleavedUb, RoundMode::CAST_NONE, fullMask,
                         (uint8_t)totalRepeat,
                         UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
                 } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
                     Cast<Dtype, float, false>(
-                        ropeOut, interleavedUb, RoundMode::CAST_RINT, fullMask,
+                        UbView(ropeOut, headElems), interleavedUb, RoundMode::CAST_RINT, fullMask,
                         (uint8_t)totalRepeat,
                         UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
                 }
@@ -483,13 +483,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
                     PipeBarrier<PIPE_V>();
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
                         Cast<Dtype, float, false>(
-                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_NONE, headMask,
-                            (uint8_t)1,
+                            UbView(ropeOut, headElems)[h * ropeDim], interleavedUb,
+                            RoundMode::CAST_NONE, headMask, (uint8_t)1,
                             UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
                         Cast<Dtype, float, false>(
-                            ropeOut[h * ropeDim], interleavedUb, RoundMode::CAST_RINT, headMask,
-                            (uint8_t)1,
+                            UbView(ropeOut, headElems)[h * ropeDim], interleavedUb,
+                            RoundMode::CAST_RINT, headMask, (uint8_t)1,
                             UnaryRepeatParams(1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks));
                     }
                     PipeBarrier<PIPE_V>();
@@ -501,21 +501,23 @@ __aicore__ __inline__ void rope_complex_and_cache(
             // restore left (the doRotate Muls above read and keep it).
             if constexpr (std::is_same_v<Dtype, float16_t>) {
                 Cast<Dtype, float, false>(
-                    ropeOut, inOutUb, RoundMode::CAST_NONE, fullMask, (uint8_t)nLocalHeads,
+                    UbView(ropeOut, headElems), inOutUb, RoundMode::CAST_NONE, fullMask,
+                    (uint8_t)nLocalHeads,
                     UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
             } else if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
                 Cast<Dtype, float, false>(
-                    ropeOut, inOutUb, RoundMode::CAST_RINT, fullMask, (uint8_t)nLocalHeads,
+                    UbView(ropeOut, headElems), inOutUb, RoundMode::CAST_RINT, fullMask,
+                    (uint8_t)nLocalHeads,
                     UnaryRepeatParams{1, 1, (uint8_t)input_blocks, (uint8_t)rope_blocks});
             }
         }
         if (fullHeadLoad) {
             if (offset == 0) {
-                DataCopy(outUb[curr][ropeDim], vRemainUb,
+                DataCopy(UbView(outUb[curr], headElems)[ropeDim], vRemainUb,
                          DataCopyParams((uint16_t)nLocalHeads, (uint16_t)remain_blocks, 0,
                                         (uint16_t)remainStride));
             } else {
-                DataCopy(outUb[curr], vRemainUb,
+                DataCopy(UbView(outUb[curr], headElems), vRemainUb,
                          DataCopyParams((uint16_t)nLocalHeads, (uint16_t)remain_blocks, 0,
                                         (uint16_t)remainStride));
             }
@@ -530,8 +532,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
             // reads the full ambient mask (every writeback path above leaves
             // the full window: the flat Gather's full-mask set, the per-head
             // loop's restore, or the pair-math reset).
-            Cast<float, Dtype, false>(rotateFp32Ub, outUb[curr], RoundMode::CAST_NONE, fullMask,
-                                      (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 4));
+            Cast<float, Dtype, false>(rotateFp32Ub, UbView(outUb[curr], headElems),
+                                      RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
+                                      UnaryRepeatParams(1, 1, 8, 4));
             PipeBarrier<PIPE_V>();
             Muls<float, false>(rotateFp32Ub, rotateFp32Ub, rotateScale, fullMask,
                                (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 8, 8));
@@ -540,11 +543,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
             // round-to-nearest-even; the split exists because dav_c220
             // implements CAST_NONE only for the f32->fp16 pair.
             if constexpr (std::is_same_v<Dtype, bfloat16_t>) {
-                Cast<Dtype, float, false>(outUb[curr], rotateFp32Ub, RoundMode::CAST_RINT, fullMask,
-                                          (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
+                                          RoundMode::CAST_RINT, fullMask, (uint8_t)rotateRepeat,
+                                          UnaryRepeatParams(1, 1, 4, 8));
             } else if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast<Dtype, float, false>(outUb[curr], rotateFp32Ub, RoundMode::CAST_NONE, fullMask,
-                                          (uint8_t)rotateRepeat, UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(UbView(outUb[curr], headElems), rotateFp32Ub,
+                                          RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
+                                          UnaryRepeatParams(1, 1, 4, 8));
             }
             PipeBarrier<PIPE_V>();
         }
@@ -566,19 +571,20 @@ __aicore__ __inline__ void rope_complex_and_cache(
             // so skip the paged write; the event/curr pingpong still advances. No-op on real path.
             if (slot_idx != 0xFFFFFFFF) {
                 // flat slot = block * block_size + offsetInBlock; vcacheStride is the dim-0 pitch
-                GlobalTensor<Dtype> vcacheView =
-                    vcacheGm[(uint64_t)(slot_idx / block_size) *
-                                 MAX(vcacheStride, block_size * nLocalHeads * vdim) +
-                             (uint64_t)(slot_idx % block_size) * nLocalHeads * vdim];
-                CopyUbufToGmAligned(vcacheView, outUb[curr], vCacheBytes);
+                __gm__ Dtype *vcacheView = vcacheGm +
+                                           (uint64_t)(slot_idx / block_size) *
+                                               MAX(vcacheStride, block_size * nLocalHeads * vdim) +
+                                           (uint64_t)(slot_idx % block_size) * nLocalHeads * vdim;
+                CopyUbufToGmAligned(GmView(vcacheView), UbView(outUb[curr], headElems),
+                                    vCacheBytes);
             }
             if (output_ptr != nullptr) {
-                DataCopy(outputView, ropeOut,
+                DataCopy(GmView(outputView), UbView(ropeOut, headElems),
                          DataCopyParams((uint16_t)nLocalHeads, (uint16_t)output_blocks, 0,
                                         (uint16_t)dstStride));
             }
         } else {
-            DataCopy(outputView, outUb[curr],
+            DataCopy(GmView(outputView), UbView(outUb[curr], headElems),
                      DataCopyParams((uint16_t)nLocalHeads, (uint16_t)input_blocks, 0,
                                     (uint16_t)dstStride));
         }
