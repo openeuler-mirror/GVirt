@@ -125,8 +125,9 @@ mla_v2/flash）AIC↔AIV 走 ffts 握手，**两侧必须同一几何形态**—
 **机理**：count 形态（`Op(dst, src..., count)`）内部 = `set_mask_count() + set_vector_mask(0,count)
 + 指令 + set_mask_norm() + set_vector_mask(-1,-1)`，短向量 op 上占 scalar pipe 主导。Level-0
 形态（`Op(..., mask, repeat, RepeatParams)`）的 `isSetMask=false` 跳过掩码编程、直接读调用方
-寄存器；count 对齐（N%lanes==0、repeat≤255）即可等价转换。API 面：`isSetMask` 只在 Level-0
-全家族公开；binary_scalar 的 count 形态跨架构安全；Compare 族完全不编程掩码。
+寄存器；count 对齐（N%lanes==0、repeat≤255）即可等价转换。API 面：`isSetMask=false` 仅在
+Level-0 形态可用——binary_scalar 的 count 形态虽公开该模板参数，false 路径却忽略 count、
+仅按默认步距做 1 次 repeat（不可用）；其 count 形态本身跨架构安全；Compare 族完全不编程掩码。
 
 **纪律**（sigmoid_topk.h 的 Run 入口钉置与 CalcScores Level-0 链是现行正例）：
 
