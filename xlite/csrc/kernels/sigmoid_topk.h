@@ -457,8 +457,8 @@ public:
 
         // Pattern 2 extracts the topK index payload from the fully merged
         // (score, index) run under the pinned full mask; both fork paths
-        // leave the ambient untouched (see kernel_macro.h: KmGatherMask /
-        // KmGatherMaskDintlv).
+        // exit with the ambient at the full mask (see kernel_macro.h:
+        // KmGatherMask / KmGatherMaskDintlv).
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
                      GatherMaskParams(1, 1, 8, 0));

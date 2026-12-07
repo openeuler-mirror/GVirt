@@ -301,8 +301,8 @@ public:
                      UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)1,
                      GatherMaskParams(1, 1, 8, 0));
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>(weightsTopKUb, indicesTopKUb, (__ubuf__ uint32_t *)topSort,
-                                       1);
+        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)weightsTopKUb, indicesTopKUb,
+                                       (__ubuf__ uint32_t *)topSort, 1);
 #endif
         PipeBarrier<PIPE_V>();
         // weights.sum(dim=-1, keepdim=True)
