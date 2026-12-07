@@ -1326,8 +1326,7 @@ public:
                 // Mixed-dtype window (float* <- uint32_t*): lastSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    lastSortUb.ReinterpretCast<uint32_t>(),
-                    GmView(lastTopkGm + (uint32_t)(idx * 2 * topK)),
+                    lastSortUb.ReinterpretCast<uint32_t>(), lastTopk[(uint32_t)(idx * 2 * topK)],
                     DataCopyExtParams(1, (uint32_t)(lastSortLen * 2 * sizeof(uint32_t)), 0, 0, 0),
                     DataCopyPadExtParams<uint32_t>());
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
@@ -1361,8 +1360,7 @@ public:
                 // Mixed-dtype window (uint32_t* <- float*): totalSort's u32 view keeps
                 // the DataCopyPad same-dtype; b32 primitive (same bytes).
                 DataCopyPad(
-                    GmView(lastTopkGm + (uint32_t)(idx * topK * 2)),
-                    totalSortUb.ReinterpretCast<uint32_t>(),
+                    lastTopk[(uint32_t)(idx * topK * 2)], totalSortUb.ReinterpretCast<uint32_t>(),
                     DataCopyExtParams(1, (uint32_t)(MIN(topK, totalSortLen) * 2 * sizeof(uint32_t)),
                                       0, 0, 0));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID2);  // release `totalSort`
@@ -1491,7 +1489,7 @@ public:
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
                 // b32 primitive (same bytes).
-                DataCopyPad(GmView(topkIndicesGm + (uint32_t)(idx * outStride)), outUb,
+                DataCopyPad(topkIndices[(uint32_t)(idx * outStride)], outUb,
                             DataCopyExtParams(1, outStride * sizeof(uint32_t), 0, 0, 0));
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // release `out[curr]`
                 if (candidateMode == 1) {
