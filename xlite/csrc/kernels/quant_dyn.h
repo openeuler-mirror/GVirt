@@ -238,7 +238,7 @@ private:
                     Abs<float, false>(UbView(xAbs, kPad), UbView(xf32, rowElems)[i * kPad],
                                       fullMask, (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    ReduceMax(UbView(xAbs, kPad), UbView(xAbs, kPad), kSize);
+                    ReduceMax(xAbs, xAbs, kSize);
                     // move the scalar result to rowAbs[i]: ReduceMax's dst needs a k-sized
                     // scratch, so reduce in place; chunk 0 copies lane 0 into the slot
                     // with a lane-0-only Max, later chunks merge into it. Explicit
@@ -443,7 +443,7 @@ private:
             Abs<float, false>(UbView(this->s_xAbs, kPad), UbView(this->s_xf32, kPad), fullMask,
                               (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            ReduceMax(UbView(this->s_xAbs, kPad), UbView(this->s_xAbs, kPad), kSize);
+            ReduceMax(this->s_xAbs, this->s_xAbs, kSize);
             // lane-0-only Max (scalar merge into the slot): explicit 1-lane mask
             // window around a Level-0 isSetMask=false Max, then ResetMask
             // restores the full-mask env the neighbouring isSetMask=false

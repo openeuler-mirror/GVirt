@@ -142,7 +142,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
         Abs<float, false>(absValuesUb, qRowF32Ub, fullMask, (uint8_t)calcRepeat,
                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        ReduceMax(absValuesUb, absValuesUb, dim);
+        ReduceMax(reinterpret_cast<__ubuf__ float *>(absValuesUb.GetPhyAddr()),
+                  reinterpret_cast<__ubuf__ float *>(absValuesUb.GetPhyAddr()), dim);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the ReduceMax result.

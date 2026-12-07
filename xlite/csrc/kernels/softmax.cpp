@@ -15,15 +15,11 @@
 SOFTMAX_FUNC_DEFINE(float16_t);
 SOFTMAX_FUNC_DEFINE(bfloat16_t);
 
-#define SOFTMAX_LONG_FUNC_DEFINE(Dtype)                                         \
-    extern "C" __global__ __aicore__ void softmax_long_##Dtype(                 \
-        GM_ADDR x, GM_ADDR expBuf, uint32_t m, uint32_t n, uint32_t contextLen) \
-    {                                                                           \
-        GlobalTensor<Dtype> xGm;                                                \
-        xGm.SetGlobalBuffer((__gm__ Dtype *)x);                                 \
-        GlobalTensor<float> expBufGm;                                           \
-        expBufGm.SetGlobalBuffer((__gm__ float *)expBuf);                       \
-        RunAivSoftmaxLong(xGm, expBufGm, m, n, contextLen);                     \
+#define SOFTMAX_LONG_FUNC_DEFINE(Dtype)                                                 \
+    extern "C" __global__ __aicore__ void softmax_long_##Dtype(                         \
+        GM_ADDR x, GM_ADDR expBuf, uint32_t m, uint32_t n, uint32_t contextLen)         \
+    {                                                                                   \
+        RunAivSoftmaxLong((__gm__ Dtype *)x, (__gm__ float *)expBuf, m, n, contextLen); \
     }
 
 SOFTMAX_LONG_FUNC_DEFINE(float16_t);

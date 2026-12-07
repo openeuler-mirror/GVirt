@@ -45,7 +45,8 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     uint32_t vecRepeat = groupSize / VECTOR_MAX_NUM_OF_FP32;
     Abs<float, false>(tmp, x, fullMask, (uint8_t)vecRepeat, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
-    ReduceMax(amax, tmp, groupSize);
+    ReduceMax(reinterpret_cast<__ubuf__ float *>(amax.GetPhyAddr()),
+              reinterpret_cast<__ubuf__ float *>(tmp.GetPhyAddr()), groupSize);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     // Raw UB deref: the V_S pair above orders the ReduceMax result this reads.

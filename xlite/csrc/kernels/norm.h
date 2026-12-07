@@ -38,7 +38,7 @@ __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, u
         }
     } else {
         for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
-            LocalTensor<float> buf_norm = bufL[norm_idx * norm_dim];
+            __ubuf__ float *buf_norm = buf + norm_idx * norm_dim;
             ReduceSum(buf_norm, buf_norm, norm_dim);
         }
     }
@@ -184,7 +184,7 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
                               UbView(calc, calcElems), fullMask, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            ReduceSum(UbView(calc, calcElems), UbView(calc, calcElems), dCur);
+            ReduceSum(calc, calc, dCur);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);

@@ -299,12 +299,12 @@ public:
                            calcSoftmaxLen, nWorkStart, nHeads, outN, curr);
                 if (topK == 0) {
                     // expBuf aliases the Dtype qk buffer as fp32.
-                    GlobalTensor<float> expBufGm = NullGmTensor<float>();
+                    __gm__ float *expBuf = nullptr;
                     if (m0 <= (XLITE_MAX_M0 - 4)) {
-                        expBufGm.SetGlobalBuffer(
-                            (__gm__ float *)(qk[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride));
+                        expBuf =
+                            (__gm__ float *)(qk[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride);
                     }
-                    RunAivSoftmax(GmView(qk[curr] + qkOffset), expBufGm, nWorkCurCore, qkStride,
+                    RunAivSoftmax(qk[curr] + qkOffset, expBuf, nWorkCurCore, qkStride,
                                   calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale);
                 } else {
                     GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();

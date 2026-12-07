@@ -324,7 +324,7 @@ public:
         }
         // Shared tree reduction: the helper self-manages its mask windows and
         // exits with ResetMask's full window, which the false calls below read.
-        ReduceSum<float>(scalarUb, productUb, kDim);
+        ReduceSum<float>(scalarF, product, kDim);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Adds<float, false>(scalarUb, scalarUb, normEps, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));

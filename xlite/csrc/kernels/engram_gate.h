@@ -240,8 +240,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // CCE tree-reduction helper.
-        ReduceSum(UbView(calcH, f32Elems), UbView(calcH, f32Elems), dim);
-        ReduceSum(UbView(calcKey, f32Elems), UbView(calcKey, f32Elems), dim);
+        ReduceSum(calcH, calcH, dim);
+        ReduceSum(calcKey, calcKey, dim);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -269,7 +269,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
                           UbView(calcKey, f32Elems), fullMask, (uint8_t)repeat,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        ReduceSum(UbView(calcH, f32Elems), UbView(calcH, f32Elems), dim);
+        ReduceSum(calcH, calcH, dim);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);

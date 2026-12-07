@@ -492,7 +492,7 @@ public:
         LocalTensor<float> weightsTopK = UbView(weightsTopKUb, VECTOR_MAX_NUM_OF_FP32);
         LocalTensor<float> reduceTmp = UbView(reduceTmpUb, VECTOR_MAX_NUM_OF_FP32);
         // kernel_macro.h ReduceSum tree-reduction helper.
-        ReduceSum(reduceTmp, weightsTopK, topK);
+        ReduceSum(reduceTmpUb, weightsTopKUb, topK);
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();

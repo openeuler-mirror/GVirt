@@ -332,12 +332,11 @@ public:
                     // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
                     // max[last]
                     RunAivSoftmaxUpdate(
-                        GmView(sv[last] + (uint64_t)lastWorkStart * headSize),
-                        GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
-                        GmView(output + (uint64_t)lastOutOffset * headSize),
-                        GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
-                        lastWorkCurCore, nHeads, headSize, lastKvOffset == 0,
-                        lastActualCalcSoftmaxLen, true, lastWorkStart, headNumInGroup);
+                        sv[last] + (uint64_t)lastWorkStart * headSize, max[last] + lastWorkStart,
+                        sum[last] + lastWorkStart, output + (uint64_t)lastOutOffset * headSize,
+                        lastMax + lastOutOffset, lastSum + lastOutOffset, lastWorkCurCore, nHeads,
+                        headSize, lastKvOffset == 0, lastActualCalcSoftmaxLen, true, lastWorkStart,
+                        headNumInGroup);
                     if (!lastIsLastKvTile) {
                         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -380,13 +379,11 @@ public:
                 lastWorkStart + lastWorkCurCore, lastkvHeadIdx, lastKvOffset,
                 lastKvOffset + lastKvLen, last);
             // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] & max[last]
-            RunAivSoftmaxUpdate(GmView(sv[last] + (uint64_t)lastWorkStart * headSize),
-                                GmView(max[last] + lastWorkStart),
-                                GmView(sum[last] + lastWorkStart),
-                                GmView(output + (uint64_t)lastOutOffset * headSize),
-                                GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
-                                lastWorkCurCore, nHeads, headSize, lastKvOffset == 0,
-                                lastActualCalcSoftmaxLen, true, lastWorkStart, headNumInGroup);
+            RunAivSoftmaxUpdate(
+                sv[last] + (uint64_t)lastWorkStart * headSize, max[last] + lastWorkStart,
+                sum[last] + lastWorkStart, output + (uint64_t)lastOutOffset * headSize,
+                lastMax + lastOutOffset, lastSum + lastOutOffset, lastWorkCurCore, nHeads, headSize,
+                lastKvOffset == 0, lastActualCalcSoftmaxLen, true, lastWorkStart, headNumInGroup);
             if (!lastIsLastKvTile) {
                 SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);

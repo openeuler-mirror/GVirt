@@ -492,7 +492,7 @@ public:
         PipeBarrier<PIPE_V>();
 
         // kernel_macro.h ReduceSum tree-reduction helper.
-        ReduceSum(reduceTmp, weightsTopK, topK);
+        ReduceSum(reduceTmpUb, weightsTopKUb, topK);
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();

@@ -587,7 +587,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             // max
-            ReduceMaxV2(tempLt, calLt, actualCalcLen);
+            ReduceMaxV2(temp, cal, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             // Broadcast the max scalar into a full block via vbrcb instead of scalar ops.
@@ -630,7 +630,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             PipeBarrier<PIPE_V>();
 
             // s = Reduce_sum(EXP)
-            ReduceSumV2(tempLt, calLt, actualCalcLen);
+            ReduceSumV2(temp, cal, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             if (attnSink.GetPhyAddr() != nullptr) {
@@ -793,16 +793,16 @@ inline __aicore__ void RunAivSoftmaxPingPong(
  * When processing the final chunk, the accumulated result is normalized by dividing by new_sum.
  *
  * Parameters:
- *   @param currSv      GlobalTensor over the current chunk's softmax-weighted values
+ *   @param currSv      GM pointer to the current chunk's softmax-weighted values
  *                      (softmax * v_curr)
- *   @param currMax     GlobalTensor over the current chunk's local maximum values
- *   @param currSum     GlobalTensor over the current chunk's sum of exponentials
+ *   @param currMax     GM pointer to the current chunk's local maximum values
+ *   @param currSum     GM pointer to the current chunk's sum of exponentials
  *                      sum(exp(x_curr - local_max_curr))
- *   @param output      GlobalTensor over the accumulated output (also serves as sv_prev
+ *   @param output      GM pointer to the accumulated output (also serves as sv_prev
  *                      for next merge)
- *   @param lastMax     GlobalTensor over the global maximum statistics across all processed
+ *   @param lastMax     GM pointer to the global maximum statistics across all processed
  *                      chunks
- *   @param lastSum     GlobalTensor over the global sum statistics across all processed
+ *   @param lastSum     GM pointer to the global sum statistics across all processed
  *                      chunks
  *   @param m           Number of query rows to process in this batch
  *   @param nHeads      Number of query attention heads
@@ -832,12 +832,13 @@ inline __aicore__ void RunAivSoftmaxPingPong(
  *   - EVENT_ID6: V<->S sync around the newSum scalar read in Step 10
  */
 template <typename Dtype>
-inline __aicore__ void RunAivSoftmaxUpdate(
-    const GlobalTensor<Dtype> &currSv, const GlobalTensor<float> &currMax,
-    const GlobalTensor<float> &currSum, const GlobalTensor<Dtype> &output,
-    const GlobalTensor<float> &lastMax, const GlobalTensor<float> &lastSum, uint32_t m,
-    uint32_t nHeads, uint32_t headSize, int isFirstKvTile, int actualCalcSoftmaxLen, bool seqHead,
-    uint32_t maskOff, uint32_t maskStride, uint32_t compressRatio = 1, uint32_t swaSegWidth = 0)
+inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *currMax,
+                                           __gm__ float *currSum, __gm__ Dtype *output,
+                                           __gm__ float *lastMax, __gm__ float *lastSum, uint32_t m,
+                                           uint32_t nHeads, uint32_t headSize, int isFirstKvTile,
+                                           int actualCalcSoftmaxLen, bool seqHead, uint32_t maskOff,
+                                           uint32_t maskStride, uint32_t compressRatio = 1,
+                                           uint32_t swaSegWidth = 0)
 {
     dbg_printf("RunAivSoftmaxUpdate: m=%u, headSize=%u, isFirstKvTile=%d, actualCalcSoftmaxLen=%d, "
                "compressRatio=%u, swaSegWidth=%u\n",
@@ -979,24 +980,24 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // Load current chunk data from GM to UB
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
             CopyGmToUbufAligned(UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
-                                GmView(currSv.GetPhyAddr((uint64_t)mIdx * headSize)),
+                                GmView(currSv + (uint64_t)mIdx * headSize),
                                 headSize * sizeof(Dtype));
             CopyGmToUbufAligned(UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                GmView(currMax.GetPhyAddr(mIdx)), sizeof(float));
+                                GmView(currMax + mIdx), sizeof(float));
             CopyGmToUbufAligned(UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                GmView(currSum.GetPhyAddr(mIdx)), sizeof(float));
+                                GmView(currSum + mIdx), sizeof(float));
 
             SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
             WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID4 + curr);
 
             // Store current results directly to output (first chunk initialization)
-            CopyUbufToGmAligned(GmView(output.GetPhyAddr(offset * headSize)),
+            CopyUbufToGmAligned(GmView(output + offset * headSize),
                                 UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
                                 headSize * sizeof(Dtype));
-            CopyUbufToGmAligned(GmView(lastMax.GetPhyAddr(offset)),
+            CopyUbufToGmAligned(GmView(lastMax + offset),
                                 UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
-            CopyUbufToGmAligned(GmView(lastSum.GetPhyAddr(offset)),
+            CopyUbufToGmAligned(GmView(lastSum + offset),
                                 UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
@@ -1005,17 +1006,18 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             // Step 1: Load previous and current statistics from GM
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
             CopyGmToUbufAligned(UbView<float>(maxPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                lastMax[offset], sizeof(float));
+                                GmView(lastMax + offset), sizeof(float));
             CopyGmToUbufAligned(UbView<float>(sumPrevUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                lastSum[offset], sizeof(float));
+                                GmView(lastSum + offset), sizeof(float));
             CopyGmToUbufAligned(UbView<float>(maxCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                currMax[mIdx], sizeof(float));
+                                GmView(currMax + mIdx), sizeof(float));
             CopyGmToUbufAligned(UbView<float>(sumCurrUb[curr], VECTOR_MAX_NUM_OF_FP32),
-                                currSum[mIdx], sizeof(float));
+                                GmView(currSum + mIdx), sizeof(float));
             // Step 2: Load previous and current sv values
             CopyGmToUbufAligned(UbView<Dtype>(svPrevUb[curr], dtypeRowCap),
-                                output[offset * headSize], headSize * sizeof(Dtype));
-            CopyGmToUbufAligned(UbView<Dtype>(svCurrUb[curr], dtypeRowCap), currSv[mIdx * headSize],
+                                GmView(output + offset * headSize), headSize * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView<Dtype>(svCurrUb[curr], dtypeRowCap),
+                                GmView(currSv + (uint64_t)mIdx * headSize),
                                 headSize * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
@@ -1134,13 +1136,13 @@ inline __aicore__ void RunAivSoftmaxUpdate(
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
 
             // Step 12: Write merged output to GM
-            CopyUbufToGmAligned(output[offset * headSize],
+            CopyUbufToGmAligned(GmView(output + offset * headSize),
                                 UbView<Dtype>(svOutUb[curr], dtypeRowCap),
                                 headSize * sizeof(Dtype));
-            CopyUbufToGmAligned(lastMax[offset],
+            CopyUbufToGmAligned(GmView(lastMax + offset),
                                 UbView<float>(newMaxOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
-            CopyUbufToGmAligned(lastSum[offset],
+            CopyUbufToGmAligned(GmView(lastSum + offset),
                                 UbView<float>(newSumOutUb[curr], VECTOR_MAX_NUM_OF_FP32),
                                 sizeof(float));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
@@ -1179,11 +1181,11 @@ inline __aicore__ void RunAivSoftmaxUpdate(
  */
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
-    const GlobalTensor<Dtype> &buf, const GlobalTensor<float> &expBuf, int32_t m, uint32_t n,
-    uint32_t calcLen, uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0,
-    uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
-    uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
-    uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+    __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
+    uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
+    bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
+    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
+    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
     const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
 {
     SetAtomicNone();
@@ -1310,8 +1312,7 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             CopyGmToUbufAligned(UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE),
-                                GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
-                                curLen * sizeof(Dtype));
+                                GmView(buf + (uint64_t)idx * n + offset), curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1396,10 +1397,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceMaxV2(calcDstLt, calcLt, curLen);
+                ReduceMaxV2(calcDst, calc, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceMax(calcDstLt, calcLt, curLen);
+                ReduceMax(calcDst, calc, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
@@ -1454,10 +1455,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceSumV2(calcDstLt, calcLt, curLen);
+                ReduceSumV2(calcDst, calc, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceSum(calcDstLt, calcLt, curLen);
+                ReduceSum(calcDst, calc, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
@@ -1490,7 +1491,7 @@ inline __aicore__ void RunAivSoftmaxLong(
                 DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
 
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-                CopyUbufToGmAligned(GmView(expBuf.GetPhyAddr(offset)),
+                CopyUbufToGmAligned(GmView(expBuf + offset),
                                     UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
                                     curLen * sizeof(float));
             }
@@ -1535,7 +1536,7 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (subBlockNum > 1) {
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
                 CopyGmToUbufAligned(UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
-                                    GmView(expBuf.GetPhyAddr(offset)), curLen * sizeof(float));
+                                    GmView(expBuf + offset), curLen * sizeof(float));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1588,7 +1589,7 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-            CopyUbufToGmAligned(GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
                                 UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         }
@@ -1608,7 +1609,7 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (block == totalSubBlockNum - 1) {
                 curLen = outN - offset;
             }
-            CopyUbufToGmAligned(GmView(buf.GetPhyAddr((uint64_t)idx * n + offset)),
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
                                 UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
             if (block == totalSubBlockNum - 1) {
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
@@ -1623,11 +1624,11 @@ inline __aicore__ void RunAivSoftmaxLong(
 
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmax(
-    const GlobalTensor<Dtype> &buf, const GlobalTensor<float> &expBuf, uint32_t m, uint32_t n,
-    uint32_t calcLen, uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0,
-    uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
-    uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
-    uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+    __gm__ Dtype *buf, __gm__ float *expBuf, uint32_t m, uint32_t n, uint32_t calcLen,
+    uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
+    bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
+    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
+    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
     const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
 {
     RunAivSoftmaxLong<Dtype>(buf, expBuf, m, n, calcLen, outN, seqHead, maskOff, maskStride,
@@ -1650,11 +1651,11 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 }
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
-    const GlobalTensor<Dtype> &buf, const GlobalTensor<float> &expBuf, int32_t m, uint32_t n,
-    uint32_t calcLen, uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0,
-    uint32_t maskStride = 1, bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0,
-    uint32_t topK = 0, const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(),
-    uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+    __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
+    uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
+    bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
+    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
+    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
     const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
 {
 }

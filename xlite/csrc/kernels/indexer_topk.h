@@ -775,10 +775,10 @@ public:
         // Sort32; src1 uses idxVec's u32 view.
         Sort32(localPairsUb, groupMaxUb, idxVecU32, (int32_t)pairRepeat);
         PipeBarrier<PIPE_V>();
-        // kernel_macro.h's tree-merge MrgSort helper: candLocalUb receives
+        // kernel_macro.h's tree-merge MrgSort helper: candLocal receives
         // whichever buffer (localPairs or mrgScratch) holds the merged run.
-        LocalTensor<float> candLocalUb;
-        MrgSort(localPairsUb, mrgScratchUb, pairRepeat, candLocalUb, candTopkBlocks);
+        __ubuf__ float *candLocal;
+        MrgSort(localPairs, mrgScratch, pairRepeat, &candLocal, candTopkBlocks);
         PipeBarrier<PIPE_V>();
         uint32_t localLen = MIN(candTopkBlocks, (uint32_t)pairLen);
 
@@ -791,7 +791,7 @@ public:
             // small integers = denormals, preserved bit-exact). localLen is 32B-aligned.
             // The Local->Local DataCopy takes the same fields (lenBurst in 32B blocks).
             DataCopy(
-                mergeOutUb, candLocalUb,
+                mergeOutUb, UbView(candLocal, groupsPerChunk * 2),
                 DataCopyParams(1, (uint16_t)DIV_ROUND_UP(localLen * 2 * sizeof(float), BLOCK_SIZE),
                                0, 0));
             PipeBarrier<PIPE_V>();
@@ -820,7 +820,8 @@ public:
             // views (the validBit mask keeps the hardware from reading them), the
             // high two lengths stay 0, and sortedNum is not written out (no S-pipe
             // side effect).
-            MrgSortSrcList<float> srcList(candLocalUb, lastSortUb, candLocalUb, lastSortUb);
+            MrgSortSrcList<float> srcList(UbView(candLocal, groupsPerChunk * 2), lastSortUb,
+                                          UbView(candLocal, groupsPerChunk * 2), lastSortUb);
             const uint16_t elementLengths[4] = {static_cast<uint16_t>(localLen),
                                                 static_cast<uint16_t>(lastLen), 0, 0};
             uint32_t sortedNum[4];
@@ -945,20 +946,19 @@ public:
         Sort32(mrgSortBuf1Ub, totalSortUb[(uint32_t)(2 * candTopkBlocks)], mrgSortBuf0U32,
                (int32_t)wSortRep);
         PipeBarrier<PIPE_V>();
-        // kernel_macro.h's MrgSort helper: indexSortedUb receives whichever
+        // kernel_macro.h's MrgSort helper: indexSorted receives whichever
         // buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
-        LocalTensor<float> indexSortedUb;
-        MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, wSortRep, indexSortedUb, candTopkBlocks);
+        __ubuf__ float *indexSorted;
+        MrgSort(this->mrgSortBuf1, this->mrgSortBuf0, wSortRep, &indexSorted, candTopkBlocks);
         PipeBarrier<PIPE_V>();
         // Same pattern-2 extraction, same envelope (32 * wRepX2 dense elements)
         // into rowU32 (the totalSort tail [3W, 4W) row-out window).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(rowU32, indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
+        KmGatherMask(rowU32, UbView((__ubuf__ uint32_t *)indexSorted, MAX_INDEXER_KV_TILE_LEN * 2),
+                     (uint8_t)2, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
 #else  // __DAV_C310_VEC__
         KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)rowU32.GetPhyAddr(),
-                                        (__ubuf__ uint32_t *)indexSortedUb.GetPhyAddr(),
-                                        (uint16_t)wRepX2);
+                                        (__ubuf__ uint32_t *)indexSorted, (uint16_t)wRepX2);
 #endif
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
@@ -1290,26 +1290,27 @@ public:
 
             // sort local & last
             uint64_t totalSortLen = MIN(topK, validKvLen);
-            // kernel_macro.h's tree-merge MrgSort helper: localSortUb receives
+            // kernel_macro.h's tree-merge MrgSort helper: localSort receives
             // whichever buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
-            LocalTensor<float> localSortUb;
+            __ubuf__ float *localSort;
             if (isFirst) {
                 if (totalSortOnHold) {
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);  // acquire `totalSort`
                     totalSortOnHold = false;
                 }
-                MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK, &totalSortUb);
+                MrgSort(this->mrgSortBuf1, this->mrgSortBuf0, sortRepeat, &localSort, topK,
+                        this->totalSort);
                 // MrgSort can still return sort0 for a single repeat; downstream
                 // unconditionally reads totalSort, so keep the fallback for that path.
-                if (localSortUb.GetPhyAddr() != totalSortUb.GetPhyAddr()) {
+                if (localSort != this->totalSort) {
                     DataCopy(
-                        totalSortUb, localSortUb,
+                        totalSortUb, UbView(localSort, MAX_INDEXER_KV_TILE_LEN * 2),
                         DataCopyParams(
                             1, (uint16_t)DIV_ROUND_UP(topK * 2 * sizeof(float), BLOCK_SIZE), 0, 0));
                     PipeBarrier<PIPE_V>();
                 }
             } else {
-                MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, sortRepeat, localSortUb, topK);
+                MrgSort(this->mrgSortBuf1, this->mrgSortBuf0, sortRepeat, &localSort, topK);
                 PipeBarrier<PIPE_V>();
                 if (!lastChunkFenceWaited) {
                     if (kvSplit) {
@@ -1340,7 +1341,9 @@ public:
                 // reading them — equivalent to the old null addrs[2]/[3] slots),
                 // the high two lengths stay 0, and sortedNum is not written out
                 // (no S-pipe side effect).
-                MrgSortSrcList<float> srcList(localSortUb, lastSortUb, localSortUb, lastSortUb);
+                MrgSortSrcList<float> srcList(
+                    UbView(localSort, MAX_INDEXER_KV_TILE_LEN * 2), lastSortUb,
+                    UbView(localSort, MAX_INDEXER_KV_TILE_LEN * 2), lastSortUb);
                 const uint16_t elementLengths[4] = {static_cast<uint16_t>(totalSortLen),
                                                     static_cast<uint16_t>(lastSortLen), 0, 0};
                 uint32_t sortedNum[4];
@@ -1443,21 +1446,24 @@ public:
                     // Sort32; src1 uses mrgSortBuf0's u32 view.
                     Sort32(mrgSortBuf1Ub, totalSortUb, mrgSortBuf0U32, (int32_t)topKSortRepeat);
                     PipeBarrier<PIPE_V>();
-                    // kernel_macro.h's MrgSort helper: indexSortedUb receives
+                    // kernel_macro.h's MrgSort helper: indexSorted receives
                     // whichever buffer (mrgSortBuf1 or mrgSortBuf0) holds the merged run.
-                    LocalTensor<float> indexSortedUb;
-                    MrgSort(mrgSortBuf1Ub, mrgSortBuf0Ub, topKSortRepeat, indexSortedUb, topK);
+                    __ubuf__ float *indexSorted;
+                    MrgSort(this->mrgSortBuf1, this->mrgSortBuf0, topKSortRepeat, &indexSorted,
+                            topK);
                     PipeBarrier<PIPE_V>();
                     // Same pattern-2 extraction: the index payload lands dense in
                     // out[curr] (member view). Deprecated 1:1 form on dav_c220
                     // (zero mask side effects, src1 = same-address view);
                     // KmGatherMaskDintlv on dav_c310.
 #if defined(__DAV_C220_VEC__)
-                    KmGatherMask(outUb, indexSortedUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                                 GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
+                    KmGatherMask(
+                        outUb,
+                        UbView((__ubuf__ uint32_t *)indexSorted, MAX_INDEXER_KV_TILE_LEN * 2),
+                        (uint8_t)2, GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
 #else  // __DAV_C310_VEC__
                     KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)out[curr],
-                                                    (__ubuf__ uint32_t *)indexSortedUb.GetPhyAddr(),
+                                                    (__ubuf__ uint32_t *)indexSorted,
                                                     (uint16_t)topKCalcRepeatX2);
 #endif
                 }

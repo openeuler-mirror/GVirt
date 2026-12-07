@@ -234,7 +234,7 @@ public:
         // pinned full-mask state.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // max_socres
-        ReduceMax(reduceTmp, socresIn, nRoutedExperts);
+        ReduceMax(reduceTmpUb, socresInUb, nRoutedExperts);
         // Broadcast the max over a full block.
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));
@@ -253,7 +253,7 @@ public:
         Exp<float, false>(calc, calc, fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // SUM = sum(exp(socres_i - max_socres))
-        ReduceSum(reduceTmp, calc, nRoutedExperts);
+        ReduceSum(reduceTmpUb, calcUb, nRoutedExperts);
         // Broadcast the sum over a full block.
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));
@@ -284,9 +284,9 @@ public:
         // MrgSort() folds every vbitsort block into one descending run. Multi-repeat
         // levels merge four equal, full-width queues; only the final/remain level
         // prunes to topK. The result lands in sortTmp or sortMrgTmp depending on
-        // how many merge levels ran, hence the returned tensor window.
-        LocalTensor<float> topSort;
-        MrgSort(sortTmp, sortMrgTmp, nSortScores / SORT_BLOCK_SIZE, topSort, topK);
+        // how many merge levels ran, hence the returned buffer address.
+        __ubuf__ float *topSort;
+        MrgSort(sortTmpUb, sortMrgTmpUb, nSortScores / SORT_BLOCK_SIZE, &topSort, topK);
         PipeBarrier<PIPE_V>();
         // Extract the index payload (pattern 2 = odd lanes) and the weights
         // payload (pattern 1 = even lanes) under the pinned full mask; one
@@ -294,18 +294,19 @@ public:
         // reg1 = odd/indices). Arch rationale in kernel_macro.h:
         // KmGatherMask / KmGatherMaskDintlv.
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(indicesTopK, topSort.ReinterpretCast<uint32_t>(), (uint8_t)2,
+        KmGatherMask(indicesTopK, UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)2,
                      GatherMaskParams(1, 1, 8, 0));
         PipeBarrier<PIPE_V>();
-        KmGatherMask(weightsTopK.ReinterpretCast<uint32_t>(), topSort.ReinterpretCast<uint32_t>(),
-                     (uint8_t)1, GatherMaskParams(1, 1, 8, 0));
+        KmGatherMask(weightsTopK.ReinterpretCast<uint32_t>(),
+                     UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)1,
+                     GatherMaskParams(1, 1, 8, 0));
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>(weightsTopKUb, indicesTopKUb,
-                                       (__ubuf__ uint32_t *)topSort.GetPhyAddr(), 1);
+        KmGatherMaskDintlv<true, true>(weightsTopKUb, indicesTopKUb, (__ubuf__ uint32_t *)topSort,
+                                       1);
 #endif
         PipeBarrier<PIPE_V>();
         // weights.sum(dim=-1, keepdim=True)
-        ReduceSum(reduceTmp, weightsTopK, topK);
+        ReduceSum(reduceTmpUb, weightsTopKUb, topK);
         // Broadcast the sum over a full block.
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));

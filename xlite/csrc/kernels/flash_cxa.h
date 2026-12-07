@@ -386,12 +386,11 @@ public:
                                lastWorkStart + lastWorkCurCore, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
                     RunAivSoftmaxUpdate(
-                        GmView(sv[last] + (uint64_t)lastWorkStart * headDim),
-                        GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
-                        GmView(output + (uint64_t)lastOutOffset * headDim),
-                        GmView(lastMax + lastOutOffset), GmView(lastSum + lastOutOffset),
-                        lastWorkCurCore, nHeads, headDim, lastKvOffset == 0,
-                        lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads, compressRatio,
+                        sv[last] + (uint64_t)lastWorkStart * headDim, max[last] + lastWorkStart,
+                        sum[last] + lastWorkStart, output + (uint64_t)lastOutOffset * headDim,
+                        lastMax + lastOutOffset, lastSum + lastOutOffset, lastWorkCurCore, nHeads,
+                        headDim, lastKvOffset == 0, lastActualCalcSoftmaxLen, true, lastWorkStart,
+                        nHeads, compressRatio,
                         ((windowSize != 0) && (lastKvOffset == 0)) ? swaSegWidth : 0);
                     if (!lastIsLastKvTile) {
                         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -433,10 +432,9 @@ public:
                        lastWorkStart + lastWorkCurCore, lastKvOffset, lastKvOffset + lastKvLen,
                        last);
             RunAivSoftmaxUpdate(
-                GmView(sv[last] + (uint64_t)lastWorkStart * headDim),
-                GmView(max[last] + lastWorkStart), GmView(sum[last] + lastWorkStart),
-                GmView(output + (uint64_t)lastOutOffset * headDim), GmView(lastMax + lastOutOffset),
-                GmView(lastSum + lastOutOffset), lastWorkCurCore, nHeads, headDim,
+                sv[last] + (uint64_t)lastWorkStart * headDim, max[last] + lastWorkStart,
+                sum[last] + lastWorkStart, output + (uint64_t)lastOutOffset * headDim,
+                lastMax + lastOutOffset, lastSum + lastOutOffset, lastWorkCurCore, nHeads, headDim,
                 lastKvOffset == 0, lastActualCalcSoftmaxLen, true, lastWorkStart, nHeads,
                 compressRatio, ((windowSize != 0) && (lastKvOffset == 0)) ? swaSegWidth : 0);
             if (!lastIsLastKvTile) {

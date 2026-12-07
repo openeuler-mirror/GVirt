@@ -142,7 +142,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             Abs<float, false>(absValues, xRowF32, fullMask, (uint8_t)calcRepeat,
                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            ReduceMax(absValues, absValues, dim);
+            ReduceMax(reinterpret_cast<__ubuf__ float *>(absValues.GetPhyAddr()),
+                      reinterpret_cast<__ubuf__ float *>(absValues.GetPhyAddr()), dim);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
             // Raw UB deref: the V_S pair above orders the ReduceMax result.

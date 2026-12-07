@@ -357,14 +357,14 @@ public:
                            calcSoftmaxLen, nWorkStart, nHeads, outN, curr);
                 if (indexTopK == 0) {
                     // expBuf aliases the Dtype scores buffer as fp32.
-                    GlobalTensor<float> expBufGm = NullGmTensor<float>();
+                    __gm__ float *expBuf = nullptr;
                     if (m0 <= (XLITE_MAX_M0 - 4)) {
-                        expBufGm.SetGlobalBuffer((
-                            __gm__ float *)(scores[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride));
+                        expBuf =
+                            (__gm__ float *)(scores[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride);
                     }
                     GlobalTensor<float> sinkGm;
                     sinkGm.SetGlobalBuffer(attnSink);
-                    RunAivSoftmax(GmView(scores[curr] + qkOffset), expBufGm, nWorkCurCore, qkStride,
+                    RunAivSoftmax(scores[curr] + qkOffset, expBuf, nWorkCurCore, qkStride,
                                   calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale, 0, 0,
                                   NullGmTensor<int32_t>(), windowSize, winCalcLen,
                                   compressRatio == 0 ? 1 : compressRatio, sinkGm, swaSegWidth);

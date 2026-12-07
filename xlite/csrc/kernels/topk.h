@@ -321,13 +321,12 @@ public:
                UbView(indicesInUb, padElems), (int32_t)repeat);
         PipeBarrier<PIPE_V>();
 
-        // kernel_macro.h MrgSort tree-merge helper: localSortUb receives
+        // kernel_macro.h MrgSort tree-merge helper: localSort receives
         // whichever scratch buffer (scratch0 or scratch1) holds the merged run.
-        LocalTensor<float> localSortUb;
-        MrgSort(UbView(scratchUb[current], scratchElems),
-                UbView(scratchUb[1 - current], scratchElems), repeat, localSortUb);
+        __ubuf__ float *localSort;
+        MrgSort(scratchUb[current], scratchUb[1 - current], repeat, &localSort);
         Merge2(UbView(topkBufF32[1 - current], topkBufElems),
-               UbView(topkBufF32[current], topkBufElems), localSortUb, 1, 2048);
+               UbView(topkBufF32[current], topkBufElems), UbView(localSort, scratchElems), 1, 2048);
     }
 
     __aicore__ inline void initTopk()

@@ -381,7 +381,7 @@ public:
                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < count; ++r) {
-            ReduceMax(tmpUb[r * dim], tmpUb[r * dim], dim);
+            ReduceMax(this->tmp + r * dim, this->tmp + r * dim, dim);
         }
         PipeBarrier<PIPE_V>();
         // The gather below stays Level-2 (the count-mask window folds into the
