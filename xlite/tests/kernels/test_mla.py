@@ -324,19 +324,12 @@ def check_mla(
     # post !703 the kernels detect NZ solely by the format tag; when
     # the cast silently no-ops, every mla_v2 call below would fake ND
     # coverage, so skip instead of running green without NZ coverage.
-    # Cast the 3-D (h, t, d) view, NOT a 2-D (h*t, d) reshape: a 3-D cast
-    # yields per-head FRACTAL_NZ fractals concatenated in head order, which is
-    # exactly what einsum's per-head RebindGm (byte offset hIdx * t * d *
-    # sizeof) addresses. The 2-D whole-matrix cast produces a single
-    # column-block-major fractal that only coincides with the per-head layout
-    # when n_heads == 1 (verified: 3-D cast nd-vs-nz max_abs 0.0 vs 39.9 for
-    # 2-D, all four mla_v2 modes).
-    wukT_xlite = nd2nz_or_skip(wukT_xlite, f"mla_v2 {label} wukT")
+    wukT_xlite = nd2nz_or_skip(wukT_xlite.reshape(n_heads * nope_head_dim, kv_lora_rank), f"mla_v2 {label} wukT")
     if wukT_xlite is None:
         pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
     # second weight only attempted when the first landed: at most
-    # one skip reason per case (same and-shortcut as before); same 3-D cast
-    wuv_xlite = nd2nz_or_skip(wuv_xlite, f"mla_v2 {label} wuv")
+    # one skip reason per case (same and-shortcut as before)
+    wuv_xlite = nd2nz_or_skip(wuv_xlite.reshape(n_heads * kv_lora_rank, v_head_dim), f"mla_v2 {label} wuv")
     if wuv_xlite is None:
         pytest.skip("FRACTAL_NZ tag unavailable (wuv)")
     output_xlite_v2 = torch.zeros(total_query_len, n_heads, v_head_dim, dtype=test_dtype)

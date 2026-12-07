@@ -35,7 +35,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from tests.models.weight_utils import nd2nz_or_skip
+from tests.models.weight_utils import matrix_nd2nz
 from xlite._C import mla_v2
 
 BLOCK_SIZE = 128
@@ -202,17 +202,8 @@ def run_case(
     qr_xlite = torch.empty(total_query_len, N_HEADS, ROPE, dtype=DTYPE)
     wukT_xlite = wkvb[:, :NOPE].reshape(N_HEADS, NOPE, KV_LORA).contiguous()
     wuv_xlite = wkvb[:, -V_DIM:].transpose(1, 2).contiguous()
-    # Cast the 3-D (h, t, d) view, not a 2-D (h*t, d) reshape: 3-D is the
-    # per-head FRACTAL_NZ contract einsum's per-head RebindGm addresses (see
-    # test_mla.py). nd2nz_or_skip skips on containers without a working cast
-    # instead of crashing (matrix_nd2nz now fails loud on the silent no-op
-    # shape) or faking ND coverage while WEIGHT_NZ says True.
-    wukT_xlite = nd2nz_or_skip(wukT_xlite, f"{name} wukT")
-    if wukT_xlite is None:
-        pytest.skip("FRACTAL_NZ cast unavailable (wukT)")
-    wuv_xlite = nd2nz_or_skip(wuv_xlite, f"{name} wuv")
-    if wuv_xlite is None:
-        pytest.skip("FRACTAL_NZ cast unavailable (wuv)")
+    wukT_xlite = matrix_nd2nz(wukT_xlite.reshape(N_HEADS * NOPE, KV_LORA))
+    wuv_xlite = matrix_nd2nz(wuv_xlite.reshape(N_HEADS * KV_LORA, V_DIM))
 
     # qr split per sample (rope part of qWithQr)
     offset = 0
