@@ -113,7 +113,7 @@ public:
         int lastHasSwa = 0;
         __gm__ uint32_t *lastSwaBt;
         __gm__ uint32_t *lastCompressBt;
-        GlobalTensor<Dtype> lastCompressKCache;
+        __gm__ Dtype *lastCompressKCache;
 
         int queryTileSize = XLITE_MAX_M0 / nHeads;
         if (queryTileSize == 0) {
@@ -196,10 +196,10 @@ public:
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                                lastKvOffset + lastKvLen, last);
-                    aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache), lastCompressKCache,
-                                       lastSwaBt, lastCompressBt, lastAbsQueryStart,
-                                       lastQueryTaskLen, lastKvOffset, lastKvLen, lastCalcLen,
-                                       lastCalcLen, GmView(sv[last]), lastHasSwa != 0);
+                    aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache),
+                                       GmView(lastCompressKCache), lastSwaBt, lastCompressBt,
+                                       lastAbsQueryStart, lastQueryTaskLen, lastKvOffset, lastKvLen,
+                                       lastCalcLen, lastCalcLen, GmView(sv[last]), lastHasSwa != 0);
                     CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
@@ -208,7 +208,7 @@ public:
                 lastQueryTaskLen = queryTaskLen;
                 lastSwaBt = swaBt;
                 lastCompressBt = compressBt;
-                lastCompressKCache = GmView(compressKCache);
+                lastCompressKCache = compressKCache;
                 lastKvOffset = kvOffset;
                 lastKvLen = kvLen;
                 lastCalcLen = calcLen;
@@ -230,9 +230,9 @@ public:
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, lastKvOffset,
                        lastKvOffset + lastKvLen, last);
-            aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache), lastCompressKCache, lastSwaBt,
-                               lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, lastKvOffset,
-                               lastKvLen, lastCalcLen, lastCalcLen, GmView(sv[last]),
+            aicHelper.RunAicSV(GmView(qk[last]), GmView(swaKCache), GmView(lastCompressKCache),
+                               lastSwaBt, lastCompressBt, lastAbsQueryStart, lastQueryTaskLen,
+                               lastKvOffset, lastKvLen, lastCalcLen, lastCalcLen, GmView(sv[last]),
                                lastHasSwa != 0);
             CrossCoreSetFlag<2, PIPE_FIX>(1);
         }

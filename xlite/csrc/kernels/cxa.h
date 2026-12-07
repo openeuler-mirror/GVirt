@@ -134,7 +134,7 @@ public:
         int lastAbsQueryStart = 0;
         __gm__ uint32_t *lastSwaBt;
         __gm__ uint32_t *lastCompressBt;
-        GlobalTensor<Dtype> lastCompressKCache;
+        __gm__ Dtype *lastCompressKCache;
 
         int needDoSV = 0;
         int curr = 0;
@@ -190,10 +190,9 @@ public:
                 }
                 int queryTaskOffset = queryStart + queryTaskStart;
 
-                GlobalTensor<Dtype> batchCompressKCache =
-                    dense
-                        ? GmView(compressKCache + (uint64_t)queryTaskOffset * compressKCacheStride)
-                        : GmView(compressKCache);
+                __gm__ Dtype *batchCompressKCache =
+                    dense ? compressKCache + (uint64_t)queryTaskOffset * compressKCacheStride
+                          : compressKCache;
 
                 // do queryIdx & (0, nHeads)'s QK
                 uint32_t mhOffset = queryTaskOffset * nHeads * headDim;
@@ -203,7 +202,7 @@ public:
                            block_idx, batchIdx, queryTaskOffset, queryTaskOffset + queryTaskLen,
                            nHeads, curr);
                 aicHelper.RunAicQK(GmView(q + (uint64_t)mhOffset), GmView(swaKCache),
-                                   batchCompressKCache, swaBt, compressBt, absQueryStart,
+                                   GmView(batchCompressKCache), swaBt, compressBt, absQueryStart,
                                    queryTaskLen, 0, calcLen, calcLen, maxSeqLen,
                                    GmView(scores[curr]), windowSize != 0);
                 CrossCoreSetFlag<2, PIPE_FIX>(0);
@@ -216,9 +215,10 @@ public:
                                " use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
                                lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
-                    aicHelper.RunAicSV(GmView(scores[last]), GmView(swaKCache), lastCompressKCache,
-                                       lastSwaBt, lastCompressBt, lastAbsQueryStart,
-                                       lastQueryTaskLen, 0, lastCalcLen, lastCalcLen, maxSeqLen,
+                    aicHelper.RunAicSV(GmView(scores[last]), GmView(swaKCache),
+                                       GmView(lastCompressKCache), lastSwaBt, lastCompressBt,
+                                       lastAbsQueryStart, lastQueryTaskLen, 0, lastCalcLen,
+                                       lastCalcLen, maxSeqLen,
                                        GmView(output + (uint64_t)lastMhOffset), windowSize != 0);
                 }
 
@@ -248,7 +248,7 @@ public:
                        " use %d temp buf: SV\n",
                        block_idx, lastBatchIdx, lastQueryTaskOffset,
                        lastQueryTaskOffset + lastQueryTaskLen, nHeads, last);
-            aicHelper.RunAicSV(GmView(scores[last]), GmView(swaKCache), lastCompressKCache,
+            aicHelper.RunAicSV(GmView(scores[last]), GmView(swaKCache), GmView(lastCompressKCache),
                                lastSwaBt, lastCompressBt, lastAbsQueryStart, lastQueryTaskLen, 0,
                                lastCalcLen, lastCalcLen, maxSeqLen,
                                GmView(output + (uint64_t)lastMhOffset), windowSize != 0);

@@ -193,11 +193,8 @@ public:
         } else {
             for (uint32_t curBatch = 0; curBatch < batch; curBatch++) {
                 PrefetchLensWindow(curBatch);
-                // R3 experiment: this UB read stays on GetValue -- msprof
-                // showed gather avg +26% with only the GM side reverted, so
-                // the UB raw-deref form is held back here.
-                uint32_t rows =
-                    (uint32_t)UbView(queryLensUb, windowElems).GetValue(curBatch - batchStart);
+                // Raw UB read (ordering: PrefetchLensWindow's MTE2_S pair).
+                uint32_t rows = (uint32_t)queryLensUb[curBatch - batchStart];
                 tiles += (int64_t)rows * indexCnt;
             }
         }
@@ -268,12 +265,8 @@ private:
         } else {
             while (curBatchLoc < batch) {
                 PrefetchLensWindow(curBatchLoc);
-                // R3 experiment: this UB read stays on GetValue (the MTE2_S
-                // pair inside PrefetchLensWindow keeps the ordering) -- msprof
-                // showed gather avg +26% with only the GM side reverted.
-                int64_t rowTiles =
-                    (int64_t)UbView(queryLensUb, windowElems).GetValue(curBatchLoc - batchStart) *
-                    indexCnt;
+                // Raw UB read (ordering: PrefetchLensWindow's MTE2_S pair).
+                int64_t rowTiles = (int64_t)queryLensUb[curBatchLoc - batchStart] * indexCnt;
                 if (idx < tileCursor + rowTiles) {
                     break;
                 }
@@ -288,20 +281,15 @@ private:
         offsetInQuery = (uint64_t)(idx - tileCursor) / indexCnt;
         offsetInTopk = (uint64_t)((idx - tileCursor) % indexCnt) * this->tokensPerTask;
         PrefetchLensWindow(curBatch);
-        // R3 experiment: the batch-window UB reads stay on GetValue (the
-        // MTE2_S pair inside PrefetchLensWindow keeps the ordering) -- msprof
-        // showed gather avg +26% with only the GM side reverted, so the UB
-        // raw-deref form is held back here.
-        int32_t qStart = UbView(queryStartLocUb, windowElems).GetValue(curBatch - batchStart);
-        int32_t cachedLen = UbView(cachedLensUb, windowElems).GetValue(curBatch - batchStart);
+        // Raw UB reads (ordering: PrefetchLensWindow's MTE2_S pair).
+        int32_t qStart = queryStartLocUb[curBatch - batchStart];
+        int32_t cachedLen = cachedLensUb[curBatch - batchStart];
         // +1: the current query token's own KV is a candidate (causal
         // self-attention), matching the indexer's per-query range
         // MapPosToKv(cachedLen + offsetInQuery) + 1.
         int32_t candidates =
-            sequential
-                ? (cachedLen + UbView(queryLensUb, windowElems).GetValue(curBatch - batchStart)) /
-                      (int32_t)compressRatio
-                : (cachedLen + (int32_t)offsetInQuery + 1) / (int32_t)compressRatio;
+            sequential ? (cachedLen + queryLensUb[curBatch - batchStart]) / (int32_t)compressRatio
+                       : (cachedLen + (int32_t)offsetInQuery + 1) / (int32_t)compressRatio;
         queryStart = qStart;
         denseRow = sequential || candidates <= (int32_t)topK;
         cnt = MIN((int32_t)this->tokensPerTask,
