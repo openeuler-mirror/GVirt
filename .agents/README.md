@@ -16,6 +16,7 @@
 | cross-core-sync | [skills/cross-core-sync/SKILL.md](skills/cross-core-sync/SKILL.md) | 实现 AscendC MIX 核 AIC/AIV 间手动同步(`CrossCoreSetFlag`/`CrossCoreWaitFlag`)并选择正确的 handoff 粒度,避免死锁 / 假唤醒 / 性能回退 |
 | op-perf-bottleneck-analysis | [skills/op-perf-bottleneck-analysis/SKILL.md](skills/op-perf-bottleneck-analysis/SKILL.md) | 定位 NPU 算子性能瓶颈(msprof 负载基线 → MIX AIC/AIV 关键路径消融 → pipeline 与流水并行性分析 → 逐段消融定位代码段),输出瓶颈结论与优化手段建议 |
 | xlite-review | [skills/xlite-review/SKILL.md](skills/xlite-review/SKILL.md) | 提交 PR 前的本地检视:对分支或 commit 按六项标准逐项审查(逻辑正确/越界访存排查、代码与注释精简、算子测试覆盖并实际运行、非必须禁止 PipeBarrier&lt;PIPE_ALL&gt;、参数命名统一、_C.cpp 前向兼容并同步 _C.pyi),输出按标准编号逐项记录的检视报告 |
+| kernel-scalar-optimization | [skills/kernel-scalar-optimization/SKILL.md](skills/kernel-scalar-optimization/SKILL.md) | AscendC 内核开发性能纪律:减少 --cce-auto-sync 影响(DataCopy/DataCopyPad 存储纪律——position 编译期可见的裸指针成员 + UbView/GmView 使用点视图;GetValue/SetValue 裸下标与 GM 读喂 MTE 地址的定序字)、块几何与掩码入口一次钉置(GetBlockIdx/Num 循环内重读、Level-2 count 形态、isSetMask=false 读 caller mask 契约)、同步字增加的判定方法(msprof 管道签名 + 二进制普查)与测量纪律 |
 
 ## 使用方式
 
