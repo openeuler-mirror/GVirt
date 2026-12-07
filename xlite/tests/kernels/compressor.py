@@ -47,6 +47,10 @@ STRICT_ATOL = 1e-5
 STRICT_RTOL = 1e-3
 ATOL = 1e-2
 RTOL = 1e-2
+# fp32 rows carry no dtype round-trip: only accumulation-order ULP noise vs the
+# torch reference remains, so check_close tightens to these (see its body).
+FP32_ATOL = 1e-4
+FP32_RTOL = 1e-3
 
 # ---------------------------------------------------------------------------
 # models × work cross-product (mirrors tests/kernels/test_attention.py):
@@ -58,6 +62,10 @@ RTOL = 1e-2
 # ---------------------------------------------------------------------------
 
 # (name, ratio, overlap, dtype). ratio2/128 overlap=0; ratio4 overlap=1.
+# fp32 rows run the compressor_float instantiation end-to-end (issue #42):
+# weighted_sum/compress_kv/norm all fp32 — the write side converts and writes
+# back head_dim*4B rows on the fp32 rows (the pre-fix host pinned weighted_sum
+# to 2B while dispatching the fp32 instance: 4B elements crossed the 2B rows).
 models = [
     ("ratio2", 2, 0, torch.bfloat16),
     ("ratio2", 2, 0, torch.float16),
@@ -65,6 +73,9 @@ models = [
     ("ratio4_overlap", 4, 1, torch.float16),
     ("ratio128", 128, 0, torch.bfloat16),
     ("ratio128", 128, 0, torch.float16),
+    ("ratio2", 2, 0, torch.float32),
+    ("ratio4_overlap", 4, 1, torch.float32),
+    ("ratio128", 128, 0, torch.float32),
 ]
 
 # (category, suffix, spec_builder, flags).
@@ -329,13 +340,35 @@ def build_paged_state(full_dim, batch, max_pos, tokens_total, query_lens, ratio,
     return state, state_block_table, state_slot_mapping
 
 
-def check_close(name, ref, out, conf, atol=ATOL, rtol=RTOL):
+def grid_tolerances(test_dtype):
+    """Tolerances for a grid-dtype comparison: fp32 rows carry no 2B
+    round-trip (accumulation-order noise only), 2B rows keep the loose
+    bounds. The decode references return ``.float()`` regardless of the grid
+    dtype and their comparison sites upcast the kernel output to match, so
+    check_close's output-dtype heuristic cannot see the grid dtype there —
+    those sites resolve explicitly via this helper."""
+    if test_dtype == torch.float32:
+        return FP32_ATOL, FP32_RTOL
+    return ATOL, RTOL
+
+
+def check_close(name, ref, out, conf, atol=None, rtol=None):
     """``assert_close`` + PASS/FAIL logging, returning True on pass.
 
     Mirrors the swallowed-AssertionError->logging pattern the harness counts FAIL lines
     on (see [[xlite-build-deploy-test-workflow]]). Sites needing richer FAIL diagnostics
     (e.g. run_mixed_batch per-block breakdown) keep their own inline except block.
+    Tolerances resolve by ``out.dtype`` when left default (the kernel-side
+    dtype carries the round-trip; the decode references return `.float()`
+    regardless of the grid dtype, so keying on ref alone would tighten the 2B
+    decode comparisons): fp32 outputs skip the 2B round-trip and only carry
+    accumulation-order noise, so they get the tighter FP32_* bounds.
     """
+    if atol is None or rtol is None:
+        if out.dtype == torch.float32:
+            atol, rtol = FP32_ATOL, FP32_RTOL
+        else:
+            atol, rtol = ATOL, RTOL
     try:
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         logging.info(f"  PASS {name}: {conf}")
@@ -726,8 +759,16 @@ def run_batch(name, ratio, overlap, test_dtype, request_specs, flags=None):
             )
             if n_b >= 1:  # compress position: 1 block written
                 out = out_all[block_base].to(ref.dtype)  # [head_dim], 1-D (matches ref)
+                # ref is always .float() here (see grid_tolerances) — resolve
+                # the bounds by the grid dtype, not the upcast output's.
+                dec_atol, dec_rtol = grid_tolerances(test_dtype)
                 ok_all &= check_close(
-                    f"compress_kv_decode ({name})", ref, out, f"kernel decode compress_kv vs ref; {cmp_conf}"
+                    f"compress_kv_decode ({name})",
+                    ref,
+                    out,
+                    f"kernel decode compress_kv vs ref; {cmp_conf}",
+                    atol=dec_atol,
+                    rtol=dec_rtol,
                 )
         block_base += n_b
         off += ql
@@ -1091,13 +1132,18 @@ def run_decode_test(name, ratio, overlap, test_dtype, ape_enabled=True, n_compre
                     )
                     slot = next_compress_row[b]
                     got = compress_kv.view(-1, HEAD_DIM)[slot].float()
-                    # bf16 one-ulp tolerance: accumulation order differs from torch.
+                    # ref is always .float() here (see grid_tolerances); the
+                    # accumulation order differs from torch's, so 2B rows keep
+                    # the loose one-ulp bounds.
+                    dec_atol, dec_rtol = grid_tolerances(test_dtype)
                     ok_all &= check_close(
                         f"decode compress ({name}) req={b} pos={pos}",
                         ref,
                         got,
                         f"compress_kv[slot={slot}] == weighted-sum+norm+rope of assembled "
                         f"window; ratio={ratio} overlap={overlap} dtype={test_dtype}",
+                        atol=dec_atol,
+                        rtol=dec_rtol,
                     )
                     next_compress_row[b] += 1
                 cur_cached[b] = pos + 1  # advance to next position to write
@@ -1313,11 +1359,15 @@ def run_decode_first_window_test(name, ratio, overlap, test_dtype, ape_enabled=T
             has_history = (pos + 1) >= 2 * ratio
             tag = "second" if has_history else "first-window"
             front = "prev window" if has_history else "padded 0/-inf"
+            # ref is always .float() here (see grid_tolerances).
+            fw_atol, fw_rtol = grid_tolerances(test_dtype)
             check_close(
                 f"{tag} decode compress ({name}) pos={pos}",
                 ref,
                 got,
                 f"compress_kv[{slot}] == reference (front {front}); ratio={ratio} overlap={overlap} dtype={test_dtype}",
+                atol=fw_atol,
+                rtol=fw_rtol,
             )
 
         # ---- #1: verify prefill spill BEFORE any decode (state[0..ql_b-1] ==
@@ -1463,6 +1513,146 @@ def run_ring_state_wrap_test(name, ratio, overlap, test_dtype):
         logging.info(f"  PASS ring-state wraparound ({name})")
 
 
+def run_compresskv_fp32_contract_test():
+    """fp32 compress_kv end-to-end + pairing contract (issue #42).
+
+    The kernel instantiation follows compress_kv.dtype and its write side
+    (dtype conversion + the head_dim*sizeof(Dtype) row write-back) treats BOTH
+    weighted_sum and compress_kv as that dtype. Before the fix the host pinned
+    weighted_sum to bf16/fp16 while still dispatching the fp32 instantiation:
+    the 4B-element write-back crossed the 2B weighted_sum rows (total footprint
+    2x the allocation), and the float conversion stages emitted nothing. Now
+    fp32 pairs with an fp32 weighted_sum.
+
+    Case 1 (positive, the original-defect shape): one ratio-2 fresh-prefill
+    block — n_total_blocks=1, the single row whose write-back crossed its own
+    boundary pre-fix — run fully in fp32 and compare the compress_kv row
+    against the torch reference (weighted-sum + RMSNorm + rotary).
+    Case 2 (negative): the mismatched pairings must be rejected at the host
+    before any launch (no device touch; the stream stays usable): fp32
+    compress_kv + bf16 weighted_sum — the original defect combo — and the
+    cross-2B pairing fp16 compress_kv + bf16 weighted_sum, which the old
+    check let through while the kernel silently misread the rows.
+    """
+    ratio, overlap = 2, 0
+    full_dim = (1 + overlap) * HEAD_DIM
+    torch.manual_seed(42)
+    with torch.device("npu"):
+        kv = (torch.randn(ratio, full_dim, dtype=torch.float32) / 10).contiguous()
+        score = (torch.randn(ratio, full_dim, dtype=torch.float32) / 10).contiguous()
+        ape = (torch.randn(ratio, full_dim, dtype=torch.float32) / 10).contiguous()
+        norm_w = torch.randn(HEAD_DIM, dtype=torch.float32) / 10
+        weighted_sum = torch.zeros(1, HEAD_DIM, dtype=torch.float32)
+        query_start_loc = torch.zeros(1, dtype=torch.int32)
+        query_lens = torch.tensor([ratio], dtype=torch.int32)
+        # cached_lens must be a real tensor (zeros = fresh prefill): the kernel's
+        # compress pass reads cachedLens[b] unconditionally, so a None faults
+        # (scalar GM read at address 0) — pre-existing, unrelated to this path.
+        cached_lens = torch.zeros(1, dtype=torch.int32)
+        compress_positions = torch.zeros(1, dtype=torch.int64)
+        compress_slot_mapping = torch.zeros(1, dtype=torch.int32)
+        compress_kv_fp32 = torch.zeros(BLOCK_SIZE, BLOCK_SIZE, 1, HEAD_DIM, dtype=torch.float32)
+        weighted_sum_bf16 = torch.zeros(1, HEAD_DIM, dtype=torch.bfloat16)
+        compress_kv_fp16 = torch.zeros(BLOCK_SIZE, BLOCK_SIZE, 1, HEAD_DIM, dtype=torch.float16)
+        freqs_cis = precompute_freqs_cis(ROPE_HEAD_DIM, 2 * ratio, ROPE_THETA)
+
+    common = dict(
+        weighted_sum=weighted_sum,
+        query_start_loc=query_start_loc,
+        query_lens=query_lens,
+        cached_lens=cached_lens,
+        batch=1,
+        n_total_blocks=1,
+        ratio=ratio,
+        overlap=overlap,
+        head_dim=HEAD_DIM,
+        rope_head_dim=ROPE_HEAD_DIM,
+        norm_eps=NORM_EPS,
+        compress_positions=compress_positions,
+        compress_slot_mapping=compress_slot_mapping,
+        compress_block_size=BLOCK_SIZE,
+        state_block_size=STATE_BLOCK_SIZE,
+    )
+
+    # Case 1: the positive fp32 launch (fp32 compress_kv + fp32 weighted_sum).
+    case_desc = "compress_kv fp32 contract"
+    try:
+        compressor(
+            rt,
+            kv,
+            score,
+            ape=ape,
+            norm=norm_w,
+            freqs=freqs_cis,
+            compress_kv=compress_kv_fp32,
+            **common,
+        )
+        torch.npu.synchronize()
+    except Exception as e:
+        logging.error(f"{case_desc} positive launch failed: {e}")
+        return
+    ref_blocks, _ = reference_one_request(
+        kv.cpu(),
+        score.cpu(),
+        ape.cpu(),
+        norm_w.cpu(),
+        freqs_cis.cpu(),
+        ratio,
+        overlap,
+        HEAD_DIM,
+        ROPE_HEAD_DIM,
+        NORM_EPS,
+        torch.float32,
+    )
+    out_row = compress_kv_fp32.view(-1, HEAD_DIM)[int(compress_slot_mapping[0])]
+    check_close(
+        f"{case_desc} compress_kv ({torch.float32})",
+        ref_blocks[0],
+        out_row.cpu(),
+        "kernel fp32 compress_kv vs torch reference (weighted-sum+norm+rope); ratio=2 n_blocks=1",
+    )
+
+    # Case 2: mismatched pairings must be rejected at the host (no launch).
+    for desc, bad in (
+        (
+            "fp32 compress_kv + bf16 weighted_sum (the original defect combo)",
+            dict(compress_kv=compress_kv_fp32, weighted_sum=weighted_sum_bf16),
+        ),
+        (
+            "fp16 compress_kv + bf16 weighted_sum (silent misread pre-fix)",
+            dict(compress_kv=compress_kv_fp16, weighted_sum=weighted_sum_bf16),
+        ),
+    ):
+        try:
+            compressor(rt, kv, score, ape=ape, norm=norm_w, freqs=freqs_cis, **{**common, **bad})
+        except RuntimeError as e:
+            if "weightedSum must be [nTotalBlocks, headDim] with dtype matching compressKv" in str(e):
+                logging.info(f"{case_desc} rejected {desc} as expected: {e}")
+            else:
+                logging.error(f"{case_desc} rejected {desc} with an unexpected message: {e}")
+        else:
+            logging.error(f"{case_desc} did NOT reject {desc}")
+
+    # Stream health after the contract guards: the positive launch still
+    # matches (the guards throw host-side, before any launch).
+    try:
+        compressor(
+            rt,
+            kv,
+            score,
+            ape=ape,
+            norm=norm_w,
+            freqs=freqs_cis,
+            compress_kv=compress_kv_fp32,
+            **common,
+        )
+        torch.npu.synchronize()
+    except Exception as e:
+        logging.error(f"{case_desc} left the stream unhealthy (follow-up launch failed): {e}")
+    else:
+        logging.info(f"{case_desc} stream healthy: follow-up valid launch executed")
+
+
 if __name__ == "__main__":
     # models × work cross-product (mirrors tests/kernels/test_attention.py).
     for mname, ratio, overlap, dtype in models:
@@ -1498,5 +1688,10 @@ if __name__ == "__main__":
         ("ratio128", 128, 0, torch.bfloat16),
     ]:
         run_ring_state_wrap_test(f"ring_wrap_{rname}", ratio, overlap, dtype)
+
+    # compress_kv fp32 end-to-end + pairing contract (issue #42): the fp32 grid
+    # rows above cover the full workload set; this pins the original-defect
+    # shape (single-block fp32 launch, numeric check) and the host rejections.
+    run_compresskv_fp32_contract_test()
 
     logging.info("compressor test done.")

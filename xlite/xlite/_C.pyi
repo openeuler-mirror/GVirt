@@ -3406,7 +3406,8 @@ def compressor(
         score (torch.Tensor): Input ``[batchedTokens, (1+overlap)*head_dim]`` fp32 — the
             upstream ``wgate(x)`` GEMM output (softmax gate scores of tokens).
         weighted_sum (torch.Tensor): Scratch ``[n_total_blocks, head_dim]`` buffer
-            (bf16/fp16). Written in place.
+            (dtype must match ``compress_kv`` when it is given — bf16/fp16/fp32;
+            bf16/fp16 when ``compress_kv`` is None). Written in place.
         compress_positions (torch.Tensor): ``[n_total_blocks]`` int64 -- rope
             position of each compressed block's first token (COMPRESSED-token
             space). Filled on host by the caller as
@@ -3429,11 +3430,14 @@ def compressor(
         rope_head_dim (int): Rotary dimension applied to the last dims (64).
         norm_eps (float): RMSNorm epsilon.
         compress_kv (Optional[torch.Tensor]): Output paged compressed KV cache
-            ``[blocks, compress_block_size, 1, head_dim]``. None switches to C8
-            mode: the rope tail writes ``weighted_sum`` in place (no cache
-            scatter) so the caller can quantize it with
-            :func:`quant_cache_c8`; the rotate scale is left out (the per-row
-            quant scale absorbs it).
+            ``[blocks, compress_block_size, 1, head_dim]`` (bf16/fp16/fp32; the
+            kernel instantiation follows this dtype and its write side treats
+            ``weighted_sum`` the same way, so ``weighted_sum.dtype`` must match
+            — fp32 requires an fp32 ``weighted_sum``, else the host rejects
+            the pairing). None switches to C8 mode: the rope tail writes
+            ``weighted_sum`` in place (no cache scatter) so the caller can
+            quantize it with :func:`quant_cache_c8`; the rotate scale is left
+            out (the per-row quant scale absorbs it).
         compress_block_size (int): ``compress_kv`` paged-cache block size.
         state_block_size (int): ``state`` paged-cache block size.
         ape (Optional[torch.Tensor]): ``[ratio, (1+overlap)*head_dim]`` additive
