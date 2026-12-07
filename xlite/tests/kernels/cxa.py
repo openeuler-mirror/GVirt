@@ -579,8 +579,8 @@ for name, n_heads, head_dim, window_size, compress_ratio, index_topk, test_dtype
 # (csrc/op.cpp) rejects wider sink rows before the launch. The
 # sub-block count is additionally capped at SOFTMAX_LONG_MAX_SUB_BLOCK_NUM
 # (128) on every arch — RunAivSoftmaxLong's stage1/stage2 merge flags
-# (maxFlag[]) hold one slot per sub-block — so on C310 (256KB UB), whose raw
-# UB derivation would allow 254 sink sub-blocks, the bound clamps to 128
+# (maxFlag[]) hold one slot per sub-block — so on C310 (248KB UB), whose raw
+# UB derivation would allow 238 sink sub-blocks, the bound clamps to 128
 # sub-blocks / n <= 2080768. The c4a-ntok model above is the only caller
 # family that reaches RunAivSoftmaxLong with a non-null attnSink, so its
 # geometry is reused: within-bound sink rows (subBlockNum 1 and 3, incl. the

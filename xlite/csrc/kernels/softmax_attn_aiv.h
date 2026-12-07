@@ -1160,7 +1160,7 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
  *   float16_t or bfloat16_t: subBlockNum <= 127, n <= 2064512
  * With attnSink (cxa) the extra slot leaves no room at 127:
  *   float16_t or bfloat16_t: subBlockNum <= 126, n <= 2048256
- * (C220 figures. C310's 256KB UB would fit more, but the stage1/stage2 merge
+ * (C220 figures. C310's 248KB UB would fit more, but the stage1/stage2 merge
  * flags maxFlag[SOFTMAX_LONG_MAX_SUB_BLOCK_NUM] hold one slot per sub-block,
  * capping any long-path row at 128 sub-blocks regardless of arch — the sink
  * bound is clamped to that in kernel_param.h.)

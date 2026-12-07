@@ -105,7 +105,7 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
         // entry-pinned full mask instead. repeat_cal is the exact repeat
         // envelope of padded_dim (64 fp32 lanes per 256B repeat). The bf16->fp32
         // upcast spans the gate/up halves as two Casts so each stays within
-        // VECTOR_MAX_REPEAT on the 256KB-UB archs (2*repeat_cal exceeds it there).
+        // VECTOR_MAX_REPEAT on the 248KB-UB archs (2*repeat_cal exceeds it there).
         Cast<float, bfloat16_t, false>(UbView(x32_ub, x32Elems), UbView(x32_ub_bf16, x32Elems),
                                        RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal,
                                        UnaryRepeatParams(1, 1, 8, 4));

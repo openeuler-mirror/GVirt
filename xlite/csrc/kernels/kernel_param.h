@@ -49,7 +49,8 @@ enum class NormKind {
 #if __NPU_ARCH__ != 3510
 #define UB_SIZE 196608  // 192KB, total size of unified buffer (UB), = UB_BANK_SIZE * UB_BANK_NUM
 #else
-#define UB_SIZE 262144  // 256 KB
+// 3510 (A5/950): CANN's TOTAL_UB_SIZE (dav_3510 address-assert bound) is 248KB.
+#define UB_SIZE 253952  // 248KB usable; the 256KB bank total has 8KB reserved
 #endif
 // performance tuning
 #define GM_UB_BURST_SIZE 16384  // 16KB, recommended burst size for GM <--> UB copy bandwidth-wise
@@ -81,7 +82,7 @@ enum class NormKind {
 // widest multiples of 128 whose layout fits at the rope corner (prepare
 // 190208B of the 192512B = UB_SIZE - UB_GATHERMASK_GUARD budget; cache
 // 195584B of the 196608B UB_SIZE), pinned against the C220 192KB UB and
-// conservative for the 3510's 256KB. ropeDim 256 = 4x the production MLA
+// conservative for the 3510's 248KB. ropeDim 256 = 4x the production MLA
 // geometry (64) and covers every exercised test width (<= 144).
 #define MLA_PREPARE_C8_MAX_LATENT_DIM 6784
 #define MLA_CACHE_C8_MAX_LATENT_DIM 10624
@@ -137,7 +138,7 @@ enum class NormKind {
 // Arch-independent long-path row cap: RunAivSoftmaxLong's stage1/stage2
 // sub-block merge flags (maxFlag[]) hold one slot per sub-block, so no row may
 // span more sub-blocks than this on any arch, whatever the UB headroom —
-// C310's 256KB UB would otherwise derive 254 sink sub-blocks that the fixed
+// C310's 248KB UB would otherwise derive 238 sink sub-blocks that the fixed
 // flag array cannot index. The sink bound below clamps to it (kernel_macro.h
 // MIN() is unreachable here: it includes kernel_param.h).
 #define SOFTMAX_LONG_MAX_SUB_BLOCK_NUM 128
