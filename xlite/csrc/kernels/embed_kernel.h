@@ -60,7 +60,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     constexpr uint32_t PIPE_MIN_ROWS_PER_CORE = 4;
     if (batch_size < (uint32_t)block_num * PIPE_MIN_ROWS_PER_CORE) {
         for (int index = start; index < (int)batch_size; index += block_num) {
-            uint32_t row = GmView(y_gm_addr).GetValue(index);
+            uint32_t row = y_gm_addr[index];
             if ((row >= emb_end_idx) || (row < emb_start_idx)) {
                 DataCopy(GmView(z_gm_addr + (uint64_t)index * dim), UbView(zero_ub, dim),
                          copyCount);
@@ -84,7 +84,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     bool hasPending = false;
     uint64_t pendIdx = 0;
     for (int index = start; index < (int)batch_size; index += block_num) {
-        uint32_t row = GmView(y_gm_addr).GetValue(index);
+        uint32_t row = y_gm_addr[index];
         if ((row >= emb_end_idx) || (row < emb_start_idx)) {
             // Out-of-range row: write the zero template straight to the output.
             // Disjoint output row and zero_ub is never rewritten after init,

@@ -362,25 +362,20 @@ public:
                         expBuf =
                             (__gm__ float *)(scores[curr] + (uint64_t)(m0 + subIdx * 2) * qkStride);
                     }
-                    GlobalTensor<float> sinkGm;
-                    sinkGm.SetGlobalBuffer(attnSink);
                     RunAivSoftmax(scores[curr] + qkOffset, expBuf, nWorkCurCore, qkStride,
                                   calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale, 0, 0,
-                                  NullGmTensor<int32_t>(), windowSize, winCalcLen,
-                                  compressRatio == 0 ? 1 : compressRatio, sinkGm, swaSegWidth);
+                                  nullptr, windowSize, winCalcLen,
+                                  compressRatio == 0 ? 1 : compressRatio, attnSink, swaSegWidth);
                 } else {
-                    GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                    __gm__ int32_t *topkIndicesArg = nullptr;
                     if (ncCalcLen > indexTopK && indexTopK > 0) {
-                        topkIndicesGm.SetGlobalBuffer(topkIndices + indexTopK * queryTaskOffset);
+                        topkIndicesArg = topkIndices + indexTopK * queryTaskOffset;
                     }
-                    GlobalTensor<float> sinkGm;
-                    sinkGm.SetGlobalBuffer(attnSink);
                     RunAivSoftmaxPingPong(
-                        GmView(scores[curr] + qkOffset), nWorkCurCore, qkStride, calcSoftmaxLen,
-                        outN, true, nWorkStart, nHeads, NullGmTensor<float>(),
-                        NullGmTensor<float>(), true, scale, 0,
-                        ncCalcLen > indexTopK ? indexTopK : 0, topkIndicesGm, windowSize,
-                        winCalcLen, compressRatio == 0 ? 1 : compressRatio, sinkGm, swaSegWidth);
+                        scores[curr] + qkOffset, nWorkCurCore, qkStride, calcSoftmaxLen, outN, true,
+                        nWorkStart, nHeads, nullptr, nullptr, true, scale, 0,
+                        ncCalcLen > indexTopK ? indexTopK : 0, topkIndicesArg, windowSize,
+                        winCalcLen, compressRatio == 0 ? 1 : compressRatio, attnSink, swaSegWidth);
                 }
 
                 CrossCoreSetFlag<2, PIPE_MTE3>(1);

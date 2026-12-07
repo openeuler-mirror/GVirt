@@ -308,10 +308,10 @@ public:
                     dbgBlockIdx, GetSubBlockIdx(), batchIdx, queryTaskOffset,
                     queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore,
                     kvHeadIdx, kvOffset, kvOffset + kvLen, curr);
-                RunAivSoftmaxPingPong(
-                    GmView(qk[curr] + (uint64_t)nWorkStart * tileSizeOfCachedKV), nWorkCurCore,
-                    tileSizeOfCachedKV, actualCalcSoftmaxLen, outN, true, nWorkStart,
-                    headNumInGroup, GmView(max[curr] + nWorkStart), GmView(sum[curr] + nWorkStart));
+                RunAivSoftmaxPingPong(qk[curr] + (uint64_t)nWorkStart * tileSizeOfCachedKV,
+                                      nWorkCurCore, tileSizeOfCachedKV, actualCalcSoftmaxLen, outN,
+                                      true, nWorkStart, headNumInGroup, max[curr] + nWorkStart,
+                                      sum[curr] + nWorkStart);
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {

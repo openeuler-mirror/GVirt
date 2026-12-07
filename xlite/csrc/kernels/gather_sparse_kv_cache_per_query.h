@@ -122,9 +122,7 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         bool denseRow = numCandidates <= topK;
         int32_t chunkLen =
             MAX(0, MIN(CNT_ONE_LOOP, MIN(numCandidates, (int32_t)topK) - (int32_t)offsetInTopk));
-        // GM-side reads keep GetValue: the raw-deref form showed a real
-        // regression in the round-2 bench (gather_sparse_kv_cache avg +26%).
-        uint32_t request = GmView(groupRequestIdsGm).GetValue(query);
+        uint32_t request = groupRequestIdsGm[query];
         GlobalTensor<int32_t> blkTbGm =
             GmView(blockTablesGm + uint64_t(blockTableStride) * request);
         if (denseRow && chunkLen > 0) {

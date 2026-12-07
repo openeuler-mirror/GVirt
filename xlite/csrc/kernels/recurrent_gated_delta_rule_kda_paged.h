@@ -560,7 +560,7 @@ public:
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
             }
-            int32_t page = GmView(indicesGm).GetValue((uint64_t)b * tableRowStride);
+            int32_t page = indicesGm[(uint64_t)b * tableRowStride];
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
                 Duplicate<float, false>(UbView(outF, VEC_ELEMS), 0.0f, fullMask, (uint8_t)1, 1, 8);
@@ -631,10 +631,10 @@ public:
                 uint32_t col = (uint32_t)(t - start) + 1;
                 int32_t writePage = 0;
                 if (tableColumns > 3 && col < tableColumns - 3) {
-                    writePage = GmView(indicesGm).GetValue(rowBase + col);
+                    writePage = indicesGm[rowBase + col];
                 }
                 if (writePage == 0 && t == end - 1) {
-                    writePage = GmView(indicesGm).GetValue(rowBase);
+                    writePage = indicesGm[rowBase];
                 }
                 if (writePage > 0 && (uint32_t)writePage < numPages) {
                     StoreState((uint64_t)writePage * pageStride +

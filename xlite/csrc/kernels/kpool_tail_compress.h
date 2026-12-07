@@ -175,7 +175,7 @@ public:
     {
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const int32_t calcCount = headRepeat * VECTOR_MAX_NUM_OF_FP32;
-        int32_t physical = GmView(this->tailBlockTable).GetValue(reqId);
+        int32_t physical = this->tailBlockTable[reqId];
         for (uint32_t p = 0; p < kpool; ++p) {
             int32_t poolPos = pos - static_cast<int32_t>(kpool - 1 - p);
             int32_t eff = poolPos > 0 ? poolPos : 0;
@@ -321,8 +321,8 @@ public:
     {
         // Pooled write slot derived from the main-KV token slot: pooled = mainSlot/kpool
         // (mainSlot = block*mainBlockSize + r -> block*(mainBlockSize/kpool) + r/kpool).
-        int32_t mainSlot = GmView(this->slotMapping).GetValue(ti);
-        int32_t pos = static_cast<int32_t>(GmView(this->positions).GetValue(ti));
+        int32_t mainSlot = this->slotMapping[ti];
+        int32_t pos = static_cast<int32_t>(this->positions[ti]);
         int64_t slot = static_cast<int64_t>(mainSlot) >= 0
                            ? static_cast<int64_t>(mainSlot) / static_cast<int32_t>(kpool)
                            : -1;
@@ -338,14 +338,14 @@ public:
         // r with start <= ti owns the token.
         uint32_t reqId = 0;
         for (uint32_t r = 0; r < numReqs; ++r) {
-            if (ti >= static_cast<uint32_t>(GmView(this->queryStartLoc).GetValue(r))) {
+            if (ti >= static_cast<uint32_t>(this->queryStartLoc[r])) {
                 reqId = r;
             }
         }
-        int32_t queryStart = GmView(this->queryStartLoc).GetValue(reqId);
-        int32_t queryLen = GmView(this->lens).GetValue(reqId);
+        int32_t queryStart = this->queryStartLoc[reqId];
+        int32_t queryLen = this->lens[reqId];
         // Full sequence length = cached prefix + current batch query tokens.
-        int32_t seqLen = GmView(this->cachedLens).GetValue(reqId) + queryLen;
+        int32_t seqLen = this->cachedLens[reqId] + queryLen;
         int32_t reqStart = seqLen - queryLen;
 
         GatherWindow(pos, reqStart, seqLen, queryStart, reqId);
@@ -481,8 +481,8 @@ public:
         if (reqId >= numReqs) {
             return;
         }
-        int32_t start = GmView(this->queryStartLoc).GetValue(reqId);
-        int32_t end = start + GmView(this->lens).GetValue(reqId);
+        int32_t start = this->queryStartLoc[reqId];
+        int32_t end = start + this->lens[reqId];
         int32_t row = end - 1 - static_cast<int32_t>(retainedOffset);
         bool valid = (row >= start) && (row >= 0) && (row < static_cast<int32_t>(numTokens));
         if (!valid) {
@@ -490,8 +490,8 @@ public:
         }
         // Absolute ring slot derived from the per-request tail block + row position
         // (native tail builder slot formula: block*cap + pos%cap).
-        int64_t pos = GmView(this->positions).GetValue(row);
-        int32_t physical = GmView(this->tailBlockTable).GetValue(reqId);
+        int64_t pos = this->positions[row];
+        int32_t physical = this->tailBlockTable[reqId];
         valid = (pos >= 0) && (physical >= 0) && (static_cast<uint32_t>(physical) < tailBlocks);
         if (!valid) {
             return;

@@ -192,15 +192,14 @@ public:
             return;
         }
         // FLOAT_MIN is a double literal and aicore forbids double conversions:
-        // materialize it as a float local before SetValue (which instantiates
-        // on the argument type).
+        // materialize it as a float local before the tail-fill stores.
         const float tailFill = FLOAT_MIN;
         for (uint32_t i = nScores; i < nSortScores; i++) {
-            UbView(scoresUb, idxBufElems).SetValue(i, tailFill);
-            UbView(indicesUb, idxBufElems).SetValue(i, 0);
+            scoresUb[i] = tailFill;
+            indicesUb[i] = 0;
         }
         for (uint32_t i = nRoutedExperts; i < nSortScores; i++) {
-            UbView(indicesInUb, idxBufElems).SetValue(i, 0);
+            indicesInUb[i] = 0;
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -219,7 +218,7 @@ public:
         PipeBarrier<PIPE_ALL>();
         const float tailFill = FLOAT_MIN;
         for (uint32_t i = nScores; i < nSortScores; i++) {
-            UbView(scoresUb, idxBufElems).SetValue(i, tailFill);
+            scoresUb[i] = tailFill;
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -520,7 +519,7 @@ public:
             uint32_t idx = *(indicesTopKUb + (uint32_t)i);
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit set).
             bitmapSet((__ubuf__ uint64_t *)routingMapOutUb, idx);
-            UbView(weightsOutUb, fp32BufElems).SetValue(idx, *(weightsTopKUb + i));
+            weightsOutUb[idx] = *(weightsTopKUb + i);
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             SetFlag<HardEvent::S_V>(EVENT_ID0);

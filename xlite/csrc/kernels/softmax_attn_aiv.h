@@ -13,18 +13,6 @@
 
 using namespace AscendC;
 
-// GlobalTensor bound to a null GM pointer: the "absent" value for the optional
-// GM tensor parameters of the entry points below. The device default
-// constructor leaves the address indeterminate, so an explicit null binding is
-// required for the GetPhyAddr()-based null checks to be reliable.
-template <typename T>
-inline __aicore__ GlobalTensor<T> NullGmTensor()
-{
-    GlobalTensor<T> gm;
-    gm.SetGlobalBuffer((__gm__ T *)nullptr);
-    return gm;
-}
-
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // kernel_param.h hardcodes VECTOR_MAX_REPEAT - 1 (no include cycle allowed);
@@ -132,14 +120,12 @@ static_assert(
 // at each use site.
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
-    const GlobalTensor<Dtype> &buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0,
-    bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
-    const GlobalTensor<float> &maxBuf = NullGmTensor<float>(),
-    const GlobalTensor<float> &sumBuf = NullGmTensor<float>(), bool hasScale = false,
-    float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
-    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
-    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    __gm__ Dtype *buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0, bool seqHead = true,
+    uint32_t maskOff = 0, uint32_t maskStride = 1, __gm__ float *maxBuf = nullptr,
+    __gm__ float *sumBuf = nullptr, bool hasScale = false, float scale = 1.0f,
+    uint32_t kvOffset = 0, uint32_t topK = 0, __gm__ int32_t *topkIndices = nullptr,
+    uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+    __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
 {
     // Softmax mask value: the most negative fp32 value (≈ -inf). Used to fill invalid/missed
     float min = -3.4028235e+38;
@@ -149,7 +135,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     }
     int len = MAX(outN, topK + swaSegWidth);
 
-    bool saveMaxSum = (maxBuf.GetPhyAddr() != nullptr && sumBuf.GetPhyAddr() != nullptr);
+    bool saveMaxSum = (maxBuf != nullptr && sumBuf != nullptr);
 
     SetAtomicNone();
     // Conservative mask-mode init: the Level-0
@@ -213,7 +199,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     __ubuf__ int32_t *currIndices = reinterpret_cast<__ubuf__ int32_t *>((uintptr_t)off);
     off += topK != 0 ? ROUND_UP(topK * sizeof(int32_t), VECTOR_MAX_BYTESIZE) : 0;
     __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += attnSink.GetPhyAddr() != nullptr ? VECTOR_MAX_BYTESIZE : 0;
+    off += attnSink != nullptr ? VECTOR_MAX_BYTESIZE : 0;
 
     constexpr int calPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
@@ -278,7 +264,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     LocalTensor<int32_t> currIndicesLt = UbView<int32_t>(currIndices, indicesCap);
     LocalTensor<float> sinkLt = UbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
 
-    // The optional GM tensor parameters may be null (NullGmTensor) and are
+    // The optional GM pointer parameters may be null (nullptr) and are
     // dereferenced only under their enabling flags (maxBuf/sumBuf under
     // saveMaxSum, topkIndices under topK, attnSink under its null check).
 
@@ -318,7 +304,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n), UbView<Dtype>(out[curr], dtypeCap),
                                 outN * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         } else {
@@ -330,7 +316,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
-            CopyGmToUbufAligned(UbView<Dtype>(in[curr], dtypeCap), buf[(uint64_t)idx * n],
+            CopyGmToUbufAligned(UbView<Dtype>(in[curr], dtypeCap), GmView(buf + (uint64_t)idx * n),
                                 actualCalcLen * sizeof(Dtype));
 
             int origActualCalcLen = actualCalcLen;
@@ -342,7 +328,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             uint64_t maskCache[kMaxMaskEntries];
             if (topK > 0) {
                 CopyGmToUbufAligned(UbView<int32_t>(indices[curr], indicesCap),
-                                    topkIndices[(uint64_t)seqIdx * topK], topK * sizeof(int32_t));
+                                    GmView(topkIndices + (uint64_t)seqIdx * topK),
+                                    topK * sizeof(int32_t));
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
                 // Level-0 isSetMask=false forms: the count forms would
@@ -472,13 +459,13 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
-                                        outN * sizeof(Dtype));
+                    CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n),
+                                        UbView<Dtype>(out[curr], dtypeCap), outN * sizeof(Dtype));
                     if (saveMaxSum) {
-                        CopyUbufToGmAligned(maxBuf[idx],
+                        CopyUbufToGmAligned(GmView(maxBuf + idx),
                                             UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                             sizeof(float));
-                        CopyUbufToGmAligned(sumBuf[idx],
+                        CopyUbufToGmAligned(GmView(sumBuf + idx),
                                             UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                             sizeof(float));
                     }
@@ -601,10 +588,12 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 PipeBarrier<PIPE_V>();
             }
 
-            if (attnSink.GetPhyAddr() != nullptr) {
+            if (attnSink != nullptr) {
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                sinkLt.SetValue(0, attnSink.GetValue(headIdx));
+                // Raw GM deref: GetValue's __inout_pipe__(S) implicit sync is
+                // redundant under the explicit V_S pair above.
+                sinkLt.SetValue(0, *(attnSink + headIdx));
                 SetFlag<HardEvent::S_V>(EVENT_ID0);
                 WaitFlag<HardEvent::S_V>(EVENT_ID0);
             }
@@ -614,7 +603,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             // full-window register instead of re-emitting maskFull per call)
             Sub<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-            if (attnSink.GetPhyAddr() != nullptr) {
+            if (attnSink != nullptr) {
                 Sub<float, false>(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             }
@@ -623,7 +612,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             // EXP = exp(QK-max)
             Exp<float, false>(calLt, calLt, (uint64_t)-1, (uint8_t)repeat,
                               UnaryRepeatParams(1, 1, 8, 8));
-            if (attnSink.GetPhyAddr() != nullptr) {
+            if (attnSink != nullptr) {
                 Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
                                   UnaryRepeatParams(1, 1, 8, 8));
             }
@@ -633,7 +622,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             ReduceSumV2(temp, cal, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
-            if (attnSink.GetPhyAddr() != nullptr) {
+            if (attnSink != nullptr) {
                 Add<float, false>(tempLt, tempLt, sinkLt, maskFull, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 0, 8, 8, 0));
                 PipeBarrier<PIPE_V>();
@@ -752,13 +741,13 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            CopyUbufToGmAligned(buf[(uint64_t)idx * n], UbView<Dtype>(out[curr], dtypeCap),
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n), UbView<Dtype>(out[curr], dtypeCap),
                                 outN * sizeof(Dtype));
             if (saveMaxSum) {
-                CopyUbufToGmAligned(maxBuf[idx],
+                CopyUbufToGmAligned(GmView(maxBuf + idx),
                                     UbView<float>(maxOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                     sizeof(float));
-                CopyUbufToGmAligned(sumBuf[idx],
+                CopyUbufToGmAligned(GmView(sumBuf + idx),
                                     UbView<float>(sumOut[curr], VECTOR_MAX_NUM_OF_FP32),
                                     sizeof(float));
             }
@@ -1184,9 +1173,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
     uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
     bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
-    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
-    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0, uint32_t winCalcLen = 0,
+    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
 {
     SetAtomicNone();
     // Conservative mask init kept (see RunAivSoftmaxPingPong note)
@@ -1227,7 +1215,7 @@ inline __aicore__ void RunAivSoftmaxLong(
     auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
     off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
     __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += attnSink.GetPhyAddr() != nullptr ? VECTOR_MAX_BYTESIZE : 0;
+    off += attnSink != nullptr ? VECTOR_MAX_BYTESIZE : 0;
     // Capacity formula mirror (header comment above): with the sink slot the
     // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
     // past the UB limit.
@@ -1284,10 +1272,12 @@ inline __aicore__ void RunAivSoftmaxLong(
         if (calcOutLen > outN) {
             calcOutLen = outN;
         }
-        if (attnSink.GetPhyAddr() != nullptr) {
+        if (attnSink != nullptr) {
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            sinkLt.SetValue(0, attnSink.GetValue(headIdx));
+            // Raw GM deref: GetValue's __inout_pipe__(S) implicit sync is
+            // redundant under the explicit V_S pair above.
+            sinkLt.SetValue(0, *(attnSink + headIdx));
             SetFlag<HardEvent::S_V>(EVENT_ID0);
             WaitFlag<HardEvent::S_V>(EVENT_ID0);
         }
@@ -1504,7 +1494,7 @@ inline __aicore__ void RunAivSoftmaxLong(
         // per sub-block with each block's local max would pollute the sink
         // scalar across iterations and inflate the denominator, corrupting
         // rows where subBlockNum > 1.
-        if (attnSink.GetPhyAddr() != nullptr) {
+        if (attnSink != nullptr) {
             Sub<float, false>(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
@@ -1623,13 +1613,14 @@ inline __aicore__ void RunAivSoftmaxLong(
 }
 
 template <typename Dtype>
-inline __aicore__ void RunAivSoftmax(
-    __gm__ Dtype *buf, __gm__ float *expBuf, uint32_t m, uint32_t n, uint32_t calcLen,
-    uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
-    bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
-    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
-    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+inline __aicore__ void RunAivSoftmax(__gm__ Dtype *buf, __gm__ float *expBuf, uint32_t m,
+                                     uint32_t n, uint32_t calcLen, uint32_t outN = 0,
+                                     bool seqHead = true, uint32_t maskOff = 0,
+                                     uint32_t maskStride = 1, bool hasScale = false,
+                                     float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
+                                     __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0,
+                                     uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+                                     __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
 {
     RunAivSoftmaxLong<Dtype>(buf, expBuf, m, n, calcLen, outN, seqHead, maskOff, maskStride,
                              hasScale, scale, kvOffset, topK, topkIndices, winSize, winCalcLen,
@@ -1639,14 +1630,12 @@ inline __aicore__ void RunAivSoftmax(
 #else
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
-    const GlobalTensor<Dtype> &buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0,
-    bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
-    const GlobalTensor<float> &maxBuf = NullGmTensor<float>(),
-    const GlobalTensor<float> &sumBuf = NullGmTensor<float>(), bool hasScale = false,
-    float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
-    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
-    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    __gm__ Dtype *buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0, bool seqHead = true,
+    uint32_t maskOff = 0, uint32_t maskStride = 1, __gm__ float *maxBuf = nullptr,
+    __gm__ float *sumBuf = nullptr, bool hasScale = false, float scale = 1.0f,
+    uint32_t kvOffset = 0, uint32_t topK = 0, __gm__ int32_t *topkIndices = nullptr,
+    uint32_t winSize = 0, uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
+    __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
 {
 }
 template <typename Dtype>
@@ -1654,9 +1643,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
     uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
     bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
-    const GlobalTensor<int32_t> &topkIndices = NullGmTensor<int32_t>(), uint32_t winSize = 0,
-    uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-    const GlobalTensor<float> &attnSink = NullGmTensor<float>(), uint32_t swaSegWidth = 0)
+    __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0, uint32_t winCalcLen = 0,
+    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
 {
 }
 #endif

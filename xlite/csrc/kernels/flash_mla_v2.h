@@ -324,15 +324,14 @@ public:
                     dbgBlockIdx, GetSubBlockIdx(), batchIdx, queryTaskOffset,
                     queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore, kvOffset,
                     kvOffset + kvLen, actualCalcSoftmaxLen, nWorkStart, nHeads, outN, curr);
-                GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                __gm__ int32_t *topkIndicesArg = nullptr;
                 if (calcLen > topK && topK > 0) {
-                    topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
+                    topkIndicesArg = topkIndices + topkStride * queryTaskOffset;
                 }
-                RunAivSoftmaxPingPong(GmView(qk[curr] + qkOffset), nWorkCurCore, qkStride,
+                RunAivSoftmaxPingPong(qk[curr] + qkOffset, nWorkCurCore, qkStride,
                                       actualCalcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                                      GmView(max[curr] + nWorkStart),
-                                      GmView(sum[curr] + nWorkStart), true, scale, kvOffset,
-                                      calcLen > topK ? topkStride : 0, topkIndicesGm);
+                                      max[curr] + nWorkStart, sum[curr] + nWorkStart, true, scale,
+                                      kvOffset, calcLen > topK ? topkStride : 0, topkIndicesArg);
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {

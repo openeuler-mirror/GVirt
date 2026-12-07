@@ -285,10 +285,10 @@ public:
         // acceptance row; legacy/narrow tables retain resolved col0, row0.
         uint64_t rowBase = (uint64_t)b * tableRowStride;
         bool widened = cachedLens == nullptr && tableColumns > 4;
-        int32_t page = widened ? GmView(stateIndicesGm).GetValue(rowBase + tableColumns - 3)
+        int32_t page = widened ? stateIndicesGm[rowBase + tableColumns - 3]
                                : GdnStatePage(GmView(stateIndicesGm), cachedLens, b, tableRowStride,
                                               tableColumns, stateBlockSize, aligned != 0);
-        int32_t readRow = widened ? GmView(stateIndicesGm).GetValue(rowBase + tableColumns - 2) : 0;
+        int32_t readRow = widened ? stateIndicesGm[rowBase + tableColumns - 2] : 0;
         if (page > 0 && (uint32_t)page < numPages) {
             uint64_t pageBase = (uint64_t)page * statePageStride;
             if constexpr (std::is_same<Dtype, float>::value) {

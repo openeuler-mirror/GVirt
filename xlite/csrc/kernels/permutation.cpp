@@ -262,7 +262,7 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
             }
             uint64_t off_T =
                 (uint64_t)curr_expert * n_tokens * sizeof(uint32_t) + curr_token * sizeof(uint32_t);
-            uint32_t j = off_T == 0 ? 0 : GmView(unpIdxGm).GetValue(off_T / sizeof(uint32_t));
+            uint32_t j = off_T == 0 ? 0 : unpIdxGm[off_T / sizeof(uint32_t)];
             uint64_t rowOff = (uint64_t)(s[curr_expert] + j) * dim * elem_bytes;
             DataCopy(GmView(outputGm + rowOff), UbView(rowUb[curr], rowBytes), rowParams);
             if (scale_out != nullptr) {

@@ -477,7 +477,7 @@ private:
             // GM direct scalar reads of the topk indices, same access pattern as
             // blkTbGm below (DCache absorbs the reuse); no UB staging.
             for (int i = 0; i < cnt; i++) {
-                uint32_t tokPos = GmView(topkIndicesGm).GetValue(outputOffset + i);
+                uint32_t tokPos = topkIndicesGm[outputOffset + i];
                 physBlock[i] =
                     blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
                 physInBlockOffset[i] = tokPos % blockSize;

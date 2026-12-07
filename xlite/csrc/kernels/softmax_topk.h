@@ -144,7 +144,7 @@ public:
             return;
         }
         for (uint32_t i = nRoutedExperts; i < nSortScores; i++) {
-            UbView(indicesInUb, idxBufElems).SetValue(i, 0);
+            indicesInUb[i] = 0;
         }
         // S-pipe scalar stores must be fenced before the V-pipe sort reads them; PIPE_V is V-only.
         PipeBarrier<PIPE_ALL>();
@@ -167,11 +167,11 @@ public:
         // before them and be overwritten with in-flight garbage, silently polluting topK.
         PipeBarrier<PIPE_ALL>();
         // FLOAT_MIN is a double literal and aicore forbids double conversions:
-        // materialize it as a float local before SetValue (which instantiates
-        // on the argument type; same pattern as sigmoid_topk.h).
+        // materialize it as a float local before the tail-fill stores (same
+        // pattern as sigmoid_topk.h).
         const float tailFill = FLOAT_MIN;
         for (uint32_t i = nRoutedExperts; i < nSortScores; i++) {
-            UbView(calcUb, idxBufElems).SetValue(i, tailFill);
+            calcUb[i] = tailFill;
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -333,7 +333,7 @@ public:
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit
             // set); the raw __ubuf__ member feeds it directly.
             bitmapSet((__ubuf__ uint64_t *)routingMapOutUb, idx);
-            UbView(weightsOutUb, fp32BufElems).SetValue(idx, *(weightsTopKUb + i));
+            weightsOutUb[idx] = *(weightsTopKUb + i);
         }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
             uint64_t repeatf32 = DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32);

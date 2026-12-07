@@ -7,9 +7,7 @@
     extern "C" __global__ __aicore__ void softmax_##Dtype(GM_ADDR x, uint32_t m, uint32_t n, \
                                                           uint32_t contextLen)               \
     {                                                                                        \
-        GlobalTensor<Dtype> xGm;                                                             \
-        xGm.SetGlobalBuffer((__gm__ Dtype *)x);                                              \
-        RunAivSoftmaxPingPong(xGm, m, n, contextLen);                                        \
+        RunAivSoftmaxPingPong((__gm__ Dtype *)x, m, n, contextLen);                          \
     }
 
 SOFTMAX_FUNC_DEFINE(float16_t);

@@ -307,14 +307,14 @@ public:
                     RunAivSoftmax(qk[curr] + qkOffset, expBuf, nWorkCurCore, qkStride,
                                   calcSoftmaxLen, outN, true, nWorkStart, nHeads, true, scale);
                 } else {
-                    GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                    __gm__ int32_t *topkIndicesArg = nullptr;
                     if (calcLen > topK && topK > 0) {
-                        topkIndicesGm.SetGlobalBuffer(topkIndices + topkStride * queryTaskOffset);
+                        topkIndicesArg = topkIndices + topkStride * queryTaskOffset;
                     }
-                    RunAivSoftmaxPingPong(GmView(qk[curr] + qkOffset), nWorkCurCore, qkStride,
-                                          calcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                                          NullGmTensor<float>(), NullGmTensor<float>(), true, scale,
-                                          0, calcLen > topK ? topkStride : 0, topkIndicesGm);
+                    RunAivSoftmaxPingPong(qk[curr] + qkOffset, nWorkCurCore, qkStride,
+                                          calcSoftmaxLen, outN, true, nWorkStart, nHeads, nullptr,
+                                          nullptr, true, scale, 0, calcLen > topK ? topkStride : 0,
+                                          topkIndicesArg);
                 }
 
                 CrossCoreSetFlag<2, PIPE_MTE3>(1);

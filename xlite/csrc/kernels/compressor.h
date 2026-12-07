@@ -362,11 +362,6 @@ __aicore__ inline void compressor_decode_token_state(
         if (qLen > 1) {
             continue;  // prefill request: handled by spill_remainder
         }
-        // Raw __gm__ deref (a6d baseline shape), not GlobalTensor::GetValue:
-        // GetValue carries an S-pipe annotation, and feeding its result into the
-        // MTE3 state-row store address (dstRow, via pos) makes the compiler emit
-        // a scalar->MTE3 ordering sync word (0x40000005) in this loop body; the
-        // plain deref reads the same int32 with no sync.
         uint32_t pos = (uint32_t)cachedLens[b];
         uint32_t row = pos % ratio;
         // mixed-batch: decode token is packed at its absolute gmKv row queryStartLoc[b];

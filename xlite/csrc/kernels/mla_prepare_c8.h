@@ -185,14 +185,14 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
     }
-    int32_t slot = GmView(slotsGm).GetValue(first);
+    int32_t slot = slotsGm[first];
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
     if (slot >= 0 || attnNormKvc) {
         DataCopy(UbView(inputs[0], inputElems),
                  GmView(attnQkvcGm + (uint64_t)first * totalDim + qLoraRank), latentDim + ropeDim);
     }
     if (slot >= 0) {
-        int64_t pos = GmView(positionGm).GetValue(first);
+        int64_t pos = positionGm[first];
         DataCopy(UbView(trig[0], trigElems), GmView(freqsGm + (uint64_t)pos * ropeDim), ropeDim);
     }
     SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
@@ -205,7 +205,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
         if (task + 1 < taskNum) {
             uint32_t next = 1 - curr;
             uint32_t nextRow = row + block_num;
-            nextSlot = GmView(slotsGm).GetValue(nextRow);
+            nextSlot = slotsGm[nextRow];
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + next);
             if (nextSlot >= 0 || attnNormKvc) {
                 DataCopy(UbView(inputs[next], inputElems),
@@ -213,7 +213,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                          latentDim + ropeDim);
             }
             if (nextSlot >= 0) {
-                int64_t pos = GmView(positionGm).GetValue(nextRow);
+                int64_t pos = positionGm[nextRow];
                 DataCopy(UbView(trig[next], trigElems), GmView(freqsGm + (uint64_t)pos * ropeDim),
                          ropeDim);
             }

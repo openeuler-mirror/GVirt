@@ -353,21 +353,20 @@ public:
                     dbgBlockIdx, GetSubBlockIdx(), batchIdx, queryTaskOffset,
                     queryTaskOffset + queryTaskLen, nWorkStart, nWorkStart + nWorkCurCore, kvOffset,
                     kvOffset + kvLen, actualCalcSoftmaxLen, nWorkStart, nHeads, outN, curr);
-                GlobalTensor<int32_t> topkIndicesGm = NullGmTensor<int32_t>();
+                __gm__ int32_t *topkIndicesArg = nullptr;
                 if (calcCompressLen > indexTopK && indexTopK > 0) {
-                    topkIndicesGm.SetGlobalBuffer(topkIndices + indexTopK * queryTaskOffset);
+                    topkIndicesArg = topkIndices + indexTopK * queryTaskOffset;
                 }
-                GlobalTensor<float> sinkGm = NullGmTensor<float>();
+                __gm__ float *sinkArg = nullptr;
                 if (kvIdx == 0) {
-                    sinkGm.SetGlobalBuffer(attnSink);
+                    sinkArg = attnSink;
                 }
-                RunAivSoftmaxPingPong(GmView(qk[curr] + qkOffset), nWorkCurCore, qkStride,
-                                      actualCalcSoftmaxLen, outN, true, nWorkStart, nHeads,
-                                      GmView(max[curr] + nWorkStart),
-                                      GmView(sum[curr] + nWorkStart), true, scale, kvOffset,
-                                      (calcCompressLen > indexTopK) ? indexTopK : 0, topkIndicesGm,
-                                      hasSwa ? windowSize : 0, hasSwa ? winCalcLen : 0,
-                                      compressRatio, sinkGm, swaSegWidthEff);
+                RunAivSoftmaxPingPong(
+                    qk[curr] + qkOffset, nWorkCurCore, qkStride, actualCalcSoftmaxLen, outN, true,
+                    nWorkStart, nHeads, max[curr] + nWorkStart, sum[curr] + nWorkStart, true, scale,
+                    kvOffset, (calcCompressLen > indexTopK) ? indexTopK : 0, topkIndicesArg,
+                    hasSwa ? windowSize : 0, hasSwa ? winCalcLen : 0, compressRatio, sinkArg,
+                    swaSegWidthEff);
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
 
                 if (needDoUpdate != 0) {

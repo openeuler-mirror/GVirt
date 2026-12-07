@@ -352,7 +352,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         ResetMask();
 
         // mask: gate = mask[t] ? gate : 0
-        if (GmView(mask).GetValue(token) == 0) {
+        if (mask[token] == 0) {
             gate = 0.0f;
         }
 

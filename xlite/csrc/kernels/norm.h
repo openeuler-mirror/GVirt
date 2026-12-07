@@ -467,7 +467,7 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     for (uint32_t loop = first; loop < token_num; loop += (uint32_t)block_num) {
         uint32_t block = 0, block_offset = 0;
         if (need_cache) {
-            uint32_t slot_idx = (uint32_t)GmView(slotMappingGm).GetValue(loop);
+            uint32_t slot_idx = (uint32_t)slotMappingGm[loop];
             block = slot_idx / block_size;
             block_offset = slot_idx % block_size;
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
