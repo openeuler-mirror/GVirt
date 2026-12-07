@@ -317,12 +317,12 @@ function run_deepseek_v4_w8a8()
 function run_deepseek_v4_1_w8a8()
 {
     # DeepSeek-V4.1-Flash (deepseek_v4_1): CxA attention + MoE + engram + MHC.
-    # 16 cards: TP8 + DP2 = EP16 (engram requires TP in {1,2,4,8}; 384 experts
-    # need EP16 to fit, 32.3 GiB/card). Both backends (FORWARD_BACKEND=torch_npu
-    # for native / =xlite for the xlite adapter) run TP8 DP2 EP16.
-    # ModelArgs defaults in deepseek_v4_1.py already match this checkpoint
-    # (hidden=5120, 384 experts, engram_layer_ids=(1,14), etc.); the JSON below
-    # only sets the fields run.sh needs (moe_ep/dp, quantization, seq/batch).
+    # 384 experts: 完整 40 层需 EP16; 8 卡场景裁层 (XLITE_N_LAYERS) + EP8
+    # (XLITE_MOE_EP_SIZE) 控制显存。裁层时 layer id 按 n_layers 过滤不越界
+    # (ModelArgs.__post_init__)。其余字段取 ModelArgs 默认值。
+    local _n_layers=${XLITE_N_LAYERS:-40}
+    local _moe_ep_size=${XLITE_MOE_EP_SIZE:-16}
+    local _ckpt_dir=${XLITE_DEEPSEEK_V4_1_W8A8_CKPT:-DeepSeek-V4.1-Flash-1017-w8a8}
     local _mb=${XLITE_MAX_BATCH_SIZE:-1}
     # max_seq_len caps the C++ tensor pool (aclrtMalloc'd, sized to max_batch*
     # max_seq_len) and the kvcache. The default 2048 is fine for gate_run's
@@ -337,15 +337,16 @@ function run_deepseek_v4_1_w8a8()
     echo '{
         "dtype": "bf16",
         "quantization": "w8a8",
-        "moe_ep_size": 16,
+        "num_hidden_layers": '"$_n_layers"',
+        "moe_ep_size": '"$_moe_ep_size"',
         "moe_tp_size": 1,
         "max_batch_size": '"$_mb"',
         "max_seq_len": '"$_msl"'
     }' > $test_config_path
-    torchrun --nproc_per_node=${XLITE_DEVS_PER_NODE:-16} --nnodes=1 --node_rank=0 \
+    torchrun --nproc_per_node="$_moe_ep_size" --nnodes=1 --node_rank=0 \
         --master_addr=127.0.0.1 --master_port="$MASTER_PORT" \
         tests/generate.py --model deepseek_v4_1 \
-        --ckpt-path $models_base_path/DeepSeek-V4.1-Flash-1017-w8a8 ${RUN_ARGS[@]}
+        --ckpt-path $models_base_path/$_ckpt_dir/ ${RUN_ARGS[@]}
     rm $test_config_path
 }
 

@@ -4064,12 +4064,12 @@ size_t XModel::DummyRun()
                 uint32_t swaBlocks =
                     _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[CXA_SWA_KV]);
                 uint32_t compKvBlocks =
-                    hasCompress ? _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen / ratio,
-                                                             _c.blockSizes[CXA_COMPRESS_KV])
+                    hasCompress ? _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen,
+                                                             ratio * _c.blockSizes[CXA_COMPRESS_KV])
                                 : 0;
                 uint32_t idxKvBlocks =
-                    hasIndexer ? _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen / ratio,
-                                                            _c.blockSizes[CXA_INDEXER_K])
+                    hasIndexer ? _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen,
+                                                            ratio * _c.blockSizes[CXA_INDEXER_K])
                                : 0;
                 uint32_t compStateBlocks =
                     hasCompress ? _c.maxBatch * DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[CXA_STATE])
