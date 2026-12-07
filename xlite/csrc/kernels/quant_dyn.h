@@ -37,13 +37,13 @@ public:
                                             GM_ADDR pnumTokens, uint64_t m, uint64_t k,
                                             uint64_t taskRatio = 1)
     {
-        this->xGm.SetGlobalBuffer(reinterpret_cast<__gm__ dtype *>(x));
-        this->zGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(z));
-        this->scalesGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scales));
+        this->xGm = reinterpret_cast<__gm__ dtype *>(x);
+        this->zGm = reinterpret_cast<__gm__ int8_t *>(z);
+        this->scalesGm = reinterpret_cast<__gm__ float *>(scales);
         if (pnumTokens != nullptr) {
-            GlobalTensor<uint32_t> pnumTokensGm;
-            pnumTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(pnumTokens));
-            uint32_t pnumTokensValue = pnumTokensGm.GetValue(0);
+            // Raw GM deref (baseline form): the scalar read needs no tensor
+            // object, so GetValue's __inout_pipe__ handling never fires.
+            uint32_t pnumTokensValue = *((__gm__ uint32_t *)pnumTokens);
             this->m = pnumTokensValue < m ? pnumTokensValue : m;
         } else {
             this->m = m;
@@ -118,8 +118,8 @@ private:
         uint32_t repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / this->kPad;
         this->rows = MIN(MIN(rowMax, repeatMax), (uint32_t)this->tileRows);
 
-        // ** UB layout ** (byte offsets from the window start; LocalTensors
-        // bind each segment through the (TPosition, addr, size) ctor, no
+        // ** UB layout ** (raw __ubuf__ pointers from byte offset 0; use sites
+        // rebind constant-position views via UbView, kernel_macro.h — no
         // TPipe).
         // Per-row items: 12 * rows * kPad
         //   x1,x2 [rows,kPad] dtype, xf32 [rows,kPad] float,
@@ -130,25 +130,26 @@ private:
         // The Max instruction requires the rowAbs buffer 32B aligned; every
         // segment start is a kPad-multiple (>= 256B for 2-byte dtypes).
         uintptr_t off = 0;
-        this->x1 = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->x1 = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->rows * this->kPad * sizeof(dtype);
-        this->x2 = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->x2 = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->rows * this->kPad * sizeof(dtype);
-        this->xf32 = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->xf32 = reinterpret_cast<__ubuf__ float *>(off);
         off += this->rows * this->kPad * sizeof(float);
-        this->z1 = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->z1 = reinterpret_cast<__ubuf__ int8_t *>(off);
         off += this->rows * this->kPad * sizeof(int8_t);
-        this->z2 = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->z2 = reinterpret_cast<__ubuf__ int8_t *>(off);
         off += this->rows * this->kPad * sizeof(int8_t);
-        this->xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->xAbs = reinterpret_cast<__ubuf__ float *>(off);
         off += this->kPad * sizeof(float);
-        this->xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->rows * this->kPad);
+        this->xf16 = reinterpret_cast<__ubuf__ half *>(off);
         off += this->rows * this->kPad * sizeof(half);
-        this->rowAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->rows * 8);
+        this->rowAbs = reinterpret_cast<__ubuf__ float *>(off);
         off += this->rows * 8 * sizeof(float);
-        this->scaleStage = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 2 * this->rows);
+        this->scaleStage = reinterpret_cast<__ubuf__ float *>(off);
         off += 2 * this->rows * sizeof(float);
         assert(off <= UB_SIZE);
+        this->rowBufElems = this->rows * this->kPad;
     }
 
     // After TaskTilesInit initializes a batch of loads, each idx processes one tile.
@@ -174,13 +175,16 @@ private:
         const uint32_t rows = this->rows;
         const uint32_t kLoop = this->kLoop;
         const uint32_t kPad = this->kPad;
+        const uint32_t rowElems = this->rowBufElems;
+        const uint32_t rowAbsElems = this->rows * 8;
+        const uint32_t scaleStageElems = 2 * this->rows;
 
-        LocalTensor<dtype> xBufs[2] = {this->x1, this->x2};
-        LocalTensor<int8_t> zBufs[2] = {this->z1, this->z2};
-        auto &xf32 = this->xf32;
-        auto &xAbs = this->xAbs;
-        auto &xf16 = this->xf16;
-        auto &rowAbs = this->rowAbs;
+        __ubuf__ dtype *xBufs[2] = {this->x1, this->x2};
+        __ubuf__ int8_t *zBufs[2] = {this->z1, this->z2};
+        __ubuf__ float *xf32 = this->xf32;
+        __ubuf__ float *xAbs = this->xAbs;
+        __ubuf__ half *xf16 = this->xf16;
+        __ubuf__ float *rowAbs = this->rowAbs;
 
         const uint32_t end = start + rowCount;
         int eId = 0;
@@ -210,7 +214,8 @@ private:
                 // 2D burst: r bursts of kSize elements, GM row gap (k - kSize)
                 // and UB row pad (kPad - kSize), both in 32B blocks — the
                 // contiguous Copy* helpers cannot express the gaps.
-                DataCopy(xBufs[xId], this->xGm[(uint64_t)base * k + kOffset],
+                DataCopy(UbView(xBufs[xId], rowElems),
+                         GmView(this->xGm + (uint64_t)base * k + kOffset),
                          DataCopyParams(r, kSize * sizeof(dtype) / BLOCK_SIZE,
                                         (k - kSize) * sizeof(dtype) / BLOCK_SIZE,
                                         (kPad - kSize) * sizeof(dtype) / BLOCK_SIZE));
@@ -220,7 +225,7 @@ private:
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
                 // Upcast envelope: r * kRepeats repeats x 64 fp32 lanes =
                 // r * kPad elements (full padded batch).
-                ConvertInput(xf32, xBufs[xId], r * kRepeats);
+                ConvertInput(UbView(xf32, rowElems), UbView(xBufs[xId], rowElems), r * kRepeats);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
                 xId = 1 - xId;
@@ -230,8 +235,8 @@ private:
                     // exact repeat envelope): reads the full-mask env instead of
                     // re-emitting set_mask_count + a dynamic set_vector_mask + a
                     // full-mask restore.
-                    Abs<float, false>(xAbs, xf32[i * kPad], fullMask, (uint8_t)kRepeats,
-                                      UnaryRepeatParams(1, 1, 8, 8));
+                    Abs<float, false>(UbView(xAbs, kPad), UbView(xf32, rowElems)[i * kPad],
+                                      fullMask, (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                     ReduceMax(xAbs, xAbs, kSize);
                     // move the scalar result to rowAbs[i]: ReduceMax's dst needs a k-sized
@@ -242,10 +247,13 @@ private:
                     // env the neighbouring isSetMask=false calls read.
                     SetMask(1);
                     if (loop == 0) {
-                        Max<float, false>(rowAbs[i * 8], xAbs, xAbs, fullMask, (uint8_t)1,
+                        Max<float, false>(UbView(rowAbs, rowAbsElems)[i * 8], UbView(xAbs, kPad),
+                                          UbView(xAbs, kPad), fullMask, (uint8_t)1,
                                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     } else {
-                        Max<float, false>(rowAbs[i * 8], rowAbs[i * 8], xAbs, fullMask, (uint8_t)1,
+                        Max<float, false>(UbView(rowAbs, rowAbsElems)[i * 8],
+                                          UbView(rowAbs, rowAbsElems)[i * 8], UbView(xAbs, kPad),
+                                          fullMask, (uint8_t)1,
                                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     }
                     ResetMask();
@@ -261,16 +269,15 @@ private:
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
                 // per-read pipe handling; the V_S pair above orders the rowAbs
                 // Max results.
-                float absmax =
-                    *(reinterpret_cast<__ubuf__ float *>(this->rowAbs.GetPhyAddr()) + i * 8);
-                this->scaleStage.SetValue(i, absmax / float(127));
-                this->scaleStage.SetValue(this->rows + i, float(127) / absmax);
+                float absmax = *(this->rowAbs + i * 8);
+                *(this->scaleStage + i) = absmax / float(127);
+                *(this->scaleStage + this->rows + i) = float(127) / absmax;
             }
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
             // r * sizeof(float) bytes in one b32-granularity burst (Ext params
             // keep the uint32 byte length of the legacy align_b32 call).
-            DataCopyPad(this->scalesGm[base], this->scaleStage,
+            DataCopyPad(GmView(this->scalesGm + base), UbView(this->scaleStage, scaleStageElems),
                         DataCopyExtParams(1, r * sizeof(float), 0, 0, 0));
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);  // also gates V issue: scaleStage consumed
@@ -287,14 +294,16 @@ private:
                 if (kLoop > 1) {
                     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
                     // 2D burst: r bursts of kSize elements, mirrored gaps.
-                    DataCopy(xBufs[xId], this->xGm[(uint64_t)base * k + kOffset],
+                    DataCopy(UbView(xBufs[xId], rowElems),
+                             GmView(this->xGm + (uint64_t)base * k + kOffset),
                              DataCopyParams(r, kSize * sizeof(dtype) / BLOCK_SIZE,
                                             (k - kSize) * sizeof(dtype) / BLOCK_SIZE,
                                             (kPad - kSize) * sizeof(dtype) / BLOCK_SIZE));
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + xId);
                     // Upcast envelope: r * kPad elements.
-                    ConvertInput(xf32, xBufs[xId], r * kRepeats);
+                    ConvertInput(UbView(xf32, rowElems), UbView(xBufs[xId], rowElems),
+                                 r * kRepeats);
                     PipeBarrier<PIPE_V>();
                     SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);
                     xId = 1 - xId;
@@ -304,27 +313,28 @@ private:
                 // fp32→fp16(ODD)→int8(RINT) cast chain
                 for (uint32_t i = 0; i < r; i++) {
                     // Raw UB deref: scaleStage was written by same-pipe (S)
-                    // SetValue calls and the MTE3_S wait above, so in-order S
+                    // scalar stores and the MTE3_S wait above, so in-order S
                     // pipe covers this read; GetValue's __inout_pipe__(S)
                     // overhead drops out.
-                    float scaleRec =
-                        *(reinterpret_cast<__ubuf__ float *>(this->scaleStage.GetPhyAddr()) +
-                          (this->rows + i));
+                    float scaleRec = *(this->scaleStage + this->rows + i);
                     // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the
                     // exact repeat envelope): reads the full-mask env instead of
                     // the Level-2 count form's per-call mask dance.
-                    Muls<float, false>(xf32[i * kPad], xf32[i * kPad], scaleRec, fullMask,
+                    Muls<float, false>(UbView(xf32, rowElems)[i * kPad],
+                                       UbView(xf32, rowElems)[i * kPad], scaleRec, fullMask,
                                        (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                 }
                 // Level-0 isSetMask=false forms (count = exact repeat envelope):
                 // r * kRepeats repeats x 64 lanes = r * kPad elements.
-                Cast<half, float, false>(xf16, xf32, RoundMode::CAST_ODD, fullMask,
-                                         (uint8_t)(r * kRepeats), UnaryRepeatParams(1, 1, 4, 8));
+                Cast<half, float, false>(UbView(xf16, rowElems), UbView(xf32, rowElems),
+                                         RoundMode::CAST_ODD, fullMask, (uint8_t)(r * kRepeats),
+                                         UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + eId);  // zBufs[eId] free from prev MTE3
                 // (r * kPad / 128) repeats x 128 lanes = r * kPad elements.
-                Cast<int8_t, half, false>(zBufs[eId], xf16, RoundMode::CAST_RINT, fullMask,
+                Cast<int8_t, half, false>(UbView(zBufs[eId], rowElems), UbView(xf16, rowElems),
+                                          RoundMode::CAST_RINT, fullMask,
                                           (uint8_t)(r * kPad / VECTOR_MAX_NUM_OF_FP16),
                                           UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
@@ -333,7 +343,8 @@ private:
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + eId);
                 // z chunk [r, kSize] UB -> GM (2D burst, mirrored gaps);
                 // int8 blockLen in 32B blocks.
-                DataCopy(this->zGm[(uint64_t)base * k + kOffset], zBufs[eId],
+                DataCopy(GmView(this->zGm + (uint64_t)base * k + kOffset),
+                         UbView(zBufs[eId], rowElems),
                          DataCopyParams(r, kSize / BLOCK_SIZE, (kPad - kSize) / BLOCK_SIZE,
                                         (k - kSize) / BLOCK_SIZE));
 
@@ -368,22 +379,22 @@ private:
         //   s_x [kPad] dtype, s_xf32 [kPad] float, s_z [kPad] int8,
         //   s_xf16 [kPad] half, s_xAbs [kPad] float, s_scaleUbuf [8] float (32B aligned)
         // Total = (2+4+1+2+4)*kPad + 32  <  multi-row minimum
-        // Each segment binds one LocalTensor through the (TPosition, addr,
-        // size) ctor, no TPipe.
+        // Raw __ubuf__ pointers from byte offset 0, rebound at each use site
+        // via UbView (kernel_macro.h). No TPipe.
         uintptr_t off = 0;
-        this->s_x = LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->s_x = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->kPad * sizeof(dtype);
-        this->s_xf32 = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->s_xf32 = reinterpret_cast<__ubuf__ float *>(off);
         off += this->kPad * sizeof(float);
-        this->s_z = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->s_z = reinterpret_cast<__ubuf__ int8_t *>(off);
         off += this->kPad * sizeof(int8_t);
-        this->s_xf16 = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->s_xf16 = reinterpret_cast<__ubuf__ half *>(off);
         off += this->kPad * sizeof(half);
-        this->s_xAbs = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, this->kPad);
+        this->s_xAbs = reinterpret_cast<__ubuf__ float *>(off);
         off += this->kPad * sizeof(float);
         // 32B-aligned for the b32-granularity scale DMA (DataCopyPad below)
         off = ROUND_UP(off, 32);
-        this->s_scaleUbuf = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 8);
+        this->s_scaleUbuf = reinterpret_cast<__ubuf__ float *>(off);
         off += 8 * sizeof(float);
         assert(off <= UB_SIZE);
     }
@@ -415,12 +426,13 @@ private:
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             // Single burst, no gaps: kSize elements (kSize * sizeof(dtype)
             // is 32B-aligned since the host rejects ragged k).
-            DataCopy(this->s_x, this->xGm[(uint64_t)row * k + kOffset], kSize);
+            DataCopy(UbView(this->s_x, kPad), GmView(this->xGm + (uint64_t)row * k + kOffset),
+                     kSize);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             // Upcast envelope: kRepeats repeats x 64 lanes = kPad elements.
-            ConvertInput(this->s_xf32, this->s_x, kRepeats);
+            ConvertInput(UbView(this->s_xf32, kPad), UbView(this->s_x, kPad), kRepeats);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
@@ -428,8 +440,8 @@ private:
             // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the exact
             // repeat envelope): reads the full-mask env instead of re-emitting
             // set_mask_count + a dynamic set_vector_mask + a full-mask restore.
-            Abs<float, false>(this->s_xAbs, this->s_xf32, fullMask, (uint8_t)kRepeats,
-                              UnaryRepeatParams(1, 1, 8, 8));
+            Abs<float, false>(UbView(this->s_xAbs, kPad), UbView(this->s_xf32, kPad), fullMask,
+                              (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             ReduceMax(this->s_xAbs, this->s_xAbs, kSize);
             // lane-0-only Max (scalar merge into the slot): explicit 1-lane mask
@@ -438,11 +450,13 @@ private:
             // calls read.
             SetMask(1);
             if (loop == 0) {
-                Max<float, false>(this->s_scaleUbuf, this->s_xAbs, this->s_xAbs, fullMask,
-                                  (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Max<float, false>(UbView(this->s_scaleUbuf, 8), UbView(this->s_xAbs, kPad),
+                                  UbView(this->s_xAbs, kPad), fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             } else {
-                Max<float, false>(this->s_scaleUbuf, this->s_scaleUbuf, this->s_xAbs, fullMask,
-                                  (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                Max<float, false>(UbView(this->s_scaleUbuf, 8), UbView(this->s_scaleUbuf, 8),
+                                  UbView(this->s_xAbs, kPad), fullMask, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
             ResetMask();
             PipeBarrier<PIPE_V>();
@@ -458,15 +472,15 @@ private:
         // scaleRec = 127 / absmax → kept as S-pipe scalar, passed to Muls.
         // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
         // handling; the V_S pair above orders the s_scaleUbuf Max result.
-        float absmax = *(reinterpret_cast<__ubuf__ float *>(this->s_scaleUbuf.GetPhyAddr()));
+        float absmax = *(this->s_scaleUbuf);
         float scale = absmax / float(127);
         this->s_scaleRec = float(127) / absmax;
-        this->s_scaleUbuf.SetValue(0, scale);
+        *(this->s_scaleUbuf) = scale;
 
         // S→MTE3: DMA scale to GM (one float in one b32-granularity burst)
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(this->scalesGm[row], this->s_scaleUbuf,
+        DataCopyPad(GmView(this->scalesGm + row), UbView(this->s_scaleUbuf, 8),
                     DataCopyExtParams(1, sizeof(float), 0, 0, 0));
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);  // gates V: scale DMA done
@@ -480,11 +494,12 @@ private:
             if (kLoop > 1) {
                 // Reload x chunk (kLoop==1: xf32 still resident from phase 1)
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                DataCopy(this->s_x, this->xGm[(uint64_t)row * k + kOffset], kSize);
+                DataCopy(UbView(this->s_x, kPad), GmView(this->xGm + (uint64_t)row * k + kOffset),
+                         kSize);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 // Upcast envelope: kPad elements.
-                ConvertInput(this->s_xf32, this->s_x, kRepeats);
+                ConvertInput(UbView(this->s_xf32, kPad), UbView(this->s_x, kPad), kRepeats);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             }
@@ -494,27 +509,30 @@ private:
             WaitFlag<HardEvent::S_V>(EVENT_ID0);
             // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the exact
             // repeat envelope): reads the full-mask env, like the multi-row path.
-            Muls<float, false>(this->s_xf32, this->s_xf32, this->s_scaleRec, fullMask,
-                               (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
+            Muls<float, false>(UbView(this->s_xf32, kPad), UbView(this->s_xf32, kPad),
+                               this->s_scaleRec, fullMask, (uint8_t)kRepeats,
+                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
             // fp32→fp16(ODD)→int8(RINT) cast chain (same as multi-row)
             // Level-0 isSetMask=false forms: kRepeats repeats x 64 lanes = kPad
             // elements.
-            Cast<half, float, false>(this->s_xf16, this->s_xf32, RoundMode::CAST_ODD, fullMask,
-                                     (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 4, 8));
+            Cast<half, float, false>(UbView(this->s_xf16, kPad), UbView(this->s_xf32, kPad),
+                                     RoundMode::CAST_ODD, fullMask, (uint8_t)kRepeats,
+                                     UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
             // (kPad / 128) repeats x 128 lanes = kPad elements.
-            Cast<int8_t, half, false>(this->s_z, this->s_xf16, RoundMode::CAST_RINT, fullMask,
-                                      (uint8_t)(kPad / VECTOR_MAX_NUM_OF_FP16),
-                                      UnaryRepeatParams(1, 1, 4, 8));
+            Cast<int8_t, half, false>(
+                UbView(this->s_z, kPad), UbView(this->s_xf16, kPad), RoundMode::CAST_RINT, fullMask,
+                (uint8_t)(kPad / VECTOR_MAX_NUM_OF_FP16), UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(this->zGm[(uint64_t)row * k + kOffset], this->s_z, kSize);
+            DataCopy(GmView(this->zGm + (uint64_t)row * k + kOffset), UbView(this->s_z, kPad),
+                     kSize);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
     }
@@ -539,32 +557,36 @@ private:
     // Per-launch group plan + UB layout, derived once in TaskTilesInit.
     uint32_t kLoop = 1;
     uint32_t kPad = 1;
-    // GM row addressing goes through operator[] element-offset views; the UB
-    // members below are bound (3-arg ctor) in TaskTilesInit*Row before any use.
-    GlobalTensor<dtype> xGm;
-    GlobalTensor<int8_t> zGm;
-    GlobalTensor<float> scalesGm;
+    // GM row addressing goes through GmView views over the raw __gm__ members;
+    // the UB members below are raw __ubuf__ pointers bound in TaskTilesInit*Row
+    // and rebound at each use site via UbView, so every tensor position stays
+    // compile-time (member tensor objects would turn the position into a
+    // runtime load and arm --cce-auto-sync around the copy/convert wrappers).
+    __gm__ dtype *xGm = nullptr;
+    __gm__ int8_t *zGm = nullptr;
+    __gm__ float *scalesGm = nullptr;
 
     // ---- multi-row members ----
     uint32_t rows = 1;
-    LocalTensor<dtype> x1;
-    LocalTensor<dtype> x2;
-    LocalTensor<float> xf32;
-    LocalTensor<int8_t> z1;
-    LocalTensor<int8_t> z2;
-    LocalTensor<float> xAbs;
-    LocalTensor<half> xf16;
-    LocalTensor<float> rowAbs;
-    LocalTensor<float> scaleStage;
+    uint32_t rowBufElems = 0;  // rows * kPad, capacity of the [rows, kPad] batch buffers
+    __ubuf__ dtype *x1 = nullptr;
+    __ubuf__ dtype *x2 = nullptr;
+    __ubuf__ float *xf32 = nullptr;
+    __ubuf__ int8_t *z1 = nullptr;
+    __ubuf__ int8_t *z2 = nullptr;
+    __ubuf__ float *xAbs = nullptr;
+    __ubuf__ half *xf16 = nullptr;
+    __ubuf__ float *rowAbs = nullptr;
+    __ubuf__ float *scaleStage = nullptr;
 
     // ---- single-row members ----
-    LocalTensor<dtype> s_x;
-    LocalTensor<float> s_xf32;
-    LocalTensor<int8_t> s_z;
-    LocalTensor<half> s_xf16;
-    LocalTensor<float> s_xAbs;
-    LocalTensor<float> s_scaleUbuf;  // 32B-aligned, 1 float repack for MTE3 DMA
-    float s_scaleRec = 0.0f;         // S-pipe scalar, passed directly to Muls
+    __ubuf__ dtype *s_x = nullptr;
+    __ubuf__ float *s_xf32 = nullptr;
+    __ubuf__ int8_t *s_z = nullptr;
+    __ubuf__ half *s_xf16 = nullptr;
+    __ubuf__ float *s_xAbs = nullptr;
+    __ubuf__ float *s_scaleUbuf = nullptr;  // 32B-aligned, 1 float repack for MTE3 DMA
+    float s_scaleRec = 0.0f;                // S-pipe scalar, passed directly to Muls
 };
 
 #define QUANT_DYN_FUNC_DEFINE(dtype)                                                         \

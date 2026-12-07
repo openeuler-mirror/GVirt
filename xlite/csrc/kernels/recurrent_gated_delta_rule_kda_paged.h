@@ -56,21 +56,22 @@ public:
         // self-restores).
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        qGm.SetGlobalBuffer((__gm__ Dtype *)query);
-        kGm.SetGlobalBuffer((__gm__ Dtype *)key);
-        vGm.SetGlobalBuffer((__gm__ Dtype *)value);
-        betaGm.SetGlobalBuffer((__gm__ Dtype *)beta);
-        gateGm.SetGlobalBuffer((__gm__ Dtype *)gate);
-        aLogGm.SetGlobalBuffer((__gm__ float *)aLog);
-        dtBiasGm.SetGlobalBuffer((__gm__ float *)dtBias);
+        qGm = (__gm__ Dtype *)query;
+        kGm = (__gm__ Dtype *)key;
+        vGm = (__gm__ Dtype *)value;
+        betaGm = (__gm__ Dtype *)beta;
+        gateGm = (__gm__ Dtype *)gate;
+        aLogGm = (__gm__ float *)aLog;
+        dtBiasGm = (__gm__ float *)dtBias;
         // Native state pages hold fp32 elements when stateFp32, else Dtype;
-        // both views bind the same GM_ADDR and the call sites select by flag.
-        stateF32Gm.SetGlobalBuffer((__gm__ float *)state);
-        stateDtypeGm.SetGlobalBuffer((__gm__ Dtype *)state);
-        outGm.SetGlobalBuffer((__gm__ Dtype *)out);
-        // The page table is read through the indicesTableGm tensor view
-        // (GdnStatePage takes it); cachedLens stays a raw __gm__ pointer.
-        indicesTableGm.SetGlobalBuffer((__gm__ int32_t *)indices);
+        // both pointers bind the same GM_ADDR and the call sites select by
+        // flag.
+        stateF32Gm = (__gm__ float *)state;
+        stateDtypeGm = (__gm__ Dtype *)state;
+        outGm = (__gm__ Dtype *)out;
+        // The page table is read through GmView bindings (GdnStatePage takes
+        // one); cachedLens stays a raw __gm__ pointer.
+        indicesGm = (__gm__ int32_t *)indices;
         this->batch = batch;
         this->kHeads = kHeads;
         this->vHeads = vHeads;
@@ -88,41 +89,41 @@ public:
         this->stateBlockSize = stateBlockSize;
         this->aligned = aligned;
 
-        // UB slots bind via the (TPosition, addr, size) LocalTensor ctor at
-        // cumulative byte offsets.
+        // UB slots are raw __ubuf__ pointers at cumulative byte offsets; use
+        // sites pin constant-position views (UbView) so the tensor position
+        // stays compile-time.
         uint64_t off = 0;
-        ioTmp = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(Dtype));
+        ioTmp = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += 512;
-        stateTmp = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off,
-                                      std::is_same<Dtype, float>::value ? 0 : 64 * 128);
+        stateTmp = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += std::is_same<Dtype, float>::value ? 0 : 64 * 128 * sizeof(Dtype);
-        qF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        qF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        kF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        kF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        vF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        vF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        gF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        gF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        dtBiasF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        dtBiasF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        onesF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        onesF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        stateF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64 * 128);
+        stateF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 64 * 128 * 4;
-        product = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64 * 128);
+        product = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 64 * 128 * 4;
-        delta = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64);
-        deltaU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 64);
+        delta = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        deltaU32 = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += 256;
-        outF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 512 / sizeof(float));
+        outF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 512;
-        reduceTail = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64);
+        reduceTail = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 256;
-        deltaBlocks = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64 * 32);
-        deltaBlocksU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, 64 * 32);
+        deltaBlocks = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+        deltaBlocksU32 = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += 64 * 32;
-        scalarF = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, 64);
+        scalarF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 256;
         assert(off <= UB_SIZE);
         // Full-mask repeat envelope: DIV_ROUND_UP(kDim, 64) x 64 lanes. Level-0
@@ -130,7 +131,8 @@ public:
         // the Level-2 count-form mask dance (set_mask_count + dynamic
         // set_vector_mask + full restore).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Duplicate<float, false>(onesF, 1.0f, fullMask, (uint8_t)DIV_ROUND_UP(kDim, 64), 1, 8);
+        Duplicate<float, false>(UbView(onesF, VEC_ELEMS), 1.0f, fullMask,
+                                (uint8_t)DIV_ROUND_UP(kDim, 64), 1, 8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -140,14 +142,14 @@ public:
         if constexpr (std::is_same<Dtype, float>::value) {
             CopyGmToUbufAligned(dst, src, count * sizeof(Dtype));
         } else {
-            CopyGmToUbufAligned(ioTmp, src, count * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView(ioTmp, IO_ELEMS), src, count * sizeof(Dtype));
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if constexpr (!std::is_same<Dtype, float>::value) {
             // Full-mask repeat envelope: tail lanes beyond count refresh the
             // same stale ioTmp bytes.
-            ConvertInput(dst, ioTmp, (uint16_t)DIV_ROUND_UP(count, 64));
+            ConvertInput(dst, UbView(ioTmp, IO_ELEMS), (uint16_t)DIV_ROUND_UP(count, 64));
             PipeBarrier<PIPE_V>();
             // The next load reuses ioTmp; a V barrier alone does not prevent
             // its MTE2 write from overtaking this conversion's UB read.
@@ -171,7 +173,7 @@ public:
             constexpr RoundMode kRound =
                 std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-            Cast<Dtype, float, false>(ioTmp, src, kRound, fullMask,
+            Cast<Dtype, float, false>(UbView(ioTmp, IO_ELEMS), src, kRound, fullMask,
                                       (uint8_t)DIV_ROUND_UP(count, 64),
                                       UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
@@ -181,7 +183,7 @@ public:
         if constexpr (std::is_same<Dtype, float>::value) {
             CopyUbufToGmAligned(dst, src, count * sizeof(Dtype));
         } else {
-            CopyUbufToGmAligned(dst, ioTmp, count * sizeof(Dtype));
+            CopyUbufToGmAligned(dst, UbView(ioTmp, IO_ELEMS), count * sizeof(Dtype));
         }
         FinishStore();
     }
@@ -198,22 +200,22 @@ public:
     // FP32 parameter scalar (A_log); `exponent` applies exp in-vector.
     __aicore__ inline float LoadScalarF32(const GlobalTensor<float> &src, bool exponent)
     {
-        CopyGmToUbufAligned(scalarF, src, sizeof(float));
+        CopyGmToUbufAligned(UbView(scalarF, ROW_ELEMS), src, sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (exponent) {
             // 64-lane envelope; Level-0 false reads the caller-pinned full
             // window (both call sites enter with the entry-pinned full mask).
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-            Exp<float, false>(scalarF, scalarF, fullMask, (uint8_t)1,
-                              UnaryRepeatParams(1, 1, 8, 8));
+            Exp<float, false>(UbView(scalarF, ROW_ELEMS), UbView(scalarF, ROW_ELEMS), fullMask,
+                              (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
         // handling; the V_S pair above orders the Exp result.
-        float result = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr()));
+        float result = scalarF[0];
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         return result;
@@ -234,7 +236,7 @@ public:
         Adds<float, false>(lane, lane, (float)1.0, fullMask, (uint8_t)repeats,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div<float, false>(lane, onesF, lane, fullMask, (uint8_t)repeats,
+        Div<float, false>(lane, UbView(onesF, VEC_ELEMS), lane, fullMask, (uint8_t)repeats,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
     }
@@ -242,13 +244,13 @@ public:
     // beta_raw[t*H + h] -> sigmoid fp32.
     __aicore__ inline float LoadBeta(uint64_t index)
     {
-        LoadVector(scalarF, betaGm[index], 1);
-        SigmoidLane(scalarF, 1);
+        LoadVector(UbView(scalarF, ROW_ELEMS), GmView(betaGm + index), 1);
+        SigmoidLane(UbView(scalarF, ROW_ELEMS), 1);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
         // handling; the V_S pair above orders the SigmoidLane result.
-        float beta = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr()));
+        float beta = scalarF[0];
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         return beta;
@@ -257,7 +259,8 @@ public:
     // Per-head dt_bias slice [kDim], fp32 parameter.
     __aicore__ inline void LoadDtBias(uint32_t kh)
     {
-        CopyGmToUbufAligned(dtBiasF, dtBiasGm[(uint64_t)kh * kDim], kDim * sizeof(float));
+        CopyGmToUbufAligned(UbView(dtBiasF, VEC_ELEMS), GmView(dtBiasGm + (uint64_t)kh * kDim),
+                            kDim * sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
@@ -267,23 +270,24 @@ public:
     //   gF = exp(log_g)   (decay applied per k row below)
     __aicore__ inline void LoadDecayVec(uint64_t index, float decayHead)
     {
-        LoadVector(gF, gateGm[index], kDim);
+        LocalTensor<float> gUb = UbView(gF, VEC_ELEMS);
+        LoadVector(gUb, GmView(gateGm + index), kDim);
         uint32_t repeats = DIV_ROUND_UP(kDim, 64);
         // Full-mask repeat envelope: repeats x 64 lanes; the Level-0 false
         // calls read the full window (LoadVector's false Cast leaves the
         // register untouched, so the entry pin still governs).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Add<float, false>(gF, gF, dtBiasF, fullMask, (uint8_t)repeats,
+        Add<float, false>(gUb, gUb, UbView(dtBiasF, VEC_ELEMS), fullMask, (uint8_t)repeats,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Muls<float, false>(gF, gF, decayHead, fullMask, (uint8_t)repeats,
+        Muls<float, false>(gUb, gUb, decayHead, fullMask, (uint8_t)repeats,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        SigmoidLane(gF, repeats);
-        Muls<float, false>(gF, gF, lowerBound, fullMask, (uint8_t)repeats,
+        SigmoidLane(gUb, repeats);
+        Muls<float, false>(gUb, gUb, lowerBound, fullMask, (uint8_t)repeats,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Exp<float, false>(gF, gF, fullMask, (uint8_t)repeats, UnaryRepeatParams(1, 1, 8, 8));
+        Exp<float, false>(gUb, gUb, fullMask, (uint8_t)repeats, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
     }
 
@@ -296,7 +300,8 @@ public:
             KdaMask(MIN(64u, kDim - col), maskArr);
             // Level-0: src1 repeat stride 0 broadcasts the gF[col] chunk
             // across all 64 state rows (mask[] carries the low-word window).
-            Mul(stateF[col], stateF[col], gF[col], maskArr, (uint8_t)64,
+            Mul(UbView(stateF, STATE_ELEMS)[col], UbView(stateF, STATE_ELEMS)[col],
+                UbView(gF, VEC_ELEMS)[col], maskArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
         }
@@ -305,13 +310,15 @@ public:
     // In-kernel L2 norm: rstd = rsqrt(sum(x^2) + eps); q additionally scaled.
     __aicore__ inline void L2Norm(const LocalTensor<float> &buf, float scaleMul)
     {
+        LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
+        LocalTensor<float> scalarUb = UbView(scalarF, ROW_ELEMS);
         for (uint32_t col = 0; col < kDim; col += 64) {
             // Only the first MIN(64, kDim - col) lanes compute; the Level-0
             // mask form programs the exact window the count form covered with
             // one set_vector_mask instead of the count-mode dance.
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim - col), maskArr);
-            Mul(product[col], buf[col], buf[col], maskArr, (uint8_t)1,
+            Mul(productUb[col], buf[col], buf[col], maskArr, (uint8_t)1,
                 BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
         }
@@ -319,21 +326,21 @@ public:
         // exits with ResetMask's full window, which the false calls below read.
         ReduceSum<float>(scalarF, product, kDim);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Adds<float, false>(scalarF, scalarF, normEps, fullMask, (uint8_t)1,
+        Adds<float, false>(scalarUb, scalarUb, normEps, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         // vrsqrt is a fast approximate instruction (~5e-4 relative error); use the
         // exact sqrt+div pair instead so fp32 state matches the reference bit-closely.
-        Sqrt<float, false>(scalarF, scalarF, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+        Sqrt<float, false>(scalarUb, scalarUb, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        Div<float, false>(scalarF, onesF, scalarF, fullMask, (uint8_t)1,
+        Div<float, false>(scalarUb, UbView(onesF, VEC_ELEMS), scalarUb, fullMask, (uint8_t)1,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
         // handling; the V_S pair above orders the Div result.
-        float rstd = *(reinterpret_cast<__ubuf__ float *>(scalarF.GetPhyAddr())) * scaleMul;
+        float rstd = scalarF[0] * scaleMul;
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
         Muls<float, false>(buf, buf, rstd, fullMask, (uint8_t)DIV_ROUND_UP(kDim, 64),
@@ -345,9 +352,11 @@ public:
     {
         uint32_t count = 64 * kDim;
         if (stateFp32 || std::is_same<Dtype, float>::value) {
-            CopyGmToUbufAligned(stateF, stateF32Gm[offset], count * 4);
+            CopyGmToUbufAligned(UbView(stateF, STATE_ELEMS), GmView(stateF32Gm + offset),
+                                count * 4);
         } else {
-            CopyGmToUbufAligned(stateTmp, stateDtypeGm[offset], count * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView(stateTmp, STATE_ELEMS), GmView(stateDtypeGm + offset),
+                                count * sizeof(Dtype));
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -355,7 +364,8 @@ public:
             if constexpr (!std::is_same<Dtype, float>::value) {
                 // Full-mask repeat envelope: count is a multiple of 64, so the
                 // envelope equals the exact element count.
-                ConvertInput(stateF, stateTmp, (uint16_t)(count / 64));
+                ConvertInput(UbView(stateF, STATE_ELEMS), UbView(stateTmp, STATE_ELEMS),
+                             (uint16_t)(count / 64));
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -375,17 +385,20 @@ public:
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
                 uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-                Cast<Dtype, float, false>(stateTmp, stateF, kRound, fullMask, (uint8_t)(count / 64),
-                                          UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(UbView(stateTmp, STATE_ELEMS),
+                                          UbView(stateF, STATE_ELEMS), kRound, fullMask,
+                                          (uint8_t)(count / 64), UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
             }
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         if (stateFp32 || std::is_same<Dtype, float>::value) {
-            CopyUbufToGmAligned(stateF32Gm[offset], stateF, count * 4);
+            CopyUbufToGmAligned(GmView(stateF32Gm + offset), UbView(stateF, STATE_ELEMS),
+                                count * 4);
         } else {
-            CopyUbufToGmAligned(stateDtypeGm[offset], stateTmp, count * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(stateDtypeGm + offset), UbView(stateTmp, STATE_ELEMS),
+                                count * sizeof(Dtype));
         }
         FinishStore();
     }
@@ -393,12 +406,15 @@ public:
     __aicore__ inline void MatVec(const LocalTensor<float> &vec, const LocalTensor<float> &dst)
     {
         uint32_t rowStride = kDim / 8;
+        LocalTensor<float> stateUb = UbView(stateF, STATE_ELEMS);
+        LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
+        LocalTensor<float> reduceTailUb = UbView(reduceTail, ROW_ELEMS);
         for (uint32_t col = 0; col < kDim; col += 64) {
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim - col), maskArr);
             // Level-0: vec[col] broadcasts across the 64 state rows (src1
             // repeat stride 0), rows advance by rowStride blocks per repeat.
-            Mul(product[col], stateF[col], vec[col], maskArr, (uint8_t)64,
+            Mul(productUb[col], stateUb[col], vec[col], maskArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
         }
@@ -407,26 +423,26 @@ public:
             // mask[] gates the 64 low lanes.
             uint64_t maskArr[2];
             KdaMask(64, maskArr);
-            Add(product[64], product, product[64], maskArr, (uint8_t)64,
+            Add(productUb[64], productUb, productUb[64], maskArr, (uint8_t)64,
                 BinaryRepeatParams(1, 1, 1, 16, 16, 16));
             PipeBarrier<PIPE_V>();
-            WholeReduceSum(dst, product[64], maskArr, (int32_t)64, 1, 1, 16);
+            WholeReduceSum(dst, productUb[64], maskArr, (int32_t)64, 1, 1, 16);
         } else {
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim), maskArr);
-            WholeReduceSum(dst, product, maskArr, (int32_t)64, 1, 1, (int32_t)rowStride);
+            WholeReduceSum(dst, productUb, maskArr, (int32_t)64, 1, 1, (int32_t)rowStride);
             if (kDim > 64) {
                 PipeBarrier<PIPE_V>();
                 uint64_t tailArr[2];
                 KdaMask(kDim - 64, tailArr);
-                WholeReduceSum(reduceTail, product[64], tailArr, (int32_t)64, 1, 1,
+                WholeReduceSum(reduceTailUb, productUb[64], tailArr, (int32_t)64, 1, 1,
                                (int32_t)rowStride);
                 PipeBarrier<PIPE_V>();
                 // WholeReduceSum(true) leaves the tail window in the register;
                 // restore the full window the false Add reads (64 lanes).
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-                Add<float, false>(dst, dst, reduceTail, fullMask, (uint8_t)1,
+                Add<float, false>(dst, dst, reduceTailUb, fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             }
         }
@@ -445,27 +461,37 @@ public:
         // entry-pinned register; it is only ever re-programmed by partial-window
         // true-form ops whose consumers re-pin, so the pin stays live here).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        int32_t page = GdnStatePage(indicesTableGm, cachedLens, b, tableRowStride, tableColumns,
+        int32_t page = GdnStatePage(GmView(indicesGm), cachedLens, b, tableRowStride, tableColumns,
                                     stateBlockSize, aligned != 0);
         uint64_t vo = ((uint64_t)b * vHeads + h) * vDim;
         if (page <= 0 || (uint32_t)page >= numPages) {
             // Page zero is vLLM's null block; never dereference or update it.
             assert(page <= 0 || (uint32_t)page < numPages);
             // vDim is a multiple of 64, so the envelope equals vDim.
-            Duplicate<float, false>(outF, 0.0f, fullMask, (uint8_t)(vDim / 64), 1, 8);
+            Duplicate<float, false>(UbView(outF, VEC_ELEMS), 0.0f, fullMask, (uint8_t)(vDim / 64),
+                                    1, 8);
             PipeBarrier<PIPE_V>();
-            StoreVector(outGm[vo], outF, vDim);
+            StoreVector(GmView(outGm + vo), UbView(outF, VEC_ELEMS), vDim);
             return;
         }
         uint32_t kh = h / (vHeads / kHeads);
         uint64_t qo = ((uint64_t)b * kHeads + kh) * kDim;
-        float decayHead = LoadScalarF32(aLogGm[kh], true);
+        LocalTensor<float> qUb = UbView(qF, VEC_ELEMS);
+        LocalTensor<float> kUb = UbView(kF, VEC_ELEMS);
+        LocalTensor<float> vUb = UbView(vF, VEC_ELEMS);
+        LocalTensor<float> deltaUb = UbView(delta, ROW_ELEMS);
+        LocalTensor<float> outUb = UbView(outF, VEC_ELEMS);
+        LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
+        LocalTensor<float> deltaBlocksUb = UbView(deltaBlocks, DBLOCKS_ELEMS);
+        LocalTensor<uint32_t> deltaU32Ub = UbView(deltaU32, ROW_ELEMS);
+        LocalTensor<uint32_t> deltaBlocksU32Ub = UbView(deltaBlocksU32, DBLOCKS_ELEMS);
+        float decayHead = LoadScalarF32(GmView(aLogGm + kh), true);
         LoadDtBias(kh);
-        LoadVector(qF, qGm[qo], kDim);
-        LoadVector(kF, kGm[qo], kDim);
-        LoadVector(vF, vGm[vo], vDim);
-        L2Norm(qF, scale);
-        L2Norm(kF, 1.0f);
+        LoadVector(qUb, GmView(qGm + qo), kDim);
+        LoadVector(kUb, GmView(kGm + qo), kDim);
+        LoadVector(vUb, GmView(vGm + vo), vDim);
+        L2Norm(qUb, scale);
+        L2Norm(kUb, 1.0f);
         float beta = LoadBeta((uint64_t)b * vHeads + h);
         LoadDecayVec(((uint64_t)b * kHeads + kh) * kDim, decayHead);
         uint64_t headOffset = (uint64_t)page * pageStride + (uint64_t)h * vDim * kDim;
@@ -473,16 +499,16 @@ public:
             uint64_t offset = headOffset + (uint64_t)row * kDim;
             LoadState(offset);
             ApplyDecay();
-            MatVec(kF, delta);
-            Sub<float, false>(delta, vF[row], delta, fullMask, (uint8_t)1,
+            MatVec(kUb, deltaUb);
+            Sub<float, false>(deltaUb, vUb[row], deltaUb, fullMask, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
-            Muls<float, false>(delta, delta, beta, fullMask, (uint8_t)1,
+            Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             // Each delta scalar becomes one 32B block, reused across K blocks;
             // the u32 LocalTensor views bind the same fp32 addresses.
-            Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8));
+            Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
             PipeBarrier<PIPE_V>();
             uint32_t rowStride = kDim / 8;
             for (uint32_t col = 0; col < kDim; col += 64) {
@@ -491,18 +517,19 @@ public:
                 // Separate multiply/add avoids the A2 vmadd broadcast hazard.
                 // Level-0 keeps the deltaBlocks block broadcast (src0 block
                 // stride 0, src1 repeat stride 0) and the row strides.
-                Mul(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
+                Mul(productUb[col], deltaBlocksUb, kUb[col], maskArr, (uint8_t)64,
                     BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
                 PipeBarrier<PIPE_V>();
-                Add(stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
+                Add(UbView(stateF, STATE_ELEMS)[col], UbView(stateF, STATE_ELEMS)[col],
+                    productUb[col], maskArr, (uint8_t)64,
                     BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride,
                                        (uint8_t)rowStride));
                 PipeBarrier<PIPE_V>();
             }
-            MatVec(qF, outF[row]);
+            MatVec(qUb, outUb[row]);
             StoreState(offset);
         }
-        StoreVector(outGm[vo], outF, vDim);
+        StoreVector(GmView(outGm + vo), outUb, vDim);
     }
 
     // One task owns a sequence/head/V tile throughout the query. FP32 scratch
@@ -533,69 +560,81 @@ public:
             if (start < 0 || end < start || (uint32_t)end > tokens || start == end) {
                 continue;
             }
-            int32_t page = indicesTableGm.GetValue((uint64_t)b * tableRowStride);
+            int32_t page = indicesGm[(uint64_t)b * tableRowStride];
             if (page <= 0 || (uint32_t)page >= numPages) {
                 assert(page <= 0 || (uint32_t)page < numPages);
-                Duplicate<float, false>(outF, 0.0f, fullMask, (uint8_t)1, 1, 8);
+                Duplicate<float, false>(UbView(outF, VEC_ELEMS), 0.0f, fullMask, (uint8_t)1, 1, 8);
                 PipeBarrier<PIPE_V>();
                 for (int32_t t = start; t < end; ++t) {
-                    StoreVector(outGm[((uint64_t)t * vHeads + h) * vDim + row], outF, 64);
+                    StoreVector(GmView(outGm + ((uint64_t)t * vHeads + h) * vDim + row),
+                                UbView(outF, VEC_ELEMS), 64);
                 }
                 continue;
             }
             uint32_t kh = h / (vHeads / kHeads);
-            float decayHead = LoadScalarF32(aLogGm[kh], true);
+            float decayHead = LoadScalarF32(GmView(aLogGm + kh), true);
             LoadDtBias(kh);
             uint64_t offset = (uint64_t)page * pageStride + ((uint64_t)h * vDim + row) * kDim;
             if (hasInitialGm.GetValue(b)) {
                 LoadState(offset);
             } else {
                 // The kDim*64 envelope covers the whole 64-row state tile.
-                Duplicate<float, false>(stateF, 0.0f, fullMask, (uint8_t)kDim, 1, 8);
+                Duplicate<float, false>(UbView(stateF, STATE_ELEMS), 0.0f, fullMask, (uint8_t)kDim,
+                                        1, 8);
                 PipeBarrier<PIPE_V>();
             }
+            LocalTensor<float> qUb = UbView(qF, VEC_ELEMS);
+            LocalTensor<float> kUb = UbView(kF, VEC_ELEMS);
+            LocalTensor<float> vUb = UbView(vF, VEC_ELEMS);
+            LocalTensor<float> deltaUb = UbView(delta, ROW_ELEMS);
+            LocalTensor<float> outUb = UbView(outF, VEC_ELEMS);
+            LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
+            LocalTensor<float> deltaBlocksUb = UbView(deltaBlocks, DBLOCKS_ELEMS);
+            LocalTensor<uint32_t> deltaU32Ub = UbView(deltaU32, ROW_ELEMS);
+            LocalTensor<uint32_t> deltaBlocksU32Ub = UbView(deltaBlocksU32, DBLOCKS_ELEMS);
+            LocalTensor<float> stateUb = UbView(stateF, STATE_ELEMS);
             for (int32_t t = start; t < end; ++t) {
                 uint64_t qo = ((uint64_t)t * kHeads + kh) * kDim;
                 uint64_t vo = ((uint64_t)t * vHeads + h) * vDim + row;
-                LoadVector(qF, qGm[qo], kDim);
-                LoadVector(kF, kGm[qo], kDim);
-                LoadVector(vF, vGm[vo], 64);
-                L2Norm(qF, scale);
-                L2Norm(kF, 1.0f);
+                LoadVector(qUb, GmView(qGm + qo), kDim);
+                LoadVector(kUb, GmView(kGm + qo), kDim);
+                LoadVector(vUb, GmView(vGm + vo), 64);
+                L2Norm(qUb, scale);
+                L2Norm(kUb, 1.0f);
                 float beta = LoadBeta((uint64_t)t * vHeads + h);
                 LoadDecayVec(((uint64_t)t * kHeads + kh) * kDim, decayHead);
                 ApplyDecay();
-                MatVec(kF, delta);
-                Sub<float, false>(delta, vF, delta, fullMask, (uint8_t)1,
+                MatVec(kUb, deltaUb);
+                Sub<float, false>(deltaUb, vUb, deltaUb, fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Muls<float, false>(delta, delta, beta, fullMask, (uint8_t)1,
+                Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Brcb(deltaBlocksU32, deltaU32, (uint8_t)8, BrcbRepeatParams(1, 8));
+                Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
                 uint32_t rowStride = kDim / 8;
                 for (uint32_t col = 0; col < kDim; col += 64) {
                     uint64_t maskArr[2];
                     KdaMask(MIN(64u, kDim - col), maskArr);
-                    Mul(product[col], deltaBlocks, kF[col], maskArr, (uint8_t)64,
+                    Mul(productUb[col], deltaBlocksUb, kUb[col], maskArr, (uint8_t)64,
                         BinaryRepeatParams(1, 0, 1, (uint8_t)rowStride, 1, 0));
                     PipeBarrier<PIPE_V>();
-                    Add(stateF[col], stateF[col], product[col], maskArr, (uint8_t)64,
+                    Add(stateUb[col], stateUb[col], productUb[col], maskArr, (uint8_t)64,
                         BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride,
                                            (uint8_t)rowStride));
                     PipeBarrier<PIPE_V>();
                 }
-                MatVec(qF, outF);
-                StoreVector(outGm[vo], outF, 64);
+                MatVec(qUb, outUb);
+                StoreVector(GmView(outGm + vo), outUb, 64);
                 uint64_t rowBase = (uint64_t)b * tableRowStride;
                 uint32_t col = (uint32_t)(t - start) + 1;
                 int32_t writePage = 0;
                 if (tableColumns > 3 && col < tableColumns - 3) {
-                    writePage = indicesTableGm.GetValue(rowBase + col);
+                    writePage = indicesGm[rowBase + col];
                 }
                 if (writePage == 0 && t == end - 1) {
-                    writePage = indicesTableGm.GetValue(rowBase);
+                    writePage = indicesGm[rowBase];
                 }
                 if (writePage > 0 && (uint32_t)writePage < numPages) {
                     StoreState((uint64_t)writePage * pageStride +
@@ -615,24 +654,33 @@ public:
     }
 
 private:
-    GlobalTensor<Dtype> qGm, kGm, vGm, betaGm, gateGm, outGm;
-    GlobalTensor<float> aLogGm, dtBiasGm;
-    // Native state pages: fp32 elements when stateFp32, else Dtype; both views
-    // bind the same GM_ADDR (call sites select by the stateFp32 flag).
-    GlobalTensor<float> stateF32Gm;
-    GlobalTensor<Dtype> stateDtypeGm;
-    // indicesTableGm is the page-table tensor view (GdnStatePage / scalar
-    // reads); cachedLens stays a raw __gm__ pointer (GdnStatePage consumes it).
-    GlobalTensor<int32_t> indicesTableGm;
-    __gm__ int32_t *cachedLens;
+    // Fixed UB slot element counts for the UbView bindings (compile-time, the
+    // slots never depend on runtime shape).
+    static constexpr uint32_t IO_ELEMS = 512 / sizeof(Dtype);  // ioTmp staging (512 B)
+    static constexpr uint32_t VEC_ELEMS = 128;                 // qF/kF/vF/gF family vector rows
+    static constexpr uint32_t ROW_ELEMS = 64;           // 64-lane rows (delta/reduceTail/scalarF)
+    static constexpr uint32_t STATE_ELEMS = 64 * 128;   // state tile: 64 V rows x max K 128
+    static constexpr uint32_t DBLOCKS_ELEMS = 64 * 32;  // deltaBlocks Brcb spread
+    __gm__ Dtype *qGm, *kGm, *vGm, *betaGm, *gateGm, *outGm;
+    __gm__ float *aLogGm, *dtBiasGm;
+    // Native state pages: fp32 elements when stateFp32, else Dtype; both
+    // pointers bind the same GM_ADDR (call sites select by the stateFp32 flag).
+    __gm__ float *stateF32Gm;
+    __gm__ Dtype *stateDtypeGm;
+    // indicesGm is the raw page-table pointer (GdnStatePage / scalar reads take
+    // GmView bindings); cachedLens stays a raw __gm__ pointer (GdnStatePage
+    // consumes it).
+    __gm__ int32_t *indicesGm, *cachedLens;
     uint64_t tableRowStride;
     uint32_t tableColumns, stateBlockSize, aligned;
-    LocalTensor<Dtype> ioTmp, stateTmp;
-    LocalTensor<float> qF, kF, vF, gF, dtBiasF, onesF, stateF, product, delta, outF;
-    LocalTensor<float> reduceTail, deltaBlocks, scalarF;
-    // Same-address uint32 views of delta/deltaBlocks for the Brcb lane
+    // UB slots as raw __ubuf__ pointers; use sites pin constant-position views
+    // (UbView) so the tensor position stays compile-time.
+    __ubuf__ Dtype *ioTmp, *stateTmp;
+    __ubuf__ float *qF, *kF, *vF, *gF, *dtBiasF, *onesF, *stateF, *product, *delta, *outF;
+    __ubuf__ float *reduceTail, *deltaBlocks, *scalarF;
+    // Same-address u32 pointers of delta/deltaBlocks for the Brcb lane
     // broadcast.
-    LocalTensor<uint32_t> deltaU32, deltaBlocksU32;
+    __ubuf__ uint32_t *deltaU32, *deltaBlocksU32;
     uint32_t batch, kHeads, vHeads, kDim, vDim, numPages, stateFp32;
     uint64_t pageStride;
     float scale, lowerBound, normEps;

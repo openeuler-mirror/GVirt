@@ -17,8 +17,11 @@ template <typename Dtype>
 class RingSync
 {
 public:
-    GlobalTensor<int32_t> setNextSync;
-    GlobalTensor<int32_t> waitPrevSync;
+    // Raw __gm__ pointer members (a6d49217 storage form), re-viewed via
+    // GmView at the DataCopyPad call sites: the GM position is type-level
+    // either way, but the member stays the baseline pointer shape.
+    __gm__ int32_t *setNextSync;
+    __gm__ int32_t *waitPrevSync;
     int blockIdx;
     int subBlockIdx;
     int nextBlockIdx;
@@ -41,8 +44,8 @@ public:
         prevBlockIdx = blockIdx == 0 ? (block_num - 1) : (blockIdx - 1);
         setNextGeneration = 1;
         waitPrevGeneration = 1;
-        setNextSync.SetGlobalBuffer((__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx);
-        waitPrevSync.SetGlobalBuffer((__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx);
+        setNextSync = (__gm__ int32_t *)sync + blockIdx * 2 + subBlockIdx;
+        waitPrevSync = (__gm__ int32_t *)sync + prevBlockIdx * 2 + subBlockIdx;
     }
 
     __aicore__ inline void SetNextCore()
@@ -50,15 +53,14 @@ public:
         // The 4B scalar borrows the host kernel's UB offset 0 window; SetValue
         // is an S-pipe store, hence the S->MTE3 sync before the copy. The 4B
         // DataCopyPad stays inline: this header is parsed in the MIX host's
-        // AIC pass too, where the VEC-only shared copy helpers are not
-        // declared.
         LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
         dbg_printf("block%d subblock%u set block%d subblock%u %u\n", blockIdx, subBlockIdx,
                    nextBlockIdx, subBlockIdx, setNextGeneration);
         val.SetValue(0, (int32_t)setNextGeneration);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(setNextSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        // GmView is unguarded in kernel_macro.h (visible to the cube pass too).
+        DataCopyPad(GmView(setNextSync), val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
         PipeBarrier<PIPE_ALL>();
         setNextGeneration++;
     }
@@ -74,7 +76,7 @@ public:
         // GetValue, neutral at large shapes; the old R1 +24.5% was a
         // device0-only msprof apparent value with no wall-clock change.
         do {
-            DataCopyPad(val, waitPrevSync, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
+            DataCopyPad(val, GmView(waitPrevSync), DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0),
                         DataCopyPadExtParams<int32_t>());
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -90,6 +92,6 @@ public:
         val.SetValue(0, 0);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(waitPrevSync, val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
+        DataCopyPad(GmView(waitPrevSync), val, DataCopyExtParams(1, sizeof(int32_t), 0, 0, 0));
     }
 };

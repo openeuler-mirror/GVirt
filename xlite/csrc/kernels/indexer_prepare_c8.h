@@ -16,112 +16,120 @@ public:
     static constexpr uint32_t rope_dim = 64;
     static constexpr uint32_t rows = INDEXER_C8_TILE_ROWS / 2;
     static constexpr float quant_max = 127.0f;
-    // `tmp` keeps a raw __ubuf__ pointer: norm.h's reduce_sum retained its CCE
-    // __ubuf__* signature and consumes it directly. Every other window goes
-    // through the LocalTensor views below; the u32 views
-    // feed the fp32-bit-pattern Gathers, the u8/u64 views alias `rounded` for the
-    // CompareScalar bitmap and its scalar readback, and the u16 views feed Brcb
-    // on the scale scatter slots.
+    // Raw __ubuf__ pointer members (the a6d49217 form): a LocalTensor member
+    // washes the position into a runtime load, which keeps the annotated
+    // wrappers' (DataCopy/Cast/Gather/CompareScalar) position dispatch alive
+    // and arms --cce-auto-sync around every call. Each consumer rebuilds a
+    // constant-position view at its use site (UbView, kernel_macro.h); norm.h's
+    // reduce_sum keeps its CCE __ubuf__* signature and consumes `tmp` directly.
+    // The dtype-twin faces (u32 over the fp32 windows, u8/u64 over `rounded`,
+    // u16 over the scale slots) are derived at their call sites.
+    __ubuf__ float *ub_weight;
+    __ubuf__ float *ub_bias;
+    __ubuf__ float *x;
     __ubuf__ float *tmp;
-    LocalTensor<float> weightUb, biasUb, xUb, tmpUb, otherUb, trigUb, cosUb, sinUb;
-    LocalTensor<uint32_t> xU32, tmpU32, otherU32, trigU32, cosU32, sinU32;
-    LocalTensor<bfloat16_t> bfUb, trigBfUb;
-    LocalTensor<int32_t> roundedUb, rowIdxI32Ub, cosIdxI32Ub, sinIdxI32Ub, swapIdxI32Ub;
-    LocalTensor<uint8_t> roundedU8Ub;
-    LocalTensor<uint64_t> roundedU64Ub;
-    LocalTensor<half> halfValuesUb, scaleHalfUb, scaleScatterUb, scaledWeightsUb;
-    LocalTensor<uint16_t> scaleHalfU16Ub, scaleScatterU16Ub;
-    LocalTensor<int8_t> quantUb;
-    LocalTensor<float> statsUb, scaleUb, factorUb, numeratorUb, ropeSignUb;
-    LocalTensor<uint32_t> statsU32, rowIndicesUb, cosIndicesUb, sinIndicesUb, swapIndicesUb;
-    LocalTensor<int64_t> positionUb[PINGPONG_BUF_NUM];
-    LocalTensor<int32_t> slotUb[PINGPONG_BUF_NUM];
-    LocalTensor<bfloat16_t> headWeightUb[PINGPONG_BUF_NUM];
+    __ubuf__ float *other;
+    __ubuf__ float *trig;
+    __ubuf__ float *cos;
+    __ubuf__ float *sin;
+    __ubuf__ bfloat16_t *bf;
+    __ubuf__ bfloat16_t *trig_bf;
+    __ubuf__ int32_t *rounded;
+    __ubuf__ half *half_values;
+    __ubuf__ half *scale_half;
+    __ubuf__ half *scale_scatter;
+    __ubuf__ half *scaled_weights;
+    __ubuf__ int8_t *quant;
+    __ubuf__ float *stats;
+    __ubuf__ float *scale;
+    __ubuf__ float *factor;
+    __ubuf__ float *numerator;
+    __ubuf__ int64_t *position[PINGPONG_BUF_NUM];
+    __ubuf__ int32_t *slot[PINGPONG_BUF_NUM];
+    __ubuf__ bfloat16_t *head_weight[PINGPONG_BUF_NUM];
+    __ubuf__ uint32_t *cos_indices;
+    __ubuf__ uint32_t *sin_indices;
+    __ubuf__ uint32_t *swap_indices;
+    __ubuf__ uint32_t *row_indices;
+    __ubuf__ float *rope_sign;
 
     __aicore__ inline void Init(GM_ADDR normWeight, GM_ADDR normBias)
     {
         uint64_t off = 0;
-        weightUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, dim);
+        ub_weight = reinterpret_cast<__ubuf__ float *>(off);
         off += dim * sizeof(float);
-        biasUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, dim);
+        ub_bias = reinterpret_cast<__ubuf__ float *>(off);
         off += dim * sizeof(float);
-        xUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * dim);
-        xU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        x = reinterpret_cast<__ubuf__ float *>(off);
         off += rows * dim * sizeof(float);
         tmp = reinterpret_cast<__ubuf__ float *>(off);
-        tmpUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * dim);
-        tmpU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
         off += rows * dim * sizeof(float);
-        otherUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        otherU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        other = reinterpret_cast<__ubuf__ float *>(off);
         off += rows * rope_dim * sizeof(float);
-        trigUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        trigU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        trig = reinterpret_cast<__ubuf__ float *>(off);
         off += rows * rope_dim * sizeof(float);
-        cosUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        cosU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        cos = reinterpret_cast<__ubuf__ float *>(off);
         off += rows * rope_dim * sizeof(float);
-        sinUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        sinU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        sin = reinterpret_cast<__ubuf__ float *>(off);
         off += rows * rope_dim * sizeof(float);
-        bfUb = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        bf = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
         off += rows * dim * sizeof(bfloat16_t);
-        trigBfUb = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        trig_bf = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
         off += rows * rope_dim * sizeof(bfloat16_t);
-        roundedUb = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
-        roundedU8Ub = LocalTensor<uint8_t>(TPosition::VECCALC, (uint32_t)off, 16);
-        roundedU64Ub = LocalTensor<uint64_t>(TPosition::VECCALC, (uint32_t)off, 2);
+        rounded = reinterpret_cast<__ubuf__ int32_t *>(off);
         off += rows * dim * sizeof(int32_t);
-        halfValuesUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        half_values = reinterpret_cast<__ubuf__ half *>(off);
         off += rows * dim * sizeof(half);
-        quantUb = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, rows * dim);
+        quant = reinterpret_cast<__ubuf__ int8_t *>(off);
         off += rows * dim * sizeof(int8_t);
-        statsUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
-        statsU32 = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        stats = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        scaleUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        scale = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        factorUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        factor = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        numeratorUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        numerator = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        scaleHalfUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
-        scaleHalfU16Ub =
-            LocalTensor<uint16_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
+        scale_half = reinterpret_cast<__ubuf__ half *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        scaleScatterUb = LocalTensor<half>(TPosition::VECCALC, (uint32_t)off,
-                                           rows * UB_BUF_ALIGN_SIZE / sizeof(half));
-        scaleScatterU16Ub = LocalTensor<uint16_t>(TPosition::VECCALC, (uint32_t)off,
-                                                  rows * UB_BUF_ALIGN_SIZE / sizeof(uint16_t));
+        scale_scatter = reinterpret_cast<__ubuf__ half *>(off);
         off += rows * UB_BUF_ALIGN_SIZE;
-        scaledWeightsUb =
-            LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP16);
+        scaled_weights = reinterpret_cast<__ubuf__ half *>(off);
         off += VECTOR_MAX_BYTESIZE;
         for (uint32_t i = 0; i < PINGPONG_BUF_NUM; ++i) {
-            positionUb[i] = LocalTensor<int64_t>(TPosition::VECCALC, (uint32_t)off, rows);
+            position[i] = reinterpret_cast<__ubuf__ int64_t *>(off);
             off += rows * sizeof(int64_t);
-            slotUb[i] = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows);
+            slot[i] = reinterpret_cast<__ubuf__ int32_t *>(off);
             off += rows * sizeof(int32_t);
-            headWeightUb[i] = LocalTensor<bfloat16_t>(TPosition::VECCALC, (uint32_t)off, rows);
+            head_weight[i] = reinterpret_cast<__ubuf__ bfloat16_t *>(off);
             off += rows * sizeof(bfloat16_t);
         }
-        cosIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        cosIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        cos_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
         off += rows * rope_dim * sizeof(uint32_t);
-        sinIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        sinIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        sin_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
         off += rows * rope_dim * sizeof(uint32_t);
-        swapIndicesUb = LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
-        swapIdxI32Ub = LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, rows * rope_dim);
+        swap_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
         off += rows * rope_dim * sizeof(uint32_t);
-        rowIndicesUb =
-            LocalTensor<uint32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
-        rowIdxI32Ub =
-            LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        row_indices = reinterpret_cast<__ubuf__ uint32_t *>(off);
         off += VECTOR_MAX_BYTESIZE;
-        ropeSignUb = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, VECTOR_MAX_NUM_OF_FP32);
+        rope_sign = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_MAX_BYTESIZE;
         assert(off <= UB_SIZE);
+
+        // Use-site constant-position views over the freshly bound raw members;
+        // the dtype twins (s32 over the u32 index tables) bind their own windows.
+        LocalTensor<int32_t> roundedUb = UbView(this->rounded, rows * dim);
+        LocalTensor<int32_t> rowIdxI32Ub =
+            UbView((__ubuf__ int32_t *)this->row_indices, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<int32_t> cosIdxI32Ub =
+            UbView((__ubuf__ int32_t *)this->cos_indices, rows * rope_dim);
+        LocalTensor<int32_t> sinIdxI32Ub =
+            UbView((__ubuf__ int32_t *)this->sin_indices, rows * rope_dim);
+        LocalTensor<int32_t> swapIdxI32Ub =
+            UbView((__ubuf__ int32_t *)this->swap_indices, rows * rope_dim);
+        LocalTensor<float> ropeSignUb = UbView(this->rope_sign, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> weightUb = UbView(this->ub_weight, dim);
+        LocalTensor<float> biasUb = UbView(this->ub_bias, dim);
 
         constexpr uint64_t sign_masks[] = {0xAAAAAAAAAAAAAAAA, 0xCCCCCCCCCCCCCCCC,
                                            0xF0F0F0F0F0F0F0F0, 0xFF00FF00FF00FF00,
@@ -184,13 +192,12 @@ public:
         // align_b32 form: byte-granular pad copy regardless of alignment
         // (blockLen/strides in bytes; the 4th DataCopyPadExtParams defaults to the
         // all-zero padding args).
-        GlobalTensor<float> normWeightGm;
-        GlobalTensor<float> normBiasGm;
-        normWeightGm.SetGlobalBuffer((__gm__ float *)normWeight);
-        normBiasGm.SetGlobalBuffer((__gm__ float *)normBias);
-        DataCopyPad(weightUb, normWeightGm, DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
+        __gm__ float *normWeightGm = (__gm__ float *)normWeight;
+        __gm__ float *normBiasGm = (__gm__ float *)normBias;
+        DataCopyPad(weightUb, GmView(normWeightGm),
+                    DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
                     DataCopyPadExtParams<float>());
-        DataCopyPad(biasUb, normBiasGm, DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
+        DataCopyPad(biasUb, GmView(normBiasGm), DataCopyExtParams(1, dim * sizeof(float), 0, 0, 0),
                     DataCopyPadExtParams<float>());
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -200,6 +207,20 @@ public:
     __aicore__ inline void LayerNorm(uint32_t count, float norm_eps)
     {
         uint32_t norm_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
+        // Use-site constant-position views over the raw members (see the class
+        // comment); `tmp` stays raw for reduce_sum's CCE signature.
+        LocalTensor<float> xUb = UbView(this->x, rows * dim);
+        LocalTensor<float> tmpUb = UbView(this->tmp, rows * dim);
+        LocalTensor<float> statsUb = UbView(this->stats, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> factorUb = UbView(this->factor, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> numeratorUb = UbView(this->numerator, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> weightUb = UbView(this->ub_weight, dim);
+        LocalTensor<float> biasUb = UbView(this->ub_bias, dim);
+        LocalTensor<bfloat16_t> bfUb = UbView(this->bf, rows * dim);
+        LocalTensor<uint32_t> statsU32 =
+            UbView((__ubuf__ uint32_t *)this->stats, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<uint32_t> tmpU32 = UbView((__ubuf__ uint32_t *)this->tmp, rows * dim);
+        LocalTensor<uint32_t> rowIndicesUb = UbView(this->row_indices, VECTOR_MAX_NUM_OF_FP32);
         // Repeat envelopes: one repeat covers 64 fp32 lanes, so the Level-0
         // repeats take repeat * lanes to keep the same lane coverage. The full
         // envelope calls run isSetMask=false under the caller's pinned full
@@ -216,7 +237,7 @@ public:
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the Gather result.
-        __ubuf__ float *statsPtr = reinterpret_cast<__ubuf__ float *>(statsUb.GetPhyAddr());
+        __ubuf__ float *statsPtr = this->stats;
         // The count-form Gather leaves the [0, count) window in the register
         // (its tail call programs the mask and never restores); the Level-2
         // count forms this used to feed re-set their own masks, but the
@@ -255,7 +276,7 @@ public:
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the Div result.
-        __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
+        __ubuf__ float *factorPtr = this->factor;
         for (uint32_t r = 0; r < count; ++r) {
             float factor = factorPtr[r];
             Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)norm_repeat,
@@ -289,6 +310,24 @@ public:
     {
         uint32_t calc_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
         uint32_t trigRows = isKey ? count : 1;
+        // Use-site constant-position views over the raw members (see the class
+        // comment); the u32 twins bind the fp32-bit-pattern Gather faces.
+        LocalTensor<float> xUb = UbView(this->x, rows * dim);
+        LocalTensor<float> tmpUb = UbView(this->tmp, rows * dim);
+        LocalTensor<float> otherUb = UbView(this->other, rows * rope_dim);
+        LocalTensor<float> trigUb = UbView(this->trig, rows * rope_dim);
+        LocalTensor<float> cosUb = UbView(this->cos, rows * rope_dim);
+        LocalTensor<float> sinUb = UbView(this->sin, rows * rope_dim);
+        LocalTensor<float> ropeSignUb = UbView(this->rope_sign, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<bfloat16_t> bfUb = UbView(this->bf, rows * dim);
+        LocalTensor<uint32_t> xU32 = UbView((__ubuf__ uint32_t *)this->x, rows * dim);
+        LocalTensor<uint32_t> cosU32 = UbView((__ubuf__ uint32_t *)this->cos, rows * rope_dim);
+        LocalTensor<uint32_t> sinU32 = UbView((__ubuf__ uint32_t *)this->sin, rows * rope_dim);
+        LocalTensor<uint32_t> otherU32 = UbView((__ubuf__ uint32_t *)this->other, rows * rope_dim);
+        LocalTensor<uint32_t> trigU32 = UbView((__ubuf__ uint32_t *)this->trig, rows * rope_dim);
+        LocalTensor<uint32_t> cosIndicesUb = UbView(this->cos_indices, rows * rope_dim);
+        LocalTensor<uint32_t> sinIndicesUb = UbView(this->sin_indices, rows * rope_dim);
+        LocalTensor<uint32_t> swapIndicesUb = UbView(this->swap_indices, rows * rope_dim);
         // Full-mask multi-repeat Gather (Level-0): each repeat writes one 64-lane
         // row at dstRepStride=8.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -318,6 +357,23 @@ public:
     {
         uint32_t calc_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32);
         uint32_t quant_repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP16);
+        // Use-site constant-position views over the raw members (see the class
+        // comment); rounded's u8 face feeds the CompareScalar bitmap.
+        LocalTensor<float> xUb = UbView(this->x, rows * dim);
+        LocalTensor<float> tmpUb = UbView(this->tmp, rows * dim);
+        LocalTensor<float> statsUb = UbView(this->stats, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> factorUb = UbView(this->factor, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> numeratorUb = UbView(this->numerator, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<float> scaleUb = UbView(this->scale, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<int32_t> roundedUb = UbView(this->rounded, rows * dim);
+        LocalTensor<uint8_t> roundedU8Ub = UbView((__ubuf__ uint8_t *)this->rounded, 16);
+        LocalTensor<half> halfValuesUb = UbView(this->half_values, rows * dim);
+        LocalTensor<half> scaleHalfUb = UbView(this->scale_half, VECTOR_MAX_NUM_OF_FP16);
+        LocalTensor<int8_t> quantUb = UbView(this->quant, rows * dim);
+        LocalTensor<uint32_t> statsU32 =
+            UbView((__ubuf__ uint32_t *)this->stats, VECTOR_MAX_NUM_OF_FP32);
+        LocalTensor<uint32_t> tmpU32 = UbView((__ubuf__ uint32_t *)this->tmp, rows * dim);
+        LocalTensor<uint32_t> rowIndicesUb = UbView(this->row_indices, VECTOR_MAX_NUM_OF_FP32);
         // Full-mask repeat envelopes: the Level-0 calls run isSetMask=false
         // under the caller's pinned full register.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -325,7 +381,7 @@ public:
                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
         for (uint32_t r = 0; r < count; ++r) {
-            ReduceMax(tmpUb[r * dim], tmpUb[r * dim], dim);
+            ReduceMax(this->tmp + r * dim, this->tmp + r * dim, dim);
         }
         PipeBarrier<PIPE_V>();
         // The gather below stays Level-2 (the count-mask window folds into the
@@ -350,7 +406,7 @@ public:
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the CompareScalar bitmap.
-        uint64_t nonzero = *(reinterpret_cast<__ubuf__ uint64_t *>(roundedU64Ub.GetPhyAddr()));
+        uint64_t nonzero = *(reinterpret_cast<__ubuf__ uint64_t *>(this->rounded));
         nonzero &= (1ull << count) - 1;
         if (nonzero) {
             // Runtime bitmap window -> Level-0 Div with the bit mask (non-contiguous,
@@ -369,7 +425,7 @@ public:
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the runtime-mask Div result.
-        __ubuf__ float *factorPtr = reinterpret_cast<__ubuf__ float *>(factorUb.GetPhyAddr());
+        __ubuf__ float *factorPtr = this->factor;
         for (uint32_t r = 0; r < count; ++r) {
             float factor = factorPtr[r];
             Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)calc_repeat,
@@ -430,37 +486,34 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     if (count == 0) {
         return;
     }
-    GlobalTensor<bfloat16_t> kwGm;
-    GlobalTensor<bfloat16_t> qGm;
-    GlobalTensor<float> freqsFp32Gm;
-    GlobalTensor<bfloat16_t> freqsBf16Gm;
-    GlobalTensor<int64_t> positionsGm;
-    GlobalTensor<int32_t> slotsGm;
-    GlobalTensor<bfloat16_t> preparedGm;
-    kwGm.SetGlobalBuffer((__gm__ bfloat16_t *)kw);
-    qGm.SetGlobalBuffer((__gm__ bfloat16_t *)q);
-    freqsFp32Gm.SetGlobalBuffer((__gm__ float *)freqs);
-    freqsBf16Gm.SetGlobalBuffer((__gm__ bfloat16_t *)freqs);
-    positionsGm.SetGlobalBuffer((__gm__ int64_t *)positions);
-    slotsGm.SetGlobalBuffer((__gm__ int32_t *)slots);
-    preparedGm.SetGlobalBuffer(prepared);
+    // Raw __gm__ pointer address book, rebound via GmView at each use site (the
+    // a6d form; `prepared` already arrives as a raw pointer).
+    __gm__ bfloat16_t *kwGm = (__gm__ bfloat16_t *)kw;
+    __gm__ bfloat16_t *qGm = (__gm__ bfloat16_t *)q;
+    __gm__ float *freqsFp32Gm = (__gm__ float *)freqs;
+    __gm__ bfloat16_t *freqsBf16Gm = (__gm__ bfloat16_t *)freqs;
+    __gm__ int64_t *positionsGm = (__gm__ int64_t *)positions;
+    __gm__ int32_t *slotsGm = (__gm__ int32_t *)slots;
     // TODO: Use ping-pong UB input buffers to overlap loading and vector computation.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     uint32_t posBytes = (isKey ? count : 1) * sizeof(int64_t);
-    CopyGmToUbufAligned(ub.positionUb[curr], positionsGm[token], posBytes);
+    CopyGmToUbufAligned(UbView(ub.position[curr], ub.rows), GmView(positionsGm + token), posBytes);
     if (isKey) {
-        CopyGmToUbufAligned(ub.slotUb[curr], slotsGm[first], count * sizeof(int32_t));
+        CopyGmToUbufAligned(UbView(ub.slot[curr], ub.rows), GmView(slotsGm + first),
+                            count * sizeof(int32_t));
         // Multi-burst row gather (align_b16 with a src row gap): nBurst,
         // lenBurst (bytes) and srcGap map 1:1 onto DataCopyExtParams.
-        DataCopyPad(ub.bfUb, kwGm[(uint64_t)first * rowStride],
+        DataCopyPad(UbView(ub.bf, ub.rows * ub.dim), GmView(kwGm + (uint64_t)first * rowStride),
                     DataCopyExtParams(count, ub.dim * sizeof(bfloat16_t),
                                       (rowStride - ub.dim) * sizeof(bfloat16_t), 0, 0),
                     DataCopyPadExtParams<bfloat16_t>());
     } else {
-        CopyGmToUbufAligned(ub.bfUb, qGm[((uint64_t)token * heads + first) * ub.dim],
+        CopyGmToUbufAligned(UbView(ub.bf, ub.rows * ub.dim),
+                            GmView(qGm + ((uint64_t)token * heads + first) * ub.dim),
                             count * ub.dim * sizeof(bfloat16_t));
-        DataCopyPad(ub.headWeightUb[curr], kwGm[(uint64_t)token * rowStride + ub.dim + first],
+        DataCopyPad(UbView(ub.head_weight[curr], ub.rows),
+                    GmView(kwGm + (uint64_t)token * rowStride + ub.dim + first),
                     DataCopyExtParams(1, count * sizeof(bfloat16_t), 0, 0, 0),
                     DataCopyPadExtParams<bfloat16_t>());
     }
@@ -471,18 +524,19 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     // caller's pinned full register (Init restores it after the odd-lane sign
     // fill).
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-    Duplicate<float, false>(ub.trigUb, 0.0f, fullMask, (uint8_t)trigRows, (uint16_t)1, (uint8_t)8);
+    Duplicate<float, false>(UbView(ub.trig, ub.rows * ub.rope_dim), 0.0f, fullMask,
+                            (uint8_t)trigRows, (uint16_t)1, (uint8_t)8);
     if (!freqsFp32) {
         PipeBarrier<PIPE_V>();
-        ConvertOutput(ub.trigBfUb, ub.trigUb, trigRows);
+        ConvertOutput(UbView(ub.trig_bf, ub.rows * ub.rope_dim),
+                      UbView(ub.trig, ub.rows * ub.rope_dim), trigRows);
     }
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     // Raw UB derefs: the MTE2_S pair above orders the position/slot loads
     // (CopyGmToUbufAligned earlier in this tile).
-    __ubuf__ int64_t *posPtr =
-        reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
-    __ubuf__ int32_t *slotPtr = reinterpret_cast<__ubuf__ int32_t *>(ub.slotUb[curr].GetPhyAddr());
+    __ubuf__ int64_t *posPtr = ub.position[curr];
+    __ubuf__ int32_t *slotPtr = ub.slot[curr];
     for (uint32_t r = 0; r < trigRows; ++r) {
         int64_t pos = posPtr[r];
         bool valid = isKey ? indexer_c8_valid(pos, slotPtr[r], maxPosition, capacity)
@@ -491,23 +545,25 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
             continue;
         }
         if (freqsFp32) {
-            CopyGmToUbufAligned(ub.trigUb[r * ub.rope_dim],
-                                freqsFp32Gm[(uint64_t)pos * ub.rope_dim],
+            CopyGmToUbufAligned(UbView(ub.trig, ub.rows * ub.rope_dim)[r * ub.rope_dim],
+                                GmView(freqsFp32Gm + (uint64_t)pos * ub.rope_dim),
                                 ub.rope_dim * sizeof(float));
         } else {
-            CopyGmToUbufAligned(ub.trigBfUb[r * ub.rope_dim],
-                                freqsBf16Gm[(uint64_t)pos * ub.rope_dim],
+            CopyGmToUbufAligned(UbView(ub.trig_bf, ub.rows * ub.rope_dim)[r * ub.rope_dim],
+                                GmView(freqsBf16Gm + (uint64_t)pos * ub.rope_dim),
                                 ub.rope_dim * sizeof(bfloat16_t));
         }
     }
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    ConvertInput(ub.xUb, ub.bfUb, count * 2);
+    ConvertInput(UbView(ub.x, ub.rows * ub.dim), UbView(ub.bf, ub.rows * ub.dim), count * 2);
     if (freqsFp32) {
-        ConvertOutput(ub.trigBfUb, ub.trigUb, trigRows);
+        ConvertOutput(UbView(ub.trig_bf, ub.rows * ub.rope_dim),
+                      UbView(ub.trig, ub.rows * ub.rope_dim), trigRows);
         PipeBarrier<PIPE_V>();
     }
-    ConvertInput(ub.trigUb, ub.trigBfUb, trigRows);
+    ConvertInput(UbView(ub.trig, ub.rows * ub.rope_dim), UbView(ub.trig_bf, ub.rows * ub.rope_dim),
+                 trigRows);
     PipeBarrier<PIPE_V>();
     if (isKey) {
         ub.LayerNorm(count, normEps);
@@ -516,7 +572,7 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     ub.RoPE(count, isKey);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    CopyUbufToGmAligned(preparedGm[rowOffset * ub.dim], ub.bfUb,
+    CopyUbufToGmAligned(GmView(prepared + rowOffset * ub.dim), UbView(ub.bf, ub.rows * ub.dim),
                         count * ub.dim * sizeof(bfloat16_t));
     // The next tile loads into bf through MTE2, not V.
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -549,21 +605,18 @@ __aicore__ inline void indexer_c8_store_tile(
     // loaded (MTE2) and fenced to S by prepare_tile's MTE2_S pair, and nothing
     // has rewritten it since (the next prepare_tile for this slot runs after
     // store_tile returns).
-    __ubuf__ int64_t *posPtr =
-        reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
+    __ubuf__ int64_t *posPtr = ub.position[curr];
     if (count == 0 ||
         (!isKey && (posPtr[0] < 0 || static_cast<uint64_t>(posPtr[0]) >= maxPosition))) {
         return;
     }
-    GlobalTensor<bfloat16_t> rotatedGm;
-    rotatedGm.SetGlobalBuffer(rotated);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    CopyGmToUbufAligned(ub.bfUb, rotatedGm[rowOffset * ub.dim],
+    CopyGmToUbufAligned(UbView(ub.bf, ub.rows * ub.dim), GmView(rotated + rowOffset * ub.dim),
                         count * ub.dim * sizeof(bfloat16_t));
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    ConvertInput(ub.xUb, ub.bfUb, count * 2);
+    ConvertInput(UbView(ub.x, ub.rows * ub.dim), UbView(ub.bf, ub.rows * ub.dim), count * 2);
     PipeBarrier<PIPE_V>();
     ub.Quantize(count);
     if (!isKey) {
@@ -574,37 +627,38 @@ __aicore__ inline void indexer_c8_store_tile(
         // trailing ResetMask restores the full window the next tile's
         // ConvertInput reads.
         SetMask(count);
-        ConvertInput(ub.tmpUb, ub.headWeightUb[curr], 1);
+        ConvertInput(UbView(ub.tmp, ub.rows * ub.dim), UbView(ub.head_weight[curr], ub.rows), 1);
         uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
-        Cast<float, half, false>(ub.otherUb, ub.scaleHalfUb, RoundMode::CAST_NONE, countMask,
-                                 (uint8_t)1, UnaryRepeatParams(1, 1, 8, 4));
+        Cast<float, half, false>(
+            UbView(ub.other, ub.rows * ub.rope_dim), UbView(ub.scale_half, VECTOR_MAX_NUM_OF_FP16),
+            RoundMode::CAST_NONE, countMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 4));
         PipeBarrier<PIPE_V>();
-        Mul<float, false>(ub.tmpUb, ub.tmpUb, ub.otherUb, countMask, (uint8_t)1,
+        Mul<float, false>(UbView(ub.tmp, ub.rows * ub.dim), UbView(ub.tmp, ub.rows * ub.dim),
+                          UbView(ub.other, ub.rows * ub.rope_dim), countMask, (uint8_t)1,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        Cast<half, float, false>(ub.scaledWeightsUb, ub.tmpUb, RoundMode::CAST_NONE, countMask,
+        Cast<half, float, false>(UbView(ub.scaled_weights, VECTOR_MAX_NUM_OF_FP16),
+                                 UbView(ub.tmp, ub.rows * ub.dim), RoundMode::CAST_NONE, countMask,
                                  (uint8_t)1, UnaryRepeatParams(1, 1, 4, 8));
         ResetMask();
     } else {
         // Each scattered 2-byte scale needs a 32-byte-aligned UB source: Brcb
         // scatters on the u16 views of the same slots.
-        Brcb(ub.scaleScatterU16Ub, ub.scaleHalfU16Ub, (uint8_t)DIV_ROUND_UP(count, 8),
-             BrcbRepeatParams(1, 8));
+        Brcb(UbView((__ubuf__ uint16_t *)ub.scale_scatter,
+                    ub.rows * UB_BUF_ALIGN_SIZE / sizeof(uint16_t)),
+             UbView((__ubuf__ uint16_t *)ub.scale_half, VECTOR_MAX_NUM_OF_FP16),
+             (uint8_t)DIV_ROUND_UP(count, 8), BrcbRepeatParams(1, 8));
     }
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     if (isKey) {
-        GlobalTensor<int8_t> kCacheGm;
-        GlobalTensor<half> kScaleCacheGm;
-        kCacheGm.SetGlobalBuffer((__gm__ int8_t *)kCache);
-        kScaleCacheGm.SetGlobalBuffer((__gm__ half *)kScaleCache);
+        __gm__ int8_t *kCacheGm = (__gm__ int8_t *)kCache;
+        __gm__ half *kScaleCacheGm = (__gm__ half *)kScaleCache;
         // dest is a flat slot (block * blockSize + offsetInBlock).
         // Raw UB derefs: prepare_tile's MTE2_S pair fenced the position/slot
         // loads; nothing has rewritten the rows since.
-        __ubuf__ int32_t *slotPtr =
-            reinterpret_cast<__ubuf__ int32_t *>(ub.slotUb[curr].GetPhyAddr());
-        __ubuf__ int64_t *posPtr2 =
-            reinterpret_cast<__ubuf__ int64_t *>(ub.positionUb[curr].GetPhyAddr());
+        __ubuf__ int32_t *slotPtr = ub.slot[curr];
+        __ubuf__ int64_t *posPtr2 = ub.position[curr];
         for (uint32_t r = 0; r < count; ++r) {
             int32_t dest = slotPtr[r];
             if (!indexer_c8_valid(posPtr2[r], dest, maxPosition, capacity)) {
@@ -613,25 +667,28 @@ __aicore__ inline void indexer_c8_store_tile(
             uint32_t block = static_cast<uint32_t>(dest) / blockSize;
             uint32_t offset = static_cast<uint32_t>(dest) % blockSize;
             // align_b8 form: byte-granular pad copy (blockLen in bytes).
-            DataCopyPad(
-                kCacheGm[(uint64_t)block * MAX(kCacheStride, blockSize * ub.dim) + offset * ub.dim],
-                ub.quantUb[r * ub.dim], DataCopyExtParams(1, ub.dim, 0, 0, 0));
+            DataCopyPad(GmView(kCacheGm + (uint64_t)block * MAX(kCacheStride, blockSize * ub.dim) +
+                               offset * ub.dim),
+                        UbView(ub.quant, ub.rows * ub.dim)[r * ub.dim],
+                        DataCopyExtParams(1, ub.dim, 0, 0, 0));
             CopyUbufToGmAligned(
-                kScaleCacheGm[(uint64_t)block * MAX(kScaleCacheStride, blockSize) + offset],
-                ub.scaleScatterUb[r * 16], sizeof(half));
+                GmView(kScaleCacheGm + (uint64_t)block * MAX(kScaleCacheStride, blockSize) +
+                       offset),
+                UbView(ub.scale_scatter, ub.rows * UB_BUF_ALIGN_SIZE / sizeof(half))[r * 16],
+                sizeof(half));
         }
     } else {
         uint64_t row = (uint64_t)token * heads + first;
-        GlobalTensor<int8_t> q8Gm;
-        GlobalTensor<half> qScaleGm;
-        GlobalTensor<half> scaledWeightsGm;
-        q8Gm.SetGlobalBuffer((__gm__ int8_t *)q8);
-        qScaleGm.SetGlobalBuffer((__gm__ half *)qScale);
-        scaledWeightsGm.SetGlobalBuffer((__gm__ half *)scaledWeights);
-        CopyUbufToGmAligned(q8Gm[row * ub.dim], ub.quantUb, count * ub.dim);
+        __gm__ int8_t *q8Gm = (__gm__ int8_t *)q8;
+        __gm__ half *qScaleGm = (__gm__ half *)qScale;
+        __gm__ half *scaledWeightsGm = (__gm__ half *)scaledWeights;
+        CopyUbufToGmAligned(GmView(q8Gm + row * ub.dim), UbView(ub.quant, ub.rows * ub.dim),
+                            count * ub.dim);
         uint32_t scaleBytes = count * sizeof(half);
-        CopyUbufToGmAligned(qScaleGm[row], ub.scaleHalfUb, scaleBytes);
-        CopyUbufToGmAligned(scaledWeightsGm[row], ub.scaledWeightsUb, scaleBytes);
+        CopyUbufToGmAligned(GmView(qScaleGm + row), UbView(ub.scale_half, VECTOR_MAX_NUM_OF_FP16),
+                            scaleBytes);
+        CopyUbufToGmAligned(GmView(scaledWeightsGm + row),
+                            UbView(ub.scaled_weights, VECTOR_MAX_NUM_OF_FP16), scaleBytes);
     }
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 }

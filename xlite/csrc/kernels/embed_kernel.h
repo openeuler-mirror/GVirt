@@ -14,12 +14,9 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    GlobalTensor<Dtype> xGm;
-    GlobalTensor<uint32_t> yGm;
-    GlobalTensor<Dtype> zGm;
-    xGm.SetGlobalBuffer((__gm__ Dtype *)x);
-    yGm.SetGlobalBuffer((__gm__ uint32_t *)y);
-    zGm.SetGlobalBuffer((__gm__ Dtype *)z);
+    __gm__ Dtype *x_gm_addr = (__gm__ Dtype *)x;
+    __gm__ uint32_t *y_gm_addr = (__gm__ uint32_t *)y;
+    __gm__ Dtype *z_gm_addr = (__gm__ Dtype *)z;
     // UB layout (dim elements each): [zero template | staging ping | staging
     // pong]. Rows are gathered by token id, so per-row transfers cannot be
     // merged; the win comes from pipelining: the MTE2 read of row i+1 into one
@@ -32,12 +29,13 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     // it out), so the host check is the real guard. Kernel and host assert the
     // same single constant, so the two checks cannot drift apart.
     assert((uint64_t)dim * 3 * sizeof(Dtype) <= EMBED_UB_BUDGET && dim % 16 == 0);
-    // LocalTensors bind raw UB offsets directly via the 3-arg ctor (no TPipe
-    // allocation).
-    LocalTensor<Dtype> zeroUb(TPosition::VECCALC, 0, dim);
-    LocalTensor<Dtype> stageUb[2] = {
-        LocalTensor<Dtype>(TPosition::VECCALC, dim * 2, dim),
-        LocalTensor<Dtype>(TPosition::VECCALC, dim * 4, dim),
+    // Raw __ubuf__ pointers at 0-based byte offsets (row i at dim * sizeof(Dtype)
+    // bytes); LocalTensor views over them are pinned at each use site (UbView)
+    // so the tensor positions stay compile-time.
+    __ubuf__ Dtype *zero_ub = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)0);
+    __ubuf__ Dtype *stage_ub_addr[2] = {
+        reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)(dim * 2)),
+        reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)(dim * 4)),
     };
     int start = block_idx;
     // Each row transfer is dim elements (dim * sizeof(Dtype) bytes, a 32B
@@ -48,7 +46,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     uint32_t dupCount = dim / VECTOR_MAX_NUM_OF_FP16 * VECTOR_MAX_NUM_OF_FP16;
 
     if (tp_size > 1) {
-        Duplicate(zeroUb, (Dtype)0, static_cast<int32_t>(dupCount));
+        Duplicate(UbView(zero_ub, dim), (Dtype)0, static_cast<int32_t>(dupCount));
     }
     // Make the zero template visible to MTE3 once, instead of fencing after
     // every row like the previous per-row pipe_barrier(PIPE_ALL) loop.
@@ -62,13 +60,16 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     constexpr uint32_t PIPE_MIN_ROWS_PER_CORE = 4;
     if (batch_size < (uint32_t)block_num * PIPE_MIN_ROWS_PER_CORE) {
         for (int index = start; index < (int)batch_size; index += block_num) {
-            uint32_t row = yGm.GetValue(index);
+            uint32_t row = y_gm_addr[index];
             if ((row >= emb_end_idx) || (row < emb_start_idx)) {
-                DataCopy(zGm[(uint64_t)index * dim], zeroUb, copyCount);
+                DataCopy(GmView(z_gm_addr + (uint64_t)index * dim), UbView(zero_ub, dim),
+                         copyCount);
             } else {
-                DataCopy(stageUb[0], xGm[(uint64_t)(row - emb_start_idx) * dim], copyCount);
+                DataCopy(UbView(stage_ub_addr[0], dim),
+                         GmView(x_gm_addr + (uint64_t)(row - emb_start_idx) * dim), copyCount);
                 PipeBarrier<PIPE_ALL>();
-                DataCopy(zGm[(uint64_t)index * dim], stageUb[0], copyCount);
+                DataCopy(GmView(z_gm_addr + (uint64_t)index * dim), UbView(stage_ub_addr[0], dim),
+                         copyCount);
             }
             PipeBarrier<PIPE_ALL>();
         }
@@ -83,23 +84,25 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     bool hasPending = false;
     uint64_t pendIdx = 0;
     for (int index = start; index < (int)batch_size; index += block_num) {
-        uint32_t row = yGm.GetValue(index);
+        uint32_t row = y_gm_addr[index];
         if ((row >= emb_end_idx) || (row < emb_start_idx)) {
             // Out-of-range row: write the zero template straight to the output.
-            // Disjoint output row and zeroUb is never rewritten after init,
+            // Disjoint output row and zero_ub is never rewritten after init,
             // so this write is independent of the ping-pong chain.
-            DataCopy(zGm[(uint64_t)index * dim], zeroUb, copyCount);
+            DataCopy(GmView(z_gm_addr + (uint64_t)index * dim), UbView(zero_ub, dim), copyCount);
         } else {
             // A staging half is free once the MTE3 write from two rows ago has
             // drained (flag set after that write).
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
-            DataCopy(stageUb[curr], xGm[(uint64_t)(row - emb_start_idx) * dim], copyCount);
+            DataCopy(UbView(stage_ub_addr[curr], dim),
+                     GmView(x_gm_addr + (uint64_t)(row - emb_start_idx) * dim), copyCount);
             SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
             // Write out the previously staged row while this one is being read.
             if (hasPending) {
                 uint32_t wbuf = 1 - curr;
                 WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-                DataCopy(zGm[pendIdx * dim], stageUb[wbuf], copyCount);
+                DataCopy(GmView(z_gm_addr + pendIdx * dim), UbView(stage_ub_addr[wbuf], dim),
+                         copyCount);
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
             }
             pendIdx = index;
@@ -112,7 +115,7 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     if (hasPending) {
         uint32_t wbuf = 1 - curr;
         WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + wbuf);
-        DataCopy(zGm[pendIdx * dim], stageUb[wbuf], copyCount);
+        DataCopy(GmView(z_gm_addr + pendIdx * dim), UbView(stage_ub_addr[wbuf], dim), copyCount);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + wbuf);
     }
 

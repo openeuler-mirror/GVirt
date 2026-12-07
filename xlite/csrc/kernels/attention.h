@@ -260,13 +260,13 @@ public:
                     dbgBlockIdx, subIdx, batchIdx, kvHeadIdx, nWorkCurCore, calcLen, outN,
                     nWorkStart, curr);
                 // expBuf aliases the Dtype qk buffer as fp32.
-                GlobalTensor<float> expBufGm = NullGmTensor<float>();
+                __gm__ float *expBuf = nullptr;
                 if (m0 <= (XLITE_MAX_M0 - 4)) {
-                    expBufGm.SetGlobalBuffer(
-                        (__gm__ float *)qk[curr][(m0 + subIdx * 2) * maxSeqLen].GetPhyAddr());
+                    expBuf = (__gm__ float *)qk[curr].GetPhyAddr((uint64_t)(m0 + subIdx * 2) *
+                                                                 maxSeqLen);
                 }
-                RunAivSoftmax(qk[curr][qkOffset], expBufGm, nWorkCurCore, maxSeqLen, calcLen, outN,
-                              true, nWorkStart, headNumInGroup);
+                RunAivSoftmax((__gm__ Dtype *)qk[curr].GetPhyAddr(qkOffset), expBuf, nWorkCurCore,
+                              maxSeqLen, calcLen, outN, true, nWorkStart, headNumInGroup);
 
                 CrossCoreSetFlag<2, PIPE_MTE3>(1);
                 curr = 1 - curr;

@@ -39,17 +39,22 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
 
     // Ping-pong UB layout (sections 256B-aligned): only the cross-pipe buffers
     // double (xRow/slotBuf are MTE2-written, quant/scaleF16 MTE3-read);
-    // V-internal buffers stay single — the V pipe serializes rows. Each
-    // section binds a LocalTensor via the (TPosition, addr, size) ctor (size =
-    // section capacity in elements).
+    // V-internal buffers stay single — the V pipe serializes rows. The
+    // ping-pong slots are raw __ubuf__ pointer arrays (a runtime-indexed
+    // LocalTensor array washes the tensor position) rebound at each use site
+    // via UbView (kernel_macro.h); the single V-internal tensors bind their
+    // section through the (TPosition, addr, size) ctor with a constant
+    // position. No TPipe.
     uintptr_t off = 0;
-    const uintptr_t xRow0 = off;
+    __ubuf__ dtype *xRow[2];
+    xRow[0] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE);
-    const uintptr_t xRow1 = off;
+    xRow[1] = reinterpret_cast<__ubuf__ dtype *>(off);
     off += ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE);
-    const uintptr_t slotBuf0 = off;
+    __ubuf__ int32_t *slotBuf[2];
+    slotBuf[0] = reinterpret_cast<__ubuf__ int32_t *>(off);
     off += VECTOR_MAX_BYTESIZE;
-    const uintptr_t slotBuf1 = off;
+    slotBuf[1] = reinterpret_cast<__ubuf__ int32_t *>(off);
     off += VECTOR_MAX_BYTESIZE;
     const uintptr_t xRowF32Off = off;
     off += ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
@@ -59,27 +64,27 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     off += ROUND_UP(dim * sizeof(int32_t), VECTOR_MAX_BYTESIZE);
     const uintptr_t halfValuesOff = off;
     off += ROUND_UP(dim * sizeof(half), VECTOR_MAX_BYTESIZE);
-    const uintptr_t quant0 = off;
+    __ubuf__ int8_t *quant[2];
+    quant[0] = reinterpret_cast<__ubuf__ int8_t *>(off);
     off += ROUND_UP(dim, VECTOR_MAX_BYTESIZE);
-    const uintptr_t quant1 = off;
+    quant[1] = reinterpret_cast<__ubuf__ int8_t *>(off);
     off += ROUND_UP(dim, VECTOR_MAX_BYTESIZE);
     const uintptr_t scaleF32Off = off;
     off += VECTOR_MAX_BYTESIZE;
-    const uintptr_t scaleF160 = off;
+    __ubuf__ half *scaleF16[2];
+    scaleF16[0] = reinterpret_cast<__ubuf__ half *>(off);
     off += VECTOR_MAX_BYTESIZE;
-    const uintptr_t scaleF161 = off;
+    scaleF16[1] = reinterpret_cast<__ubuf__ half *>(off);
     off += VECTOR_MAX_BYTESIZE;
     assert(off <= UB_SIZE);
 
-    LocalTensor<dtype> xRow[2] = {
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)xRow0,
-                           ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE) / sizeof(dtype)),
-        LocalTensor<dtype>(TPosition::VECCALC, (uint32_t)xRow1,
-                           ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE) / sizeof(dtype))};
-    LocalTensor<int32_t> slotBuf[2] = {LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)slotBuf0,
-                                                            VECTOR_MAX_BYTESIZE / sizeof(int32_t)),
-                                       LocalTensor<int32_t>(TPosition::VECCALC, (uint32_t)slotBuf1,
-                                                            VECTOR_MAX_BYTESIZE / sizeof(int32_t))};
+    // Slot capacities for the UbView bindings above (section bytes / sizeof).
+    uint32_t xRowElems =
+        (uint32_t)(ROUND_UP(dim * sizeof(dtype), VECTOR_MAX_BYTESIZE) / sizeof(dtype));
+    uint32_t slotBufElems = VECTOR_MAX_BYTESIZE / sizeof(int32_t);
+    uint32_t quantElems = (uint32_t)ROUND_UP(dim, VECTOR_MAX_BYTESIZE);
+    uint32_t scaleF16Elems = VECTOR_MAX_BYTESIZE / sizeof(half);
+
     LocalTensor<float> xRowF32(TPosition::VECCALC, (uint32_t)xRowF32Off,
                                ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE) / sizeof(float));
     LocalTensor<float> absValues(
@@ -90,16 +95,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
         ROUND_UP(dim * sizeof(int32_t), VECTOR_MAX_BYTESIZE) / sizeof(int32_t));
     LocalTensor<half> halfValues(TPosition::VECCALC, (uint32_t)halfValuesOff,
                                  ROUND_UP(dim * sizeof(half), VECTOR_MAX_BYTESIZE) / sizeof(half));
-    LocalTensor<int8_t> quant[2] = {LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)quant0,
-                                                        ROUND_UP(dim, VECTOR_MAX_BYTESIZE)),
-                                    LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)quant1,
-                                                        ROUND_UP(dim, VECTOR_MAX_BYTESIZE))};
     LocalTensor<float> scaleF32(TPosition::VECCALC, (uint32_t)scaleF32Off,
                                 VECTOR_MAX_BYTESIZE / sizeof(float));
-    LocalTensor<half> scaleF16[2] = {LocalTensor<half>(TPosition::VECCALC, (uint32_t)scaleF160,
-                                                       VECTOR_MAX_BYTESIZE / sizeof(half)),
-                                     LocalTensor<half>(TPosition::VECCALC, (uint32_t)scaleF161,
-                                                       VECTOR_MAX_BYTESIZE / sizeof(half))};
 
     GlobalTensor<dtype> xGm;
     xGm.SetGlobalBuffer(reinterpret_cast<__gm__ dtype *>(x));
@@ -118,12 +115,13 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     for (uint32_t row = block_idx; row < rows; row += block_num) {
         // row + slot GM -> UB (slot curr returned two rows back)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-        CopyGmToUbufAligned(xRow[curr], xGm[static_cast<uint64_t>(row) * dim], dim * sizeof(dtype));
-        CopyGmToUbufAligned(slotBuf[curr], slotsGm[row], sizeof(int32_t));
+        CopyGmToUbufAligned(UbView(xRow[curr], xRowElems), xGm[static_cast<uint64_t>(row) * dim],
+                            dim * sizeof(dtype));
+        CopyGmToUbufAligned(UbView(slotBuf[curr], slotBufElems), slotsGm[row], sizeof(int32_t));
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         // Raw UB deref: the MTE2_S pair above orders the slot load this reads.
-        int32_t slot = *(reinterpret_cast<__ubuf__ int32_t *>(slotBuf[curr].GetPhyAddr()));
+        int32_t slot = slotBuf[curr][0];
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -137,14 +135,15 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             uint32_t block = static_cast<uint32_t>(slot) / blockSize;
             uint32_t offset = static_cast<uint32_t>(slot) % blockSize;
 
-            ConvertInput(xRowF32, xRow[curr], calcRepeat);
+            ConvertInput(xRowF32, UbView(xRow[curr], xRowElems), calcRepeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // xRow[curr] free two rows ahead
 
             Abs<float, false>(absValues, xRowF32, fullMask, (uint8_t)calcRepeat,
                               UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            ReduceMax(absValues, absValues, dim);
+            ReduceMax(reinterpret_cast<__ubuf__ float *>(absValues.GetPhyAddr()),
+                      reinterpret_cast<__ubuf__ float *>(absValues.GetPhyAddr()), dim);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
             WaitFlag<HardEvent::V_S>(EVENT_ID0);
             // Raw UB deref: the V_S pair above orders the ReduceMax result.
@@ -171,9 +170,10 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             PipeBarrier<PIPE_V>();
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
-            ConvertOutput(scaleF16[curr], scaleF32, 1);
-            Cast<int8_t, half, false>(quant[curr], halfValues, RoundMode::CAST_NONE, fullMask,
-                                      (uint8_t)quantRepeat, UnaryRepeatParams(1, 1, 4, 8));
+            ConvertOutput(UbView(scaleF16[curr], scaleF16Elems), scaleF32, 1);
+            Cast<int8_t, half, false>(UbView(quant[curr], quantElems), halfValues,
+                                      RoundMode::CAST_NONE, fullMask, (uint8_t)quantRepeat,
+                                      UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
             // paged stores: the int8 row keeps the byte-granular DataCopyPad
@@ -184,9 +184,9 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             DataCopyPad(kCacheGm[static_cast<uint64_t>(block) * kCacheStride +
                                  static_cast<uint64_t>(offset) * dim],
-                        quant[curr], DataCopyExtParams(1, dim, 0, 0, 0));
+                        UbView(quant[curr], quantElems), DataCopyExtParams(1, dim, 0, 0, 0));
             CopyUbufToGmAligned(kScaleGm[static_cast<uint64_t>(block) * kScaleCacheStride + offset],
-                                scaleF16[curr], sizeof(half));
+                                UbView(scaleF16[curr], scaleF16Elems), sizeof(half));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // quant/scaleF16 free two rows ahead
         }
 

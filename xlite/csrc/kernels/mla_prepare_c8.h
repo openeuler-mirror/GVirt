@@ -69,60 +69,50 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     // repeat * lanes (== latentDim; the host enforces latentDim % 128 == 0).
     int32_t calcCount = (int32_t)repeat * VECTOR_MAX_NUM_OF_FP32;
 
-    GlobalTensor<Dtype> attnQkvcGm;
-    GlobalTensor<Dtype> kvNormGm;
-    GlobalTensor<Dtype> kvNormBiasGm;
-    GlobalTensor<Dtype> attnNormKvcGm;
-    GlobalTensor<float> freqsGm;
-    GlobalTensor<int64_t> positionGm;
-    GlobalTensor<int32_t> slotsGm;
-    GlobalTensor<int8_t> cacheGm;
-    GlobalTensor<Dtype> peCacheGm;
-    GlobalTensor<float> scaleCacheGm;
-    attnQkvcGm.SetGlobalBuffer((__gm__ Dtype *)attnQkvc);
-    kvNormGm.SetGlobalBuffer((__gm__ Dtype *)kvNorm);
-    kvNormBiasGm.SetGlobalBuffer((__gm__ Dtype *)kvNormBias);
-    attnNormKvcGm.SetGlobalBuffer((__gm__ Dtype *)attnNormKvc);
-    freqsGm.SetGlobalBuffer((__gm__ float *)freqs);
-    positionGm.SetGlobalBuffer((__gm__ int64_t *)position);
-    slotsGm.SetGlobalBuffer((__gm__ int32_t *)slots);
-    cacheGm.SetGlobalBuffer((__gm__ int8_t *)cache);
-    peCacheGm.SetGlobalBuffer((__gm__ Dtype *)peCache);
-    scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
+    __gm__ Dtype *attnQkvcGm = (__gm__ Dtype *)attnQkvc;
+    __gm__ Dtype *kvNormGm = (__gm__ Dtype *)kvNorm;
+    __gm__ Dtype *kvNormBiasGm = (__gm__ Dtype *)kvNormBias;
+    __gm__ Dtype *attnNormKvcGm = (__gm__ Dtype *)attnNormKvc;
+    __gm__ float *freqsGm = (__gm__ float *)freqs;
+    __gm__ int64_t *positionGm = (__gm__ int64_t *)position;
+    __gm__ int32_t *slotsGm = (__gm__ int32_t *)slots;
+    __gm__ int8_t *cacheGm = (__gm__ int8_t *)cache;
+    __gm__ Dtype *peCacheGm = (__gm__ Dtype *)peCache;
+    __gm__ float *scaleCacheGm = (__gm__ float *)scaleCache;
 
-    // Ping-pong UB windows (byte offsets from the window start). The raw __ubuf__
-    // pointers feed the retained raw-signature helpers (KmUbView for the
-    // dav_c220 GatherMask views, raw pointers for the dav_c310 DINTLV
-    // de-interleave, norm.h reduce_sum/duplicate_item); the LocalTensor views
-    // serve the count APIs. packed holds [latent int8 | pe Dtype | scale float];
-    // peUb/scaleUb bind its interior slots.
+    // Ping-pong UB windows (byte offsets from the window start) held as raw
+    // __ubuf__ pointers; the LocalTensor views over them are pinned at each use
+    // site (UbView) so the tensor positions stay compile-time. The raw pointers
+    // also feed the retained raw-signature helpers (UbView for the dav_c220
+    // GatherMask views, raw pointers for the dav_c310 DINTLV de-interleave,
+    // norm.h reduce_sum/duplicate_item). packed holds [latent int8 | pe Dtype |
+    // scale float]; pe/scale bind its interior slots.
     uint32_t inputBytes = ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t normalizedBytes = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t packedBytes = ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
     uint32_t trigBytes = ROUND_UP(ropeDim * sizeof(float), VECTOR_REPEAT_BYTESIZE);
-    LocalTensor<Dtype> inputsUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> normalizedUb[PINGPONG_BUF_NUM];
-    LocalTensor<int8_t> packedUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> peUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> scaleUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> trigUb[PINGPONG_BUF_NUM];
+    // Element envelopes for the UbView bindings (debug-side tensor checks).
+    uint32_t inputElems = inputBytes / sizeof(Dtype);
+    uint32_t normalizedElems = normalizedBytes / sizeof(Dtype);
+    uint32_t packedElems = packedBytes;  // int8: elements == bytes
+    uint32_t trigElems = trigBytes / sizeof(float);
+    __ubuf__ Dtype *inputs[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *normalized[PINGPONG_BUF_NUM];
+    __ubuf__ int8_t *packed[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *pe[PINGPONG_BUF_NUM];
+    __ubuf__ float *scale[PINGPONG_BUF_NUM];
     __ubuf__ float *trig[PINGPONG_BUF_NUM];
     uint64_t off = 0;
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        inputsUb[curr] =
-            LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, inputBytes / sizeof(Dtype));
+        inputs[curr] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += inputBytes;
-        normalizedUb[curr] =
-            LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, normalizedBytes / sizeof(Dtype));
+        normalized[curr] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += normalizedBytes;
-        packedUb[curr] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, packedBytes);
-        peUb[curr] = LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off + latentDim, ropeDim);
-        scaleUb[curr] =
-            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off + scaleOffset, groupNum);
+        packed[curr] = reinterpret_cast<__ubuf__ int8_t *>(off);
+        pe[curr] = reinterpret_cast<__ubuf__ Dtype *>(off + latentDim);
+        scale[curr] = reinterpret_cast<__ubuf__ float *>(off + scaleOffset);
         off += packedBytes;
         trig[curr] = reinterpret_cast<__ubuf__ float *>(off);
-        trigUb[curr] =
-            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, trigBytes / sizeof(float));
         off += trigBytes;
     }
     uint32_t calcBytes = latentDim * sizeof(float);
@@ -139,14 +129,13 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     off += calcBytes;
     LocalTensor<float> biasUb(TPosition::VECCALC, (uint32_t)off, latentDim);
     off += calcBytes;
-    LocalTensor<float> ropeUb[8];
+    __ubuf__ float *rope[8];
     // ropeBase anchors the GatherMask destination views (even/odd/cos/sin
     // windows at i * trigBytes).
     auto ropeBase = reinterpret_cast<__ubuf__ float *>(off);
     uint32_t ropeStep = trigBytes / sizeof(float);
     for (uint32_t i = 0; i < 8; ++i) {
-        ropeUb[i] =
-            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, trigBytes / sizeof(float));
+        rope[i] = reinterpret_cast<__ubuf__ float *>(off);
         off += trigBytes;
     }
     LocalTensor<float> amaxUb(TPosition::VECCALC, (uint32_t)off,
@@ -163,32 +152,32 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
 
     // Loop-invariant GatherMask operands, built once instead of per task
-    // (KmUbView stays out of the hot loop): even/odd de-interleave x, cos/sin
+    // (UbView stays out of the hot loop): even/odd de-interleave x, cos/sin
     // de-interleave trig[curr].
-    LocalTensor<uint32_t> ropeEvenKm = KmUbView((__ubuf__ uint32_t *)ropeBase, ropeRepeat * 64);
+    LocalTensor<uint32_t> ropeEvenKm = UbView((__ubuf__ uint32_t *)ropeBase, ropeRepeat * 64);
     LocalTensor<uint32_t> ropeOddKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), ropeRepeat * 64);
+        UbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), ropeRepeat * 64);
     LocalTensor<uint32_t> ropeCosKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), ropeRepeat * 64);
+        UbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), ropeRepeat * 64);
     LocalTensor<uint32_t> ropeSinKm =
-        KmUbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), ropeRepeat * 64);
-    LocalTensor<uint32_t> xKm = KmUbView((__ubuf__ uint32_t *)x, ropeRepeat * 64);
-    LocalTensor<uint32_t> trigKm[PINGPONG_BUF_NUM];
+        UbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), ropeRepeat * 64);
+    LocalTensor<uint32_t> xKm = UbView((__ubuf__ uint32_t *)x, ropeRepeat * 64);
+    __ubuf__ uint32_t *trigKm[PINGPONG_BUF_NUM];
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        trigKm[curr] = KmUbView((__ubuf__ uint32_t *)trig[curr], ropeRepeat * 64);
+        trigKm[curr] = (__ubuf__ uint32_t *)trig[curr];
     }
 
     if (kvNorm) {
-        DataCopy(inputsUb[0], kvNormGm, latentDim);
+        DataCopy(UbView(inputs[0], inputElems), GmView(kvNormGm), latentDim);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        Cast(weightUb, inputsUb[0], RoundMode::CAST_NONE, calcCount);
+        Cast(weightUb, UbView(inputs[0], inputElems), RoundMode::CAST_NONE, calcCount);
     }
     if (kvNormBias) {
-        DataCopy(inputsUb[1], kvNormBiasGm, latentDim);
+        DataCopy(UbView(inputs[1], inputElems), GmView(kvNormBiasGm), latentDim);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
-        Cast(biasUb, inputsUb[1], RoundMode::CAST_NONE, calcCount);
+        Cast(biasUb, UbView(inputs[1], inputElems), RoundMode::CAST_NONE, calcCount);
     }
     // Reuse the weight-loading buffers for token inputs.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -196,15 +185,15 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
     }
-    int32_t slot = slotsGm.GetValue(first);
+    int32_t slot = slotsGm[first];
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
     if (slot >= 0 || attnNormKvc) {
-        DataCopy(inputsUb[0], attnQkvcGm[(uint64_t)first * totalDim + qLoraRank],
-                 latentDim + ropeDim);
+        DataCopy(UbView(inputs[0], inputElems),
+                 GmView(attnQkvcGm + (uint64_t)first * totalDim + qLoraRank), latentDim + ropeDim);
     }
     if (slot >= 0) {
-        int64_t pos = positionGm.GetValue(first);
-        DataCopy(trigUb[0], freqsGm[(uint64_t)pos * ropeDim], ropeDim);
+        int64_t pos = positionGm[first];
+        DataCopy(UbView(trig[0], trigElems), GmView(freqsGm + (uint64_t)pos * ropeDim), ropeDim);
     }
     SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
@@ -216,15 +205,17 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
         if (task + 1 < taskNum) {
             uint32_t next = 1 - curr;
             uint32_t nextRow = row + block_num;
-            nextSlot = slotsGm.GetValue(nextRow);
+            nextSlot = slotsGm[nextRow];
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + next);
             if (nextSlot >= 0 || attnNormKvc) {
-                DataCopy(inputsUb[next], attnQkvcGm[(uint64_t)nextRow * totalDim + qLoraRank],
+                DataCopy(UbView(inputs[next], inputElems),
+                         GmView(attnQkvcGm + (uint64_t)nextRow * totalDim + qLoraRank),
                          latentDim + ropeDim);
             }
             if (nextSlot >= 0) {
-                int64_t pos = positionGm.GetValue(nextRow);
-                DataCopy(trigUb[next], freqsGm[(uint64_t)pos * ropeDim], ropeDim);
+                int64_t pos = positionGm[nextRow];
+                DataCopy(UbView(trig[next], trigElems), GmView(freqsGm + (uint64_t)pos * ropeDim),
+                         ropeDim);
             }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + next);
         }
@@ -234,7 +225,8 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             // calcCount is an exact repeat envelope (latentDim % 128 == 0):
             // isSetMask=false reads the entry-pinned full mask.
             Cast<float, Dtype, false>(
-                xUb, inputsUb[curr], RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                xUb, UbView(inputs[curr], inputElems), RoundMode::CAST_NONE, fullMask,
+                (uint8_t)repeat,
                 UnaryRepeatParams(1, 1, 8,
                                   (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
             PipeBarrier<PIPE_V>();
@@ -278,21 +270,25 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             // the CANN RoundMode doc) but a dav_c220 implementation gap: f32->bf16
             // has no CAST_NONE case. Repeat envelope.
             if constexpr (std::is_same_v<Dtype, float16_t>) {
-                Cast<Dtype, float, false>(normalizedUb[curr], tmpUb, RoundMode::CAST_NONE, fullMask,
-                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(UbView(normalized[curr], normalizedElems), tmpUb,
+                                          RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
+                                          UnaryRepeatParams(1, 1, 4, 8));
             } else {
-                Cast<Dtype, float, false>(normalizedUb[curr], tmpUb, RoundMode::CAST_RINT, fullMask,
-                                          (uint8_t)repeat, UnaryRepeatParams(1, 1, 4, 8));
+                Cast<Dtype, float, false>(UbView(normalized[curr], normalizedElems), tmpUb,
+                                          RoundMode::CAST_RINT, fullMask, (uint8_t)repeat,
+                                          UnaryRepeatParams(1, 1, 4, 8));
             }
         }
         if (slot >= 0) {
             // RoPE: interleaved input to [real | imag], as in rope_complex_and_cache.
             // ropeRepeat * 64 == trigBytes elements cover the GatherMask write envelope.
-            auto &evenUb = ropeUb[0], &oddUb = ropeUb[1], &cosUb = ropeUb[2], &sinUb = ropeUb[3];
-            auto &evenCos = ropeUb[4], &oddSin = ropeUb[5], &evenSin = ropeUb[6],
-                 &oddCos = ropeUb[7];
+            auto evenUb = UbView(rope[0], trigElems), oddUb = UbView(rope[1], trigElems),
+                 cosUb = UbView(rope[2], trigElems), sinUb = UbView(rope[3], trigElems);
+            auto evenCos = UbView(rope[4], trigElems), oddSin = UbView(rope[5], trigElems),
+                 evenSin = UbView(rope[6], trigElems), oddCos = UbView(rope[7], trigElems);
             Cast<float, Dtype, false>(
-                xUb, inputsUb[curr][latentDim], RoundMode::CAST_NONE, fullMask, (uint8_t)ropeRepeat,
+                xUb, UbView(inputs[curr], inputElems)[latentDim], RoundMode::CAST_NONE, fullMask,
+                (uint8_t)ropeRepeat,
                 UnaryRepeatParams(1, 1, 8,
                                   (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
             PipeBarrier<PIPE_V>();
@@ -307,9 +303,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
             KmGatherMask(ropeOddKm, xKm, (uint8_t)2,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeCosKm, trigKm[curr], (uint8_t)1,
+            KmGatherMask(ropeCosKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)1,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeSinKm, trigKm[curr], (uint8_t)2,
+            KmGatherMask(ropeSinKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)2,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
 #else  // __DAV_C310_VEC__
             KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)ropeBase,
@@ -370,54 +366,60 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                 SetMask((int32_t)ropeDim);
                 if constexpr (std::is_same_v<Dtype, float16_t>) {
                     Cast<Dtype, float, false>(
-                        peUb[curr], xUb, RoundMode::CAST_NONE, ropeCastMask,
+                        UbView(pe[curr], ropeDim), xUb, RoundMode::CAST_NONE, ropeCastMask,
                         (uint8_t)DIV_ROUND_UP(ropeDim, VECTOR_MAX_NUM_OF_FP32),
                         UnaryRepeatParams(1, 1, 4, 8));
                 } else {
                     Cast<Dtype, float, false>(
-                        peUb[curr], xUb, RoundMode::CAST_RINT, ropeCastMask,
+                        UbView(pe[curr], ropeDim), xUb, RoundMode::CAST_RINT, ropeCastMask,
                         (uint8_t)DIV_ROUND_UP(ropeDim, VECTOR_MAX_NUM_OF_FP32),
                         UnaryRepeatParams(1, 1, 4, 8));
                 }
                 ResetMask();
             } else {
                 if constexpr (std::is_same_v<Dtype, float16_t>) {
-                    Cast(peUb[curr], xUb, RoundMode::CAST_NONE, ropeDim);
+                    Cast(UbView(pe[curr], ropeDim), xUb, RoundMode::CAST_NONE, ropeDim);
                 } else {
-                    Cast(peUb[curr], xUb, RoundMode::CAST_RINT, ropeDim);
+                    Cast(UbView(pe[curr], ropeDim), xUb, RoundMode::CAST_RINT, ropeDim);
                 }
             }
             PipeBarrier<PIPE_V>();
             for (uint32_t group = 0; group < groupNum; ++group) {
                 Cast<float, Dtype, false>(
-                    xUb, normalizedUb[curr][group * groupSize], RoundMode::CAST_NONE, fullMask,
-                    (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
+                    xUb, UbView(normalized[curr], normalizedElems)[group * groupSize],
+                    RoundMode::CAST_NONE, fullMask, (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
                     UnaryRepeatParams(
                         1, 1, 8, (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
                 PipeBarrier<PIPE_V>();
-                mla_cache_c8_quant(xUb, tmpUb, amaxUb, factorUb, scaleUb[curr][group], groupSize);
+                mla_cache_c8_quant(xUb, tmpUb, amaxUb, factorUb,
+                                   UbView(scale[curr], groupNum)[group], groupSize);
                 Cast<half, float, false>(halfUb, xUb, RoundMode::CAST_ODD, fullMask,
                                          (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
                                          UnaryRepeatParams(1, 1, 4, 8));
                 PipeBarrier<PIPE_V>();
-                Cast<int8_t, half, false>(
-                    packedUb[curr][group * groupSize], halfUb, RoundMode::CAST_RINT, fullMask,
-                    (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP16), UnaryRepeatParams(1, 1, 4, 8));
+                Cast<int8_t, half, false>(UbView(packed[curr], packedElems)[group * groupSize],
+                                          halfUb, RoundMode::CAST_RINT, fullMask,
+                                          (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP16),
+                                          UnaryRepeatParams(1, 1, 4, 8));
             }
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         if (attnNormKvc) {
-            DataCopy(attnNormKvcGm[(uint64_t)row * latentDim], normalizedUb[curr], latentDim);
+            DataCopy(GmView(attnNormKvcGm + (uint64_t)row * latentDim),
+                     UbView(normalized[curr], normalizedElems), latentDim);
         }
         if (slot >= 0) {
             // latentDim (int8) and ropeDim * sizeof(Dtype) are 32B multiples
             // (host-checked latentDim % 128 == 0 and ropeDim * 2 % 32 == 0) -> plain
             // DataCopy; groupNum * sizeof(float) is byte-granular -> DataCopyPad with
             // blockLen in BYTES.
-            DataCopy(cacheGm[(uint64_t)slot * latentDim], packedUb[curr], latentDim);
-            DataCopy(peCacheGm[(uint64_t)slot * ropeDim], peUb[curr], ropeDim);
-            DataCopyPad(scaleCacheGm[(uint64_t)slot * groupNum], scaleUb[curr],
+            DataCopy(GmView(cacheGm + (uint64_t)slot * latentDim),
+                     UbView(packed[curr], packedElems), latentDim);
+            DataCopy(GmView(peCacheGm + (uint64_t)slot * ropeDim), UbView(pe[curr], ropeDim),
+                     ropeDim);
+            DataCopyPad(GmView(scaleCacheGm + (uint64_t)slot * groupNum),
+                        UbView(scale[curr], groupNum),
                         DataCopyExtParams(1, groupNum * sizeof(float), 0, 0, 0));
         }
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);

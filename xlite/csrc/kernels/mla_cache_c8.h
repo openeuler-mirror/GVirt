@@ -45,7 +45,8 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     uint32_t vecRepeat = groupSize / VECTOR_MAX_NUM_OF_FP32;
     Abs<float, false>(tmp, x, fullMask, (uint8_t)vecRepeat, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
-    ReduceMax(amax, tmp, groupSize);
+    ReduceMax(reinterpret_cast<__ubuf__ float *>(amax.GetPhyAddr()),
+              reinterpret_cast<__ubuf__ float *>(tmp.GetPhyAddr()), groupSize);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     // Raw UB deref: the V_S pair above orders the ReduceMax result this reads.
@@ -94,60 +95,55 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     // register (isSetMask=false reads the register, not this argument).
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
-    GlobalTensor<Dtype> latentGm;
-    GlobalTensor<Dtype> peGm;
-    GlobalTensor<int32_t> slotsGm;
-    GlobalTensor<int8_t> cacheGm;
-    GlobalTensor<Dtype> peCacheGm;
-    GlobalTensor<float> scaleCacheGm;
-    latentGm.SetGlobalBuffer((__gm__ Dtype *)latent);
-    peGm.SetGlobalBuffer((__gm__ Dtype *)pe);
-    slotsGm.SetGlobalBuffer((__gm__ int32_t *)slots);
-    cacheGm.SetGlobalBuffer((__gm__ int8_t *)cache);
-    peCacheGm.SetGlobalBuffer((__gm__ Dtype *)peCache);
-    scaleCacheGm.SetGlobalBuffer((__gm__ float *)scaleCache);
+    __gm__ Dtype *latentGm = (__gm__ Dtype *)latent;
+    __gm__ Dtype *peGm = (__gm__ Dtype *)pe;
+    __gm__ int32_t *slotsGm = (__gm__ int32_t *)slots;
+    __gm__ int8_t *cacheGm = (__gm__ int8_t *)cache;
+    __gm__ Dtype *peCacheGm = (__gm__ Dtype *)peCache;
+    __gm__ float *scaleCacheGm = (__gm__ float *)scaleCache;
 
     uint32_t inputSize = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t packedSize = ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
     uint32_t xBufSize = ROUND_UP(latentDim * sizeof(float), UB_BUF_ALIGN_SIZE);
     uint32_t halfBufSize = ROUND_UP(latentDim * sizeof(half), UB_BUF_ALIGN_SIZE);
     constexpr uint32_t calcSize = ROUND_UP(groupSize * sizeof(float), UB_BUF_ALIGN_SIZE);
-    // Ping-pong UB windows (byte offsets from the window start), each bound to a
-    // LocalTensor. packed holds [latent int8 | pe Dtype | scale float];
-    // peUb/scaleUb bind its interior slots.
-    LocalTensor<Dtype> inputsUb[PINGPONG_BUF_NUM];
-    LocalTensor<int8_t> packedUb[PINGPONG_BUF_NUM];
-    LocalTensor<Dtype> peUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> xUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> tmpUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> amaxUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> factorUb[PINGPONG_BUF_NUM];
-    LocalTensor<half> halfUb[PINGPONG_BUF_NUM];
-    LocalTensor<float> scaleUb[PINGPONG_BUF_NUM];
+    // Ping-pong UB windows (byte offsets from the window start) held as raw
+    // __ubuf__ pointers; the LocalTensor views over them are pinned at each use
+    // site (UbView) so the tensor positions stay compile-time. packed holds
+    // [latent int8 | pe Dtype | scale float]; peBuf/scale bind its interior slots.
+    // Element envelopes for the UbView bindings (debug-side tensor checks).
+    uint32_t inputElems = inputSize / sizeof(Dtype);
+    uint32_t packedElems = packedSize;  // int8: elements == bytes
+    uint32_t xElems = xBufSize / sizeof(float);
+    uint32_t tmpElems = calcSize / sizeof(float);
+    uint32_t scalarSlotElems = VECTOR_REPEAT_BYTESIZE / sizeof(float);
+    uint32_t halfElems = halfBufSize / sizeof(half);
+    __ubuf__ Dtype *inputs[PINGPONG_BUF_NUM];
+    __ubuf__ int8_t *packed[PINGPONG_BUF_NUM];
+    __ubuf__ Dtype *peBuf[PINGPONG_BUF_NUM];
+    __ubuf__ float *xBuf[PINGPONG_BUF_NUM];
+    __ubuf__ float *tmpBuf[PINGPONG_BUF_NUM];
+    __ubuf__ float *amaxBufs[PINGPONG_BUF_NUM];
+    __ubuf__ float *factorBufs[PINGPONG_BUF_NUM];
+    __ubuf__ half *halfBuf[PINGPONG_BUF_NUM];
+    __ubuf__ float *scale[PINGPONG_BUF_NUM];
     uint64_t off = 0;
     for (uint32_t curr = 0; curr < PINGPONG_BUF_NUM; ++curr) {
-        inputsUb[curr] =
-            LocalTensor<Dtype>(TPosition::VECCALC, (uint32_t)off, inputSize / sizeof(Dtype));
+        inputs[curr] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += inputSize;
-        packedUb[curr] = LocalTensor<int8_t>(TPosition::VECCALC, (uint32_t)off, packedSize);
-        peUb[curr] = LocalTensor<Dtype>(TPosition::VECCALC,
-                                        (uint32_t)off + latentDim * sizeof(int8_t), ropeDim);
-        scaleUb[curr] =
-            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off + scaleOffset, groupNum);
+        packed[curr] = reinterpret_cast<__ubuf__ int8_t *>(off);
+        peBuf[curr] = reinterpret_cast<__ubuf__ Dtype *>(off + latentDim * sizeof(int8_t));
+        scale[curr] = reinterpret_cast<__ubuf__ float *>(off + scaleOffset);
         off += packedSize;
-        xUb[curr] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, xBufSize / sizeof(float));
+        xBuf[curr] = reinterpret_cast<__ubuf__ float *>(off);
         off += xBufSize;
-        tmpUb[curr] =
-            LocalTensor<float>(TPosition::VECCALC, (uint32_t)off, calcSize / sizeof(float));
+        tmpBuf[curr] = reinterpret_cast<__ubuf__ float *>(off);
         off += calcSize;
-        amaxUb[curr] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                          VECTOR_REPEAT_BYTESIZE / sizeof(float));
+        amaxBufs[curr] = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_REPEAT_BYTESIZE;
-        factorUb[curr] = LocalTensor<float>(TPosition::VECCALC, (uint32_t)off,
-                                            VECTOR_REPEAT_BYTESIZE / sizeof(float));
+        factorBufs[curr] = reinterpret_cast<__ubuf__ float *>(off);
         off += VECTOR_REPEAT_BYTESIZE;
-        halfUb[curr] =
-            LocalTensor<half>(TPosition::VECCALC, (uint32_t)off, halfBufSize / sizeof(half));
+        halfBuf[curr] = reinterpret_cast<__ubuf__ half *>(off);
         off += halfBufSize;
         off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
     }
@@ -159,7 +155,7 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
 
     uint32_t eid = 1;
     for (uint32_t row = block_idx; row < tokens; row += block_num) {
-        int32_t slot = slotsGm.GetValue(row);
+        int32_t slot = slotsGm[row];
         if (slot < 0) {
             continue;
         }
@@ -169,8 +165,9 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
         // (host-checked latentDim % 128 == 0 and ropeDim * sizeof(Dtype) % UB_BLOCK_SIZE
         // == 0).
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + eid);
-        DataCopy(inputsUb[eid], latentGm[(uint64_t)row * latentDim], latentDim);
-        DataCopy(peUb[eid], peGm[(uint64_t)row * ropeDim], ropeDim);
+        DataCopy(UbView(inputs[eid], inputElems), GmView(latentGm + (uint64_t)row * latentDim),
+                 latentDim);
+        DataCopy(UbView(peBuf[eid], ropeDim), GmView(peGm + (uint64_t)row * ropeDim), ropeDim);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + eid);
 
         // V: convert entire row BF16 -> FP32 once (upcasts only support CAST_NONE).
@@ -178,27 +175,29 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
         // envelope; isSetMask=false reads the entry-pinned full mask.
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + eid);
         Cast<float, Dtype, false>(
-            xUb[eid], inputsUb[eid], RoundMode::CAST_NONE, fullMask,
-            (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32),
+            UbView(xBuf[eid], xElems), UbView(inputs[eid], inputElems), RoundMode::CAST_NONE,
+            fullMask, (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32),
             UnaryRepeatParams(1, 1, 8,
                               (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
         PipeBarrier<PIPE_V>();
 
         // V: per-group quantization (abs -> ReduceMax -> scale factor -> multiply)
         for (uint32_t group = 0; group < groupNum; ++group) {
-            mla_cache_c8_quant(xUb[eid][group * groupSize], tmpUb[eid], amaxUb[eid], factorUb[eid],
-                               scaleUb[eid][group], groupSize);
+            mla_cache_c8_quant(
+                UbView(xBuf[eid], xElems)[group * groupSize], UbView(tmpBuf[eid], tmpElems),
+                UbView(amaxBufs[eid], scalarSlotElems), UbView(factorBufs[eid], scalarSlotElems),
+                UbView(scale[eid], groupNum)[group], groupSize);
         }
 
         // V: convert entire row FP32 -> FP16 (ODD) -> INT8 (RINT) once; the
         // two-step path avoids double rounding.
-        Cast<half, float, false>(halfUb[eid], xUb[eid], RoundMode::CAST_ODD, fullMask,
-                                 (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32),
-                                 UnaryRepeatParams(1, 1, 4, 8));
+        Cast<half, float, false>(
+            UbView(halfBuf[eid], halfElems), UbView(xBuf[eid], xElems), RoundMode::CAST_ODD,
+            fullMask, (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP32), UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
-        Cast<int8_t, half, false>(packedUb[eid], halfUb[eid], RoundMode::CAST_RINT, fullMask,
-                                  (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP16),
-                                  UnaryRepeatParams(1, 1, 4, 8));
+        Cast<int8_t, half, false>(
+            UbView(packed[eid], packedElems), UbView(halfBuf[eid], halfElems), RoundMode::CAST_RINT,
+            fullMask, (uint8_t)(latentDim / VECTOR_MAX_NUM_OF_FP16), UnaryRepeatParams(1, 1, 4, 8));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
 
@@ -206,9 +205,11 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
         // ropeDim * sizeof(Dtype) are 32B multiples -> plain DataCopy; groupNum *
         // sizeof(float) is byte-granular (< 32B) -> DataCopyPad with blockLen in BYTES.
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
-        DataCopy(cacheGm[(uint64_t)slot * latentDim], packedUb[eid], latentDim);
-        DataCopy(peCacheGm[(uint64_t)slot * ropeDim], peUb[eid], ropeDim);
-        DataCopyPad(scaleCacheGm[(uint64_t)slot * groupNum], scaleUb[eid],
+        DataCopy(GmView(cacheGm + (uint64_t)slot * latentDim), UbView(packed[eid], packedElems),
+                 latentDim);
+        DataCopy(GmView(peCacheGm + (uint64_t)slot * ropeDim), UbView(peBuf[eid], ropeDim),
+                 ropeDim);
+        DataCopyPad(GmView(scaleCacheGm + (uint64_t)slot * groupNum), UbView(scale[eid], groupNum),
                     DataCopyExtParams(1, groupNum * sizeof(float), 0, 0, 0));
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + eid);
     }

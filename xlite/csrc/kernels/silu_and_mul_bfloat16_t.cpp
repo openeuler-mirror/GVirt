@@ -41,9 +41,7 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     if (pm) {
-        GlobalTensor<uint32_t> pmGm;
-        pmGm.SetGlobalBuffer((__gm__ uint32_t *)pm);
-        uint32_t pm_val = pmGm.GetValue(0);
+        uint32_t pm_val = *(reinterpret_cast<__gm__ uint32_t *>(pm));
         n_tokens = pm_val < n_tokens ? pm_val : n_tokens;
     }
     int calc_pad = SILU_AND_MUL_BF16_CALC_PAD;
@@ -57,21 +55,22 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     }
     int padded_dim = ROUND_UP(dim_split, calc_pad);
 
-    GlobalTensor<bfloat16_t> xGm;
-    GlobalTensor<bfloat16_t> yGm;
-    xGm.SetGlobalBuffer((__gm__ bfloat16_t *)x);
-    yGm.SetGlobalBuffer((__gm__ bfloat16_t *)y);
-
     // UB layout (byte offsets, fp32 element units): x32 double buffer @0 /
     // 8*padded_dim, tmp @16*padded_dim, output_ub (bf16) @20*padded_dim, bf16
-    // double buffer @22*padded_dim / 26*padded_dim. The same address carries one
-    // fp32 and one bf16 view.
-    LocalTensor<float> x32_ub0(TPosition::VECCALC, 0, 2 * padded_dim);
-    LocalTensor<float> x32_ub1(TPosition::VECCALC, 8 * padded_dim, 2 * padded_dim);
-    LocalTensor<float> tmp(TPosition::VECCALC, 16 * padded_dim, padded_dim);
-    LocalTensor<bfloat16_t> output_ub(TPosition::VECCALC, 20 * padded_dim, padded_dim);
-    LocalTensor<bfloat16_t> x32_ub0_bf16(TPosition::VECCALC, 22 * padded_dim, 2 * padded_dim);
-    LocalTensor<bfloat16_t> x32_ub1_bf16(TPosition::VECCALC, 26 * padded_dim, 2 * padded_dim);
+    // double buffer @22*padded_dim / 26*padded_dim. The segments stay raw __ubuf__
+    // pointers and views are bound at each use site via UbView (kernel_macro.h) so
+    // the tensor position stays compile-time; the GM operands keep their raw __gm__
+    // pointers with GmView addressing.
+    __ubuf__ float *x32_ub0 = reinterpret_cast<__ubuf__ float *>((uintptr_t)0);
+    __ubuf__ float *x32_ub1 = reinterpret_cast<__ubuf__ float *>(x32_ub0 + 2 * padded_dim);
+    __ubuf__ float *tmp = reinterpret_cast<__ubuf__ float *>(x32_ub0 + 4 * padded_dim);
+    __ubuf__ bfloat16_t *output_ub = reinterpret_cast<__ubuf__ bfloat16_t *>(tmp + padded_dim);
+    __ubuf__ bfloat16_t *x32_ub0_bf16 =
+        reinterpret_cast<__ubuf__ bfloat16_t *>(output_ub + padded_dim);
+    __ubuf__ bfloat16_t *x32_ub1_bf16 =
+        reinterpret_cast<__ubuf__ bfloat16_t *>(x32_ub0_bf16 + 2 * padded_dim);
+    const uint32_t x32Elems = 2 * (uint32_t)padded_dim;
+    const uint32_t tmpElems = (uint32_t)padded_dim;
 
     int burst_copy = DIV_ROUND_UP(dim_split * sizeof(bfloat16_t), BLOCK_SIZE);
     // Exact repeat envelope of padded_dim: every Level-0 vector call below
@@ -90,12 +89,14 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
         int line = index % split;
         int x_first_offset = row * step + line * dim_split;
         int y_offset = row * dim + line * dim_split;
-        LocalTensor<float> &x32_ub = event_id == 0 ? x32_ub0 : x32_ub1;
-        LocalTensor<bfloat16_t> &x32_ub_bf16 = event_id == 0 ? x32_ub0_bf16 : x32_ub1_bf16;
+        __ubuf__ float *x32_ub = event_id == 0 ? x32_ub0 : x32_ub1;
+        __ubuf__ bfloat16_t *x32_ub_bf16 = event_id == 0 ? x32_ub0_bf16 : x32_ub1_bf16;
 
         WaitFlag<HardEvent::V_MTE2>(event_id);
-        DataCopy(x32_ub_bf16, xGm[x_first_offset], burst_copy_config);
-        DataCopy(x32_ub_bf16[padded_dim], xGm[x_first_offset + dim], burst_copy_config);
+        DataCopy(UbView(x32_ub_bf16, x32Elems), GmView((__gm__ bfloat16_t *)x + x_first_offset),
+                 burst_copy_config);
+        DataCopy(UbView(x32_ub_bf16, x32Elems)[padded_dim],
+                 GmView((__gm__ bfloat16_t *)x + x_first_offset + dim), burst_copy_config);
 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -105,11 +106,12 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
         // envelope of padded_dim (64 fp32 lanes per 256B repeat). The bf16->fp32
         // upcast spans the gate/up halves as two Casts so each stays within
         // VECTOR_MAX_REPEAT on the 256KB-UB archs (2*repeat_cal exceeds it there).
-        Cast<float, bfloat16_t, false>(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, fullMask,
-                                       (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 4));
-        Cast<float, bfloat16_t, false>(x32_ub[padded_dim], x32_ub_bf16[padded_dim],
+        Cast<float, bfloat16_t, false>(UbView(x32_ub, x32Elems), UbView(x32_ub_bf16, x32Elems),
                                        RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal,
                                        UnaryRepeatParams(1, 1, 8, 4));
+        Cast<float, bfloat16_t, false>(
+            UbView(x32_ub, x32Elems)[padded_dim], UbView(x32_ub_bf16, x32Elems)[padded_dim],
+            RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 4));
         SetFlag<HardEvent::V_MTE2>(event_id);
         PipeBarrier<PIPE_V>();
 
@@ -121,56 +123,64 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
             const uint32_t tail = padded_dim - dim_split;
             uint64_t tailMask[2] = {(1ULL << tail) - 1, 0x0};
             SetMask((int32_t)tail);
-            Duplicate<float, false>(x32_ub[dim_split], float(0), tailMask, (uint8_t)1, (uint16_t)1,
-                                    (uint8_t)8);
-            Duplicate<float, false>(x32_ub[padded_dim + dim_split], float(0), tailMask, (uint8_t)1,
-                                    (uint16_t)1, (uint8_t)8);
+            Duplicate<float, false>(UbView(x32_ub, x32Elems)[dim_split], float(0), tailMask,
+                                    (uint8_t)1, (uint16_t)1, (uint8_t)8);
+            Duplicate<float, false>(UbView(x32_ub, x32Elems)[padded_dim + dim_split], float(0),
+                                    tailMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
         }
 
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         if (swiglu_limit > 0.0f) {
-            Mins<float, false>(x32_ub[padded_dim], x32_ub[padded_dim], (float)swiglu_limit,
-                               fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
-            Mins<float, false>(x32_ub, x32_ub, (float)swiglu_limit, fullMask, (uint8_t)repeat_cal,
+            Mins<float, false>(UbView(x32_ub, x32Elems)[padded_dim],
+                               UbView(x32_ub, x32Elems)[padded_dim], (float)swiglu_limit, fullMask,
+                               (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
+            Mins<float, false>(UbView(x32_ub, x32Elems), UbView(x32_ub, x32Elems),
+                               (float)swiglu_limit, fullMask, (uint8_t)repeat_cal,
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
-            Maxs<float, false>(x32_ub[padded_dim], x32_ub[padded_dim], (float)(-swiglu_limit),
+            Maxs<float, false>(UbView(x32_ub, x32Elems)[padded_dim],
+                               UbView(x32_ub, x32Elems)[padded_dim], (float)(-swiglu_limit),
                                fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
         }
 
         // -x
-        Muls<float, false>(tmp, x32_ub, float(-1.0000000000000000e+00f), fullMask,
-                           (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));  // gate half
+        Muls<float, false>(UbView(tmp, tmpElems), UbView(x32_ub, x32Elems),
+                           float(-1.0000000000000000e+00f), fullMask, (uint8_t)repeat_cal,
+                           UnaryRepeatParams(1, 1, 8, 8));  // gate half
         PipeBarrier<PIPE_V>();
 
         // exp(-x)
-        Exp<float, false>(tmp, tmp, fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
+        Exp<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems), fullMask,
+                          (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // 1 + exp(-x)
-        Adds<float, false>(tmp, tmp, float(1.0), fullMask, (uint8_t)repeat_cal,
-                           UnaryRepeatParams(1, 1, 8, 8));
+        Adds<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems), float(1.0), fullMask,
+                           (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // x * sigmoid(x) = x / (1 + exp(-x))
-        Div<float, false>(tmp, x32_ub, tmp, fullMask, (uint8_t)repeat_cal,
-                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        Div<float, false>(UbView(tmp, tmpElems), UbView(x32_ub, x32Elems), UbView(tmp, tmpElems),
+                          fullMask, (uint8_t)repeat_cal, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         // mul
-        Mul<float, false>(tmp, tmp, x32_ub[padded_dim], fullMask, (uint8_t)repeat_cal,
+        Mul<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems),
+                          UbView(x32_ub, x32Elems)[padded_dim], fullMask, (uint8_t)repeat_cal,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Cast<bfloat16_t, float, false>(output_ub, tmp, RoundMode::CAST_RINT, fullMask,
-                                       (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 4, 8));
+        Cast<bfloat16_t, float, false>(UbView(output_ub, tmpElems), UbView(tmp, tmpElems),
+                                       RoundMode::CAST_RINT, fullMask, (uint8_t)repeat_cal,
+                                       UnaryRepeatParams(1, 1, 4, 8));
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(yGm[y_offset], output_ub, burst_copy_config);
+        DataCopy(GmView((__gm__ bfloat16_t *)y + y_offset), UbView(output_ub, tmpElems),
+                 burst_copy_config);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
 
         event_id = 1 - event_id;
