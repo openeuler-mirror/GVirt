@@ -1,0 +1,1 @@
+../../.agents/skills/kernel-scalar-optimization/SKILL.md
