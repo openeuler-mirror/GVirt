@@ -352,8 +352,11 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // [cos(k/(theta^(2t/dim))] / [sin(k/(theta^(2t/dim))] / [x0, x2, x4, ...] /
         // [x1, x3, x5, ...]: pattern 1 (0x5555) takes the even lanes, pattern 2
         // (0xaaaa) the odd lanes - the legacy de-interleave; geometry stays in
-        // 32B block units, 8 blocks per repeat (256B window per register). Both
-        // fork paths leave the mask register untouched and write the dense
+        // 32B block units, 8 blocks per repeat (256B window per register). c220
+        // keeps the caller's register state (the bare vreducev2 reads the pinned
+        // SetMask(ropeDim) window and never touches the register); the c310
+        // squeeze rewrites the register with the pattern bitmap and the helper
+        // restores the full mask. Both write the dense
         // prefix; consumers read only the first ropeDim/2 (arch rationale in
         // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
 #if defined(__DAV_C220_VEC__)

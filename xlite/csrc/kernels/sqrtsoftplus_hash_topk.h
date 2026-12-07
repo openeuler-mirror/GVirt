@@ -442,7 +442,7 @@ public:
         // top-K indices (pattern 2 = index payload), then gather original weights.
         // Pattern 2 (odd lanes) extracts the topK index payload from the fully
         // merged (score, index) run under the pinned full mask; both fork paths
-        // leave the ambient untouched and keep the dense dst (see
+        // exit with the ambient at the full mask and keep the dense dst (see
         // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
