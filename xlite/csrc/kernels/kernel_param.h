@@ -166,6 +166,13 @@ enum class NormKind {
 // muls
 #define MAX_MULS_CALC_NUM 16320
 
+// add
+// Row width (in elements) of the elementwise kernel's 64-lane fp32 repeat
+// envelope: the Level-0 repeat count is a uint8 field, so a wider row wraps
+// it to zero and silently corrupts the output (the pre-migration kernel had
+// the same hardware field limit). XliteOpAdd rejects wider rows at the host.
+#define ADD_MAX_ROW_ELEMS 16320
+
 // silu_and_mul
 // Hidden-size (dim * sizeof(CalType)) byte budget of one UB piece for the
 // templated fp16/fp32 kernel (MAX_HIDDENSIZE_PER_PIECE aliases it): a wider

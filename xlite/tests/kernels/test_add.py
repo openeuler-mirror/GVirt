@@ -95,5 +95,24 @@ def test_add_unaligned_rows_rejected(runtime, dtype, shape):
         add(runtime, x, y, z)
 
 
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_add_row_width_over_repeat_limit_rejected(runtime, dtype):
+    """A row wider than 255 x 64-lane repeats must be rejected by the host.
+
+    The kernel computes each row as a whole 64-lane fp32 repeat envelope with
+    a uint8 repeat count: 16336 lanes wrap the count to zero and silently
+    corrupt the output (the pre-migration kernel had the same hardware field
+    limit). The host used to let it through; now it fails fast.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(2, 16336, dtype=dtype)
+    y = torch.randn(2, 16336, dtype=dtype)
+    z = torch.empty(2, 16336, dtype=dtype)
+
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="16320"):
+        add(runtime, x, y, z)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
