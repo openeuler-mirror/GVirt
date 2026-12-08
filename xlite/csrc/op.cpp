@@ -830,6 +830,16 @@ void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out)
                                  ": row width (in1.shape[1]) must be a multiple of 16 (32B) for "
                                  "fp16/bf16 rows");
     }
+    // The kernel computes each row as a whole 64-lane fp32 repeat envelope
+    // with a uint8 repeat count: a row wider than 255 repeats wraps the count
+    // to zero and silently corrupts the output (the pre-migration kernel had
+    // the same hardware field limit). Reject at the host instead.
+    if (in1.shape[1] > ADD_MAX_ROW_ELEMS) {
+        throw std::runtime_error(
+            std::string(__func__) +
+            ": row width (in1.shape[1]) must be <= " + std::to_string(ADD_MAX_ROW_ELEMS) +
+            " elements (uint8 repeat x 64-lane fp32 envelope) for fp16/bf16 rows");
+    }
     KERNEL_PTR_TYPE(add) * launchKernel;
     if (EachXDtype(FP16, in1, in2, out)) {
         launchKernel = aclrtlaunch_add_float16_t;
