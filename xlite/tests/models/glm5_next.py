@@ -76,6 +76,8 @@ world_size = 1
 rank = 0
 global_rank = 0
 global_world_size = 1
+# XLITE_SP_DENSE_REPLICATED=1: load dense MLP weights replicated (SP layout)
+sp_dense_replicated = False
 
 
 forward_backend = ds_forward_backend
@@ -1061,8 +1063,13 @@ class MoE(nn.Module):
 class MLP(nn.Module):
     def __init__(self, dim: int, inter_dim: int, args: ModelArgs):
         super().__init__()
-        self.w13 = ColumnParallelLinear(dim, inter_dim * 2, dtype=torch.int8)
-        self.w2 = RowParallelLinear(inter_dim, dim, dtype=torch.int8)
+        if sp_dense_replicated:
+            # SP layout: C++ detects the replicated shape and re-shards + allreduce
+            self.w13 = Linear(dim, inter_dim * 2, dtype=torch.int8)
+            self.w2 = Linear(inter_dim, dim, dtype=torch.int8)
+        else:
+            self.w13 = ColumnParallelLinear(dim, inter_dim * 2, dtype=torch.int8)
+            self.w2 = RowParallelLinear(inter_dim, dim, dtype=torch.int8)
         self.swiglu_limit = args.swiglu_limit
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1130,6 +1137,8 @@ class GLM5Next(nn.Module):
         _ds3.rank = rank
         _ds3.global_rank = global_rank
         _ds3.global_world_size = global_world_size
+        global sp_dense_replicated
+        sp_dense_replicated = os.getenv("XLITE_SP_DENSE_REPLICATED", "0") == "1"
         # Same guard as qwen3_5_moe: MoE modules shard by global_world_size while
         # load_weights skips experts by args.moe_ep_size, so a config that omits
         # moe_ep_size (ModelArgs default 16) silently bypasses most expert weights.
@@ -1323,7 +1332,7 @@ class GLM5Next(nn.Module):
                     break
                 param = param_dict[param_name]
                 shard_size = param.shape[0] // 2
-                if "shared_experts" in name:
+                if "shared_experts" in name or ("experts" not in name and sp_dense_replicated):
                     lw = convert_pyslice_to_tensor(loaded_weight)
                     param.data[shard_size * stride_id : shard_size * (stride_id + 1)].copy_(lw)
                 else:
@@ -1419,9 +1428,9 @@ class GLM5Next(nn.Module):
             if matched_cp:
                 continue
 
-            # ---- w2 (dense row-parallel / shared full / expert moe_tp-shard) ----
+            # ---- w2 (dense row-parallel / SP replicated / shared full / expert moe_tp-shard) ----
             if "w2" in name and (int(name.split(".")[2]) < args.n_dense_layers):
-                if ".scale" in name:
+                if ".scale" in name or sp_dense_replicated:
                     param.data.copy_(convert_pyslice_to_tensor(loaded_weight))
                 else:
                     load_tensor_parallel_weights(

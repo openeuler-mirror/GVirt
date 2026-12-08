@@ -268,11 +268,23 @@ public:
     // whether to use communication optimization
     void ConfigRtCommOptimize(XRuntime &rt, size_t tokenNum)
     {
-        rt.enableCommOptimize =
-            _c.hcMult == 0 &&
-            ((_c.defTpSize > 1 &&
-              (_c.enableDsaCp || tokenNum >= rt.commOptimizeLen || rt.multiTaskParallel)) ||
-             (_c.defDpSize > 1 && _c.defTpSize > 1 && _c.moeEpSize > 1 && rt.enableMoEAllToAll));
+        if (_c.hcMult != 0) {
+            // MHC SP uses its own token threshold; replicated and sharded dense
+            // both enter the same SP loop.
+            rt.enableCommOptimize = _c.defTpSize > 1 && tokenNum >= rt.mhcCommOptimizeLen;
+        } else {
+            rt.enableCommOptimize =
+                (_c.defTpSize > 1 &&
+                 (_c.enableDsaCp || tokenNum >= rt.commOptimizeLen || rt.multiTaskParallel)) ||
+                (_c.defDpSize > 1 && _c.defTpSize > 1 && _c.moeEpSize > 1 && rt.enableMoEAllToAll);
+        }
+    }
+    // SP eligibility; callers fall back to ForwardLayersMhc and disable CommOptimize.
+    [[nodiscard]] bool UseMhcSp(const XRuntime &rt) const
+    {
+        return _c.hcMult > 0 && rt.enableCommOptimize && _c.defTpSize > 1 &&
+               IsHybridKda(_c.attnType) && _c.engramLayerIds.empty() && _c.deepstackNumLevel == 0 &&
+               !_c.enableDsaCp && !rt.enableMoEAllToAll && !rt.multiTaskParallel;
     }
     // whether to pad the token number to match the max tokens across DP ranks
     bool PadForDp(XRuntime &rt)
@@ -331,6 +343,11 @@ public:
     std::vector<XTensor> mlpNormBias;
     std::vector<MatmulWeight> mlpUpGate;
     std::vector<MatmulWeight> mlpDown;
+    // Materialized TP shards of replicated dense weights for the naive loop.
+    std::vector<MatmulWeight> mlpUpGateSp;
+    std::vector<MatmulWeight> mlpDownSp;
+    // Dense MLP weights are replicated; SP skips the dense allreduce.
+    bool spDenseMlpReplicated = false;
 
     std::vector<XTensor> moeGate;
     std::vector<XTensor> moeGateBias;
@@ -422,6 +439,9 @@ public:
     std::vector<XTensor> indexKpoolGate;
     std::vector<XTensor> indexKpoolApe;
 
+    // Detect replicated dense MLP weights and set spDenseMlpReplicated.
+    void DetectSpDenseMlpReplicated();
+
 private:
     // Prefill receives a token shard; pure decode receives all batch tokens.
     // Positions, request metadata and persistent KV caches remain global.
@@ -509,6 +529,10 @@ private:
                        XTensor &residual, XTensor &output);
     void ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<XTensor>> &kvCache,
                           std::vector<XTensor> &freqsCis, XTensor &output);
+    // Token-sliced MHC loop: HC on TP row slices, GEMM on the pad with AG/RS.
+    void ForwardLayersMhcCommOptimize(XRuntime &rt, XTensor &xPad,
+                                      std::vector<std::vector<XTensor>> &kvCache,
+                                      std::vector<XTensor> &freqsCis, XTensor &output);
     // DeepSeek-V4.1 main block loop: pipelined mHC, engram gate+inject before
     // attn, hc_collapse at the end (no hc_head). Dispatched by engramLayerIds.
     void ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
@@ -518,6 +542,16 @@ private:
                                    std::vector<std::vector<XTensor>> &kvCache,
                                    std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
                                    XTensor &output);
+    // Binds hiddenStatePad/Slice for both CommOptimize loops; caller owns the pad.
+    XTensor *InitCommOptimizeBuffers(XRuntime &rt, size_t mPad, size_t &M);
+    // All-gather hiddenStateSlice and copy it to output.
+    void FinishCommOptimizeOutput(XRuntime &rt, XTensor &output);
+    // Per-layer MHC attention dispatch shared by both MHC loops.
+    void ForwardMhcAttn(XRuntime &rt, uint32_t layer, std::vector<std::vector<XTensor>> &kvCache,
+                        std::vector<XTensor> &freqsCis, XTensor &h);
+    // MHC tail: mean collapse, final norm, optional SP output gather.
+    void FinishMhcOutput(XRuntime &rt, XTensor &residual, XTensor &hidden, XTensor &output,
+                         bool sp);
     void CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &kvCache);
     void MaybeCaptureAuxHidden(XRuntime &rt, uint32_t layer, XTensor &layerOut);
     [[nodiscard]] bool IsAuxLayer(uint32_t layer) const;
