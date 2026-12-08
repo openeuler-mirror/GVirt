@@ -511,9 +511,15 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
     SetVectorMask<uint8_t>(0, mask);
 }
 
-// The tree-reduction helpers below take raw __ubuf__ pointers (a6d signature)
-// and build the entry views once per call (UbView: constant position, runtime
-// address), then issue AscendC calls internally: single vcmax/vcadd ->
+// The tree-reduction helpers below exist in two coexisting signatures per
+// entry point: the raw __ubuf__ pointer overloads (a6d signature) build the
+// entry views once per call (UbView: constant position, runtime address),
+// and the LocalTensor overloads (39c5e674 signature) instead take the
+// caller-held views -- the softmax hot loops call the latter (see the
+// LocalTensor-family note above the V1 overloads for the frequency
+// contract). Apart from the entry construction and the trailing-chunk
+// origin comparison (orgSrc view vs raw pointer) the bodies are identical,
+// and issue AscendC calls internally: single vcmax/vcadd ->
 // WholeReduceMax/WholeReduceSum, per-level vmax/vadd -> Level-0 Max/Add, tail
 // padding vector_dup -> Level-0 Duplicate, tail copy_ubuf_to_ubuf ->
 // DataCopy. Every call passes isSetMask=false so the bare instruction runs

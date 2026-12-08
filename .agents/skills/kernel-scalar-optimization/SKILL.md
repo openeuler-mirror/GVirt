@@ -112,8 +112,8 @@ mla_v2 aiv_scalar +6.4%/+751µs·call，vec/mte/aic ±1% 内）；e2e 墙钟成�
 
 **实证**：1def6bdb（!791 组成部分）把 Reduce V1/V2/V3 与 RunAivSoftmax 系参数裸指针化
 ——daily-bench glm5_w8a8 prefill 8192 +3.5%（反序对稳定）；修复 7e0011a7 恢复 LocalTensor
-重载 + 6 个热循环调用点传 tempLt/calLt/calcLt/calcDstLt，e2e 收回全部（证据链
-agent_log_scripts/prefill8192_ab/：提交二分 + c9 反证 + length 常量化反证）。
+重载 + 6 个热循环调用点传 tempLt/calLt/calcLt/calcDstLt，e2e 收回全部（提交二分 + c9
+反证 + length 常量化反证）。
 
 ### 1.4 如何判断同步字增加
 
