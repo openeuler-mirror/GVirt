@@ -192,11 +192,11 @@ private:
             // All rows share the same scale and offset, so we assume these buffers
             // don't need ping-pong buffer to overlap datacopy and calculation
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
-            CopyGmToUbufAligned(UbView(scale, kPad), GmView(this->scaleReciprocalGm + kOffset),
-                                kSize * sizeof(dtype));
+            DataCopy(UbView(scale, kPad), GmView(this->scaleReciprocalGm + kOffset),
+                     DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
             // Notice: offset of most models is all zeros, maybe we can skip
-            CopyGmToUbufAligned(UbView(offset, kPad), GmView(this->offsetGm + kOffset),
-                                kSize * sizeof(dtype));
+            DataCopy(UbView(offset, kPad), GmView(this->offsetGm + kOffset),
+                     DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
@@ -352,10 +352,10 @@ private:
 
             // Load scale/offset (shared across all rows, one load per k chunk)
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
-            CopyGmToUbufAligned(UbView(this->s_scale, kPad),
-                                GmView(this->scaleReciprocalGm + kOffset), kSize * sizeof(dtype));
-            CopyGmToUbufAligned(UbView(this->s_offset, kPad), GmView(this->offsetGm + kOffset),
-                                kSize * sizeof(dtype));
+            DataCopy(UbView(this->s_scale, kPad), GmView(this->scaleReciprocalGm + kOffset),
+                     DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
+            DataCopy(UbView(this->s_offset, kPad), GmView(this->offsetGm + kOffset),
+                     DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
@@ -367,9 +367,8 @@ private:
 
             // Load x (single row, single buffer, 1D DMA)
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            CopyGmToUbufAligned(UbView(this->s_x, kPad),
-                                GmView(this->inGm + (uint64_t)row * k + kOffset),
-                                kSize * sizeof(dtype));
+            DataCopy(UbView(this->s_x, kPad), GmView(this->inGm + (uint64_t)row * k + kOffset),
+                     DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -408,8 +407,8 @@ private:
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            CopyUbufToGmAligned(GmView(this->outGm + (uint64_t)row * k + kOffset),
-                                UbView(this->s_z, kPad), kSize * sizeof(int8_t));
+            DataCopy(GmView(this->outGm + (uint64_t)row * k + kOffset), UbView(this->s_z, kPad),
+                     DataCopyParams(1, kSize * sizeof(int8_t) / BLOCK_SIZE, 0, 0));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
     }
