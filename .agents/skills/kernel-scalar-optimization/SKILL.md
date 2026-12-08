@@ -1,6 +1,6 @@
 ---
 name: kernel-scalar-optimization
-description: xlite 仓库 AscendC 内核开发性能纪律：减少 --cce-auto-sync 影响（DataCopy/DataCopyPad 的存储纪律——position 编译期可见的裸指针成员 + UbView/GmView 使用点视图；GetValue/SetValue 值访问的裸下标与 GM 读喂 MTE 地址的定序字）、块几何与掩码入口一次钉置（GetBlockIdx/Num 循环内重读、Level-2 count 形态 4-6 条掩码指令、isSetMask=false 读 caller mask 契约），附同步字增加的判定方法（msprof 管道签名 + 二进制同步字普查）。写新 AscendC 内核、检视算子性能或排查 aiv_scalar/aiv_mte2/.text 膨胀回归时使用。
+description: xlite 仓库 AscendC 内核开发性能纪律：减少 --cce-auto-sync 影响（DataCopy/DataCopyPad 的存储纪律——position 编译期可见的裸指针成员 + UbView/GmView 使用点视图；GetValue/SetValue 值访问的裸下标与 GM 读喂 MTE 地址的定序字；热路径 helper 的视图构造频度——caller-held view，防每次调用重建触发 scalar 管道成段膨胀）、块几何与掩码入口一次钉置（GetBlockIdx/Num 循环内重读、Level-2 count 形态 4-6 条掩码指令、isSetMask=false 读 caller mask 契约），附同步字增加的判定方法（msprof 管道签名 + 二进制同步字普查）。写新 AscendC 内核、检视算子性能或排查 aiv_scalar/aiv_mte2/.text 膨胀回归时使用。
 ---
 
 # AscendC 内核开发性能纪律
@@ -52,6 +52,11 @@ TQue/TBuf 派生张量与函数内直接构造的局部张量本无此税；共�
 **实证**：!791：gather 试点 .text 2575→997 词、同步字 203→2（对内
 gather dur -22%、mte2 回基线带）；全库 8003 严格同步字 → 674，低于手写内在函数时代的 745。
 
+**反面教训（存储纪律的频度边界）**：!791 顺带把共享 reduce/sort helper 的参数从
+LocalTensor 改成裸指针（helper 入口重建视图），构造点搬进 softmax 热循环后反而引入回归
+（1def6bdb：prefill 8192 +3.5%，见 1.3）——使用点视图纪律只约束**低频使用点**，
+热路径的构造频度见 1.3。
+
 ### 1.2 GetValue/SetValue：值访问纪律
 
 `GetValue/SetValue`（`operator()(i)` 同族）声明带 `__inout_pipe__("S")`——auto-sync 为每次
@@ -76,7 +81,41 @@ float v = ubPtr[i];        float pos = gmPtr[b];                 ubPtr[i] = v;
 **实证**：!773（81 站点）恢复回归 95%；compressor 地址链裸读 4→3 同步字；!791 检视轮全库
 清零视图包裹值访问（GmView+GetValue 31 处、UbView+SetValue 11 处）。
 
-### 1.3 如何判断同步字增加
+### 1.3 热路径的视图构造频度：caller-held view
+
+**机理**：使用点视图纪律解决的是**存储形态**（position 编译期可见），但没有约束**构造
+频度**。helper 参数裸指针化后，UbView/GmView 构造搬进 helper 入口——热循环（每 KV
+chunk/每行/每次归约）里每次调用都重建一次视图，auto-sync 在重建点周围插同步字：构造在
+SSA 层零成本，同步字插在调用点边界。累积图案与 1.1 的 MTE2 通道不同——**同步字全部落在
+scalar 管道**，与 §三的掩码编程同管道（区分靠反汇编有无 `set_vector_mask` 对）。
+
+```cpp
+// 反：热路径 helper 收裸指针 + 入口每次重建视图
+__inline__ void ReduceMaxV2(__ubuf__ T *dst, __ubuf__ T *src, uint32_t dim)
+{
+    const LocalTensor<T> srcV = UbView<T>(src, dim);  // 循环内高频重建 = 每次插字
+    ...
+}
+// 正：热循环外构造一次 caller-held 视图，helper 收 LocalTensor
+LocalTensor<float> calLt = UbView<float>(cal, calCap);  // 函数入口一次
+ReduceMaxV2(tempLt, calLt, actualCalcLen);
+```
+
+**判定界限**：视图构造次数 ≈ 调用点执行次数的路径都是热路径（softmax 的 reduce/update
+链：每 chunk 每行）；构造点每 kernel/每 tile 一次的常规使用点不受此限。共享 helper 被两种
+频率的调用方共用时，LocalTensor 与裸指针**重载并存**：热路径调用点传 caller-held 视图走
+重载，低频调用点维持裸指针。算法行为只由显式参数（dim/repeat/mask）驱动，视图长度仅是
+元数据——实测 length 运行期化与常量化都不改变该回归（字在构造点，不在长度），误诊方向。
+
+**检测**：msprof 管道签名 = aiv_scalar 成段上升而 vec/mte/aic 全平（1def6bdb 实例：
+mla_v2 aiv_scalar +6.4%/+751µs·call，vec/mte/aic ±1% 内）；e2e 墙钟成比例（+3.5%）。
+
+**实证**：1def6bdb（!791 组成部分）把 Reduce V1/V2/V3 与 RunAivSoftmax 系参数裸指针化
+——daily-bench glm5_w8a8 prefill 8192 +3.5%（反序对稳定）；修复 7e0011a7 恢复 LocalTensor
+重载 + 6 个热循环调用点传 tempLt/calLt/calcLt/calcDstLt，e2e 收回全部（证据链
+agent_log_scripts/prefill8192_ab/：提交二分 + c9 反证 + length 常量化反证）。
+
+### 1.4 如何判断同步字增加
 
 **二进制普查（代码确定性证据）**：
 
@@ -91,6 +130,7 @@ float v = ubPtr[i];        float pos = gmPtr[b];                 ubPtr[i] = v;
 
 **msprof 管道签名（运行时判定入口）**：
 
+- `aiv_scalar_time` 成段上升且 vec/mte/aic 全平（1.3 的构造频度图案——同步字落 scalar）；
 - `aiv_mte2_time` 上升但 DMA 条数/载荷不变（对照 op_summary 的 mte2/mte3 与指令指纹）；
 - `.text` 词数异常膨胀（含死臂）、`aiv_icache_miss_rate` 倍增（0.0066→0.0226 实例）；
 - `aiv_time` 有不归属任何管道的段（取指停顿特征）；分布 min/p10/p50/p90 整体平移=结构性。
