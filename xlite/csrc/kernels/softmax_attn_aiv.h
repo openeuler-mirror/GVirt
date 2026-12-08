@@ -1251,6 +1251,12 @@ inline __aicore__ void RunAivSoftmaxLong(
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);  // for V calc
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);  // for V out
     for (int idx = 0; idx < m; idx++) {
+        // Row base for every row-addressed copy below, materialized once per
+        // row. Writing the 64-bit idx*n multiply-add chain directly into the
+        // GmView address of a copy arms --cce-auto-sync's S->MTE ordering word
+        // (0x40000005) at the copy site; a pre-materialized row pointer plus a
+        // 32-bit block offset does not.
+        __gm__ Dtype *row = buf + (uint64_t)idx * n;
         uint32_t seqIdx = seqHead ? (idx + maskOff) / maskStride : (idx + maskOff) % maskStride;
         uint32_t headIdx = seqHead ? (idx + maskOff) % maskStride : (idx + maskOff) / maskStride;
         int actualCalcLen = calcLen + seqIdx;
@@ -1301,8 +1307,8 @@ inline __aicore__ void RunAivSoftmaxLong(
             float curMaxVal, totalMaxVal;
 
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            CopyGmToUbufAligned(UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE),
-                                GmView(buf + (uint64_t)idx * n + offset), curLen * sizeof(Dtype));
+            CopyGmToUbufAligned(UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE), GmView(row + offset),
+                                curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
@@ -1579,8 +1585,8 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
-                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(row + offset), UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE),
+                                curLen * sizeof(Dtype));
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         }
 
@@ -1599,8 +1605,8 @@ inline __aicore__ void RunAivSoftmaxLong(
             if (block == totalSubBlockNum - 1) {
                 curLen = outN - offset;
             }
-            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
-                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
+            CopyUbufToGmAligned(GmView(row + offset), UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE),
+                                curLen * sizeof(Dtype));
             if (block == totalSubBlockNum - 1) {
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
             }
