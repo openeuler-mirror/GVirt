@@ -216,9 +216,6 @@ struct MoEAlltoAllMeta {
     uint32_t nRoutedExperts = 0;
 };
 
-#define AIC_MAX_NUM 25
-#define AIV_MAX_NUM 50
-
 // Payload bytes of the largest message each collective can issue, ordered {tp, dp, ep}.
 //
 // Pure arithmetic so it stays testable without loading a model: every input is a plain scalar,

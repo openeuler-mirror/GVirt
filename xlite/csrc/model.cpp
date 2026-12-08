@@ -308,10 +308,16 @@ void XModel::Init(void)
         }
     }
 
-    size = DIV_ROUND_UP(AIV_MAX_NUM * XDtypeBit(INT32), 8);
+    // One int32 slot per vector core: the MIX kernels' ring-sync index
+    // (blockIdx * 2 + subBlockIdx with block_dim = aicNum) tops out at vector_core_cnt - 1.
+    int32_t devid = 0;
+    int64_t aivMaxNum = 0;
+    CHECK_ACL(aclrtGetDevice(&devid));
+    CHECK_ACL(aclGetDeviceCapability(devid, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aivMaxNum));
+    size = DIV_ROUND_UP(aivMaxNum * XDtypeBit(INT32), 8);
     CHECK_ACL(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
     CHECK_ACL(aclrtMemset(ptr, size, 0, size));
-    _sync.Init({AIV_MAX_NUM}, INT32, ptr);
+    _sync.Init({static_cast<size_t>(aivMaxNum)}, INT32, ptr);
 
     _mropeMaskH = 0;
     _mropeMaskW = 0;
