@@ -57,11 +57,11 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 ### 测试参考
 
-[tests/kernels/embed.py](../../../tests/kernels/embed.py):BATCH=64/512、VOCAB=32000、DIM=4096,fp16/bf16(64 行走小批量串行路径,512 行走 ping-pong 流水路径);多卡时与 `F.embedding` + 掩码置零 + `all_reduce` 的参考实现对比,单卡直接对比。msprof 逐 kernel 计时见 [tests/perf/embed.py](../../../tests/perf/embed.py)。
+[tests/kernels/embed.py](../../../tests/kernels/embed.py):BATCH=64/512、VOCAB=32000、DIM=4096/4112,fp16/bf16(64 行走小批量串行路径,512 行走 ping-pong 流水路径;DIM=4112 是 16 的倍数而非 128 的倍数,覆盖零模板尾部 `dim % 128` 车道)。多卡时与 `F.embedding` + 掩码置零 + `all_reduce` 的参考实现对比,并在 all_reduce 前断言区间外 token 行整行精确为零(测试注入确定性 id 三元组 `0`、`VOCAB_SIZE - 1` 与 `VOCAB_SIZE // world_size - 1`:前两个分别只落在 rank 0 与最后一个 rank 的分片内,保证每个 rank 都有整行写零行;第三个是 rank 0 分片末行,对 rank 0 为区间内行、对其余 rank 为区间外行,三者对任意 world size 均在 `[0, VOCAB_SIZE)` 内);单卡直接对比。msprof 逐 kernel 计时见 [tests/perf/embed.py](../../../tests/perf/embed.py)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zeroUb` 在偏移 0、`stageUb[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stageUb[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/embed.py` 取 DIM=4096、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
+`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zeroUb` 在偏移 0、`stageUb[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stageUb[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/embed.py` 取 DIM=4096/4112、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
 
 **AIV UB(预算 `UB_SIZE=192KB`)**
 
@@ -94,7 +94,7 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 | `(__gm__ Dtype *)x` + 指针算术 | `GlobalTensor` 入口 `SetGlobalBuffer` 一次,行寻址 `gm[elemOff]` 视图 |
 | `(__ubuf__ Dtype *)0 / (dim*2) / (dim*4)` 裸 UB 指针 | `LocalTensor(TPosition::VECCALC, addr, dim)` 三参构造绑同一地址 |
 | `*(y_gm_addr + index)` GM 标量读 | `yGm.GetValue(index)`(实现即同一条 GM 标量解引用) |
-| `vector_dup(zero, 0, dim/128, 1, 1, 8, 0)` | `Duplicate(zeroUb, (Dtype)0, dupCount)`,`dupCount = dim/128*128`(保持 repeat 粒度覆盖,见下) |
+| `vector_dup(zero, 0, dim/128, 1, 1, 8, 0)` | `Duplicate(zeroUb, (Dtype)0, dim)`(count 形态精确覆盖整行,见下) |
 | `copy_gm_to_ubuf/copy_ubuf_to_gm(..., nBurst=1, lenBurst=dim/16, gap=0)` | `DataCopy(dst, src, dim)` count 形态(单 burst 无 gap,`dim*2` 字节 32B 对齐,字节等价) |
 | `set_flag/wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_IDx)` | `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_IDx)`(MTE2_MTE3 同理,含 `EVENT_ID0 + curr` 运行时 ID) |
 | `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` |
@@ -105,15 +105,16 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 - UB 布局逐字节不变:三块各 `dim` 元素、偏移 0 / `dim*2` / `dim*4` 字节,占用仍 `6*dim` B(dim=4096 时 24576 B、12.5%),无 TPipe 队列引入。
 - 每行搬运字节量不变(`dim` 元素 = `dim*2` B,单 burst 无 gap),数值逐位一致。
-- 零模板覆盖保持 legacy repeat 粒度:`Duplicate` 的 count 取 `floor(dim/128)*128` 而非整个 `dim`。
+- 零模板覆盖改为 count 形态精确 `dim`:`Duplicate` 的 count 形态自设自恢复元素计数掩码,任意精确 count 合法(与 `dim % 128 == 0` 时 legacy repeat 粒度覆盖逐位一致)。
 
-### 预存在缺陷(迁移保持不修)
+### 预存在缺陷修复(issue #41)
 
-- `dim % 16 == 0 但 dim % 128 != 0` 时,零模板尾部 `dim % 128` 个元素未被 `Duplicate` 覆盖(legacy `vector_dup` 同样只覆盖 repeat 整数倍),区间外 token 的输出行尾部为 UB 残留值;dim=4096(`%128==0`)不受影响。如需修复应把 `dupCount` 改为 `dim`(行为变更,单独决策)。
+- 零模板 `Duplicate` 的 count 原为 `floor(dim/128)*128`(legacy repeat 粒度),`dim % 16 == 0 但 dim % 128 != 0` 时零模板尾部 `dim % 128` 个元素未覆盖,区间外 token 的输出行尾部残留 UB 值;现改为 count 形态精确 `dim`。`dim % 128 == 0` 的常规配置(如 4096)字节级行为不变;变更仅影响 `dim % 128 != 0` 且 `tp_size > 1` 的区间外整行写零路径(从行尾残留变为精确全零)。
 - 本 kernel 无非对齐 UB 偏移问题:所有偏移的 32B 对齐性由 `dim % 16 == 0` 保证。
 
 ### 验证结果
 
 - 单卡 `tests/kernels/embed.py`(WORLD_SIZE=1):fp16/bf16 × BATCH=64/512,迁移前后均 4/4 PASS(`assert_close` 对比 `F.embedding`),行为一致;64 行走小批量串行路径,512 行走 ping-pong 流水路径。
 - 双卡 `torchrun --nproc-per-node=2` 同一测试:fp16/bf16 × BATCH=64/512 迁移后 4/4 PASS —— `tp_size=2` 下 `Duplicate` 零模板与区间外整行写零路径被真实覆盖(单卡模式永远走不到该路径),与 `F.embedding` + 掩码置零 + `all_reduce` 参考一致。
-- 测试环境:NPU 4(+双卡复测时加 NPU 5),Ascend910B3,CANN 9.1.0,DIM=4096、VOCAB=32000。
+- issue #41 修复复测(2026-12):双卡同测试加 DIM=4112(`%16==0`、`%128==16`)后,修复前 fp16 batch=64 在 all_reduce 前检出区间外行 19/23 行 × 尾部 16 元素 stale 非零(共 304/368 个);修复后 fp16/bf16 × BATCH=64/512 × DIM=4096/4112 全部 8/8 PASS,区间外行整行精确为零。
+- 测试环境:NPU 4(+双卡复测时加 NPU 5),Ascend910B3,CANN 9.1.0,DIM=4096/4112、VOCAB=32000。

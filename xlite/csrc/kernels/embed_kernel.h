@@ -41,12 +41,17 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     // Each row transfer is dim elements (dim * sizeof(Dtype) bytes, a 32B
     // multiple by the dim % 16 == 0 invariant).
     uint32_t copyCount = dim;
-    // dupCount rounds down to whole repeats; tail lanes past the dup stay
-    // uninitialized and are still written out by the row copy.
-    uint32_t dupCount = dim / VECTOR_MAX_NUM_OF_FP16 * VECTOR_MAX_NUM_OF_FP16;
 
     if (tp_size > 1) {
-        Duplicate(UbView(zero_ub, dim), (Dtype)0, static_cast<int32_t>(dupCount));
+        // Count-form Duplicate covers exactly dim elements (the mask counter
+        // is self-set and self-restored, so the entry-pinned full mask is
+        // undisturbed). The legacy CCE vector_dup only covered whole repeats
+        // (floor(dim / VECTOR_MAX_NUM_OF_FP16) * 128 lanes), leaving the
+        // trailing dim % 128 lanes of the zero template uninitialized when
+        // dim % 128 != 0; out-of-interval rows then carried stale UB bytes at
+        // their tails (issue #41). dim <= EMBED_UB_BUDGET / 6, so the int32
+        // count never overflows.
+        Duplicate(UbView(zero_ub, dim), (Dtype)0, static_cast<int32_t>(copyCount));
     }
     // Make the zero template visible to MTE3 once, instead of fencing after
     // every row like the previous per-row pipe_barrier(PIPE_ALL) loop.
