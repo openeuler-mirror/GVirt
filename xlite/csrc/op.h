@@ -169,12 +169,34 @@ void XliteOpDsaCpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor 
 #ifndef XLITE_GATHER_MLA_TILE_WS_PHASES
 #define XLITE_GATHER_MLA_TILE_WS_PHASES 3
 #endif
+// Shared fused-kernel eligibility for the gather_mla_v2 route: mirrors every
+// geometry condition XliteOpGatherMLAV2 throws on (topk ceiling/alignment,
+// the M0 row budget, the rank relation, the 32B channel alignment, the
+// blockSize multiple) so the routing predicates degrade to the serial
+// two-op path instead of throwing inside the op ("batch 11 runs, batch 12
+// throws"). Both routers consume it: ForwardAttnMLAV2's family fold
+// (model.cpp) and XliteOpGatherMLA's internal dispatch (op.cpp). Keep this
+// in sync with the throw set in XliteOpGatherMLAV2.
+// One deliberate exception: indexTopK == 0 passes here (0 clears the
+// ceiling and the 16-alignment) yet still throws in the op ("indexTopK must
+// be > 0") -- a zero-width gather is a caller bug, kept fail-loud on
+// purpose rather than routed around.
+inline bool GatherMlaV2FusedEligible(uint32_t indexTopK, uint32_t nHeads, uint32_t kvLoraRank,
+                                     uint32_t ropeHeadDim, uint32_t blockSize)
+{
+    return indexTopK <= MAX_TOPK_NUM && indexTopK % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0 &&
+           XLITE_GATHER_MLA_ROW_TILE * nHeads + 4 <= XLITE_MAX_M0 && kvLoraRank >= ropeHeadDim &&
+           blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP == 0 &&
+           kvLoraRank % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0 &&
+           ropeHeadDim % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0;
+}
 // Gather + MLA decode (dense path): the tile-level fused kernel
 // (gather_mla_v2), per-row gather DMA (MTE2/MTE3) overlapping per-row softmax
 // V-compute on the AIV. Fused-only, no serial fallback -- this is the
-// canonical contract statement. Width/geometry preconditions (indexTopK <=
-// MAX_TOPK_NUM, indexTopK % 16, ROW_TILE*nHeads+4 <= XLITE_MAX_M0,
-// kvLoraRank >= ropeHeadDim) throw inside the op (op.cpp) as the fail-loud
+// canonical contract statement. Geometry preconditions (the full set in
+// GatherMlaV2FusedEligible: topk ceiling/alignment, ROW_TILE*nHeads+4 <=
+// XLITE_MAX_M0, kvLoraRank >= ropeHeadDim, 32B channel alignment, the
+// blockSize multiple) throw inside the op (op.cpp) as the fail-loud
 // backstop. The one routing caller is the model call site
 // (ForwardAttnMLAV2): below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD, failing
 // head geometry, or violating widths take the serial two-op path first

@@ -5494,6 +5494,12 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("pe_cache"), torch::arg("output"), torch::arg("query_start_loc"),
               torch::arg("query_lens"), torch::arg("cached_lens"), torch::arg("block_tables"),
               torch::arg("topk_indices"), torch::arg("scale")})
+        .def("gather_mla_fused_pays", op<&GatherMlaLargePrefillFusedPays>,
+             {torch::arg("max_query_len"), torch::arg("max_cached_len"), torch::arg("topk_width"),
+              torch::arg("n_local_heads")})
+        .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
+             {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
+              torch::arg("rope_head_dim"), torch::arg("block_size")})
         .def("gather_mla_v2", op<&GatherMLAV2>,
              {torch::arg("rt"),
               torch::arg("q_with_qr"),

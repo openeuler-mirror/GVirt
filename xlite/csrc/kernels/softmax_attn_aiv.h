@@ -1173,6 +1173,9 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
 // take .total as their softmax-region watermark, not hand-kept constants.
 // total depends only on (maxSubCtx, sizeof(Dtype), totalSubBlockNum, hasSink);
 // calcDst halves the repeat budget in the V2 scatter form (two 32B outs/rep).
+// maxSubContextSize is clamped HERE (single point): both the runtime layout
+// and the fused-side watermark derive from the same clamped value, so the
+// reserved region always matches the actual occupancy.
 struct SoftmaxLongUbPlan {
     uint32_t inOff;
     uint32_t outOff;
@@ -1182,13 +1185,19 @@ struct SoftmaxLongUbPlan {
     uint32_t sumOff;
     uint32_t sinkOff;
     uint32_t total;
+    uint32_t maxSubCtx;         // clamped per-row sub-context (the MAX_SUB_CONTEXT_SIZE input)
+    uint32_t totalSubBlockNum;  // sub-blocks for worstOutN under maxSubCtx
 };
 
 template <typename Dtype>
-inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubCtx, uint32_t totalSubBlockNum,
-                                                      bool hasSink)
+inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubContextSize,
+                                                      uint32_t worstOutN, bool hasSink)
 {
     constexpr uint32_t calcPad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);
+    const uint32_t maxSubCtx = maxSubContextSize > 0
+                                   ? MIN(maxSubContextSize, (VECTOR_MAX_REPEAT - 1) * calcPad)
+                                   : (VECTOR_MAX_REPEAT - 1) * calcPad;
+    const uint32_t totalSubBlockNum = MAX(DIV_ROUND_UP(worstOutN, maxSubCtx), 1u);
     SoftmaxLongUbPlan p{};
     p.inOff = 0;
     p.outOff = p.inOff + maxSubCtx * (uint32_t)sizeof(Dtype);
@@ -1201,6 +1210,8 @@ inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubCtx, uint32
     p.sumOff = p.maxOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
     p.sinkOff = p.sumOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
     p.total = p.sinkOff + (hasSink ? VECTOR_MAX_BYTESIZE : 0);
+    p.maxSubCtx = maxSubCtx;
+    p.totalSubBlockNum = totalSubBlockNum;
     return p;
 }
 
@@ -1228,11 +1239,20 @@ inline __aicore__ void RunAivSoftmaxLong(
 
     // VECTOR_MAX_REPEAT - 1 for Dtype size 2, float size 4
     uint32_t maxRepeat = VECTOR_MAX_REPEAT - 1;
-    const uint32_t MAX_SUB_CONTEXT_SIZE =
-        maxSubContextSize > 0 ? MIN(maxSubContextSize, maxRepeat * calcPad) : maxRepeat * calcPad;
-    uint32_t totalSubBlockNum = DIV_ROUND_UP(outN, MAX_SUB_CONTEXT_SIZE);
+    auto ub = PlanSoftmaxLongUb<Dtype>(maxSubContextSize, outN, attnSink != nullptr);
+    const uint32_t MAX_SUB_CONTEXT_SIZE = ub.maxSubCtx;
+    uint32_t totalSubBlockNum = ub.totalSubBlockNum;
+    // maxSubContextSize contract: a nonzero cap must keep every row single
+    // sub-block (maxSubContextSize >= the row's actualCalcLen after the
+    // clamp). The vector ops below read/write in/calc at the fixed
+    // curRepeat = maxRepeat granularity on non-final blocks (254*64
+    // elements), which would run past a region sized to the clamped
+    // MAX_SUB_CONTEXT_SIZE and silently corrupt the adjacent UB area. The
+    // only nonzero caller (the fused gather's staged softmax) is host-gated
+    // to single-sub-block rows (indexTopK <= MAX_TOPK_NUM); keep this assert
+    // so a future multi-sub-block caller fails loud instead.
+    assert(maxSubContextSize == 0 || totalSubBlockNum == 1);
 
-    auto ub = PlanSoftmaxLongUb<Dtype>(MAX_SUB_CONTEXT_SIZE, totalSubBlockNum, attnSink != nullptr);
     auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.inOff);
     auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.outOff);
     __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcOff);

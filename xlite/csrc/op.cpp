@@ -2000,11 +2000,15 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
                       uint32_t nHeads, uint32_t ropeHeadDim, uint32_t kvLoraRank, uint32_t nKvHeads,
                       uint32_t blockSize, uint32_t maxQueryLen, float scale)
 {
-    const bool fusedOk =
-        indexTopK <= MAX_TOPK_NUM && indexTopK % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0 &&
-        XLITE_GATHER_MLA_ROW_TILE * nHeads + 4 <= XLITE_MAX_M0 && kvLoraRank >= ropeHeadDim;
-    const bool fused = fusedOk && (maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD ||
-                                   batch >= XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD);
+    // maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD is a tautology for large
+    // prefill here: ForwardAttnMLAV2 only routes a large prefill into the
+    // gather family when the fused kernel is eligible AND the cost model pays
+    // (GatherMlaLargePrefillFusedPays), so this arm only distinguishes the
+    // small-prefill/decode batch split.
+    const bool fused =
+        GatherMlaV2FusedEligible(indexTopK, nHeads, kvLoraRank, ropeHeadDim, blockSize) &&
+        (maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD ||
+         batch >= XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD);
     if (fused) {
         const uint32_t tileWsRows =
             XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_ROW_TILE * rt.aicNum;
@@ -2040,7 +2044,9 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
 
 // MLA attention without gather (see op.h): paged when the whole cached KV
 // fits one tile, flash otherwise. Large-DSA chunked prefill reaches the flash
-// route only when the fused gather kernel is ineligible -- its QK/SV walk the
+// route when the fused gather kernel is ineligible or the cost-model walk
+// (maxCachedLen + maxQueryLen/2) stays below the fused break-even (see
+// XLITE_GATHER_MLA_FUSED_WALK_EQUIV) -- flash's QK/SV walk the
 // whole paged KV with a post-hoc topk mask, so device time grows linearly
 // with the cached length.
 void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,

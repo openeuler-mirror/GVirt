@@ -3990,6 +3990,48 @@ def dsa_cp_gather_mla(
     """
     ...
 
+def gather_mla_fused_pays(
+    max_query_len: int,
+    max_cached_len: int,
+    topk_width: int,
+    n_local_heads: int,
+) -> bool:
+    """Host cost-model probe: fused-vs-flash for a large-DSA prefill.
+
+    Whether the tile-pipelined fused gather_mla_v2 kernel pays over the
+    flash (online-softmax) MLA family for a large prefill whose cached KV
+    already exceeded the tile: the effective walk
+    ``max_cached_len + max_query_len/2`` must clear
+    ``XLITE_GATHER_MLA_FUSED_WALK_EQUIV * topk_width / n_local_heads``
+    (L* = 10240 at the GLM calibration point T=2048/H=8; derivation and
+    calibration grid in doc/developer_guide/kernels/gather_mla_v2.md).
+    Pure host predicate -- no runtime or tensors involved. Pins the
+    routing-flip points in tests (the !793 revert root cause was exactly
+    this routing). ``n_local_heads`` of 0 (invalid TP/head config) returns
+    False (fail-safe flash).
+    """
+    ...
+
+def gather_mla_v2_fused_eligible(
+    index_topk: int,
+    n_heads: int,
+    kv_lora_rank: int,
+    rope_head_dim: int,
+    block_size: int,
+) -> bool:
+    """Host geometry probe: eligibility for the tile-pipelined fused kernel.
+
+    Mirrors every geometry condition ``XliteOpGatherMLAV2`` throws on
+    (``op.h``'s ``GatherMlaV2FusedEligible``): ``index_topk <=
+    MAX_TOPK_NUM`` and 16-aligned, ``ROW_TILE * n_heads + 4 <=
+    XLITE_MAX_M0``, ``kv_lora_rank >= rope_head_dim``, both dims 32B
+    aligned, ``block_size`` a multiple of 32. Pure host predicate -- no
+    runtime or tensors involved. Pins the predicate/throw-set sync in tests
+    (the deliberate fail-loud exception: ``index_topk == 0`` passes here
+    but still throws in the op).
+    """
+    ...
+
 def gather_mla_v2(
     rt: Runtime,
     q_with_qr: torch.Tensor,

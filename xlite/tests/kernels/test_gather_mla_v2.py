@@ -36,7 +36,7 @@ import torch
 import torch_npu  # noqa: F401  # torch.npu backend
 
 from tests.models.weight_utils import nd2nz_or_skip
-from xlite._C import gather_mla_v2, mla_v2
+from xlite._C import gather_mla_fused_pays, gather_mla_v2, gather_mla_v2_fused_eligible, mla_v2
 
 BLOCK_SIZE = 128
 # One golden row block for the large-prefill A/B: [rows, topk, rank+rope] of
@@ -696,6 +696,105 @@ def test_gather_mla_v2_host_guards(runtime_large, case_id, n_heads, rope, nope, 
             (nope + rope) ** -0.5,
             topk,
         )
+
+
+class TestGatherMlaFusedPaysPinning:
+    """Pin the large-prefill cost-model flip points (host predicate, no NPU work).
+
+    PR#793 reverted the unconditional fused routing; the cost model
+    (GatherMlaLargePrefillFusedPays, WALK_EQUIV=40) is what re-lands it
+    safely. These cases pin the calibrated boundary -- L* = 10240 at the
+    GLM calibration point (topk 2048 / 8 local heads) -- so any change to
+    the model shows up here instead of as a serving regression. Derivation
+    and the full calibration grid: doc/developer_guide/kernels/gather_mla_v2.md.
+    """
+
+    # GLM per-card geometry: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
+    TOPK, HEADS = 2048, 8
+
+    def pay(self, q, c, topk=TOPK, heads=HEADS):
+        return gather_mla_fused_pays(q, c, topk, heads)
+
+    def test_boundary_strict_inequality(self):
+        # walk = c + q//2 must EXCEED L* (strict >): equality stays flash.
+        assert not self.pay(q=16384, c=2048)  # 8192 + 2048 = 10240 == L*
+        assert self.pay(q=16384, c=2049)  # 10241 > L*
+        assert not self.pay(q=16384, c=2047)  # 10239 < L*
+
+    def test_single_step_flip(self):
+        # c=0 crossover sits between 16k (walk 8192, flash) and 32k (walk
+        # 16384, fused) -- the op-level calibration anchor.
+        assert not self.pay(q=16384, c=0)
+        assert self.pay(q=32768, c=0)
+
+    def test_chunked_flip(self):
+        # q=8192 chunks flip at chunk-2: cached 8192 (walk 12288) is the
+        # first fused point; cached 4096 (walk 8192) stays flash.
+        assert not self.pay(q=8192, c=4096)
+        assert self.pay(q=8192, c=8192)
+
+    def test_th_scaling(self):
+        # L* = WALK_EQUIV * topk / heads halves under either topk/2 or
+        # heads*2: a walk that ties L* at the calibration point flips once
+        # L* halves.
+        assert not self.pay(q=16384, c=2048)  # walk 10240 == L*(10240)
+        assert self.pay(q=16384, c=2048, topk=1024)  # L* = 5120 < walk 10240
+        assert self.pay(q=8192, c=2048, topk=1024)  # walk 6144 > L*(5120)
+        assert self.pay(q=8192, c=2048, heads=16)  # L* = 5120 < walk 6144
+
+    def test_invalid_head_config_fails_safe(self):
+        # nLocalHeads == 0 (defTpSize > nHeads / non-divisible TP) must not
+        # SIGFPE the host; it fails safe to the flash baseline.
+        assert not self.pay(q=32768, c=49152, heads=0)
+
+
+class TestGatherMlaV2FusedEligiblePinning:
+    """Pin the fused-kernel geometry predicate (host, no NPU work).
+
+    GatherMlaV2FusedEligible (op.h) mirrors the throw set of
+    XliteOpGatherMLAV2 so both routers (model.cpp's family fold, op.cpp's
+    internal dispatch) degrade to the serial two-op path instead of
+    throwing. These cases pin each geometry branch at the GLM calibration
+    geometry (topk 2048 / 8 heads / kv 512 / rope 64 / block 128), so a
+    predicate/throw-set drift shows up here instead of as a route
+    flip-flop. The companion fail-loud surface is pinned by
+    test_gather_mla_v2_host_guards.
+    """
+
+    TOPK, HEADS, RANK, ROPE, BLOCK = 2048, 8, 512, 64, 128
+
+    def eligible(self, topk=TOPK, heads=HEADS, rank=RANK, rope=ROPE, block=BLOCK):
+        return gather_mla_v2_fused_eligible(topk, heads, rank, rope, block)
+
+    def test_glm_geometry_eligible(self):
+        assert self.eligible()
+
+    def test_topk_ceiling_and_alignment(self):
+        assert not self.eligible(topk=4096)  # over MAX_TOPK_NUM(2048)
+        assert not self.eligible(topk=100)  # 100 % 16 != 0
+        assert self.eligible(topk=16)  # smallest aligned width
+
+    def test_m0_row_budget(self):
+        # ROW_TILE(1) * heads + 4 <= XLITE_MAX_M0(128): 124 exactly fits,
+        # 125 overflows (the host-guards case uses 126).
+        assert self.eligible(heads=124)
+        assert not self.eligible(heads=125)
+
+    def test_rank_relation_and_alignment(self):
+        assert not self.eligible(rank=64, rope=128)  # kvLoraRank < ropeHeadDim
+        assert not self.eligible(rank=520)  # 520 % 16 != 0
+        assert not self.eligible(rope=100)  # 100 % 16 != 0
+
+    def test_block_size_multiple(self):
+        assert not self.eligible(block=100)  # 100 % 32 != 0
+        assert self.eligible(block=96)  # 96 % 32 == 0
+
+    def test_zero_topk_passes_predicate_throws_in_op(self):
+        # The one deliberate predicate/throw-set divergence (op.h): 0 clears
+        # the ceiling and the 16-alignment, so the predicate passes, but the
+        # op still throws ("indexTopK must be > 0") -- a zero-width gather
+        # is a caller bug, kept fail-loud rather than routed around.
+        assert self.eligible(topk=0)
 
 
 if __name__ == "__main__":

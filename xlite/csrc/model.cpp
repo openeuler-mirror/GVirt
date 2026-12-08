@@ -944,26 +944,30 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
 
     // Fused-eligibility fold for the branch below: small prefill (decode/MTP)
     // enters the gather family unconditionally (XliteOpGatherMLA degrades to
-    // its serial two-op route internally); large prefill enters only when the
-    // fused kernel is eligible -- otherwise it stays with the mla family
-    // (flash): the serial route's [m, topkWidth, dim] workspace does not fit
-    // the pool at chunked-prefill scale. topkWidth is NOT provably <=
+    // its serial two-op route internally); large prefill enters when the
+    // fused kernel is eligible and the route pays (fusedPays below) --
+    // otherwise it stays with the mla family (flash): the serial route's
+    // [m, topkWidth, dim] workspace does not fit the pool at
+    // chunked-prefill scale. topkWidth is NOT provably <=
     // MAX_TOPK_NUM (the GLM5 kpool runtime packs topk rows to 2176 slots,
-    // runtime.cpp), so the explicit ceiling stays. blockSize % 32 and
-    // topkWidth > 0 are deliberately out of the fold: a config violating
-    // either fails loud inside the op (XliteOpGatherMLAV2 throws; the
-    // pre-PR serial gather route threw on the same conditions), not a
-    // silent flash degrade.
-    bool fusedTopkOk = topkWidth <= MAX_TOPK_NUM &&
-                       topkWidth % (UB_BLOCK_SIZE / sizeof(uint16_t)) == 0 &&
-                       XLITE_GATHER_MLA_ROW_TILE * nLocalHeads + 4 <= XLITE_MAX_M0 &&
-                       _c.kvLoraRank >= _c.ropeHeadDim;
+    // runtime.cpp), so the explicit ceiling stays. The full eligibility set
+    // (incl. blockSize % 32 and the 32B channel alignment) lives in
+    // GatherMlaV2FusedEligible and mirrors the op's throw set, so a violating
+    // config degrades to the flash route instead of throwing inside the op.
+    bool fusedTopkOk = GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
+                                                _c.ropeHeadDim, _c.blockSizes[0]);
+    // Fused-route economics for large prefill (auto_tuner): the cost model and
+    // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
+    // (GatherMlaLargePrefillFusedPays).
+    const bool fusedPays =
+        GatherMlaLargePrefillFusedPays(rt._maxQueryLen, rt._maxCachedLen, topkWidth, nLocalHeads);
     // Route DSA to the dense (sparse gather) path only when it pays off. Below ~280
     // tokens/seq the gather overhead dominates and the dense path regresses by up to 9%
     // on short-prompt + large-batch cases (see paged vs dense perf sweep).
     // Cond 1 (cached KV > tile): long-seq fallback where dense is consistently faster;
     //   any query length -- a large prefill here rides the fused-eligibility fold
-    //   above (fused when eligible, flash otherwise).
+    //   above (fused when eligible and the modeled walk clears the fused
+    //   break-even; flash otherwise).
     // Cond 2 (per-seq cached KV > 280 * batch): perf-derived threshold that steers
     //   degenerate short-prompt + large-batch cases back to paged to avoid regression;
     //   small prefill only: a chunked prefill still inside the tile window stays with
@@ -981,7 +985,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // filtered natively.
     if (_c.attnType == XMODEL_ATTN_DSA && topkIndices != nullptr &&
         ((maxNumBlocks * _c.blockSizes[0] > rt._tileSizeOfCachedKV &&
-          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD || fusedTopkOk)) ||
+          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD || (fusedTopkOk && fusedPays))) ||
          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD &&
           maxNumBlocks * _c.blockSizes[0] > XLITE_MLA_DENSE_THRESHOLD * rt._batch))) {
         // The gather family: DSA sparse-gather attention in one call. Large
@@ -1001,8 +1005,9 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
         // The mla family: paged when the whole cached KV fits one tile, flash
         // (online softmax) otherwise -- XliteOpMLA picks by the tile fit.
         // topkIndices stays a sparse mask on both routes (-1 filtered
-        // natively). Large-DSA chunked prefill lands here only when the
-        // fused kernel is ineligible (see the fold above).
+        // natively). Large-DSA chunked prefill lands here when the fused
+        // kernel is ineligible or the route does not pay (see the fold
+        // above).
         XliteOpMLA(rt, qAbsorb, qPe, kCache, peCache, oAbsorb, _sync, rt._attnQueryStartLoc,
                    rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], topkWidth,
                    topkIndices == nullptr ? XTensor() : *topkIndices, nLocalHeads, _c.ropeHeadDim,

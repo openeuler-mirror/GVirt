@@ -77,7 +77,7 @@ def _ensure_cann_ge_paths():
     _ge_paths_probed = True
 
 
-def matrix_nd2nz(matrix):
+def matrix_nd2nz(matrix, strict=False):
     """nd2nz"""
     # GE stays broken for the whole process once a cast failed without te/tbe;
     # torch_npu 2.9 leaves ALLOW_INTERNAL_FORMAT unset (casts silently no-op).
@@ -92,10 +92,16 @@ def matrix_nd2nz(matrix):
     # exposure as master, not a PR regression); on 2.10.post7 pass tensors
     # that are not view-derived, or clone before calling.
     out = torch_npu.npu_format_cast(matrix, ACL_FORMAT_FRACTAL_NZ)
-    # Fail LOUDLY on the silent-no-op shape: never hand back a mistagged ND
-    # tensor -- post !703 the kernels detect NZ solely by the format tag, so a
-    # no-op cast would fake ND coverage while the caller's weight_nz says
-    # True. Failure inventory (when matrix_nd2nz fails and what you will see):
+    # strict=True fails loudly on the silent-no-op shape: post !703 the
+    # kernels detect NZ solely by the format tag, so a no-op cast would fake
+    # ND coverage while the caller's weight_nz says True (the kernels still
+    # run correctly on the mistagged ND tensor -- the failure is coverage,
+    # not correctness). strict=True is for coverage-sensitive callers
+    # (nd2nz_or_skip); the default keeps the historical permissive behavior
+    # for the model weight-load paths (llama/qwen3_moe/...): those would
+    # otherwise crash at load time on containers where the cast no-ops.
+    # Failure inventory (when matrix_nd2nz(strict=True) fails and what you
+    # will see):
     #   1. te/tbe not importable (PYTHONPATH stripped the CANN python dirs):
     #      RuntimeError AclSetCompileopt ... 500001 raised AT the cast.
     #   2. torch_npu >= 2.10.post7 casting a reshape/transpose view: deferred
@@ -103,7 +109,7 @@ def matrix_nd2nz(matrix):
     #      next unrelated H2D copy (misleading stack).
     #   3. npu_format_cast silently no-ops (returns input, tag stays ND):
     #      this RuntimeError right here.
-    if not is_nz_format(out):
+    if strict and not is_nz_format(out):
         raise RuntimeError(
             "matrix_nd2nz unavailable: npu_format_cast silently no-oped (FRACTAL_NZ tag"
             " did not land) -- see the failure inventory in weight_utils.matrix_nd2nz"
@@ -182,7 +188,7 @@ def nd2nz_or_skip(tensor, context):
         )
         return None
     try:
-        return matrix_nd2nz(tensor)
+        return matrix_nd2nz(tensor, strict=True)
     except RuntimeError as e:
         if "silently no-oped" not in str(e):
             raise  # a genuine cast failure -- crash loudly, not a skip shape

@@ -326,7 +326,7 @@ private:
             CrossCoreWaitFlag(MLA_DENSE_FLAG_SM_DONE);
             for (uint32_t r = 0; r < aicPrevRows; r++) {
                 uint32_t qkRowOff = r * nHeads * maxSeqLen;
-                dbg_printf("block%d: SV row %u, use %d buf\n", GetBlockIdx(), r, aicLast);
+                dbg_printf("block%d: SV row %u, use %d buf\n", block_idx, r, aicLast);
                 aicHelper.RunAicSV(qk[aicLast][qkRowOff], aicPrevSaved[r].kCache,
                                    aicPrevSaved[r].queryTaskLen, aicPrevSaved[r].blockTable, 0,
                                    aicPrevSaved[r].calcLen, oAbsorb[aicPrevSaved[r].absorbOffset]);
@@ -360,7 +360,7 @@ private:
             uint32_t qkRowOff = r * nHeads * maxSeqLen;
             dbg_printf("block%d: {batch %d, query [%u - %u), calcLen %d}"
                        " use %d buf row %u: QK\n",
-                       GetBlockIdx(), batchIdx, geo.queryTaskOffset,
+                       block_idx, batchIdx, geo.queryTaskOffset,
                        geo.queryTaskOffset + geo.queryTaskLen, geo.calcLen, aicCurr, r);
             aicHelper.RunAicQK(qAbsorb[absorbOffset], qr[qrOffset], aicSaved[r].kCache,
                                peCache[(uint64_t)cacheRow * peCacheStride], geo.queryTaskLen,
@@ -418,13 +418,15 @@ private:
     __aicore__ inline void LayoutAivFusedUb()
     {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-        // MUST mirror AivBuildSoftmaxCtx's ctx.softmaxMaxCtx exactly (no
-        // clamp): under-reserving lets the softmax walk over kBufs[0].
+        // The clamp lives inside PlanSoftmaxLongUb (single point): the
+        // watermark below and RunAivSoftmaxLong's runtime layout derive from
+        // the same clamped maxSubCtx, so the reserved region always covers
+        // the actual occupancy. AivBuildSoftmaxCtx's ctx.softmaxMaxCtx passes
+        // the same unclamped ROUND_UP(maxSeqLen, dtypePad).
         uint32_t dtypePad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(Dtype);
         uint32_t softmaxMaxSubCtx = ROUND_UP(maxSeqLen, dtypePad);
-        uint32_t subNumMax = MAX(DIV_ROUND_UP(maxSeqLen, softmaxMaxSubCtx), 1u);
         SoftmaxLongUbPlan sm =
-            PlanSoftmaxLongUb<Dtype>(softmaxMaxSubCtx, subNumMax, /*hasSink=*/false);
+            PlanSoftmaxLongUb<Dtype>(softmaxMaxSubCtx, maxSeqLen, /*hasSink=*/false);
         uint64_t off = sm.total;
 
         uint32_t kSlotBytes =
