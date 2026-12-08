@@ -88,7 +88,9 @@ esac
 # load_format / n_layers: 仅跑前 n_layers 层时用 dummy 加载（默认 auto、跑全部层）
 # N_LAYERS>0 时强制 dummy 并通过 hf-overrides 覆盖 num_hidden_layers; 若 config 里带
 # 跨层引用 id (V4.1 的 engram/kv/index/candidate), 一并裁到 < n_layers, 否则 vllm-ascend
-# 侧按悬空 id 取层会越界 (对齐离线侧 tests/models/deepseek_v4_1.py ModelArgs.__post_init__)
+# 侧按悬空 id 取层会越界 (对齐离线侧 tests/models/deepseek_v4_1.py ModelArgs.__post_init__)。
+# V4.1 config.json 把这些字段嵌在 text_config 下, 平铺 override 只落在顶层 config、
+# 到不了模型实际读取的嵌套 text config, 故嵌套时以 text_config dict override 下发。
 n_layers="${N_LAYERS:-0}"
 load_format="${LF:-auto}"
 extra_args=()
@@ -112,18 +114,30 @@ if [ "${n_layers}" -gt 0 ]; then
 import json, sys
 n = int(sys.argv[1])
 cfg = json.load(open(sys.argv[2]))
-ov = {"num_hidden_layers": n}
-if "engram_layer_ids" in cfg:
-    keep = [(i, e) for i, e in zip(cfg.get("engram_layer_ids", []),
-                                   cfg.get("engram_num_embeddings", [])) if i < n]
-    ov["engram_layer_ids"] = [i for i, _ in keep]
-    ov["engram_num_embeddings"] = [e for _, e in keep]
+# V4.1 config.json nests the text-model fields under text_config (see
+# tests/models/deepseek_v4_1.py ModelArgs): flat hf-overrides land on the
+# top-level config and never reach the nested text config the model reads,
+# so when nested the trim goes out as a merged text_config dict override
+# (vllm _apply_dict_overrides updates the nested object in place).
+nested = cfg.get("text_config")
+src = nested if isinstance(nested, dict) else cfg
+trim = {}
+if "engram_layer_ids" in src:
+    keep = [(i, e) for i, e in zip(src.get("engram_layer_ids", []),
+                                   src.get("engram_num_embeddings", [])) if i < n]
+    trim["engram_layer_ids"] = [i for i, _ in keep]
+    trim["engram_num_embeddings"] = [e for _, e in keep]
 for k in ("kv_source_layer_ids", "index_source_layer_ids"):
-    if k in cfg:
-        ov[k] = [i for i in cfg[k] if i < n]
-if cfg.get("candidate_source_layer_id", -1) >= n:
-    srcs = [i for i in cfg.get("index_source_layer_ids", []) if i < n]
-    ov["candidate_source_layer_id"] = max(srcs) if srcs else n - 1
+    if k in src:
+        trim[k] = [i for i in src[k] if i < n]
+if src.get("candidate_source_layer_id", -1) >= n:
+    idx = [i for i in src.get("index_source_layer_ids", []) if i < n]
+    trim["candidate_source_layer_id"] = max(idx) if idx else n - 1
+if nested is not None:
+    trim["num_hidden_layers"] = n
+    ov = {"num_hidden_layers": n, "text_config": {**nested, **trim}}
+else:
+    ov = {"num_hidden_layers": n, **trim}
 print(json.dumps(ov))
 ' "${n_layers}" "${model_path}/config.json") || {
 		echo "错误: 生成裁层 hf-overrides 失败 (${model_path}/config.json)" >&2

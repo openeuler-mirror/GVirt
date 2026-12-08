@@ -1617,7 +1617,7 @@ class Transformer(nn.Module):
         comp_sm, idx_sm, comp_bt, idx_bt = {}, {}, {}, {}
         for ratio in sorted({r for r in ratios if r > 0}):
             storage_bs = bs_comp // ratio
-            rows_per_req = args.max_seq_len // ratio
+            rows_per_req = (args.max_seq_len + ratio - 1) // ratio
             stride = ((rows_per_req + storage_bs - 1) // storage_bs) * storage_bs
             blocks_per_req = stride // storage_bs
             n_blocks = ((start_pos + seqlen) // ratio) - (start_pos // ratio)
@@ -2263,7 +2263,7 @@ class Transformer(nn.Module):
         # <= topk*blockSize, so e2e equivalence is unaffected; this exercises
         # the mode-1/2 dispatch and the candidateSourceLayer role cross-check.
         config.candidate_source_layer = args.candidate_source_layer_id
-        config.candidate_topk_blocks = args.candidate_topk_blocks
+        config.candidate_topk_blocks = args.candidate_topk_blocks if args.candidate_source_layer_id >= 0 else 0
         config.candidate_block_size = args.candidate_block_size
 
         self.xlite_model = Model()
