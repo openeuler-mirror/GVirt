@@ -476,9 +476,12 @@ class Indexer(torch.nn.Module):
         self.compress_ratio = compress_ratio
 
         self.compressor = Compressor(args, compress_ratio, self.head_dim, True)
+        # Ceil: the partial tail block (max_seq_len % ratio != 0) must stay
+        # in-bounds, same convention as the xlite-side pools.
+        comp_rows = (args.max_seq_len + compress_ratio - 1) // compress_ratio
         self.register_buffer(
             "kv_cache",
-            torch.zeros(args.max_batch_size, args.max_seq_len // compress_ratio, self.head_dim, dtype=torch.bfloat16),
+            torch.zeros(args.max_batch_size, comp_rows, self.head_dim, dtype=torch.bfloat16),
             persistent=False,
         )
         self.freqs_cis: torch.Tensor = None
@@ -558,7 +561,11 @@ class Attention(nn.Module):
             else:
                 self.indexer = None
 
-        kv_cache_size = args.window_size + (args.max_seq_len // self.compress_ratio if self.compress_ratio else 0)
+        # Ceil the compressed rows: the partial tail block (max_seq_len %
+        # ratio != 0) must stay in-bounds, same convention as the xlite-side
+        # pools.
+        comp_rows = (args.max_seq_len + self.compress_ratio - 1) // self.compress_ratio if self.compress_ratio else 0
+        kv_cache_size = args.window_size + comp_rows
         self.register_buffer(
             "kv_cache",
             torch.zeros(args.max_batch_size, kv_cache_size, self.head_dim, dtype=torch.bfloat16),
@@ -1476,7 +1483,10 @@ class Transformer(nn.Module):
             state_dim = 2 * coff * args.head_dim
 
             if has_indexer:
-                idx_kv_blocks = _blocks(args.max_seq_len // ratio, bs_indexer_k)
+                # Ceil to pair with prepare_xlite_attnmeta_v2's ceil ratio
+                # stride: floor rows drop the partial tail block (msl % ratio
+                # != 0), which overflows the pool on the last request.
+                idx_kv_blocks = _blocks((args.max_seq_len + ratio - 1) // ratio, bs_indexer_k)
                 idx_state_blocks = _blocks(args.max_seq_len, bs_indexer_state)
                 # indexer-compressor kv_state + score_state; kernel keeps state fp32
                 # regardless of model dtype (same as main `state` below).

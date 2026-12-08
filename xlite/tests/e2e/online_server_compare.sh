@@ -24,16 +24,19 @@ MODELS[moe_quant_a3]="GLM-5.2-w8a8|/mnt/nvme0n1/models/GLM-5.2-w8a8/"
 # glm5_2_dummy: GLM-5.2-w8a8 的 dummy 快速冒烟变体，跑在 910B3(A2) 上、复用 DEFAULT 6 场景（tp=8），
 # dummy 加载只跑前 10 层（N_LAYERS=10）；served_name 加 -dummy 后缀避免与全量混淆
 MODELS[glm5_2_dummy]="GLM-5.2-w8a8-dummy|/mnt/nvme0n1/models/GLM-5.2-w8a8/|10"
+# V4.1 裁层时由 online_api_server.sh 经 hf-overrides 连同跨层 id 一并裁剪 (见其 N_LAYERS 处理)。
+MODELS[glm53_flash_dummy]="GLM-5.3-Flash-w8a8-dummy|/mnt/nvme0n1/models/GLM-5.3-Flash-w8a8/|11"
+MODELS[deepseek_v4_1_dummy]="DeepSeek-V4.1-Flash-w8a8-dummy|/mnt/nvme0n1/models/DeepSeek-V4.1-Flash-1017-w8a8/|7"
 
 # 确定要测试的模型列表
 declare -a TEST_MODELS
 if [ "${MODEL_TYPE}" = "all" ]; then
-    TEST_MODELS=("moe" "moe_quant" "moe_quant_a3" "glm5_2_dummy")
+    TEST_MODELS=("moe" "moe_quant" "moe_quant_a3" "glm5_2_dummy" "glm53_flash_dummy" "deepseek_v4_1_dummy")
 elif [ "${MODEL_TYPE}" = "moe_mix" ]; then
     TEST_MODELS=("moe" "moe_quant")
 elif [ "${MODEL_TYPE}" = "quant" ]; then
     TEST_MODELS=("moe_quant" "moe_quant_a3")
-elif [ "${MODEL_TYPE}" = "moe" ] || [ "${MODEL_TYPE}" = "moe_quant" ] || [ "${MODEL_TYPE}" = "moe_quant_a3" ] || [ "${MODEL_TYPE}" = "glm5_2_dummy" ]; then
+elif [ "${MODEL_TYPE}" = "moe" ] || [ "${MODEL_TYPE}" = "moe_quant" ] || [ "${MODEL_TYPE}" = "moe_quant_a3" ] || [ "${MODEL_TYPE}" = "glm5_2_dummy" ] || [ "${MODEL_TYPE}" = "glm53_flash_dummy" ] || [ "${MODEL_TYPE}" = "deepseek_v4_1_dummy" ]; then
     TEST_MODELS=("${MODEL_TYPE}")
 elif [[ "${MODEL_TYPE}" == *,* ]]; then
     # 逗号分隔的模型列表 (如 moe,glm5_2_dummy): 逐个校验后展开为 TEST_MODELS,
@@ -42,23 +45,25 @@ elif [[ "${MODEL_TYPE}" == *,* ]]; then
     TEST_MODELS=()
     for _m in "${_list[@]}"; do
         if [[ -z "${MODELS[$_m]:-}" ]]; then
-            echo "错误：无效的模型类型 '${_m}'（在逗号列表 '${MODEL_TYPE}' 中），请使用 'moe'、'moe_quant'、'moe_quant_a3' 或 'glm5_2_dummy'"
+            echo "错误：无效的模型类型 '${_m}'（在逗号列表 '${MODEL_TYPE}' 中），请使用 'moe'、'moe_quant'、'moe_quant_a3'、'glm5_2_dummy'、'glm53_flash_dummy' 或 'deepseek_v4_1_dummy'"
             exit 1
         fi
         TEST_MODELS+=("$_m")
     done
 else
-    echo "错误：无效的模型类型 '${MODEL_TYPE}'，请使用 'moe'、'moe_quant'、'moe_quant_a3'、'glm5_2_dummy'、'moe_mix'、'quant' 或 'all'"
+    echo "错误：无效的模型类型 '${MODEL_TYPE}'，请使用 'moe'、'moe_quant'、'moe_quant_a3'、'glm5_2_dummy'、'glm53_flash_dummy'、'deepseek_v4_1_dummy'、'moe_mix'、'quant' 或 'all'"
     echo "用法：$0 [model_type] [output_dir]"
     echo "  model_type（可选，默认 moe）："
-    echo "  moe          - 测试 Qwen3-30B-A3B-Instruct-2507 模型（默认）"
-    echo "  moe_quant    - 测试 Qwen3-30B-A3B-Instruct-2507-w8a8 模型"
-    echo "  moe_quant_a3 - 测试 GLM-5.2-w8a8 模型（全量加载）"
-    echo "  glm5_2_dummy - 测试 GLM-5.2-w8a8 模型（dummy 加载，只跑前 10 层）"
-    echo "  moe_mix      - 测试 moe + moe_quant（量化前后对比）"
-    echo "  quant        - 测试所有量化模型（moe_quant + moe_quant_a3，不含 glm5_2_dummy）"
-    echo "  all          - 测试所有模型（含 glm5_2_dummy）"
-    echo "  <a,b,...>    - 逗号分隔的模型列表，自定义组合（如 moe,glm5_2_dummy）"
+    echo "  moe                 - 测试 Qwen3-30B-A3B-Instruct-2507 模型（默认）"
+    echo "  moe_quant           - 测试 Qwen3-30B-A3B-Instruct-2507-w8a8 模型"
+    echo "  moe_quant_a3        - 测试 GLM-5.2-w8a8 模型（全量加载）"
+    echo "  glm5_2_dummy        - 测试 GLM-5.2-w8a8 模型（dummy 加载，只跑前 10 层）"
+    echo "  glm53_flash_dummy   - 测试 GLM-5.3-Flash-w8a8 模型（dummy 加载，只跑前 11 层）"
+    echo "  deepseek_v4_1_dummy - 测试 DeepSeek-V4.1-Flash-w8a8 模型（dummy 加载，只跑前 7 层）"
+    echo "  moe_mix             - 测试 moe + moe_quant（量化前后对比）"
+    echo "  quant               - 测试所有量化模型（moe_quant + moe_quant_a3，不含 dummy 变体）"
+    echo "  all                 - 测试所有模型（含 dummy 变体）"
+    echo "  <a,b,...>           - 逗号分隔的模型列表，自定义组合（如 moe,glm5_2_dummy）"
     echo "  output_dir（可选）：主输出目录；传入已存在且非空的目录即进入断点续测模式"
     exit 1
 fi
@@ -489,6 +494,8 @@ MODEL_SCENARIO_COUNT[moe]=6
 MODEL_SCENARIO_COUNT[moe_quant]=6
 MODEL_SCENARIO_COUNT[moe_quant_a3]=3
 MODEL_SCENARIO_COUNT[glm5_2_dummy]=6
+MODEL_SCENARIO_COUNT[glm53_flash_dummy]=6
+MODEL_SCENARIO_COUNT[deepseek_v4_1_dummy]=6
 
 # 用于存储每个模型的场景测试结果
 declare -A MODEL_TEST_RESULTS

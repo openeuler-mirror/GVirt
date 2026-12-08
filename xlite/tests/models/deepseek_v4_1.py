@@ -252,6 +252,19 @@ class ModelArgs:
             self.text_config = None
         if not getattr(self, "intermediate_size", None):
             self.intermediate_size = self.moe_intermediate_size
+        # 离线 bench 裁层 (num_hidden_layers < 完整 40) 时, 裁剪范围外的 layer id 会悬空:
+        # 按 self.layers[id] 取层 / C++ model.cpp 校验都会越界。Block range(n_layers) 本
+        # 就不创建裁掉的层, 故过滤掉 >= n_layers 的 id 即可。engram_num_embeddings 与
+        # engram_layer_ids 一一对应, 同步过滤避免索引错位。
+        if self.num_hidden_layers < 40:
+            n = self.num_hidden_layers
+            keep = [(lid, ne) for lid, ne in zip(self.engram_layer_ids, self.engram_num_embeddings) if lid < n]
+            self.engram_layer_ids = tuple(lid for lid, _ in keep)
+            self.engram_num_embeddings = tuple(ne for _, ne in keep)
+            self.kv_source_layer_ids = tuple(i for i in self.kv_source_layer_ids if i < n)
+            self.index_source_layer_ids = tuple(i for i in self.index_source_layer_ids if i < n)
+            if self.candidate_source_layer_id >= n:
+                self.candidate_source_layer_id = -1
 
     # ---- short-name property aliases used by the ported native code ----
     @property
@@ -1604,7 +1617,7 @@ class Transformer(nn.Module):
         comp_sm, idx_sm, comp_bt, idx_bt = {}, {}, {}, {}
         for ratio in sorted({r for r in ratios if r > 0}):
             storage_bs = bs_comp // ratio
-            rows_per_req = args.max_seq_len // ratio
+            rows_per_req = (args.max_seq_len + ratio - 1) // ratio
             stride = ((rows_per_req + storage_bs - 1) // storage_bs) * storage_bs
             blocks_per_req = stride // storage_bs
             n_blocks = ((start_pos + seqlen) // ratio) - (start_pos // ratio)
@@ -2049,16 +2062,25 @@ class Transformer(nn.Module):
             # snapshot below this pins down init_tensor_pool OOM margins exactly.
             pool_size = self.xlite_model.get_tensor_pool_size(dbg=1)
             _free, _tot = torch.npu.mem_get_info()
+            # pool_size 单位是 MB (get_tensor_pool_size 返回 DIV_ROUND_UP(bytes, 1<<20));
+            # 之前误当 bytes 除以 1024**3, 10GiB 的池显示成 0.00GiB, 误导排查。
             print(
                 f"[POOLDBG] rank={self.global_rank} free={_free / 1024**3:.2f}GiB"
-                f" pool_request={pool_size / 1024**3:.2f}GiB",
+                f" pool_request={pool_size / 1024:.2f}GiB ({pool_size} MiB)",
                 flush=True,
             )
             self.xlite_rt.init_tensor_pool(pool_size)
             if self.global_rank == 0:
-                mem = sum(p.element_size() * p.numel() for _, p in self.named_parameters())
+                dev_mem = cpu_mem = 0
+                for _, p in self.named_parameters():
+                    sz = p.element_size() * p.numel()
+                    if p.device.type == "cpu":
+                        cpu_mem += sz
+                    else:
+                        dev_mem += sz
                 print(
-                    f"Memory usage: Model: {mem // 1024 // 1024} MB"
+                    f"Memory usage: Model(NPU): {dev_mem // 1024 // 1024} MB"
+                    f" Model(CPU engram): {cpu_mem // 1024 // 1024} MB"
                     f" KV Cache: {kv_size // 1024 // 1024} MB"
                     f" Tensor pool: {pool_size} MB"
                 )
@@ -2241,7 +2263,7 @@ class Transformer(nn.Module):
         # <= topk*blockSize, so e2e equivalence is unaffected; this exercises
         # the mode-1/2 dispatch and the candidateSourceLayer role cross-check.
         config.candidate_source_layer = args.candidate_source_layer_id
-        config.candidate_topk_blocks = args.candidate_topk_blocks
+        config.candidate_topk_blocks = args.candidate_topk_blocks if args.candidate_source_layer_id >= 0 else 0
         config.candidate_block_size = args.candidate_block_size
 
         self.xlite_model = Model()
@@ -2481,14 +2503,14 @@ class Transformer(nn.Module):
             role = roles[i]
             if role.is_kv_source:
                 comp_storage_bs = bs_comp // ratio
-                comp_rows = args.max_seq_len // ratio
+                comp_rows = (args.max_seq_len + ratio - 1) // ratio
                 comp_blocks = _blocks(comp_rows, comp_storage_bs)
                 comp_kv_by_source[i] = torch.zeros(
                     comp_blocks, comp_storage_bs, head_num, args.head_dim, dtype=dtype, device=device
                 )
                 if role.is_index_source:
                     idx_storage_bs = bs_idx_k // ratio
-                    idx_rows = args.max_seq_len // ratio
+                    idx_rows = (args.max_seq_len + ratio - 1) // ratio
                     idx_blocks = _blocks(idx_rows, idx_storage_bs)
                     idx_k = torch.zeros(
                         idx_blocks,

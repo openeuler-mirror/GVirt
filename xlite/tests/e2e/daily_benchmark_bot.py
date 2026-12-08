@@ -28,7 +28,7 @@ xlite 每日自动化测试机器人
                - blue 环境: 不需要 source /home/env.sh
     --compare-ttft: 启用TTFT指标作为对比指标（默认不比较TTFT）
     --compare-tpot-p99: 启用TPOT P99指标作为对比指标（默认不比较TPOT P99）
-    --online-models: 在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy,
+    --online-models: 在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy/glm53_flash_dummy/deepseek_v4_1_dummy,
                      或预设 moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy)，默认 moe
     --offline-models: 逗号分隔的离线 bench 模型列表 (如 glm5_w8a8,glm53_flash_w8a8,
                       deepseek_v4_w8a8); 不传默认全部
@@ -120,6 +120,9 @@ class OfflineModelConfig:
         n_layers: 离线 bench 裁剪层数 (-> XLITE_N_LAYERS), 仅测性能不关心精度。
         ckpt_dir: checkpoint 目录名 (models_base_path 下子目录)。
         ckpt_env_var: run.sh 函数读取的 ckpt 环境变量名 (如 XLITE_GLM5_W8A8_CKPT)。
+        scenarios: 该模型专属场景列表 (in, out, bs), 可含全局 OFFLINE_BENCH_SCENARIOS 没有
+            的组合 (如 8 卡机以 bs=8 替代全局的 bs=16), None 则用全局 OFFLINE_BENCH_SCENARIOS。
+            用于显存受限模型跳过装不下的场景 (执行与失败核对都按此列表)。
     """
 
     model_name: str
@@ -127,11 +130,17 @@ class OfflineModelConfig:
     n_layers: int
     ckpt_dir: str
     ckpt_env_var: str
+    scenarios: list[tuple[int, int, int]] | None = None
+
+
+def model_scenarios(cfg: OfflineModelConfig) -> list[tuple[int, int, int]]:
+    """模型生效的场景列表: 专属列表优先, 否则全局 OFFLINE_BENCH_SCENARIOS。"""
+    return cfg.scenarios if cfg.scenarios is not None else OFFLINE_BENCH_SCENARIOS
 
 
 # 离线 bench 模型列表: 第一条逐字复现旧单模型行为 (glm5_w8a8/8 层/GLM-5.1-w8a8),
 # 保证旧基线 offline_bench_glm5_w8a8_* 仍匹配。新增模型: GLM-5.3-Flash (11 层)、
-# DeepSeek-V4-Flash-w8a8-mtp (10 层)。DeepSeek-V4.1-Flash-1017-w8a8 (14 层) 暂缓。
+# DeepSeek-V4-Flash-w8a8-mtp (10 层)、DeepSeek-V4.1-Flash-1017-w8a8 (7 层, 8 卡 EP8)。
 OFFLINE_BENCH_MODELS: list[OfflineModelConfig] = [
     OfflineModelConfig(
         model_name="glm5_w8a8",
@@ -153,6 +162,29 @@ OFFLINE_BENCH_MODELS: list[OfflineModelConfig] = [
         n_layers=10,
         ckpt_dir="DeepSeek-V4-Flash-w8a8-mtp",
         ckpt_env_var="XLITE_DEEPSEEK_V4_W8A8_CKPT",
+    ),
+    OfflineModelConfig(
+        model_name="deepseek_v4_1_w8a8",
+        run_func="run_deepseek_v4_1_w8a8",
+        n_layers=7,
+        ckpt_dir="DeepSeek-V4.1-Flash-1017-w8a8",
+        ckpt_env_var="XLITE_DEEPSEEK_V4_1_W8A8_CKPT",
+        scenarios=[
+            (512, 512, 1),
+            (512, 512, 16),
+            (3584, 1536, 1),
+            (3584, 1536, 8),
+            (8192, 1024, 1),
+            (16384, 1536, 1),
+            (32768, 3072, 1),
+            (512, 1, 1),
+            (512, 1, 16),
+            (3584, 1, 1),
+            (3584, 1, 8),
+            (8192, 1, 1),
+            (16384, 1, 1),
+            (32768, 1, 1),
+        ],
     ),
 ]
 # O(1) 查找: parse/glob 函数从文件名提取 model_name 后查 n_layers/iters 等元数据。
@@ -234,7 +266,7 @@ def run_benchmark(model_type: str = "moe", report_subdir: Path | None = None) ->
     执行基准测试脚本
 
     参数:
-        model_type: 模型类型 (moe/moe_quant/moe_quant_a3/glm5_2_dummy/moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy); 原样透传给 online_server_compare.sh
+        model_type: 模型类型 (moe/moe_quant/moe_quant_a3/glm5_2_dummy/glm53_flash_dummy/deepseek_v4_1_dummy/moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy); 原样透传给 online_server_compare.sh
         report_subdir: 报告目录路径。传入则复用, 否则按当前版本+日期新建。
 
     返回:
@@ -334,7 +366,8 @@ def run_offline_bench(
         models = OFFLINE_BENCH_MODELS
     model_names = [c.model_name for c in models]
     log_info(
-        f"开始执行离线 bench 测试 (模型: {', '.join(model_names)}, 场景数/模型: {len(OFFLINE_BENCH_SCENARIOS)})..."
+        f"开始执行离线 bench 测试 (模型: {', '.join(model_names)}, "
+        f"场景数/模型见逐模型日志, 默认 {len(OFFLINE_BENCH_SCENARIOS)})..."
     )
 
     # 检测模型存储设备以确定 models_base_path
@@ -373,11 +406,12 @@ def run_offline_bench(
     try:
         # 外层遍历模型, 内层遍历场景: run.sh 内部 cd 仓根, 故以 XLITE_DIR 为 cwd。
         for cfg in models:
+            scenarios = model_scenarios(cfg)
             log_info(
                 f"离线 bench 模型: {cfg.model_name} (run_func={cfg.run_func}, "
-                f"n_layers={cfg.n_layers}, ckpt={cfg.ckpt_dir})"
+                f"n_layers={cfg.n_layers}, ckpt={cfg.ckpt_dir}, 场景数: {len(scenarios)})"
             )
-            for input_len, output_len, bs in OFFLINE_BENCH_SCENARIOS:
+            for input_len, output_len, bs in scenarios:
                 scenario_tag = f"in{input_len}_out{output_len}_bs{bs}"
                 log_file = report_subdir / f"offline_bench_{cfg.model_name}_{scenario_tag}_{current_date}.log"
                 log_info(
@@ -1551,7 +1585,7 @@ def _collect_offline_failures(report_dir: Path, models: list[OfflineModelConfig]
     扫描离线 bench 产物, 收集未能正常完成的场景。
 
     判据 (与 run_offline_bench 的 "tokens/s" in stdout 对齐):
-    models 中每个模型的 OFFLINE_BENCH_SCENARIOS 每个期望场景都应产出
+    models 中每个模型的生效场景 (model_scenarios: 专属列表或全局) 每个都应产出
     offline_bench_<model>_in<in>_out<out>_bs<bs>_*.log 且含 "tokens/s"。
     日志缺失 (场景未跑/中途崩溃且未落盘) 或不含完成关键字均记为失败;
     不含完成关键字时若日志含显存 OOM 串, 标注为 OOM 以便直接定位根因。
@@ -1565,7 +1599,7 @@ def _collect_offline_failures(report_dir: Path, models: list[OfflineModelConfig]
     failures: list[str] = []
 
     for cfg in models:
-        for input_len, output_len, bs in OFFLINE_BENCH_SCENARIOS:
+        for input_len, output_len, bs in model_scenarios(cfg):
             pattern = f"offline_bench_{cfg.model_name}_in{input_len}_out{output_len}_bs{bs}_*.log"
             logs = list(report_dir.glob(pattern))
             if not logs:
@@ -2229,7 +2263,14 @@ def main():
     # 在线模型校验集合, 与 online_server_compare.sh 的接受范围对齐:
     #   单值: 原子模型 或 预设 (all/moe_mix/quant, 在 shell if/elif 链展开)
     #   逗号列表: 仅原子模型 (预设不可与其它混用, 同 shell 逗号分支行为)
-    _ONLINE_ATOMIC_MODELS = {"moe", "moe_quant", "moe_quant_a3", "glm5_2_dummy"}
+    _ONLINE_ATOMIC_MODELS = {
+        "moe",
+        "moe_quant",
+        "moe_quant_a3",
+        "glm5_2_dummy",
+        "glm53_flash_dummy",
+        "deepseek_v4_1_dummy",
+    }
     _ONLINE_PRESET_MODELS = {"all", "moe_mix", "quant"}
     parser.add_argument(
         "--online-models",

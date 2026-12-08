@@ -572,8 +572,11 @@ void XRuntime::InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uin
                 }
                 std::sort(_distinctCompressRatios.begin(), _distinctCompressRatios.end());
                 for (uint32_t r : _distinctCompressRatios) {
-                    uint32_t maxNBlocks =
-                        static_cast<uint32_t>(maxBatch) * DIV_ROUND_UP(maxSeqLen, r);
+                    const uint32_t perSeqBlocks =
+                        static_cast<uint32_t>(maxBatch * DIV_ROUND_UP(maxSeqLen, r));
+                    const uint32_t budgetBlocks =
+                        static_cast<uint32_t>(DIV_ROUND_UP(maxBatchedTokens, r));
+                    uint32_t maxNBlocks = std::max(perSeqBlocks, budgetBlocks);
                     void *posPtr = nullptr;
                     if (!IsDummyRuntime()) {
                         size_t posSz = static_cast<size_t>(maxNBlocks) * XDtypeBit(INT64) / 8;
