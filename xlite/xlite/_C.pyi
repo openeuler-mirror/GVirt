@@ -2390,11 +2390,10 @@ def silu_and_mul(
             hidden-size byte budget (``n * dtype_size > 38912`` bytes, i.e.
             ``n > 19456`` fp16 / ``n > 9728`` fp32): a wider hidden slice
             would hang the kernel (issue #40), so the host rejects it. bf16
-            has no ``n`` bound (the kernel splits wide rows into UB-sized
-            segments, issue #39); split segment widths that are not 32B
-            multiples leave boundary or tail columns wrong (the bf16
-            variant's pre-existing defect, out of scope for issue #38's
-            host guard).
+            has no ``n`` width bound (wide rows split into UB-sized segments,
+            issue #39), but ``n % 16 != 0`` is rejected: the tail segment's
+            block-rounded copies would drift across row boundaries and past
+            the tensor tail (issue #55).
     """
     ...
 
