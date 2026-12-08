@@ -44,6 +44,35 @@ def test_add(runtime, dtype, seed):
 
 @pytest.mark.parametrize(
     "shape",
+    [(8, 2080), (3, 96), (5, 2064)],
+    ids=lambda x: f"{'x'.join(map(str, x))}",
+)
+@pytest.mark.parametrize("seed", range(4), ids=lambda x: f"seed{x}")
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_add_repeat_envelope_tail(runtime, dtype, seed, shape):
+    """Row widths on the 32B DMA grid but off the 64-lane fp32 repeat envelope.
+
+    The kernel computes over the padded repeat envelope (segment slack
+    absorbs the tail lanes) while the GM load/store windows stay at the
+    32B-rounded row width, so lanes past the row width must never leak into
+    the result.
+    """
+    torch.manual_seed(seed)
+    x = torch.randn(shape, dtype=dtype)
+    y = torch.randn(shape, dtype=dtype)
+    z = torch.empty(shape, dtype=dtype)
+
+    standard = x + y
+
+    torch.npu.synchronize()
+    add(runtime, x, y, z)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(standard, z, atol=1e-5, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "shape",
     [(8, 2041), (13, 999), (1, 17)],
     ids=lambda x: f"{'x'.join(map(str, x))}",
 )
