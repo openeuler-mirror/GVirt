@@ -26,11 +26,12 @@ fp16/fp32 rows at the host before any launch. The misaligned shapes below
 are asserted as host-rejection negatives: exact RuntimeError text, a
 sentinel output left untouched (no device work submitted), and a
 clean-width canary op right after each rejection (stream stays healthy).
-Aligned widths stay value-asserted, including the M=1 / M=410 tile edges
-(the multi-tile M=410 edge runs subprocess-isolated: an aligned M=410
-launch that follows same-process prefix launches can hit a pre-existing
-nondeterministic pipeline race — whole zero rows, repro (2304,1) ->
-(2304,410) fp32 — that predates this PR and is out of scope here).
+Aligned widths stay value-asserted, including the M=1 / M=410 tile edges;
+the multi-tile M=410 edge runs after same-process prefix launches (issue
+#56's repro sequence (2304,1) -> (2304,410) fp32) — the op runs on the
+XRuntime's private stream, so torch-side callers must synchronize the
+current NPU stream before each call (the documented cross-stream input
+contract); with that sync, in-process back-to-back launches are exact.
 
 bf16 width contract (issues #39/#40/#55): the bf16 variant stages each row
 segment in a 30-bytes-per-padded-column UB layout, so its single-segment
@@ -58,7 +59,6 @@ _sync_before_call() before silu_and_mul (fresh-process probe: M=4/19520
 untouched without the sync, exact with it).
 """
 
-import subprocess
 import sys
 
 import pytest
@@ -278,43 +278,73 @@ def test_silu_and_mul_aligned_single_token(runtime, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
-def test_silu_and_mul_aligned_multitile_isolated(dtype):
-    """Aligned M=410 multi-tile edge, subprocess-isolated per dtype (issue #38).
+def test_silu_and_mul_aligned_multitile_inprocess(runtime, dtype):
+    """Aligned M=410 multi-tile edge after same-process prefix launches (issue #56).
 
+    The literal repro sequence — an aligned M=1 launch first, then M=410 —
+    both value-asserted in process, each call preceded by
+    torch.npu.synchronize() per the documented cross-stream input contract.
     m=410 gives every block several tiles — full tokens_per_tile ones
     (8 fp16 / 4 fp32 rows) plus a shrunken tail tile — exercising the
-    ping-pong double buffer. It runs first-op-in-fresh-process: an aligned
-    M=410 launch following same-process prefix launches can hit a
-    pre-existing nondeterministic pipeline race (whole zero rows in about
-    half the runs, repro (2304,1) -> (2304,410) fp32, present on the
-    bit-identical pre-#38 aligned path and out of scope here), while the
-    first-op form is deterministic and exact.
+    ping-pong double buffer.
+
+    Why the per-call sync: the kernel executes on the XRuntime's private
+    stream while the input-producing kernels (torch.randn) run on torch's
+    current NPU stream, and nothing orders the two (issue #56). The first
+    launch in a process is accidentally serialized by the kernel-module
+    load, but later launches race the input producer and can read
+    not-yet-written pages — fresh device pages read as zero, so whole rows
+    come out exactly 0 (silu(0) * 0) and the zeroed region tracks the
+    producer's write frontier at the tensor tail (a known cross-stream
+    behavior, not a kernel bug; ~25% of unsynced repro runs, 5-23 rows).
+    With inputs stable, back-to-back launches are bit-exact — the
+    EVENT_ID0/1 MTE3_MTE2 ping-pong handshake is self-contained across
+    launches. The sequence repeats twice: by the second round the
+    module-load serialization is long gone, so the contract sync, not
+    accidental serialization, is what keeps the values exact.
     """
-    child = (
-        "import torch, torch_npu; "
-        "from xlite._C import Runtime, silu_and_mul; "
-        "torch.manual_seed(1234); "
-        "rt = Runtime(0, size=512); "
-        f"dt = {dtype}; "
-        "dim = 2304; m = 410; "
-        "x = torch.randn(m, dim * 2, dtype=dt, device='npu'); "
-        "y = torch.empty(m, dim, dtype=dt, device='npu'); "
-        "torch.npu.synchronize(); "
-        "silu_and_mul(rt, x, y); "
-        "torch.npu.synchronize(); "
-        "gate = x[..., :dim]; up = x[..., dim:]; "
-        "want = (torch.nn.functional.silu(gate.float()) * up.float()).to(dt); "
-        "diff = (y.float() - want.float()).abs(); "
-        "tol = 2e-5 + 2e-3 * want.float().abs(); "
-        "assert bool((diff <= tol).all()), f'max_err={diff.max().item():.6g}'"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", child],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert proc.returncode == 0, proc.stderr[-500:]
+    dim = 2304
+    for _ in range(2):
+        results = []
+        for m in (1, 410):
+            input = torch.randn(m, dim * 2, dtype=dtype)
+            output = torch.empty(m, dim, dtype=dtype)
+            standard = _silu_mul_reference(input[..., :dim], input[..., dim:], dtype)
+            _sync_before_call()
+            silu_and_mul(runtime, input, output)
+            results.append((standard, output))
+        torch.npu.synchronize()
+        atol, rtol = TOLERANCES[dtype]
+        for standard, output in results:
+            torch.testing.assert_close(standard, output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.float16], ids=lambda x: str(x).removeprefix("torch."))
+def test_silu_and_mul_launch_chain(runtime, dtype):
+    """Same-process launch chain, every launch value-asserted (issue #56).
+
+    [1, 410, 410, 1] on the repro width keeps both the small-M prefix (the
+    literal repro's poisoner) and a multi-tile launch in each role — prefix
+    and warm follower — with fresh inputs per launch and the documented
+    per-call sync contract. The kernel's EVENT_ID0/1 MTE3_MTE2 ping-pong
+    handshake is self-contained across launches (measured: back-to-back
+    launches with stable inputs are bit-exact), so this chain asserts the
+    contract discipline end to end: every launch, in every role, computes
+    exactly.
+    """
+    dim = 2304
+    results = []
+    for m in (1, 410, 410, 1):
+        input = torch.randn(m, dim * 2, dtype=dtype)
+        output = torch.empty(m, dim, dtype=dtype)
+        standard = _silu_mul_reference(input[..., :dim], input[..., dim:], dtype)
+        _sync_before_call()
+        silu_and_mul(runtime, input, output)
+        results.append((standard, output))
+    torch.npu.synchronize()
+    atol, rtol = TOLERANCES[dtype]
+    for standard, output in results:
+        torch.testing.assert_close(standard, output, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize("swiglu_limit", [2.0, 10.0])
