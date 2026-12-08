@@ -30,13 +30,13 @@ group_matmul_##dtype(x, ws, z, deqScales, counts, n, kN, kK, m0, n0, k0,
 | transpose | 标量 | - | bool | 权重是否 `[kK, kN]` 转置存储 |
 | swizzle | 标量 | - | uint64 | tile 遍历 swizzle（host 传 `rt.defaultMatmulSwizzle`，`csrc/op.cpp` 的 `XliteOpGroupMatmul`，关键字 `rt.defaultMatmulSwizzle`） |
 
-Python 调用方式（`tests/kernels/group_matmul.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, []`；`tests/kernels/group_matmul_int8.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, deq_scales_fixpipe`）：
+Python 调用方式（`tests/kernels/test_group_matmul.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, []`；`tests/kernels/test_group_matmul_int8.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, deq_scales_fixpipe`）：
 
 ```python
 group_matmul(rt, x, weights, deq_scales, counts, start, end, out_dim, in_dim, z, weight_nz, transpose)
 ```
 
-浮点路径 `deq_scales` 传 `[]`；int8/int4 路径传每专家的 fixpipe 布局 scale 列表（`[2*kN]` fp32 交错，`tests/kernels/group_matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deq_scale`）。
+浮点路径 `deq_scales` 传 `[]`；int8/int4 路径传每专家的 fixpipe 布局 scale 列表（`[2*kN]` fp32 交错，`tests/kernels/test_group_matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deq_scale`）。
 
 ## 支持的数据类型
 
@@ -69,7 +69,7 @@ dtype 分派在 `csrc/op.cpp` 的 `XliteOpGroupMatmul`（dtype 分派链）：`i
 
 ### int4（W4A8 MSD）路径
 
-W4A8 的完整流水分三级（见 `tests/kernels/group_matmul_int4.py` 的 `w4a8_msd_ref`，CPU 参考实现注释，对应 `XModel::ForwardMoEMSD`）：
+W4A8 的完整流水分三级（见 `tests/kernels/test_group_matmul_int4.py` 的 `w4a8_msd_ref`，CPU 参考实现注释，对应 `XModel::ForwardMoEMSD`）：
 
 1. `unpack_activation`：INT8 `[m, k]` 激活做 floor 分解为 low4（`x & 0x0F - 8`）/high4（`x >> 4`），打包成 `[2m, k/2]` int4 矩阵（行交错）；
 2. 本算子（int4 变体）：per-expert `(low4|high4) [2c, k] x W_int4` → INT32 L0C → fixpipe `VDEQF16` 乘 per-channel deq_scale → FP16 `[2c, n]`（行交错）。kernel 内 `kM = 2 * counts[i]`（`csrc/kernels/group_tile_walker.h` 的 `GroupTileWalker::NextExpert`，关键字 `kM *= 2`，由 `Begin` 的 `int4Packed` 入参启用）、`off` 按翻倍后的 kM 累加，保证 low/high 行与输出行一一交错对齐；

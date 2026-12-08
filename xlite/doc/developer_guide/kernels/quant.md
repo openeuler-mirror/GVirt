@@ -23,7 +23,7 @@ Python 入口 `quant(rt, x, scale_reciprocal, offset, out)`(`csrc/_C.cpp` 的 `Q
 | m | 标量 | - | uint32_t | 行数,host 传 `x.shape[0]` |
 | k | 标量 | - | uint32_t | 列数,host 传 `x.shape[1]` |
 
-测试参考:[tests/kernels/quant.py](../../../tests/kernels/quant.py),覆盖 `[8192, 2048]`、`[20000, 96]`、`[20000, 12288]` 等 18 个多行/单行/kLoop/尾部 tile 场景,与 `torch_npu.npu_quantize` 参考逐位对齐(atol=0, rtol=0);下游组合回归见 [tests/kernels/fused_quant_matmul_dequant.py](../../../tests/kernels/fused_quant_matmul_dequant.py)(融合算子内嵌本类做静态量化级)。
+测试参考:[tests/kernels/test_quant.py](../../../tests/kernels/test_quant.py),覆盖 `[8192, 2048]`、`[20000, 96]`、`[20000, 12288]` 等 18 个多行/单行/kLoop/尾部 tile 场景,与 `torch_npu.npu_quantize` 参考逐位对齐(atol=0, rtol=0);下游组合回归见 [tests/kernels/test_fused_quant_matmul_dequant.py](../../../tests/kernels/test_fused_quant_matmul_dequant.py)(融合算子内嵌本类做静态量化级)。
 
 ## 支持的数据类型
 
@@ -161,4 +161,4 @@ cast 链用 `Cast(CAST_ODD)`(FP32→FP16)→`Cast(CAST_RINT)`(FP16→INT8)两步
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::A_B>(ID)` 与 `PipeBarrier<PIPE_V>()` 逐条平移(V_MTE2/MTE2_V/V_MTE3/MTE3_V 四个方向,事件编排不变) |
 | `set_atomic_none` + `set_mask_norm` + `set_vector_mask(-1,-1)` | `SetAtomicNone()`;mask 两行以 legacy 内建形式恢复(紧跟原子设置)——ConvertInput 为 isSetMask=false 的裸 vconv,依赖入口全 1 mask |
 
-下游消费方不动:`fused_quant_matmul_dequant.h`(已 AscendC)经 `Init`/`TaskTilesInit`/`SetFlags`/`RunTileByIdx`/`WaitFlags` 公开方法驱动本类做融合算子的静态量化级,签名均未变;`quant_dyn.h` 同为 AscendC(见 [quant_dyn.md](quant_dyn.md)),仅 `#include "quant.h"`、不引用其内部成员。验证:`tests/kernels/quant.py` 18/18 场景(atol=0/rtol=0,与迁移前基线一致),`tests/kernels/fused_quant_matmul_dequant.py` 32/32 场景(静态/动态量化两路,基线一致)。
+下游消费方不动:`fused_quant_matmul_dequant.h`(已 AscendC)经 `Init`/`TaskTilesInit`/`SetFlags`/`RunTileByIdx`/`WaitFlags` 公开方法驱动本类做融合算子的静态量化级,签名均未变;`quant_dyn.h` 同为 AscendC(见 [quant_dyn.md](quant_dyn.md)),仅 `#include "quant.h"`、不引用其内部成员。验证:`tests/kernels/test_quant.py` 18/18 场景(atol=0/rtol=0,与迁移前基线一致),`tests/kernels/test_fused_quant_matmul_dequant.py` 32/32 场景(静态/动态量化两路,基线一致)。

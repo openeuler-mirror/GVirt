@@ -30,7 +30,7 @@ Python 入口 `quant_q_c8(rt, q, head_weight, q8, scaled_weights, rotate_scale)`
 
 host 侧检查(`csrc/op.cpp` 的 `XliteOpQuantQC8`):q 必须 BF16 二维、dim 为非零 64 倍数且 ≤ `QUANT_Q_C8_MAX_DIM`、headWeight 与行数一致、`q8.numel == rows * dim`、scaledWeights 与行数一致;`rows == 0` 直接返回。launch 用 `PickMinBlockNum(rt.aivNum, rows)`。
 
-测试参考:[tests/kernels/quant_q_c8.py](../../../tests/kernels/quant_q_c8.py)(dim 64/128/192 × 行数 0/1/17/129/257 × rotateScale {1, 1/√128},零/常量/outlier 行,零/负/大 head_weight,输出 view 双端 guard)。
+测试参考:[tests/kernels/test_quant_q_c8.py](../../../tests/kernels/test_quant_q_c8.py)(dim 64/128/192 × 行数 0/1/17/129/257 × rotateScale {1, 1/√128},零/常量/outlier 行,零/负/大 head_weight,输出 view 双端 guard)。
 
 ## 支持的数据类型
 

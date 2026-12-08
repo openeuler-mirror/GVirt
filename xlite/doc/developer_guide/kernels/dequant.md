@@ -15,7 +15,7 @@
 | m | 标量 | - | uint32_t | 行数，host 侧传 `in.shape[0]` |
 | n | 标量 | - | uint32_t | 列数，host 侧传 `in.numel / in.shape[0]`（`csrc/op.cpp` 的 `XliteOpDeQuant`，关键字 `in.numel / in.shape[0]`） |
 
-Python 调用方式（`tests/kernels/dequant.py` 测试主循环）：`dequant(rt, inout, scales, inout, has_scale)`。
+Python 调用方式（`tests/kernels/test_dequant.py` 测试主循环）：`dequant(rt, inout, scales, inout, has_scale)`。
 
 注意：kernel 实例化中 dtype 模板参数是 fp16 的 `in` 类型；输出固定为 bfloat16_t（`csrc/kernels/dequant.h` 的 `Dequant::Init`，`outUbBuf` 为 `bfloat16_t`）。host 侧 `XliteOpDeQuant` 仅接受 `in.dtype == FP16`（`csrc/op.cpp` 的 `XliteOpDeQuant`，关键字 `in.dtype == FP16`），out 的 dtype 由调用方保证（通常通过 `View(BF16)` / `View(FP16)` 切换，见 `csrc/op.cpp` 的 `XliteOpMatmulDeQuant`，关键字 `out.View(FP16)`）。
 
@@ -138,4 +138,4 @@ GM(fp16 行块) --MTE2: DataCopy(2D burst)--> UB(inUbBuf) --V: Cast--> UB(tmpUbB
 - UB 顶满 100%（196608/196608）原样保留；
 - `scaleGmBuf` 为空时原以三目传 `nullptr` 进 `RunTile`；迁移后统一传 `gm[rowOffset]` 视图（空基址 + 偏移，从不解引用），安全性等价（读取仅发生在 `hasScale` 为真时）。
 
-**验证**：`tests/kernels/dequant.py` 13 个 shape × {无 scale, 有 scale} = 24 场景（含 2D 行批路径 n%16==0 但 n%64!=0 的 5 个 shape），迁移前后均 PASS（0 AssertionError）；下游组合回归 `tests/kernels/fused_quant_matmul_dequant.py` 32/32、`tests/kernels/fused_group_matmul_dequant.py` 36/36 迁移前后均 PASS，`tests/kernels/fusion_operator_matmul_dequant_pipeline.py` 42/42 迁移后 PASS（该测试为加分项，未采集迁移前基线）。
+**验证**：`tests/kernels/test_dequant.py` 13 个 shape × {无 scale, 有 scale} = 24 场景（含 2D 行批路径 n%16==0 但 n%64!=0 的 5 个 shape），迁移前后均 PASS（0 AssertionError）；下游组合回归 `tests/kernels/test_fused_quant_matmul_dequant.py` 32/32、`tests/kernels/test_fused_group_matmul_dequant.py` 36/36 迁移前后均 PASS，`tests/kernels/test_fusion_operator_matmul_dequant_pipeline.py` 42/42 迁移后 PASS（该测试为加分项，未采集迁移前基线）。
