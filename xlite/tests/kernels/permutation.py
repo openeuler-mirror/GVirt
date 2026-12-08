@@ -151,6 +151,23 @@ for n_routed_experts in [160, 256, 384]:
             print(f"torch_npu: {standard_token_sorted}")
             print(f"xlite: {token_sorted}")
 
+        # f32-weights variant (bf16 rows + fp32 weights): exercises the
+        # unpermutation_float kernel; bf16->fp32 upcast of reference is exact.
+        weights_f32 = weights.float()
+        token_sorted_f32w = torch.zeros(BATCH_SIZE, DIM, dtype=dtype, device=x.device)
+        torch.npu.synchronize()
+        unpermutation(rt, experts_sorted, routing_xlite, weights_f32, START, END, token_sorted_f32w, unp_idx)
+        torch.npu.synchronize()
+
+        print(f"n_routed_experts: {n_routed_experts} dtype: bf16+f32w unpermutation executed!")
+
+        try:
+            torch.testing.assert_close(standard_token_sorted, token_sorted_f32w, atol=1e-5, rtol=1e-3)
+        except AssertionError as e:
+            print(f">>>>>\nunpermutation f32w error: {e}\n>>>>>")
+            print(f"torch_npu: {standard_token_sorted}")
+            print(f"xlite: {token_sorted_f32w}")
+
 # Multi-tile stress at 384 experts: n_tokens spans 3 UB-fitted tiles (max_token_tile=3719,
 # 8192 = 2*3719 + 754 tail), exercising permutation1's tile loop + tail beyond the single-tile
 # 384@16 case. Counts-only: the signal that tiling drops/double-counts tokens. Small DIM_MT
