@@ -50,7 +50,7 @@ using namespace AscendC;
 #define UB_BANKGROUP_SIZE 131072   // 128 KB
 #define UB_BANK_CONFLICT_OFFSET 0  // UB_BANKGROUP_ROW_SIZE == VECTOR_REPEAT_BYTESIZE
 #endif
-// Top-of-UB headroom. Both GatherMask pattern-form paths touch it again:
+// Top-of-UB headroom. GatherMask forms that reach above src0:
 // dav_c220's derived dummy src1 (src0 + ONE_REPEAT_BYTE_SIZE * sizeof(T), +4KB
 // for u32) tripped the 507035 address check once it left UB, and dav_3510's
 // software squeeze borrows the top-32B temporary buffer; pattern-form src0
@@ -58,8 +58,9 @@ using namespace AscendC;
 // layouts grow from it). The call sites bind src1 explicitly on dav_c220
 // (deprecated 1:1 form, no derived pointer), and dav_c310's
 // KmGatherMaskDintlv went back to the pattern form (the DINTLV path has no
-// dav-c310-vec lowering), whose count-mode squeeze borrows the top-32B
-// temporary buffer - so the band is live headroom on both arches again.
+// dav-c310-vec lowering), whose count-mode squeeze borrows the
+// top-32B temporary buffer - so the band is live headroom on dav_c310 again;
+// on dav_c220 it only keeps buffer addresses unchanged.
 #define UB_GATHERMASK_GUARD 4096
 #define PINGPONG_BUF_NUM 2
 #define C2_DATABLOCK 64        // The data block size of C2
@@ -452,9 +453,10 @@ __aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ u
 // through the deprecated GatherMask 1:1 form, whose bare vreducev2 reads the
 // ambient register as its window and leaves it untouched (zero side effects -
 // the pinned window before the call doubles as the state for whatever
-// follows). dav_c310's KmGatherMaskDintlv takes its masks as instruction
-// operands and never touches the register, so the register semantics must
-// stay bit-identical for both arches.
+// follows). dav_c310's KmGatherMaskDintlv is the exception: its count-mode
+// squeeze leaves the (0, count) residue, and the helper's trailing
+// full-mask + norm restore returns the register to the caller's pinned
+// state - that restore is load-bearing, not redundant.
 // The 1-arg SetVectorMask<T>(len) public form is NOT used: it special-cases
 // len==typeLen/len>=128 into a full mask (AscendCUtils::SetMask), which
 // differs from this pure bit-mask computation.

@@ -445,9 +445,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // BEGIN: rope
         // DSA indexer K layout is [rope | nope]: RoPE applies to the FIRST rope_dim elements
         // [x0, x2, x4, ...] — pattern 1/2 de-interleave on the src0 (out_float)
-        // window, same fork as the cos/sin split above. Both fork paths exit
-        // with the ambient at the full mask and the Level-2 count APIs below
-        // manage their own masks, so no trailing restore is needed.
+        // window, same fork as the cos/sin split above. c220 keeps the
+        // SetMask(rope_dim) window below and the c310 helper restores the
+        // full mask; the Level-2 count APIs below manage their own masks,
+        // so no trailing restore is needed either way.
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);  // rope_fim must not be 0
         // [x0, x2, x4, ...]

@@ -289,9 +289,9 @@ public:
         MrgSort(sortTmpUb, sortMrgTmpUb, nSortScores / SORT_BLOCK_SIZE, &topSort, topK);
         PipeBarrier<PIPE_V>();
         // Extract the index payload (pattern 2 = odd lanes) and the weights
-        // payload (pattern 1 = even lanes) under the pinned full mask; one
-        // dav_c310 DINTLV load feeds both extractions (reg0 = even/weights,
-        // reg1 = odd/indices). Arch rationale in kernel_macro.h:
+        // payload (pattern 1 = even lanes) under the pinned full mask; on
+        // dav_c310 KmGatherMaskDintlv<true, true> runs both extractions as
+        // separate count-mode squeezes. Arch rationale in kernel_macro.h:
         // KmGatherMask / KmGatherMaskDintlv.
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(indicesTopK, UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)2,
