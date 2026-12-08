@@ -19,8 +19,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
 {
     SetAtomicNone();
     // Raw mask init: the SetMask/SetVectorMask choreography below (the
-    // dav_c220 vreducev2 window pins; the dav_c310 DINTLV path never touches
-    // the register) writes mask values only, mode-sensitively, so pinning
+    // dav_c220 vreducev2 window pins; the dav_c310 count-mode helper leaves a
+    // transient (0, count) residue that its trailing restore clears) writes
+    // mask values only, mode-sensitively, so pinning
     // norm mode up front prevents inheriting a residual count mode left by an
     // earlier kernel on the same core. Every other vector op is a Level-0/
     // Level-2 AscendC call that sets (and, for Level-2, restores) its own mask.
