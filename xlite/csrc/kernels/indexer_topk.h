@@ -1455,7 +1455,8 @@ public:
                     // Same pattern-2 extraction: the index payload lands dense in
                     // out[curr] (member view). Deprecated 1:1 form on dav_c220
                     // (zero mask side effects, src1 = same-address view);
-                    // KmGatherMaskDintlv on dav_c310.
+                    // KmGatherMaskDintlv on dav_c310 (exit with the full mask
+                    // restored).
 #if defined(__DAV_C220_VEC__)
                     KmGatherMask(
                         outUb,

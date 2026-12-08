@@ -19,8 +19,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
 {
     SetAtomicNone();
     // Raw mask init: the SetMask/SetVectorMask choreography below (the
-    // dav_c220 vreducev2 window pins; the dav_c310 DINTLV path never touches
-    // the register) writes mask values only, mode-sensitively, so pinning
+    // dav_c220 vreducev2 window pins; the dav_c310 count-mode helper leaves a
+    // transient (0, count) residue that its trailing restore clears) writes
+    // mask values only, mode-sensitively, so pinning
     // norm mode up front prevents inheriting a residual count mode left by an
     // earlier kernel on the same core. Every other vector op is a Level-0/
     // Level-2 AscendC call that sets (and, for Level-2, restores) its own mask.
@@ -352,10 +353,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
         // [cos(k/(theta^(2t/dim))] / [sin(k/(theta^(2t/dim))] / [x0, x2, x4, ...] /
         // [x1, x3, x5, ...]: pattern 1 (0x5555) takes the even lanes, pattern 2
         // (0xaaaa) the odd lanes - the legacy de-interleave; geometry stays in
-        // 32B block units, 8 blocks per repeat (256B window per register). Both
-        // fork paths leave the mask register untouched and write the dense
-        // prefix; consumers read only the first ropeDim/2 (arch rationale in
-        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+        // 32B block units, 8 blocks per repeat (256B window per register).
+        // Both fork paths write the dense prefix; c220 keeps the
+        // SetMask(ropeDim) window below, while the c310 count-mode squeeze
+        // leaves the (0, count) residue that the helper restores to the
+        // full mask. Consumers read only the first ropeDim/2 (arch rationale
+        // in kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
 #if defined(__DAV_C220_VEC__)
         // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);

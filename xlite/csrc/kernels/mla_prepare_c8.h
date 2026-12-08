@@ -294,7 +294,7 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             PipeBarrier<PIPE_V>();
             // Pattern 1 (0x5555) selects the even lanes, pattern 2 (0xaaaa)
             // the odd lanes - the RoPE de-interleave under the pinned full-mask
-            // ambient. Both fork paths leave the mask register untouched and
+            // ambient. Both fork paths exit with the full mask pinned and
             // write the dense prefix; the count-API Muls below read only
             // [0, ropeDim/2) (arch rationale in kernel_macro.h:
             // KmGatherMask / KmGatherMaskDintlv).
