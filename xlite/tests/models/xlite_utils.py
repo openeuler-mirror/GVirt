@@ -113,9 +113,13 @@ def prepare_xlite_attnmeta_v2(
         # Indexer-K (plane 1, ratio==4 layers only): per-block identity table.
         # slot = bt1[b][row//bs]*bs + row%bs == b*comp_rows_stride + row under
         # the identity layout (comp_rows_stride = comp_blocks_per_req*bs).
+        # Ceil to pair with deepseek_v4.py's ceil-sized indexer-K pool: a floor
+        # stride lets the partial tail block (row == stride when the floor rows
+        # divide idx_bs exactly) land on the next request row 0 for
+        # max_seq_len % r != 0. This CXA branch is V4-only among the importers.
         r = 4
         idx_bs = block_sizes[1]
-        rows_per_req = max_seq_len // r
+        rows_per_req = (max_seq_len + r - 1) // r
         comp_rows_stride = ((rows_per_req + idx_bs - 1) // idx_bs) * idx_bs
         comp_blocks_per_req = comp_rows_stride // idx_bs
         n_blocks_per_req = ((start_pos + seqlen) // r) - (start_pos // r)
