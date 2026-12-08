@@ -1,0 +1,702 @@
+#!/usr/bin/python3
+#
+# Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+# ===============================================================================
+"""
+Bit-exact A/B test for the fused gather_mla_v2 kernel.
+
+Golden: mla_v2(..., dense=True) (the two-op serial route); test:
+gather_mla_v2 (FUSED-ONLY binding -- every batch reaches the tile kernel;
+the serial routing lives in the model call site). Both arms take identical
+inputs and the per-row math is identical, so outputs must match bit-exactly
+(zero tolerance).
+
+Coverage: decode / small prefill / mixed rows / pitched caches / batch 1..16;
+large prefill (thousands of query rows: nGroupRows > 1, phase rotation across
+tile batches, large firstIdx) -- the direct golden fits the pool only up to
+GOLDEN_DIRECT_BYTES, so the largest shapes run the golden row-block-wise
+(one serial call per GOLDEN_BLOCK_ROWS rows, cached_lens shifted by the
+block offset; per-row softmax independence); pool-reuse poison locking the
+zero-fill contracts of both routes.
+
+Collected by the default pytest run; also directly executable:
+``python tests/kernels/test_gather_mla_v2.py``.
+"""
+
+import sys
+import zlib
+from collections.abc import Iterable
+
+import pytest
+import torch
+import torch_npu  # noqa: F401  # torch.npu backend
+
+from tests.models.weight_utils import nd2nz_or_skip
+from xlite._C import gather_mla_v2, mla_v2
+
+BLOCK_SIZE = 128
+# One golden row block for the large-prefill A/B: [rows, topk, rank+rope] of
+# dense workspace per serial call -- 256 rows keeps even topk=2048 at ~604MB,
+# inside the runtime_large pool.
+GOLDEN_BLOCK_ROWS = 256
+# Direct-golden budget: the serial route materializes the whole
+# [total_q, topk, rank+rope] dense cache in one call; shapes above it run in
+# the row-blocked large-prefill test instead.
+GOLDEN_DIRECT_BYTES = 1300 * 1024 * 1024
+
+# model configurations: name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, dtype
+# NOTE: kv_lora_rank must be >= rope_head_dim (the fused kernel binds K/PE
+# positionally with no host-side channel swap; the serial
+# XliteOpGatherSparseKVCache swaps channels to satisfy the device assert, the
+# fused path cannot). The "base" toy config (kv_lora=16 < rope=64) is
+# therefore excluded; real models (dsv3, glm5) satisfy the constraint.
+MODELS = [
+    # Head counts follow the perf benches / PR description (glm5=16, ds_v3=8):
+    # same two geometries, only the labels' head-count pairing is fixed here.
+    ("deepseek_v3", 8, 64, 128, 128, 512, torch.bfloat16),
+    ("glm5", 16, 64, 192, 256, 512, torch.bfloat16),
+]
+
+# Work configurations: (batch, cached_lens, query_lens, [pitched]).
+# Invariant: the per-case topk clamp (topk = min(topk, max(cached + query)))
+# must keep the fused op's %16 DMA-alignment precondition. Entries whose clamp
+# engages (max(cached + query) < 128) are 16-aligned so the clamped width
+# stays aligned; entries above 128 never clamp (their topk is already a
+# multiple of 16). A decode row with an empty or near-empty cache can never
+# satisfy it (its clamped width is 1), so the short-cached entries start at 16
+# candidates.
+WORK = [
+    (1, [111], [1]),  # decode, short cached
+    (1, [4096], [1]),  # decode, mid cached
+    (1, [16384], [1]),  # decode, long cached (sparse gather)
+    (2, [4000] * 2, [1] * 2),  # multi-batch decode
+    (5, [8, 13, 63, 11, 5], [1] * 5),  # mixed short cached (dense template rows)
+    (3, [2047, 8191, 45841], [1] * 3),  # mixed dense/sparse rows
+    (1, [127], [1]),  # exactly-full row boundary (valid == topk == 128)
+    (1, [0], [16]),  # small prefill, empty cache
+    (1, [8191], [5]),  # small prefill, long cached
+    (2, [8191, 127], [3, 3]),  # mixed prefill
+    (3, [99, 8191, 45841], [4, 3, 2]),  # mixed prefill + mixed sparse
+    (1, [127], [1], True),  # pitched cache
+    (2, [4000] * 2, [1] * 2, True),  # pitched multi-batch
+    (3, [2047, 100, 8191], [1, 0, 1]),  # zero-query batch (cursor skips, startLoc slot kept)
+    # Large-batch decode through the tile-level fused kernel (the binding is
+    # fused-only: EVERY case above also reaches the same fused kernel in the
+    # test arm, so the A/B covers fusion at all batch sizes).
+    (12, [2047] * 12, [1] * 12),  # was the old serial/fused routing boundary
+    (16, [4000] * 16, [1] * 16),  # large-batch decode
+    (14, [8191, 127] * 7, [3] * 14),  # large batch + small prefill, mixed sparse/dense rows
+    (16, [4000] * 16, [1] * 16, True),  # pitched paged caches through the tile kernel
+    # fused-route twin of the zero-query case above: a queryLen=0 row inside a
+    # larger batch -- the fused shell's Run() must skip it on both halves
+    # (nGroupRows = 0) while the startLoc slot stays reserved for addressing.
+    (12, [2047] * 11 + [100], [1] * 11 + [0]),
+    # moderate large prefill: multi-row groups / tile-batch phase rotation at
+    # widths the direct golden still affords (the 8192-row chunk at topk=128
+    # also runs here; the row-blocked test cross-validates at topk=1024/2048).
+    (1, [2047], [512]),  # all three topk widths incl. 2048
+    (2, [8191, 127], [4096, 16]),  # mixed large/small rows, large firstIdx
+    (1, [8191], [8192]),  # scaled production chunk (16k ctx), direct golden
+]
+
+TOPK_VALUES = (128, 1024, 2048)
+
+# Large-prefill shapes (thousands of query rows): (work_cfg, topk_list). The
+# row-blocked golden keeps the serial workspace at GOLDEN_BLOCK_ROWS rows per
+# call, so the production topk=2048 is affordable at full 8k-row scale. Every
+# (shape, topk) combo whose direct-golden workspace exceeds the budget in the
+# A/B test above has a row-blocked twin here.
+LARGE_WORK = [
+    ((1, [8191], [8192]), (1024, 2048)),
+    ((1, [2047], [2048]), (1024, 2048)),
+    ((2, [8191, 127], [4096, 16]), (1024, 2048)),
+]
+
+
+def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int]) -> int:
+    query_lens = list(query_lens)
+    cached_lens = list(cached_lens)
+    max_sum = max(a + b for a, b in zip(query_lens, cached_lens))
+    return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+
+def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
+    return x / rms
+
+
+def build_ab_inputs(model_cfg, work_cfg, topk):
+    """Shared fixture for golden (mla_v2 dense) vs fused (gather_mla_v2) A/B.
+
+    Both arms consume the exact same tensors (returned in the dict), so any
+    output divergence isolates to the tile-level fusion. Weights are cast to
+    the production 3-D per-head FRACTAL_NZ layout; the cast entries are None
+    when NZ is unavailable on the container (the caller skips the case --
+    post !703 the kernels detect NZ solely by the format tag, so an untagged
+    weight would fake ND coverage instead).
+    """
+    name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_dtype = model_cfg
+    scale = (nope_head_dim + rope_head_dim) ** -0.5
+    batch, cached_lens_list, query_len_list = work_cfg[:3]
+    pitched = len(work_cfg) > 3 and bool(work_cfg[3])
+    total_query_len = sum(query_len_list)
+    max_num_blocks = max_blocks(query_len_list, cached_lens_list)
+    label = (
+        f"gather_mla_v2 {name} (batch={batch}, cached={cached_lens_list}, "
+        f"query={query_len_list}, pitched={pitched}) topk={topk}"
+    )
+    # Reproducibility: the suite's conftest already seeds per test
+    # (reproducible_rng: torch.manual_seed(crc32(nodeid))); this explicit
+    # per-label seed additionally pins the fixture data so a failing case
+    # reruns with identical inputs even when invoked in isolation.
+    torch.manual_seed(zlib.crc32(label.encode()))
+
+    q_with_qr = torch.randn(total_query_len, n_heads, nope_head_dim + rope_head_dim, dtype=test_dtype)
+    q_with_qr = rms_norm_last_dim(q_with_qr)
+    k_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
+    k_cache = rms_norm_last_dim(k_cache)
+    pe_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+    pe_cache = rms_norm_last_dim(pe_cache)
+    wkvb = torch.randn(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
+    wkvb = wkvb.view(n_heads, nope_head_dim + v_head_dim, kv_lora_rank)
+
+    query_lens = torch.tensor(query_len_list, dtype=torch.int32).flatten()
+    cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
+    query_start_loc = (query_lens.cumsum(0) - query_lens).int()
+    block_tables = (torch.arange(batch)[:, None] * max_num_blocks + torch.arange(max_num_blocks)).to(dtype=torch.int32)
+
+    kvcache_block_num = batch * max_num_blocks
+    if pitched:
+        k_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)[::2]
+        pe_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)[::2]
+    else:
+        k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
+        pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+
+    wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
+    wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
+    # Cast the 3-D (h, t, d) view, NOT a 2-D (h*t, d) reshape: a 3-D cast
+    # yields per-head FRACTAL_NZ fractals concatenated in head order, which is
+    # exactly what einsum's per-head RebindGm (byte offset hIdx * t * d *
+    # sizeof) addresses. The 2-D whole-matrix cast produces a single
+    # column-block-major fractal that only coincides with the per-head layout
+    # when n_heads == 1 (verified: 3-D cast nd-vs-nz max_abs 0.0 vs 39.9 for
+    # 2-D, all four mla_v2 modes). Both arms must run the production weight
+    # layout, else the A/B would compare two identically-mislaid weights.
+    wukT_xlite = nd2nz_or_skip(wukT_xlite, f"{label} wukT")
+    wuv_xlite = nd2nz_or_skip(wuv_xlite, f"{label} wuv")
+
+    # qr split shared by both arms (the bindings take qWithQr + qr and do the
+    # absorb einsum internally)
+    qr_xlite = q_with_qr[..., nope_head_dim:].contiguous()
+
+    # write per-sample KV into the block cache
+    for i in range(batch):
+        qlen = int(query_lens[i].item())
+        clen = int(cached_lens[i].item())
+        current_k = k_cache[i : i + 1, : qlen + clen]
+        current_pe = pe_cache[i : i + 1, : qlen + clen]
+        sample_cache_start = i * max_num_blocks
+        total_len = clen + qlen
+        num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        for block_idx in range(num_blocks_needed):
+            seq_start = block_idx * BLOCK_SIZE
+            seq_end = min((block_idx + 1) * BLOCK_SIZE, total_len)
+            current_seq_len = seq_end - seq_start
+            k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
+            pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
+
+    # generate topk_indices per query position (causal: valid_len = clen + q_idx + 1)
+    topk_rows = []
+    for i in range(batch):
+        qlen = query_len_list[i]
+        clen = cached_lens_list[i]
+        for q_idx in range(qlen):
+            valid_len = clen + q_idx + 1
+            perm = torch.randperm(valid_len)
+            if valid_len < topk:
+                # dense row: pad with the out-of-range position valid_len --
+                # the dummy slots must not be read (locked by the [127] cases)
+                perm = torch.cat([perm, perm.new_full((topk - valid_len,), valid_len)])
+            else:
+                perm = perm[:topk]
+            topk_rows.append(perm)
+    topk_indices = torch.stack(topk_rows)
+    topk_indices, _ = torch.sort(topk_indices, dim=-1)
+    topk_indices = topk_indices.to(dtype=torch.int32)
+
+    # cross-stream race fix: default-stream fills must retire before xlite
+    # computes on the runtime stream
+    torch.npu.synchronize()
+
+    return {
+        "q": q_with_qr.contiguous(),
+        "qr": qr_xlite,
+        "k_cache": k_cache_xlite,
+        "pe_cache": pe_cache_xlite,
+        "wukT": wukT_xlite,
+        "wuv": wuv_xlite,
+        "query_start_loc": query_start_loc,
+        "query_lens": query_lens,
+        "cached_lens": cached_lens,
+        "block_tables": block_tables,
+        "topk_indices": topk_indices,
+        "label": label,
+        "scale": scale,
+        "topk": topk,
+        "nz": wukT_xlite is not None,
+        "n_heads": n_heads,
+        "rope_head_dim": rope_head_dim,
+        "nope_head_dim": nope_head_dim,
+        "v_head_dim": v_head_dim,
+        "kv_lora_rank": kv_lora_rank,
+        "test_dtype": test_dtype,
+        "batch": batch,
+        "total_query_len": total_query_len,
+    }
+
+
+def call_golden(rt, inp, output, *, batch=0, rows=None):
+    """mla_v2(..., dense=True) over the full fixture, or a narrowed row block.
+
+    A row block (sample `batch`, global query rows [rows[0], rows[1])) runs as
+    a standalone single-sample call: per-row causal length is preserved by
+    shifting cached_lens by the block's row offset, and the topk indices stay
+    absolute (they address the shared paged cache). Per-row softmax
+    independence makes the block-by-block concatenation equal to the full
+    golden -- the narrowing was validated against the direct golden during
+    PR verification."""
+    if rows is None:
+        q, qr, qsl = inp["q"], inp["qr"], inp["query_start_loc"]
+        lens, cached, bt, ti = inp["query_lens"], inp["cached_lens"], inp["block_tables"], inp["topk_indices"]
+    else:
+        lo, hi = rows
+        start = int(inp["query_start_loc"][batch].item())
+        clen = int(inp["cached_lens"][batch].item())
+        q = inp["q"][start + lo : start + hi]
+        qr = inp["qr"][start + lo : start + hi]
+        ti = inp["topk_indices"][start + lo : start + hi]
+        qsl = torch.tensor([0], dtype=torch.int32)
+        lens = torch.tensor([hi - lo], dtype=torch.int32)
+        cached = torch.tensor([clen + lo], dtype=torch.int32)
+        bt = inp["block_tables"][batch : batch + 1]
+    mla_v2(
+        rt,
+        q,
+        qr,
+        inp["k_cache"],
+        inp["pe_cache"],
+        inp["wukT"],
+        inp["wuv"],
+        output,
+        qsl,
+        lens,
+        cached,
+        bt,
+        inp["n_heads"],
+        inp["rope_head_dim"],
+        inp["nope_head_dim"],
+        inp["v_head_dim"],
+        inp["kv_lora_rank"],
+        BLOCK_SIZE,
+        1 if rows is not None else inp["batch"],
+        inp["scale"],
+        ti,
+        top_k=inp["topk"],
+        nz=inp["nz"],
+        enable_flash_attention=False,
+        tile_size_of_cached_kv=8192,
+        dense=True,
+    )
+
+
+def call_fused(rt, inp, output):
+    gather_mla_v2(
+        rt,
+        inp["q"],
+        inp["qr"],
+        inp["k_cache"],
+        inp["pe_cache"],
+        inp["wukT"],
+        inp["wuv"],
+        output,
+        inp["query_start_loc"],
+        inp["query_lens"],
+        inp["cached_lens"],
+        inp["block_tables"],
+        inp["topk_indices"],
+        inp["n_heads"],
+        inp["rope_head_dim"],
+        inp["nope_head_dim"],
+        inp["v_head_dim"],
+        inp["kv_lora_rank"],
+        BLOCK_SIZE,
+        inp["batch"],
+        inp["scale"],
+        inp["topk"],
+    )
+
+
+def gather_mla_cases():
+    """One case per (model, work, effective topk).
+
+    The topk clamp mirrors the test protocol: topk = min(topk, max(cached +
+    query)); duplicates are deduped (test_mla.py's mla_cases idiom). Every
+    WORK entry's max(cached+query) is 16-aligned so the fused op's %16
+    DMA-alignment precondition survives the clamp."""
+    for model in MODELS:
+        name = model[0]
+        for i, work_cfg in enumerate(WORK):
+            batch, cached_lens_list, query_len_list = work_cfg[:3]
+            max_sum = max(c + q for c, q in zip(cached_lens_list, query_len_list))
+            work_id = f"b{batch}-q{sum(query_len_list)}-k{max(cached_lens_list)}"
+            for topk in sorted({min(t, max_sum) for t in TOPK_VALUES}):
+                yield pytest.param(model, work_cfg, topk, id=f"{name}-w{i:02d}-{work_id}-topk{topk}")
+
+
+@pytest.mark.parametrize("model,work_cfg,topk", gather_mla_cases())
+def test_gather_mla_v2_dense_ab(runtime_large, model, work_cfg, topk):
+    """Bit-exact A/B: fused tile kernel vs the serial two-op dense route."""
+    batch, cached_lens_list, query_len_list = work_cfg[:3]
+    ws_bytes = sum(query_len_list) * topk * (model[5] + model[2]) * model[6].itemsize
+    if ws_bytes > GOLDEN_DIRECT_BYTES:
+        pytest.skip(
+            f"golden dense workspace {ws_bytes >> 20}MiB exceeds the direct-golden budget "
+            f"({GOLDEN_DIRECT_BYTES >> 20}MiB) -- the row-blocked large-prefill test covers this shape"
+        )
+    inp = build_ab_inputs(model, work_cfg, topk)
+    if not inp["nz"]:
+        pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
+    if inp["wuv"] is None:
+        pytest.skip("FRACTAL_NZ tag unavailable (wuv)")
+
+    output_golden = torch.zeros(inp["total_query_len"], inp["n_heads"], inp["v_head_dim"], dtype=inp["test_dtype"])
+    torch.npu.synchronize()
+    call_golden(runtime_large, inp, output_golden)
+    output_fused = torch.zeros(inp["total_query_len"], inp["n_heads"], inp["v_head_dim"], dtype=inp["test_dtype"])
+    torch.npu.synchronize()
+    call_fused(runtime_large, inp, output_fused)
+    torch.npu.synchronize()
+    # Zero tolerance: the two paths run the same deterministic kernels on the
+    # same inputs (per-row QK/softmax/SV), so any mismatch is a real fusion
+    # bug, not precision noise.
+    torch.testing.assert_close(output_fused, output_golden, atol=0.0, rtol=0.0, msg=inp["label"])
+
+
+def large_prefill_cases():
+    for model in MODELS:
+        for work_cfg, topks in LARGE_WORK:
+            batch, cached_lens_list, query_len_list = work_cfg[:3]
+            for topk in topks:
+                yield pytest.param(
+                    model,
+                    work_cfg,
+                    topk,
+                    id=f"{model[0]}-b{batch}-q{sum(query_len_list)}-k{max(cached_lens_list)}-topk{topk}",
+                )
+
+
+@pytest.mark.parametrize("model,work_cfg,topk", large_prefill_cases())
+def test_gather_mla_v2_large_prefill_ab(runtime_large, model, work_cfg, topk):
+    """Large-prefill A/B at chunked-prefill scale (thousands of query rows).
+
+    The fused arm runs ONE launch over the whole batch -- the row-group /
+    tile-batch machinery (nGroupRows > 1, phase rotation across tile batches,
+    large firstIdx) only engages at this scale. The golden runs row-block-wise
+    (see call_golden) because the full-batch serial workspace would not fit
+    the runtime pool at these shapes."""
+    inp = build_ab_inputs(model, work_cfg, topk)
+    if not inp["nz"]:
+        pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
+    if inp["wuv"] is None:
+        pytest.skip("FRACTAL_NZ tag unavailable (wuv)")
+
+    output_fused = torch.zeros(inp["total_query_len"], inp["n_heads"], inp["v_head_dim"], dtype=inp["test_dtype"])
+    torch.npu.synchronize()
+    call_fused(runtime_large, inp, output_fused)
+    torch.npu.synchronize()
+
+    for i in range(inp["batch"]):
+        qlen = int(inp["query_lens"][i].item())
+        for lo in range(0, qlen, GOLDEN_BLOCK_ROWS):
+            hi = min(lo + GOLDEN_BLOCK_ROWS, qlen)
+            output_block = torch.zeros(hi - lo, inp["n_heads"], inp["v_head_dim"], dtype=inp["test_dtype"])
+            torch.npu.synchronize()
+            call_golden(runtime_large, inp, output_block, batch=i, rows=(lo, hi))
+            torch.npu.synchronize()
+            start = int(inp["query_start_loc"][i].item())
+            torch.testing.assert_close(
+                output_block,
+                output_fused[start + lo : start + hi],
+                atol=0.0,
+                rtol=0.0,
+                msg=f"{inp['label']} golden row block [{lo},{hi}) of sample {i}",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Determinism poison (A -> P -> A pool reuse): the poison run's larger calcLen
+# writes exactly the workspace lanes the victim leaves unwritten, with x100
+# values; the victim's two outputs must stay bit-exact (the dense path relies
+# on read ⊆ write + the softmax's outN = ROUND_UP(calcLen, 4*svk0) zero-fill
+# writeback, never on workspace zeroing). The batch=1 entries victimize the
+# serial dense/flash paths, the batch=16 entry the fused kernel's tile ring
+# (3*ROW_TILE*aicNum rows, a different reuse window than the serial workspace
+# -- clean-workspace A/B does not lock it, mutation-tested). Mutation boundary:
+# removing the outN padding reddens the fused victim (max_abs 608); shrinking
+# the gather write bound does not (the fused reader substitutes the zero
+# buffer) -- that one stays A/B's territory.
+# ---------------------------------------------------------------------------
+
+POISON_MAG = 100.0
+# (batch, cached_victim, qlen, topk, cached_poison, poison_via)
+POISON_CONFIGS = [
+    (1, 5, 8, 72, 205, "dense"),
+    (1, 5, 8, 72, 4096, "flash"),
+    (16, 5, 6, 128, 205, "fused"),
+]
+
+
+def poison_case(model_cfg, batch, cached, q_len, topk, mag):
+    # Same reproducibility contract as build_ab_inputs: seed by the case's
+    # geometry so reruns see identical poison/victim data.
+    torch.manual_seed(zlib.crc32(f"{model_cfg[0]}-b{batch}-c{cached}-q{q_len}-k{topk}".encode()))
+    total_q = batch * q_len
+    total_len = cached + q_len
+    max_num_blocks = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_dtype = model_cfg
+    scale = (nope_head_dim + rope_head_dim) ** -0.5
+    q = torch.randn(total_q, n_heads, nope_head_dim + rope_head_dim, dtype=test_dtype)
+    qr = q[..., nope_head_dim:].contiguous()
+    wkvb = torch.randn(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
+    wkvb = wkvb.view(n_heads, nope_head_dim + v_head_dim, kv_lora_rank)
+    k = torch.randn(batch * max_num_blocks, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1) * mag
+    pe = torch.randn(batch * max_num_blocks, BLOCK_SIZE, rope_head_dim, dtype=test_dtype) * mag
+    wukT = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
+    wuv = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
+
+    ql = torch.full((batch,), q_len, dtype=torch.int32)
+    cl = torch.full((batch,), cached, dtype=torch.int32)
+    qsl = torch.arange(batch, dtype=torch.int32) * q_len
+    bt = torch.zeros(batch, max_num_blocks, dtype=torch.int32)
+    for i in range(batch):
+        bt[i] = torch.arange(i * max_num_blocks, (i + 1) * max_num_blocks)
+    rows = []
+    for _ in range(batch):
+        for _q in range(q_len):
+            pool = torch.randperm(total_len)
+            if total_len < topk:
+                perm = torch.cat([pool[:total_len], pool.new_full((topk - total_len,), total_len - 1)])
+            else:
+                perm = pool[:topk]
+            rows.append(torch.sort(perm)[0])
+    ti = torch.stack(rows).to(torch.int32)
+    out = torch.zeros(total_q, n_heads, v_head_dim, dtype=test_dtype)
+    torch.npu.synchronize()
+    return {
+        "q": q,
+        "qr": qr,
+        "k": k,
+        "pe": pe,
+        "wukT": wukT,
+        "wuv": wuv,
+        "out": out,
+        "qsl": qsl,
+        "ql": ql,
+        "cl": cl,
+        "bt": bt,
+        "ti": ti,
+        "batch": batch,
+        "topk": topk,
+        "n_heads": n_heads,
+        "rope_head_dim": rope_head_dim,
+        "nope_head_dim": nope_head_dim,
+        "v_head_dim": v_head_dim,
+        "kv_lora_rank": kv_lora_rank,
+        "scale": scale,
+    }
+
+
+def poison_run(rt, via, c):
+    if via == "fused":
+        # The victim AND the poison run both traverse the fused kernel (the
+        # binding is fused-only: any batch reaches the tile kernel): the
+        # poison's larger calcLen saturates topk and writes the tile-ring/qk
+        # lanes the victim leaves unwritten, with x100 values.
+        gather_mla_v2(
+            rt,
+            c["q"],
+            c["qr"],
+            c["k"],
+            c["pe"],
+            c["wukT"],
+            c["wuv"],
+            c["out"],
+            c["qsl"],
+            c["ql"],
+            c["cl"],
+            c["bt"],
+            c["ti"],
+            c["n_heads"],
+            c["rope_head_dim"],
+            c["nope_head_dim"],
+            c["v_head_dim"],
+            c["kv_lora_rank"],
+            BLOCK_SIZE,
+            c["batch"],
+            c["scale"],
+            c["topk"],
+        )
+    elif via == "dense":
+        mla_v2(
+            rt,
+            c["q"],
+            c["qr"],
+            c["k"],
+            c["pe"],
+            c["wukT"],
+            c["wuv"],
+            c["out"],
+            c["qsl"],
+            c["ql"],
+            c["cl"],
+            c["bt"],
+            c["n_heads"],
+            c["rope_head_dim"],
+            c["nope_head_dim"],
+            c["v_head_dim"],
+            c["kv_lora_rank"],
+            BLOCK_SIZE,
+            c["batch"],
+            c["scale"],
+            c["ti"],
+            top_k=c["topk"],
+            nz=False,
+            enable_flash_attention=False,
+            tile_size_of_cached_kv=8192,
+            dense=True,
+        )
+    else:
+        empty = torch.zeros(0, dtype=torch.int32)
+        mla_v2(
+            rt,
+            c["q"],
+            c["qr"],
+            c["k"],
+            c["pe"],
+            c["wukT"],
+            c["wuv"],
+            c["out"],
+            c["qsl"],
+            c["ql"],
+            c["cl"],
+            c["bt"],
+            c["n_heads"],
+            c["rope_head_dim"],
+            c["nope_head_dim"],
+            c["v_head_dim"],
+            c["kv_lora_rank"],
+            BLOCK_SIZE,
+            c["batch"],
+            c["scale"],
+            empty,
+            top_k=0,
+            nz=False,
+            enable_flash_attention=True,
+            tile_size_of_cached_kv=c["topk"],
+            dense=False,
+        )
+    torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("model", MODELS, ids=[m[0] for m in MODELS])
+@pytest.mark.parametrize(
+    "poison_cfg",
+    POISON_CONFIGS,
+    ids=[f"b{b}-q{q}-k{k}-p{p}-{v}" for b, _, q, k, p, v in POISON_CONFIGS],
+)
+def test_gather_mla_v2_poison_determinism(runtime_large, model, poison_cfg):
+    batch, cached_victim, q_len, topk, cached_poison, via = poison_cfg
+    victim = poison_case(model, batch, cached_victim, q_len, topk, mag=1.0)
+    poison = poison_case(model, batch, cached_poison, q_len, topk, mag=POISON_MAG)
+    # The victim runs its OWN route (fused configs victimize the fused kernel;
+    # dense/flash configs victimize the serial dense path), so A and A' bracket
+    # the poison on the exact workspace reuse window under lock.
+    victim_via = "fused" if via == "fused" else "dense"
+    poison_run(runtime_large, victim_via, victim)
+    out_a = victim["out"].clone()
+    poison_run(runtime_large, via, poison)
+    poison_run(runtime_large, victim_via, victim)
+    dmax = (victim["out"] - out_a).abs().max().item()
+    assert dmax == 0, (
+        f"stale-lane leak: {model[0]} b={batch} cached={cached_victim} q={q_len} topk={topk} "
+        f"poison={cached_poison}/{via}: A'-A max_abs={dmax}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id,n_heads,rope,nope,kv_lora_rank,topk,msg",
+    [
+        ("zero-topk", 8, 64, 128, 512, 0, "indexTopK must be > 0"),
+        ("topk-over-max", 8, 64, 128, 512, 4096, "should be less than or equal to"),
+        ("topk-unaligned", 8, 64, 128, 512, 100, "must be a multiple of 16"),
+        ("heads-geometry", 126, 64, 192, 512, 128, "no softmax scratch parking room"),
+        ("rank-lt-rope", 8, 128, 128, 64, 128, "cannot swap channels host-side"),
+        ("rank-unaligned", 8, 64, 128, 520, 128, "channel rank should be a multiple of 16"),
+    ],
+)
+def test_gather_mla_v2_host_guards(runtime_large, case_id, n_heads, rope, nope, kv_lora_rank, topk, msg):
+    """The fused op's fail-loud host guards (XliteOpGatherMLAV2, op.cpp):
+    each violating geometry/width throws before the launch."""
+    cached = 16
+    total_q = 1
+    v_head_dim = 128
+    max_num_blocks = (cached + total_q + BLOCK_SIZE - 1) // BLOCK_SIZE
+    q = torch.randn(total_q, n_heads, nope + rope, dtype=torch.bfloat16)
+    qr = q[..., nope:].contiguous()
+    k = torch.randn(max_num_blocks, BLOCK_SIZE, kv_lora_rank, dtype=torch.bfloat16)
+    pe = torch.randn(max_num_blocks, BLOCK_SIZE, rope, dtype=torch.bfloat16)
+    wukT = torch.randn(n_heads, nope, kv_lora_rank, dtype=torch.bfloat16)
+    wuv = torch.randn(n_heads, kv_lora_rank, v_head_dim, dtype=torch.bfloat16)
+    out = torch.zeros(total_q, n_heads, v_head_dim, dtype=torch.bfloat16)
+    qsl = torch.tensor([0], dtype=torch.int32)
+    ql = torch.tensor([total_q], dtype=torch.int32)
+    cl = torch.tensor([cached], dtype=torch.int32)
+    bt = torch.zeros(1, max_num_blocks, dtype=torch.int32)
+    bt[0] = torch.arange(max_num_blocks)
+    # shape only matters up to the guard; indexTopK is checked before use
+    ti = torch.zeros(total_q, max(topk, 16), dtype=torch.int32)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match=msg):
+        gather_mla_v2(
+            runtime_large,
+            q,
+            qr,
+            k,
+            pe,
+            wukT,
+            wuv,
+            out,
+            qsl,
+            ql,
+            cl,
+            bt,
+            ti,
+            n_heads,
+            rope,
+            nope,
+            v_head_dim,
+            kv_lora_rank,
+            BLOCK_SIZE,
+            1,
+            (nope + rope) ** -0.5,
+            topk,
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
