@@ -269,7 +269,7 @@ def main():
         "--online-models",
         type=str,
         default="moe",
-        help="*性能*测试在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy, 预设 moe_mix/quant/all, "
+        help="*性能*测试在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy/glm53_flash_dummy/deepseek_v4_1_dummy, 预设 moe_mix/quant/all, "
         "或逗号列表如 moe,glm5_2_dummy)，默认 moe；仅 bench 模式有效 (透传给 daily_benchmark_bot.py 校验)",
     )
     default_model_args = (

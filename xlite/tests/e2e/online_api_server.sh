@@ -86,7 +86,9 @@ case "${mode}" in
 esac
 
 # load_format / n_layers: 仅跑前 n_layers 层时用 dummy 加载（默认 auto、跑全部层）
-# N_LAYERS>0 时强制 dummy 并通过 hf-overrides 覆盖 num_hidden_layers
+# N_LAYERS>0 时强制 dummy 并通过 hf-overrides 覆盖 num_hidden_layers; 若 config 里带
+# 跨层引用 id (V4.1 的 engram/kv/index/candidate), 一并裁到 < n_layers, 否则 vllm-ascend
+# 侧按悬空 id 取层会越界 (对齐离线侧 tests/models/deepseek_v4_1.py ModelArgs.__post_init__)
 n_layers="${N_LAYERS:-0}"
 load_format="${LF:-auto}"
 extra_args=()
@@ -102,8 +104,33 @@ case "${n_layers}" in
 esac
 if [ "${n_layers}" -gt 0 ]; then
 	load_format="dummy"
-	extra_args+=(--hf-overrides '{"num_hidden_layers": '"${n_layers}"'}')
-	echo "Using ${n_layers} layers"
+	# candidate_source_layer_id 出界时钉到范围内最大的 index source, 而非 -1:
+	# vllm-ascend build_layer_plan 无 >=0 保护, -1 会把 uses_candidate_filter
+	# 全面误开 (mode 2 无发射源); 悬空原值又过不了 xlite C++ 的
+	# candidateSourceLayer 校验。全量模型的 candidate 源本就是 index source。
+	overrides_json=$(python -c '
+import json, sys
+n = int(sys.argv[1])
+cfg = json.load(open(sys.argv[2]))
+ov = {"num_hidden_layers": n}
+if "engram_layer_ids" in cfg:
+    keep = [(i, e) for i, e in zip(cfg.get("engram_layer_ids", []),
+                                   cfg.get("engram_num_embeddings", [])) if i < n]
+    ov["engram_layer_ids"] = [i for i, _ in keep]
+    ov["engram_num_embeddings"] = [e for _, e in keep]
+for k in ("kv_source_layer_ids", "index_source_layer_ids"):
+    if k in cfg:
+        ov[k] = [i for i in cfg[k] if i < n]
+if cfg.get("candidate_source_layer_id", -1) >= n:
+    srcs = [i for i in cfg.get("index_source_layer_ids", []) if i < n]
+    ov["candidate_source_layer_id"] = max(srcs) if srcs else n - 1
+print(json.dumps(ov))
+' "${n_layers}" "${model_path}/config.json") || {
+		echo "错误: 生成裁层 hf-overrides 失败 (${model_path}/config.json)" >&2
+		exit 1
+	}
+	extra_args+=(--hf-overrides "${overrides_json}")
+	echo "Using ${n_layers} layers (hf-overrides: ${overrides_json})"
 fi
 
 python -m vllm.entrypoints.openai.api_server \

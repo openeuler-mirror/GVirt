@@ -28,7 +28,7 @@ xlite 每日自动化测试机器人
                - blue 环境: 不需要 source /home/env.sh
     --compare-ttft: 启用TTFT指标作为对比指标（默认不比较TTFT）
     --compare-tpot-p99: 启用TPOT P99指标作为对比指标（默认不比较TPOT P99）
-    --online-models: 在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy,
+    --online-models: 在线模型类型 (原子 moe/moe_quant/moe_quant_a3/glm5_2_dummy/glm53_flash_dummy/deepseek_v4_1_dummy,
                      或预设 moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy)，默认 moe
     --offline-models: 逗号分隔的离线 bench 模型列表 (如 glm5_w8a8,glm53_flash_w8a8,
                       deepseek_v4_w8a8); 不传默认全部
@@ -266,7 +266,7 @@ def run_benchmark(model_type: str = "moe", report_subdir: Path | None = None) ->
     执行基准测试脚本
 
     参数:
-        model_type: 模型类型 (moe/moe_quant/moe_quant_a3/glm5_2_dummy/moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy); 原样透传给 online_server_compare.sh
+        model_type: 模型类型 (moe/moe_quant/moe_quant_a3/glm5_2_dummy/glm53_flash_dummy/deepseek_v4_1_dummy/moe_mix/quant/all, 或逗号列表如 moe,glm5_2_dummy); 原样透传给 online_server_compare.sh
         report_subdir: 报告目录路径。传入则复用, 否则按当前版本+日期新建。
 
     返回:
@@ -2263,7 +2263,14 @@ def main():
     # 在线模型校验集合, 与 online_server_compare.sh 的接受范围对齐:
     #   单值: 原子模型 或 预设 (all/moe_mix/quant, 在 shell if/elif 链展开)
     #   逗号列表: 仅原子模型 (预设不可与其它混用, 同 shell 逗号分支行为)
-    _ONLINE_ATOMIC_MODELS = {"moe", "moe_quant", "moe_quant_a3", "glm5_2_dummy"}
+    _ONLINE_ATOMIC_MODELS = {
+        "moe",
+        "moe_quant",
+        "moe_quant_a3",
+        "glm5_2_dummy",
+        "glm53_flash_dummy",
+        "deepseek_v4_1_dummy",
+    }
     _ONLINE_PRESET_MODELS = {"all", "moe_mix", "quant"}
     parser.add_argument(
         "--online-models",
