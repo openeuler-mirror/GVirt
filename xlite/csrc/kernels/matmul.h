@@ -310,9 +310,6 @@ private:
                 SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
 
                 WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-                // Bias L1 -> L0
-                // C2(Bias Table Buffer) Size is 1KB
-                // If dst is in C2(Bias Table Buffer), the size of DataBlock is 64B
                 DataCopy(
                     l0BiasBuf, l1BiasBuf,
                     {1,
