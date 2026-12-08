@@ -95,6 +95,54 @@ def is_nz_format(tensor):
     return torch_npu.get_npu_format(tensor) == ACL_FORMAT_FRACTAL_NZ
 
 
+# One-shot NPU SoC-name probe. Cached per process so a whole pytest session
+# queries the driver once. torch_npu itself gates its test suite on this name
+# (torch_npu/testing/common_utils.py's SupportedDevices), so the string is the
+# stable cross-version contract: 'Ascend910_9382', 'Ascend950PR_9599', ...
+_npu_soc_name: str | None = None
+_npu_soc_name_probed = False
+
+
+def npu_soc_name() -> str | None:
+    """Current visible NPU's SoC name (e.g. 'Ascend910_9382'), or None.
+
+    None means the driver query itself failed (deviceless container, broken
+    runtime). Callers treat None as "do not skip": an unidentified SoC must
+    surface the test's real result, not silently swallow it."""
+    global _npu_soc_name_probed, _npu_soc_name
+    if not _npu_soc_name_probed:
+        _npu_soc_name_probed = True
+        try:
+            _npu_soc_name = torch_npu.npu.get_device_name(0)
+        except Exception as e:  # environmental by construction; cache the failure
+            first_line = str(e).strip().splitlines()
+            reason = f"{type(e).__name__}: {first_line[0]}" if first_line else type(e).__name__
+            print(f"npu_soc_name: device-name query failed ({reason}); SoC-aware skips stay inactive")
+    return _npu_soc_name
+
+
+def int4_matmul_skip_reason() -> str | None:
+    """Why the INT4 matmul/group_matmul kernels cannot run here, or None.
+
+    A5 (Ascend950*, dav_3510 / __NPU_ARCH__ 3510): CANN's LoadData 2dv2 rejects
+    int4b_t, so the int4 kernel TUs compile empty and CMake compiles the host
+    INT4 dispatch out (XLITE_DISABLE_INT4_MATMUL) — an INT4 request fails with
+    RuntimeError "... not supported!" instead of running. Bound to the exact
+    Ascend950 prefix (the CMake gate's own SOC_VERSION match) so no other
+    platform's genuine failure can be swallowed. The way back is the A5-native
+    4-bit load path (issue #47 T5).
+    """
+    soc = npu_soc_name()
+    if soc is not None and soc.startswith("Ascend950"):
+        return (
+            f"SoC {soc}: A5 (dav_3510) cube rejects int4b_t loads, so the int4 "
+            "matmul/group_matmul kernels and their host dispatch are compiled out "
+            "(XLITE_DISABLE_INT4_MATMUL) and INT4 requests fail fast with "
+            "'not supported' (issue #47; restore via the T5 A5-native 4-bit load path)"
+        )
+    return None
+
+
 def require_nz_format(tensor, context):
     """Verify the tag right after an NZ cast; report the skip loudly otherwise.
 
