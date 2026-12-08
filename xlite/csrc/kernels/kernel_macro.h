@@ -63,7 +63,13 @@ using namespace AscendC;
 // on dav_c220 it only keeps buffer addresses unchanged.
 #define UB_GATHERMASK_GUARD 4096
 #define PINGPONG_BUF_NUM 2
-#define C2_DATABLOCK 64        // The data block size of C2
+// L1 -> C2 (BiasTable) DataCopy blockLen unit, in bytes. 3510 halves the unit
+// and, unlike the fixpipe path, the dav_3510 compat layer does not rescale it.
+#if __NPU_ARCH__ != 3510
+#define C2_DATABLOCK 64  // The data block size of C2
+#else
+#define C2_DATABLOCK 32
+#endif
 #define FIXPIPE_DATABLOCK 128  // The data block size of fixpipe
 #define FLOAT_MIN -3.4028235e+38
 #define FLOAT_MAX 3.4028235e+38f
