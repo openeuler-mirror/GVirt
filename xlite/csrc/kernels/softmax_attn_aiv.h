@@ -574,7 +574,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
 
             // max
-            ReduceMaxV2(temp, cal, actualCalcLen);
+            ReduceMaxV2(tempLt, calLt, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             // Broadcast the max scalar into a full block via vbrcb instead of scalar ops.
@@ -619,7 +619,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             PipeBarrier<PIPE_V>();
 
             // s = Reduce_sum(EXP)
-            ReduceSumV2(temp, cal, actualCalcLen);
+            ReduceSumV2(tempLt, calLt, actualCalcLen);
             PipeBarrier<PIPE_V>();
 
             if (attnSink != nullptr) {
@@ -1387,10 +1387,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceMaxV2(calcDst, calc, curLen);
+                ReduceMaxV2(calcDstLt, calcLt, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceMax(calcDst, calc, curLen);
+                ReduceMax(calcDstLt, calcLt, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
@@ -1445,10 +1445,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             if (useV2) {
-                ReduceSumV2(calcDst, calc, curLen);
+                ReduceSumV2(calcDstLt, calcLt, curLen);
                 PipeBarrier<PIPE_V>();
             } else {
-                ReduceSum(calcDst, calc, curLen);
+                ReduceSum(calcDstLt, calcLt, curLen);
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));

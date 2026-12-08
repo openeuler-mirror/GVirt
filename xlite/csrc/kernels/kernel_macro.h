@@ -522,6 +522,85 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
 // public SetMaskNorm()/ResetMask(). The tree structure (levels, chunking,
 // iteration order) and all stride/mask arguments are unchanged.
 template <typename Dtype>
+__inline__ __aicore__ void ReduceMaxV3(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
+{
+    constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    constexpr int instPad = VECTOR_MAX_REPEAT * pad;
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    SetMaskNorm();
+
+    uint32_t repeat = DIV_ROUND_UP(dim, pad);
+    if (repeat == 1) {
+        SetMask(dim);
+        WholeReduceMax<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+        ResetMask();
+        return;
+    }
+
+    repeat = dim / pad;
+    // cur ping-pongs between the caller's src and dst windows (tree levels
+    // alternate the working buffer); last holds the odd trailing chunk.
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
+    int lastValid = 0;
+    int remain;
+    uint32_t total = repeat;
+    while (total > 1) {
+        remain = total % 2;
+        repeat = total / 2;
+        if (lastValid != 0 && remain == 0) {
+            repeat = repeat - 1;
+        }
+        if (repeat > VECTOR_MAX_REPEAT) {
+            int instNum = DIV_ROUND_UP(repeat, VECTOR_MAX_REPEAT);
+            for (int i = 0; i < instNum; i++) {
+                int currRepeat = VECTOR_MAX_REPEAT;
+                if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
+                    currRepeat = repeat - i * VECTOR_MAX_REPEAT;
+                }
+                Max<Dtype, false>(dst[i * instPad], cur[i * instPad],
+                                  cur[repeat * pad + i * instPad], fullMask, (uint8_t)currRepeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            }
+        } else {
+            Max<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        }
+
+        if ((lastValid ^ remain) != 0) {
+            if (lastValid != 0) {
+                Max<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                repeat = repeat + 1;
+                lastValid = 0;
+            } else {
+                last = cur[ROUND_DOWN(total, 2) * pad];
+                lastValid = 1;
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        total = repeat + remain;
+        cur = dst;
+    }
+    remain = dim % pad;
+    if (remain != 0) {
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
+            PipeBarrier<PIPE_V>();
+            cur = dst;
+        }
+        SetMask(remain);
+        Max<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+    WholeReduceMax<Dtype, false>(dst, cur, fullMask, 1, 8, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+}
+
+template <typename Dtype>
 __inline__ __aicore__ void ReduceMaxV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
@@ -600,6 +679,83 @@ __inline__ __aicore__ void ReduceMaxV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
         ResetMask();
     }
     WholeReduceMax<Dtype, false>(dstV, cur, fullMask, 1, 8, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+}
+
+template <typename Dtype>
+__inline__ __aicore__ void ReduceSumV3(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
+{
+    constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    constexpr int instPad = VECTOR_MAX_REPEAT * pad;
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    SetMaskNorm();
+
+    uint32_t repeat = DIV_ROUND_UP(dim, pad);
+    if (repeat == 1) {
+        SetMask(dim);
+        WholeReduceSum<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8);
+        ResetMask();
+        return;
+    }
+
+    repeat = dim / pad;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
+    int lastValid = 0;
+    int remain;
+    uint32_t total = repeat;
+    while (total > 1) {
+        remain = total % 2;
+        repeat = total / 2;
+        if (lastValid != 0 && remain == 0) {
+            repeat = repeat - 1;
+        }
+        if (repeat > VECTOR_MAX_REPEAT) {
+            int instNum = DIV_ROUND_UP(repeat, VECTOR_MAX_REPEAT);
+            for (int i = 0; i < instNum; i++) {
+                int currRepeat = VECTOR_MAX_REPEAT;
+                if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
+                    currRepeat = repeat - i * VECTOR_MAX_REPEAT;
+                }
+                Add<Dtype, false>(dst[i * instPad], cur[i * instPad],
+                                  cur[repeat * pad + i * instPad], fullMask, (uint8_t)currRepeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            }
+        } else {
+            Add<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        }
+
+        if ((lastValid ^ remain) != 0) {
+            if (lastValid != 0) {
+                Add<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                repeat = repeat + 1;
+                lastValid = 0;
+            } else {
+                last = cur[ROUND_DOWN(total, 2) * pad];
+                lastValid = 1;
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        total = repeat + remain;
+        cur = dst;
+    }
+    remain = dim % pad;
+    if (remain != 0) {
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
+            PipeBarrier<PIPE_V>();
+            cur = dst;
+        }
+        SetMask(remain);
+        Add<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+    WholeReduceSum<Dtype, false>(dst, cur, fullMask, 1, 1, 1, 8);
 }
 
 template <typename Dtype>
@@ -682,6 +838,69 @@ __inline__ __aicore__ void ReduceSumV3(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
 
 // float16_t: dim <= 32640 (255 * 128), float: dim <= 16320 (255 * 64)
 template <typename Dtype>
+__inline__ __aicore__ void ReduceMaxV2(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
+{
+    constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    SetMaskNorm();
+
+    uint32_t repeat = DIV_ROUND_UP(dim, pad);
+    if (repeat == 1) {
+        SetMask(dim);
+        WholeReduceMax<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+        ResetMask();
+        return;
+    }
+
+    repeat = dim / pad;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
+    int lastValid = 0;
+    int remain;
+    uint32_t total = repeat;
+    while (total > 1) {
+        remain = total % 2;
+        repeat = total / 2;
+        if (lastValid != 0 && remain == 0) {
+            repeat = repeat - 1;
+        }
+        Max<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+
+        if ((lastValid ^ remain) != 0) {
+            if (lastValid != 0) {
+                Max<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                repeat = repeat + 1;
+                lastValid = 0;
+            } else {
+                last = cur[ROUND_DOWN(total, 2) * pad];
+                lastValid = 1;
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        total = repeat + remain;
+        cur = dst;
+    }
+    remain = dim % pad;
+    if (remain != 0) {
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
+            PipeBarrier<PIPE_V>();
+            cur = dst;
+        }
+        SetMask(remain);
+        Max<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+    WholeReduceMax<Dtype, false>(dst, cur, fullMask, 1, 8, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+}
+
+template <typename Dtype>
 __inline__ __aicore__ void ReduceMaxV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
@@ -748,6 +967,69 @@ __inline__ __aicore__ void ReduceMaxV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
 
 // float16_t: dim <= 32640 (255 * 128), float: dim <= 16320 (255 * 64)
 template <typename Dtype>
+__inline__ __aicore__ void ReduceSumV2(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                       uint32_t dim)
+{
+    constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    SetMaskNorm();
+
+    uint32_t repeat = DIV_ROUND_UP(dim, pad);
+    if (repeat == 1) {
+        SetMask(dim);
+        WholeReduceSum<Dtype, false>(dst, src, fullMask, 1, 1, 1, 8);
+        ResetMask();
+        return;
+    }
+
+    repeat = dim / pad;
+    LocalTensor<Dtype> cur = src;
+    LocalTensor<Dtype> orgSrc = src;
+    LocalTensor<Dtype> tail = src[repeat * pad];
+    LocalTensor<Dtype> last;
+    int lastValid = 0;
+    int remain;
+    uint32_t total = repeat;
+    while (total > 1) {
+        remain = total % 2;
+        repeat = total / 2;
+        if (lastValid != 0 && remain == 0) {
+            repeat = repeat - 1;
+        }
+        Add<Dtype, false>(dst, cur, cur[repeat * pad], fullMask, (uint8_t)repeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+
+        if ((lastValid ^ remain) != 0) {
+            if (lastValid != 0) {
+                Add<Dtype, false>(dst[repeat * pad], cur[repeat * 2 * pad], last, fullMask, 1,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                repeat = repeat + 1;
+                lastValid = 0;
+            } else {
+                last = cur[ROUND_DOWN(total, 2) * pad];
+                lastValid = 1;
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        total = repeat + remain;
+        cur = dst;
+    }
+    remain = dim % pad;
+    if (remain != 0) {
+        if (cur.GetPhyAddr() == orgSrc.GetPhyAddr()) {
+            DataCopy(dst, cur, DataCopyParams(1, 8, 1, 1));
+            PipeBarrier<PIPE_V>();
+            cur = dst;
+        }
+        SetMask(remain);
+        Add<Dtype, false>(dst, cur, tail, fullMask, 1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+    WholeReduceSum<Dtype, false>(dst, cur, fullMask, 1, 1, 1, 8);
+}
+
+template <typename Dtype>
 __inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
 {
     constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
@@ -811,6 +1093,76 @@ __inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     WholeReduceSum<Dtype, false>(dstV, cur, fullMask, 1, 1, 1, 8);
 }
 
+// LocalTensor-parameter overloads of the tree-reduction family. The softmax
+// hot loops call these many times per chunk/row; passing the caller-held view
+// (built once outside the loop) keeps the tensor object a single SSA value for
+// the whole loop body. Routing those calls through the raw-pointer form makes
+// every call rebuild the entry views, and under --cce-auto-sync each rebuild
+// arms extra sync words on the scalar pipe (measured +6.4% aiv_scalar on
+// mla_v2 prefill, +3.5% wall on the 8192-token prefill bench). Callers outside
+// the softmax loops (norm/indexer_topk/topk/quant/...) stay on the raw-pointer
+// form, which is neutral there.
+template <typename Dtype>
+__inline__ __aicore__ void ReduceMax(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                     uint32_t dim)
+{
+    Dtype min;
+    uint32_t remain = dim;
+    LocalTensor<Dtype> calc = src;
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+
+    int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    int instPad = VECTOR_MAX_REPEAT * pad;
+    if constexpr (std::is_same<Dtype, half>::value) {
+        min = half(-65504);
+    } else if constexpr (std::is_same<Dtype, float>::value) {
+        min = -3.4028235e+38;
+    }
+
+    uint32_t repeat = DIV_ROUND_UP(remain, pad);
+    SetMaskNorm();
+    if (remain == 1) {
+        SetMask(remain);
+        WholeReduceMax<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8,
+                                     ReduceOrder::ORDER_ONLY_VALUE);
+        PipeBarrier<PIPE_V>();
+    }
+
+    while (remain != 1) {
+        if (repeat == 1) {
+            SetMask(remain);
+        } else {
+            if (remain % pad != 0) {
+                SetMaskFromHighBit(pad, pad - remain % pad);
+                Duplicate<Dtype, false>(calc[ROUND_DOWN(remain, pad)], min, fullMask, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
+            }
+            ResetMask();
+        }
+
+        if (repeat > VECTOR_MAX_REPEAT) {
+            int instNum = DIV_ROUND_UP(repeat, VECTOR_MAX_REPEAT);
+            for (int i = 0; i < instNum; i++) {
+                int currRepeat = VECTOR_MAX_REPEAT;
+                if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
+                    currRepeat = repeat - i * VECTOR_MAX_REPEAT;
+                }
+                WholeReduceMax<Dtype, false>(dst[i * VECTOR_MAX_REPEAT], calc[i * instPad],
+                                             fullMask, currRepeat, 1, 1, 8,
+                                             ReduceOrder::ORDER_ONLY_VALUE);
+            }
+        } else {
+            WholeReduceMax<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8,
+                                         ReduceOrder::ORDER_ONLY_VALUE);
+        }
+        calc = dst;
+        PipeBarrier<PIPE_V>();
+        remain = repeat;
+        repeat = DIV_ROUND_UP(remain, pad);
+    }
+    ResetMask();
+}
+
 template <typename Dtype>
 __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, uint32_t dim)
 {
@@ -867,6 +1219,57 @@ __inline__ __aicore__ void ReduceMax(__ubuf__ Dtype *dst, __ubuf__ Dtype *src, u
                                          ReduceOrder::ORDER_ONLY_VALUE);
         }
         calc = dstV;
+        PipeBarrier<PIPE_V>();
+        remain = repeat;
+        repeat = DIV_ROUND_UP(remain, pad);
+    }
+    ResetMask();
+}
+
+template <typename Dtype>
+__inline__ __aicore__ void ReduceSum(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                     uint32_t dim)
+{
+    uint32_t remain = dim;
+    LocalTensor<Dtype> calc = src;
+    uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+    int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+    int instPad = VECTOR_MAX_REPEAT * pad;
+
+    uint32_t repeat = DIV_ROUND_UP(remain, pad);
+    SetMaskNorm();
+    if (remain == 1) {
+        SetMask(remain);
+        WholeReduceSum<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+    }
+
+    while (remain != 1) {
+        if (repeat == 1) {
+            SetMask(remain);
+        } else {
+            if (remain % pad != 0) {
+                SetMaskFromHighBit(pad, pad - remain % pad);
+                Duplicate<Dtype, false>(calc[ROUND_DOWN(remain, pad)], Dtype(0), fullMask, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
+            }
+            ResetMask();
+        }
+
+        if (repeat > VECTOR_MAX_REPEAT) {
+            int instNum = DIV_ROUND_UP(repeat, VECTOR_MAX_REPEAT);
+            for (int i = 0; i < instNum; i++) {
+                int currRepeat = VECTOR_MAX_REPEAT;
+                if (currRepeat + i * VECTOR_MAX_REPEAT > repeat) {
+                    currRepeat = repeat - i * VECTOR_MAX_REPEAT;
+                }
+                WholeReduceSum<Dtype, false>(dst[i * VECTOR_MAX_REPEAT], calc[i * instPad],
+                                             fullMask, currRepeat, 1, 1, 8);
+            }
+        } else {
+            WholeReduceSum<Dtype, false>(dst, calc, fullMask, (int32_t)repeat, 1, 1, 8);
+        }
+        calc = dst;
         PipeBarrier<PIPE_V>();
         remain = repeat;
         repeat = DIV_ROUND_UP(remain, pad);
