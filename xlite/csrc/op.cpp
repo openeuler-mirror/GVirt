@@ -1010,6 +1010,19 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
             std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / (XDtypeBit(in.dtype) / 8)) +
             "); a wider hidden slice hangs the tile loop (tokens_per_tile == 0, issue #40)");
     }
+    // fp16/fp32 rows must be 32B multiples, else the multi-burst MTE block
+    // copies drift across row boundaries (issue #38; silu_and_mul.md).
+    if ((in.dtype == FP16 || in.dtype == FP32) &&
+        out.shape[1] * (XDtypeBit(in.dtype) / 8) % UB_BLOCK_SIZE != 0) {
+        throw std::runtime_error(
+            std::string(__func__) + ": hidden size (out.shape[1]=" + std::to_string(out.shape[1]) +
+            ") * sizeof(" + XDtypeStr(in.dtype) +
+            ") must be a 32B multiple for the fp16/fp32 "
+            "silu_and_mul row copies, i.e. dim must be a multiple of " +
+            std::to_string(UB_BLOCK_SIZE / (XDtypeBit(in.dtype) / 8)) +
+            " elements; a misaligned row quantizes the MTE block copies' row pitch up to 32B and "
+            "drifts them across row boundaries (issue #38)");
+    }
     launchKernel(rt.aivNum, rt.stream, in.ptr, out.ptr, num.ptr, in.shape[0], out.shape[1],
                  swigluLimit);
 }
