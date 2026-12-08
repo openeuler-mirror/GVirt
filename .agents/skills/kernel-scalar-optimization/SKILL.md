@@ -1,6 +1,6 @@
 ---
 name: kernel-scalar-optimization
-description: xlite 仓库 AscendC 内核开发性能纪律：减少 --cce-auto-sync 影响（DataCopy/DataCopyPad 的存储纪律——position 编译期可见的裸指针成员 + UbView/GmView 使用点视图；GetValue/SetValue 值访问的裸下标与 GM 读喂 MTE 地址的定序字；热路径 helper 的视图构造频度——caller-held view，防每次调用重建触发 scalar 管道成段膨胀）、块几何与掩码入口一次钉置（GetBlockIdx/Num 循环内重读、Level-2 count 形态 4-6 条掩码指令、isSetMask=false 读 caller mask 契约），附同步字增加的判定方法（msprof 管道签名 + 二进制同步字普查）。写新 AscendC 内核、检视算子性能或排查 aiv_scalar/aiv_mte2/.text 膨胀回归时使用。
+description: xlite 仓库 AscendC 内核开发性能纪律：减少 --cce-auto-sync 影响（DataCopy/DataCopyPad 的存储纪律——position 编译期可见的裸指针成员 + UbView/GmView 使用点视图；GetValue/SetValue 值访问的裸下标与 GM 读喂 MTE 地址的定序字；热路径 helper 的视图构造频度——caller-held view，防每次调用重建触发 scalar 管道成段膨胀）、块几何与掩码入口一次钉置（GetBlockIdx/Num 循环内重读、Level-2 count 形态 4-6 条掩码指令、isSetMask=false 读 caller mask 契约），附同步字增加的判定方法（on/off 差分普查 + msprof 管道签名；常数普查为 C220 架构备注，A5/dav-c310 上失效）。写新 AscendC 内核、检视算子性能或排查 aiv_scalar/aiv_mte2/.text 膨胀回归时使用。
 ---
 
 # AscendC 内核开发性能纪律
@@ -117,22 +117,49 @@ mla_v2 aiv_scalar +6.4%/+751µs·call，vec/mte/aic ±1% 内）；e2e 墙钟成�
 
 ### 1.4 如何判断同步字增加
 
-**二进制普查（代码确定性证据）**：
+**on/off 差分普查（两架构通用，代码确定性证据）**：
 
-- aicore ELF 的 .o 用 readelf 解析（objcopy 不识别）；.text 偏移在窄格式 parts[5]；模板实例化
-  弱符号在 `.text.<sym>` 节——**全部求和**，只看 .text 会漏（曾误读 85 词 stub）；
-- 同步字全字匹配 0x40020000/0x40022000/0x40000005；计数器有**事件 ID 半字节翻转假象**
-  （0x40020000↔0x40021000 等），"同步字上升"结论须用 0x4002xxxx 家族口径复核——若家族口径
-  反而下降、.text 词数也降，多为指令流重排的再编码而非新增语义同步；
-- 混合归因时用 stub 二分（置空可疑 helper 看字消失）+ 手工 ccec 单 TU 复编逐位复现 .o 定位
-  来源；跨 worktree 比对注意 .o 内嵌绝对路径（须全局替换）与路径不存在时的静默跳过；
-- 插入点直查：`--cce-auto-sync-log`（配 -g，命令从 `ninja -t commands` 抓非 -E 的 aiv 行）。
+- 同一 auto_gen TU 用构建原 flag 手工 ccec 复编两份：`--cce-auto-sync`（基线，.text 与构建
+  .o 逐位一致，md5 可验）与 `--cce-auto-sync=off`，对 `.text*` 各节做字多重集差分；flags 与
+  per-TU defines 从构建树 `<lib>_aiv_device-prefix/.../device_aiv_obj.dir/flags.make` 取；
+- 差分显著（净字差或镜像对翻转达数十词级，rope 实例 ±70/±54）= 存在 auto-sync 站点；
+  **镜像对翻转**（c220：0x40021000↔0x40023000；c310：1543↔1544_0000、02c6↔02c8_0202、
+  350e↔468e）= 事件 ID 重指派，不是新增语义同步——按翻转对计数，勿按固定常数计数；
+- 骨架两架构一致：aicore ELF 的 .o 用 readelf 解析（objcopy 不识别）；指令为 4 字节字；
+  `.text*` 各节**全部求和**；跨 worktree 比对注意 .o 内嵌绝对路径（须全局替换）与路径不
+  存在时的静默跳过；
+- 混合归因时用 stub 二分（置空可疑 helper 看字消失）+ 消融单个 Set/Wait 对看字消失定位
+  来源；定案门槛同"测量纪律"（差分同向至少两对）。
+
+**C220（dav-c220/910B）环境备注——常数普查口径，仅此架构有效**：
+
+- 同步字全字匹配 0x40020000（set）/0x40022000（wait）/0x40000005；计数器有**事件 ID
+  半字节翻转假象**（0x40020000↔0x40021000 等），"同步字上升"结论须用 0x4002xxxx 家族口径
+  复核——若家族口径反而下降、.text 词数也降，多为指令流重排的再编码而非新增语义同步；
+- `.text` 偏移在窄格式 parts[5]；模板实例化弱符号在 `.text.<sym>` 节——全部求和（曾误读
+  85 词 stub；当前两架构构建 .o 均为单节，多节是历史构建形态）；
+- 插入点直查 `--cce-auto-sync-log`（配 -g，命令从 `ninja -t commands` 抓非 -E 的 aiv 行）。
+
+**A5（dav-c310/950）环境备注——常数普查失效点（2026-12-08 实证）**：
+
+- wait 编码挪位：0x40022000 全库恒 0，真 wait 在 **0x40220000**（top16 0x4022）；set
+  0x40020000 与 0x40000005 同码但覆盖锐减（rope 严格口径 200→0 的假阴性；全库 set
+  1967→428、05 4422→182）——三字与 0x4002xxxx 家族口径在 A5 都会把同步字增加漏报成 0；
+- `--cce-auto-sync-log` 无输出（同 TU c220 有 37 条插入点）；auto-sync ON 可使 .text 反缩
+  （flash_attention/attention 各 -192 词实例）——勿用 .text 膨胀判同步；
+- 常数仍命中的唯一形态 = 真动态 event id + 运行期手写 position（all_gather：`EVENT_ID0+curr`
+  与 `address_.logicPos` 成员赋值），勿据此判断回归；
+- 编码锚点（差分/消融实证）：常量 event id 显式 Set/Wait 对两架构同族——c220 `0702_000X +
+  40a2/40c2_1X04` → c310 `070a_000X + 40a2/40c2_1X14`（差 0x10 arch 位）；c310
+  `SetFlag<MTE3_MTE2>(e0/1)`=070807d7/070807d9（伴随 070803f8/03fa），rope 热循环
+  MTE2_V 对=02c2_0202 + 1541_0000。
 
 **msprof 管道签名（运行时判定入口）**：
 
 - `aiv_scalar_time` 成段上升且 vec/mte/aic 全平（1.3 的构造频度图案——同步字落 scalar）；
 - `aiv_mte2_time` 上升但 DMA 条数/载荷不变（对照 op_summary 的 mte2/mte3 与指令指纹）；
-- `.text` 词数异常膨胀（含死臂）、`aiv_icache_miss_rate` 倍增（0.0066→0.0226 实例）；
+- `.text` 词数异常膨胀（含死臂）、`aiv_icache_miss_rate` 倍增（0.0066→0.0226 实例；
+  A5 上 .text 可反缩，此条仅 c220）；
 - `aiv_time` 有不归属任何管道的段（取指停顿特征）；分布 min/p10/p50/p90 整体平移=结构性。
 
 ## 二、块几何：循环体只读变量
