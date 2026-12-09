@@ -3434,12 +3434,8 @@ void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
         size_t m = rt.currTokens, mPad = ROUND_UP(m, _c.defTpSize);
         XTensor &xPad = rt.GetTensor({mPad, _c.hiddenSize}, embed.dtype, DBG_LOC);
         ForwardParallelEmbed(rt, input, embed, xPad.View(m));
-        // View mutates in place; restore the padded shape before Memset/SP.
+        // View mutates in place; restore the padded shape for the SP loop.
         xPad.View(mPad);
-        // Zero padding rows [m, mPad): the SP loop reads full row slices.
-        if (mPad > m) {
-            xPad.Memset(0, rt.stream, m * _c.hiddenSize);
-        }
         ForwardLayersMhcCommOptimize(rt, xPad, kvCache, freqs, h);
         rt.PutTensor(xPad);
     } else {
@@ -3541,9 +3537,6 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
         XTensor *xPadPtr = &rt.GetTensor({mPad, _c.hiddenSize}, embed.dtype, DBG_LOC);
         aclrtMemcpyAsync(xPadPtr->ptr, input.bytes, input.ptr, input.bytes,
                          ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
-        if (mPad > m) {
-            xPadPtr->Memset(0, rt.stream, m * _c.hiddenSize);
-        }
         std::vector<XTensor> freqs(_c.nLayers, freqsCis);
         ForwardLayersMhcCommOptimize(rt, *xPadPtr, kvCache, freqs, output);
         rt.PutTensor(*xPadPtr);
