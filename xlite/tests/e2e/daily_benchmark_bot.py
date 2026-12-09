@@ -1754,7 +1754,7 @@ def _send_phase_crash_notification(report_dir: Path, receiver: str, phase_name: 
 # parse_offline_bench_report 解析, 与基线同款。
 # 退出码/失败收集只看基线: 前一天缺失 (首次运行/那天没跑) 不算失败、不翻转退出码,
 # 仅在报告里以"无前一天数据"提示。
-_PREV_DAY_DIR_RE = re.compile(r"xlite-[\w.\+]+-(\d{8})$")
+_PREV_DAY_DIR_RE = re.compile(r"xlite-[\w.\+]+-(\d{8})")
 
 
 def get_previous_day_report_dir(current_report_dir: Path) -> tuple[Path | None, str | None]:
@@ -1771,7 +1771,7 @@ def get_previous_day_report_dir(current_report_dir: Path) -> tuple[Path | None, 
     返回:
         (前一天目录路径, 前一天日期串), 不存在返回 (None, None)
     """
-    match = _PREV_DAY_DIR_RE.search(str(current_report_dir.name))
+    match = _PREV_DAY_DIR_RE.fullmatch(current_report_dir.name)
     if not match:
         # 无日期后缀 (如 --report-dir 指向基线目录): 无"今天", 不做前一天对比
         return None, None
@@ -1782,7 +1782,7 @@ def get_previous_day_report_dir(current_report_dir: Path) -> tuple[Path | None, 
     for child in parent.iterdir():
         if not child.is_dir():
             continue
-        m = _PREV_DAY_DIR_RE.search(str(child.name))
+        m = _PREV_DAY_DIR_RE.fullmatch(child.name)
         if not m:
             continue
         day = m.group(1)
