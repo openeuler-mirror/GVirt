@@ -30,7 +30,6 @@ using namespace AscendC;
 #define VECTOR_MAX_NUM_OF_BF16 128   // The maximum num of bfloat16 dtype in one vector repeat
 #define VECTOR_MAX_NUM_OF_INT16 128  // The maximum num of int16 dtype in one vector repeat
 #define VECTOR_MAX_NUM_OF_INT8 256   // The maximum num of int8 dtype in one vector repeat
-#define AIC_CACHE_LINE_SIZE 512
 #define MATMUL_M0_N0_K0_DEFAULT_VALUE ((uint64_t)(-1))
 #if __NPU_ARCH__ != 3510
 // the following is architecture specific (NpuArch 2201)
