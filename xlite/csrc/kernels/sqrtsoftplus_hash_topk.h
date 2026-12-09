@@ -483,8 +483,10 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // weightsTopK /= sum; *= scale. Ends V->S so FillRoutingMap's S-pipe read of indicesTopK
-    // (V-written) is fenced — S-pipe scalar needs a V->S flag; pipe_barrier(PIPE_V) is V-only.
+    // weightsTopK /= sum; *= scale. The trailing V->S release lives at the head of
+    // FillRoutingMap (after its zeroing Duplicates): SetFlag only covers V-pipe
+    // instructions issued before it, so it must sit behind the per-token zeroing
+    // to fence both the topK results and the cleared buffers in one event.
     __aicore__ inline void NormalizeAndScale()
     {
         // Constant-position views over the raw UB members.
@@ -510,12 +512,15 @@ public:
         Muls<float, false>(weightsTopK, weightsTopK, scale, (uint64_t)-1, 1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        SetFlag<HardEvent::V_S>(EVENT_ID0);
     }
 
     // Build sparse weightsSparse[N] + bitmap routingMap. Zeroed per-token (K sparse writes only
-    // touch selected slots), then S-pipe fills from indicesTopK/weightsTopK. wait V->S before the
-    // S read; set S->V after so StageOut's V relay sees the S writes.
+    // touch selected slots), then S-pipe fills from indicesTopK/weightsTopK. The V->S release is
+    // issued AFTER the zeroing Duplicates: SetFlag only covers V-pipe instructions issued
+    // before it, so an earlier release (e.g. NormalizeAndScale's tail) leaves the clears
+    // unfenced — the S-pipe RMW in bitmapSet (|-) can then read the previous token's bitmap
+    // residue before the clear lands and merge stale bits (issue #61, dav_c310). set S->V
+    // after the loop so StageOut's V relay sees the S writes.
     __aicore__ inline void FillRoutingMap()
     {
         // The count envelope (calcRepeat*64 lanes) covers the whole
@@ -526,6 +531,7 @@ public:
         Duplicate<uint32_t, false>(UbView(routingMapUb, fp32BufElems), uint32_t(0), fullMask, 1,
                                    (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < (int)topK; ++i) {
             // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
