@@ -8,7 +8,7 @@ DeepSeek-V4 Hyper-Connection 的 pre-activation **pre sum** 算子(非融合版)
 y[m, hidden] = Σ_h pre[m, h] * xResid[m, h, hidden]      # fp32 累加, bf16 输出
 ```
 
-与 `tests/kernels/hc_pre_sum.py` 中参考实现 `torch.sum(pre.unsqueeze(-1) * x.float(), dim=2)` 一致(亦见 `tests/models/deepseek_v4.py` 的 `hc_pre`)。在拆分模型路径里,门控阶段由 `hc_split_sinkhorn` 完成、pre-sum 阶段由本算子完成;融合路径则由 `hc_act(preSum=1)` 一步完成,二者数学等价(`tests/kernels/hc_pre.py` 覆盖该融合端到端路径)。
+与 `tests/kernels/test_hc_pre_sum.py` 中参考实现 `torch.sum(pre.unsqueeze(-1) * x.float(), dim=2)` 一致(亦见 `tests/models/deepseek_v4.py` 的 `hc_pre`)。在拆分模型路径里,门控阶段由 `hc_split_sinkhorn` 完成、pre-sum 阶段由本算子完成;融合路径则由 `hc_act(preSum=1)` 一步完成,二者数学等价(`tests/kernels/test_hc_pre.py` 覆盖该融合端到端路径)。
 
 ## 输入输出参数
 
@@ -131,11 +131,11 @@ hc_pre 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 
 ### 验证结果(NPU 实测,910B3)
 
-- `tests/kernels/hc_pre_sum.py`(直接 launch `hc_pre_bfloat16_t`,7 个直接场景 + 7 个 premix 路径场景):**14/14 全部通过**,与迁移前基线逐场景一致(y 检查 atol=1e-5/rtol=1e-3,对 bf16 输出而言接近逐位一致);
-- `tests/kernels/hc_pre.py`(`ForwardHcPre` 宿主链路 e2e,走 `hc_act` `preSum=1` 融合路径,不 launch 本内核):4 个场景 × 5 个检查项 **20/20 全部通过**,与迁移前基线一致。
+- `tests/kernels/test_hc_pre_sum.py`(直接 launch `hc_pre_bfloat16_t`,7 个直接场景 + 7 个 premix 路径场景):**14/14 全部通过**,与迁移前基线逐场景一致(y 检查 atol=1e-5/rtol=1e-3,对 bf16 输出而言接近逐位一致);
+- `tests/kernels/test_hc_pre.py`(`ForwardHcPre` 宿主链路 e2e,走 `hc_act` `preSum=1` 融合路径,不 launch 本内核):4 个场景 × 5 个检查项 **20/20 全部通过**,与迁移前基线一致。
 
 ### 预存在缺陷与行为备注
 
 - 无迁移引入的缺陷。UB 各段偏移经 `ROUND_UP(…, 32)` 后天然 32B 对齐,GM↔UB 搬运无对齐问题;非 32B 整倍数的 pre 载入(hcMult=4 时 16B)由 `DataCopyPad` 字节粒度路径正确处理(与迁移前 `align_b16` 原语一致);
 - 调用点已改回 `ConvertInput`/`ConvertOutput`(`kernel_macro.h` 张量化共享 helper)直调:helper 对 float 是空操作,若模板未来实例化 float 等其它 Dtype,升/降精度将不生效——当前唯一实例化 `hc_pre_bfloat16_t`(bf16),无行为差异;
-- 老版本 `hc_pre.py` 曾因环境性 OOM 重试一次后全过(共享 NPU,非内核问题)。
+- 老版本 `hc_pre.py`(现 `test_hc_pre.py`)曾因环境性 OOM 重试一次后全过(共享 NPU,非内核问题)。

@@ -1408,7 +1408,7 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         // topK + swaSegWidth elements; keep the SWA segment inside the
         // MAX_SWA_SEG_WIDTH budget (see kernel_param.h). The row width itself
         // (swaSegWidth + per-row compress len) is enforced by the Python layer
-        // (tests/kernels/cxa.py max_row <= MAX_SOFTMAX_PINGPONG_LEN) and
+        // (tests/kernels/test_cxa.py max_row <= MAX_SOFTMAX_PINGPONG_LEN) and
         // cannot be checked here (per-row, lens-dependent); topK==0 rows go
         // through the row-tolerant RunAivSoftmaxLong instead.
         if (swaSegWidth > MAX_SWA_SEG_WIDTH) {

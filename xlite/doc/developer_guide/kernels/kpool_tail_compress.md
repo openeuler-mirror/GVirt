@@ -144,7 +144,7 @@ compress 读 ring 的历史行、spill 覆写同一批 ring 行,二者通过同 
 | GM↔UB 单 burst 搬运 | `DataCopy` + `DataCopyParams(1, nBlocks, 0, 0)` | `lenBurst` 仍以 32B 块计(nBlocks = `DIV_ROUND_UP(bytes, 32)`),与原 `copy_gm_to_ubuf` 位实参一一对应;本算子无需 `DataCopyPad`(host 强制 headDim % 64 == 0,全部地址/长度 32B 对齐) |
 | `set_mask_norm` + `set_vector_mask(-1,-1)` 全局初始化 | 保留(两个类的 `Init` 内、`SetAtomicNone()` 之后) | 入口把掩码模式钉死为 bit 模式 + 全 1 掩码,防止同核上一内核残留 count 模式使后续位掩码被误读为计数 |
 
-迁移前后 `tests/kernels/kpool_tail_compress_chain.py` 全部 13 场景(3 dtype × S3A/S3A-PITCHED/S3B/S3A-D256 + headDim 对齐拒绝)逐场景误差值一致,数值逐位不变。
+迁移前后 `tests/kernels/test_kpool_tail_compress_chain.py` 全部 13 场景(3 dtype × S3A/S3A-PITCHED/S3B/S3A-D256 + headDim 对齐拒绝)逐场景误差值一致,数值逐位不变。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

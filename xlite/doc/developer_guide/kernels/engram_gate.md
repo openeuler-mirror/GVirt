@@ -38,7 +38,7 @@ caller 负责在 kernel 之外把 hidden 派生到 original 基(对 rotated chec
 
 ## 输入输出参数
 
-Python 侧调用(`xlite/_C.pyi`,测试 `tests/kernels/engram_gate.py` 的 `engram_gate(...)` 调用(关键字 `engram_gate(rt, hidden, kv=`)):
+Python 侧调用(`xlite/_C.pyi`,测试 `tests/kernels/test_engram_gate.py` 的 `engram_gate(...)` 调用(关键字 `engram_gate(rt, hidden, kv=`)):
 
 ```python
 engram_gate(
@@ -74,7 +74,7 @@ kv[t] = key[t,0:DIM] | key[t,1:DIM] | ... | key[t,HC-1:DIM] | value[t,:DIM]
 - value 是 **shared across ALL branches**(逻辑 `[T, DIM]`,broadcast 到 `[T, HC, DIM]` 经 `gate[t,b]*value[t]`)。
 - 指针算术:`gmKey = kv + t*(HC+1)*DIM + branch*DIM`(per-branch 偏移);`gmVal = kv + t*(HC+1)*DIM + HC*DIM`(固定尾部,所有 branch 共用同一行 value)。value 不随 branch 变是省带宽的关键。
 
-对应 triton kernel(`engram_gate.py:34-48`)第 47 行 `value = load(kv + token*stride + HC*DIM + col)`,以及测试 oracle(`tests/kernels/engram_gate.py:38`)的 `kv[:, HC*DIM:]` 取 `[T, DIM]`。
+对应 triton kernel(`engram_gate.py:34-48`)第 47 行 `value = load(kv + token*stride + HC*DIM + col)`,以及测试 oracle(`tests/kernels/test_engram_gate.py` 的 `torch_engram_gate`)的 `kv[:, HC * DIM :]` 取 `[T, DIM]`。
 
 ## 每个 work item 的量
 
@@ -128,7 +128,7 @@ hh=Σh²  kk=Σkey²  hk=Σ(h·(qw·kw)·key)  rstdH rstdK rstd dot mag gate
 
 ## 测试
 
-`tests/kernels/engram_gate.py` 以纯 torch oracle(`torch_engram_gate` / `torch_engram_gate_rotated`,镜像 `engram_gate.py:34-48` 的未融合 FP32 顺序)做验收,`rtol=1e-2, atol=1e-3`,覆盖:
+`tests/kernels/test_engram_gate.py` 以纯 torch oracle(`torch_engram_gate` / `torch_engram_gate_rotated`,镜像 `engram_gate.py:34-48` 的未融合 FP32 顺序)做验收,`rtol=1e-2, atol=1e-3`,覆盖:
 
 - **unrotated 路径**(`hidden_residual` 省略 → nullptr → alias hidden,退化为仅 AIV 单 hidden 参考实现):`run_test`,case 覆盖 decode(T=1)、prefill(T=8, 41)、小 DIM=128 reduce sanity,bf16 only。
 - **rotated 路径**(distinct hidden vs hidden_residual,mirrors `value_projection_rotated`):`run_test_rotated`,构造 un-rotated hidden(`hidden_rot @ rot`)与 rotated residual 两个独立张量喂给 kernel。
@@ -153,4 +153,4 @@ hh=Σh²  kk=Σkey²  hk=Σ(h·(qw·kw)·key)  rstdH rstdK rstd dot mag gate
 | `set_atomic_none` + `set_mask_norm` + `set_vector_mask` | `SetAtomicNone()` + 恢复 `set_mask_norm`/`set_vector_mask` 入口两行(r11 补恢复,紧跟 `SetAtomicNone()`) | 基线另有 2 处循环内 `set_vector_mask` 窗口恢复行,迁移后语义由 Level-2 count API 自管,不再恢复 |
 | `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | (token,branch) grid-stride 轮转不变 |
 
-验证:`tests/kernels/engram_gate.py` 迁移前后 46 项(unrotated 30 + rotated 12 + negative 4)PASS 日志逐行一致。另做位级 A/B:同 seed 输入下基线(81de42ea CCE)与迁移后二进制在 9 个代表场景(unrotated alias/nullopt × T=1/8/41 × D=128/5120、rotated all/none/partial)输出 `torch.equal` 逐位一致,迁移后二进制两次独立构建的输出亦逐位一致。注意 A/B dump 脚本必须在 launch 前后 `torch.npu.synchronize()`(与测试文件一致):kernel 跑在 xlite `rt.stream` 上,漏掉同步会读到 torch 流上尚未落地的输入(如 mask 未清零),得到随会话时序漂移的假性"不一致",与内核无关。
+验证:`tests/kernels/test_engram_gate.py` 迁移前后 46 项(unrotated 30 + rotated 12 + negative 4)PASS 日志逐行一致。另做位级 A/B:同 seed 输入下基线(81de42ea CCE)与迁移后二进制在 9 个代表场景(unrotated alias/nullopt × T=1/8/41 × D=128/5120、rotated all/none/partial)输出 `torch.equal` 逐位一致,迁移后二进制两次独立构建的输出亦逐位一致。注意 A/B dump 脚本必须在 launch 前后 `torch.npu.synchronize()`(与测试文件一致):kernel 跑在 xlite `rt.stream` 上,漏掉同步会读到 torch 流上尚未落地的输入(如 mask 未清零),得到随会话时序漂移的假性"不一致",与内核无关。

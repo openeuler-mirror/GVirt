@@ -32,7 +32,7 @@ MIN_DENSE_BLOCK_SIZE = 32
 
 
 # Local copies of the SFA-C8 helper math, formerly imported from the sibling
-# gather_sparse_kv_cache_c8.py script (itself pending test_*.py migration).
+# gather_sparse_kv_cache_c8.py script (now test_gather_sparse_kv_cache_c8.py).
 def quantize(latent, pe):
     latent_dim = latent.shape[-1]
     q, scale = torch_npu.npu_dynamic_block_quant(

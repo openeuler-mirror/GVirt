@@ -255,7 +255,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 计数语义:向量化 count 全部取原 repeat 包络(包络≥精确值,尾部 lane 的 UB 残留行为与迁移前一致,GM 写回恒为字节精确);`SetMask(count)` 窗口折叠为精确 count;RoPE/LayerNorm 的行距/广播步长指令保持 Level-0 原步长。迁移前后 GM 字节逐位一致。
 
-验证:`tests/kernels/indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness;日志 `agent_log_scripts/ascendc_migration/indexer_prepare_c8/`,含单场景 probe 复现死锁与修复的完整过程)。
+验证:`tests/kernels/test_indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/test_indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness;日志 `agent_log_scripts/ascendc_migration/indexer_prepare_c8/`,含单场景 probe 复现死锁与修复的完整过程)。
 
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 

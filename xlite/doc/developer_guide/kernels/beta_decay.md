@@ -27,7 +27,7 @@ Python 入口 `beta_decay(rt, b, a, A_log, dt_bias, beta, g, bsz, seqlen, num_v_
 | seqlen | 标量 | - | uint32_t | 序列长度;总行数 = bsz × seqlen |
 | num_v_heads | 标量 | - | uint32_t | v head 数(每行元素数) |
 
-测试参考:[tests/kernels/beta_decay.py](../../../tests/kernels/beta_decay.py):batch 1~8 × seq_len 2^0~2^12 × fp32/fp16/bf16 全组合,与 `torch.sigmoid` / `-A_log.exp() * F.softplus(a + dt_bias)` 对比。
+测试参考:[tests/kernels/test_beta_decay.py](../../../tests/kernels/test_beta_decay.py):batch 1~8 × seq_len 2^0~2^12 × fp32/fp16/bf16 全组合,与 `torch.sigmoid` / `-A_log.exp() * F.softplus(a + dt_bias)` 对比。
 
 ## 支持的数据类型
 
@@ -134,4 +134,4 @@ fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `Cast`(f1
 当 activation 为 BF16/FP16 且 g 输出为 FP32 时，host 选择 `beta_decay_native_*`。
 beta 保留 activation dtype；A_log 和 dt_bias 可分别为 activation dtype 或 FP32，
 按真实 dtype 读取。原同精度入口保留，FP32 activation 使用原 FP32 实例。
-`tests/kernels/beta_decay_native.py` 覆盖这些组合。
+`tests/kernels/test_beta_decay.py` 的 `test_beta_decay_native` 覆盖这些组合。

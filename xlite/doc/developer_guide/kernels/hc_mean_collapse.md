@@ -8,7 +8,7 @@ GLM-5.3-Flash MHC(Multi-Hyper-Connection)多流均值坍缩算子(无权重版),
 y[m, j] = (1 / hcMult) * Σ_{h=0}^{hcMult-1} x[m, h*hidden + j]
 ```
 
-累加在 fp32 中完成(与 PyTorch bf16 `.mean()` 内部上转型为 fp32 的行为一致,见 `tests/kernels/hc_mean_collapse.py` 的参考实现 `x.view(m, hc_mult, hidden).float().mean(dim=1)`),最后转回输入 dtype。每流缩放因子 `1/hcMult` 被折叠进 Axpy 累加器(迁移前为 vaxpy),无需单独的 Muls 遍。
+累加在 fp32 中完成(与 PyTorch bf16 `.mean()` 内部上转型为 fp32 的行为一致,见 `tests/kernels/test_hc_mean_collapse.py` 的参考实现 `x.view(m, hc_mult, hidden).float().mean(dim=1)`),最后转回输入 dtype。每流缩放因子 `1/hcMult` 被折叠进 Axpy 累加器(迁移前为 vaxpy),无需单独的 Muls 遍。
 
 ## 输入输出参数
 
@@ -133,7 +133,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 ### 验证结果(NPU 实测,910B3)
 
-- `tests/kernels/hc_mean_collapse.py`:bf16/fp16 各 4 个计算场景(m∈{1,4,8}×hcMult=4×hidden=4096、m=2×hcMult=2×hidden=128)+ 2 个 host 拒绝场景,**ALL PASS**,与迁移前基线逐场景一致;
+- `tests/kernels/test_hc_mean_collapse.py`:bf16/fp16 各 4 个计算场景(m∈{1,4,8}×hcMult=4×hidden=4096、m=2×hcMult=2×hidden=128)+ 2 个 host 拒绝场景,**ALL PASS**,与迁移前基线逐场景一致;
 - **逐位一致性探针**:固定 seed 下 6 个场景(m=3/hcMult=4/hidden=4096 双 dtype、m=2/hcMult=5/hidden=4096 双 dtype 覆盖 totalRep=320 的 255+65 chunk 余数、m=2/hcMult=2/hidden=128 双 dtype)在迁移前后两套二进制下的输出 **md5 完全一致**(`agent_log_scripts/ascendc_migration/hc_mean_collapse/out_baseline.bin` vs `out_after.bin`,cmp 无差异)。
 
 ### 预存在缺陷

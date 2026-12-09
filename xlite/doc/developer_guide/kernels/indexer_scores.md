@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-DSA indexer 的得分计算算子(纯 Cube 核)。对每个 query token 计算 indexer 头的注意力得分并与头权重融合,数学上等价于两步 einsum(见 `csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`(注释块 `scores = k * q`)与测试 `tests/kernels/indexer_scores.py` 的参考实现,关键字 `torch.einsum("bshd,btd->bsht"` / `index_score = torch.einsum("sht,sh->st"`):
+DSA indexer 的得分计算算子(纯 Cube 核)。对每个 query token 计算 indexer 头的注意力得分并与头权重融合,数学上等价于两步 einsum(见 `csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`(注释块 `scores = k * q`)与测试 `tests/kernels/test_indexer_scores.py` 的参考实现,关键字 `torch.einsum("bshd,btd->bsht"` / `index_score = torch.einsum("sht,sh->st"`):
 
 ```text
 scores[s,h,t]      = sum_d q[s,h,d] * kCache[t,d]        # Q·K^T
@@ -13,7 +13,7 @@ index_score[s,t]   = sum_h scores[s,h,t] * weight[s,h]    # 加权头融合
 
 ## 输入输出参数
 
-Python 侧调用(`tests/kernels/indexer_scores.py` 的参考实现段,关键字 `indexer_scores(rt, q_xlite, k_cache_xlite`):
+Python 侧调用(`tests/kernels/test_indexer_scores.py` 的参考实现段,关键字 `indexer_scores(rt, q_xlite, k_cache_xlite`):
 
 ```python
 indexer_scores(
@@ -105,7 +105,7 @@ query tile 划分:`queryTileSize = MAX_M0 / nHeads`(`csrc/kernels/indexer_scores
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C)
 
-`Init`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`)手动排布全部片上缓冲:L1(`TPosition::A1`)上四个缓冲连续累进 `bufferAddr`,L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)三级物理独立、各自从偏移 0 重新起排。本算子为纯 Cube 核(`KERNEL_TASK_TYPE_AIC_ONLY`),无 AIV/UB 分配,实际使用的存储级即 L1/L0A/L0B/L0C 四级。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。dtype 记法:`Dtype` 为 q/kCache/weight/scores 的元素类型(fp16/bf16 实例化,`l0cBuf` 固定 `LocalTensor<float>`);两条路径均为 2B、`k0=256/sizeof(Dtype)=128`,占用完全相同,下表只给单占用列。缓冲大小只依赖编译期上限(`MAX_M0=MAX_N0=128`、`k0`)与 nHeads/headDim/blockSize,与 batch、序列长度无关;典型配置取测试配置(`tests/kernels/indexer_scores.py`)nHeads=64、headDim=128、blockSize=128——此时 `queryTileSize=MAX_M0/nHeads=2`,两级 mmad 的分块上界 `mBlockPad`(`ROUND_UP(kvLen,MBLOCKSIZE)`≤blockSize)、`nBlockPad`(`ROUND_UP(queryTileSize*nHeads,NBLOCKSIZE)`)与 `wnBlockPad`(`ROUND_UP(kvLen,NBLOCKSIZE)`)均取满 128。
+`Init`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`)手动排布全部片上缓冲:L1(`TPosition::A1`)上四个缓冲连续累进 `bufferAddr`,L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)三级物理独立、各自从偏移 0 重新起排。本算子为纯 Cube 核(`KERNEL_TASK_TYPE_AIC_ONLY`),无 AIV/UB 分配,实际使用的存储级即 L1/L0A/L0B/L0C 四级。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。dtype 记法:`Dtype` 为 q/kCache/weight/scores 的元素类型(fp16/bf16 实例化,`l0cBuf` 固定 `LocalTensor<float>`);两条路径均为 2B、`k0=256/sizeof(Dtype)=128`,占用完全相同,下表只给单占用列。缓冲大小只依赖编译期上限(`MAX_M0=MAX_N0=128`、`k0`)与 nHeads/headDim/blockSize,与 batch、序列长度无关;典型配置取测试配置(`tests/kernels/test_indexer_scores.py`)nHeads=64、headDim=128、blockSize=128——此时 `queryTileSize=MAX_M0/nHeads=2`,两级 mmad 的分块上界 `mBlockPad`(`ROUND_UP(kvLen,MBLOCKSIZE)`≤blockSize)、`nBlockPad`(`ROUND_UP(queryTileSize*nHeads,NBLOCKSIZE)`)与 `wnBlockPad`(`ROUND_UP(kvLen,NBLOCKSIZE)`)均取满 128。
 
 **AIC L1(A1,容量 512KB)**
 

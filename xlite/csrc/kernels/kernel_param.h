@@ -125,7 +125,7 @@ enum class NormKind {
 // UB_SIZE(196608B), 1536B slack (static_asserts in softmax_attn_aiv.h); the
 // no-SWA worst case is 186880B. Row-contract enforcement: flash_cxa checks
 // swaSegWidth + tileSizeOfCachedKV at the host, cxa's row is checked by the
-// Python layer (tests/kernels/cxa.py max_row), flash_mla_v2 / mla_v2 /
+// Python layer (tests/kernels/test_cxa.py max_row), flash_mla_v2 / mla_v2 /
 // flash_attention check the tile / maxSeqLen at the host.
 #define MAX_SOFTMAX_PINGPONG_LEN 10496
 // RunAivSoftmaxLong (softmax_attn_aiv.h) row capacity, shared by the host

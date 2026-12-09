@@ -20,7 +20,7 @@ Python 入口 `unpack_activation(rt, input, output)`(`csrc/_C.cpp` 的 `UnpackAc
 | m | 标量 | - | uint32_t | 输入行数,host 传 `input.shape[0]` |
 | k | 标量 | - | uint32_t | 输入列数(字节数),host 传 `input.shape[1]`,要求偶数(host 校验) |
 
-测试参考:[tests/kernels/unpack_activation.py](../../../tests/kernels/unpack_activation.py),覆盖 `[20, 64]`、`[100, 6144]`、`[20000, 2048]`;参考实现强调高 nibble 必须用算术右移(floor)而非截断除法,否则负数会破坏 `x = high×16 + (low&0xF)` 恒等式。
+测试参考:[tests/kernels/test_unpack_activation.py](../../../tests/kernels/test_unpack_activation.py),覆盖 `[20, 64]`、`[100, 6144]`、`[20000, 2048]`;参考实现强调高 nibble 必须用算术右移(floor)而非截断除法,否则负数会破坏 `x = high×16 + (low&0xF)` 恒等式。
 
 ## 支持的数据类型
 
@@ -91,7 +91,7 @@ host 校验 `input.dtype == INT8 && shape 为 2D && shape[1] % 2 == 0`(`csrc/op.
 
 计数语义取**包络计数**(repeat × 每 repeat lane 数,即 `fp16_rep × VECTOR_MAX_NUM_OF_FP16` 与 `int16_rep × VECTOR_MAX_NUM_OF_INT16`),不取精确 `k`:迁移前的 repeat 写法把 [k, k_pad) 的垃圾 lane 一并算进并写进 out 缓冲 padding 区(INT4 打包按 64B 整行写),GM 写出恒为字节精确,两种计数对 GM 结果一致,但改精确计数属行为变更(S4 双输入交替场景实证有 FAIL 风险),按迁移纪律保持包络。同理,`And` 的 int16 包络(2×kh_pad 字节)可越过 low_and_buf 的 k_pad 字节上界写进 work_fp16 头部,越界部分随后被同一 `unpack_compute` 内的 `Cast` 整体覆写(读侧 in_buf 越界仅为读相邻缓冲的垃圾尾),均不产生可见影响——这是迁移前即存在的包络副作用,行为原样保持。
 
-验证(Ascend910B3 / CANN 9.1.0,迁移前后二进制各跑一遍):`tests/kernels/unpack_activation.py` 三场景 `[20,64]`/`[100,6144]`/`[20000,2048]` 全 PASS;非对齐探针 `[8,130]`(load pad、store 奇数字节 65)/`[5,34]`/`[3,96]`(load 32B 整块、store pad)迁移前后均 PASS,字节粒度搬运路径行为一致;固定 seed 的 7 组 shape 输出与迁移前基线**逐位一致**(`torch.equal`)。UB 包络(9×k_pad + 4×kh_pad)与迁移前一致。
+验证(Ascend910B3 / CANN 9.1.0,迁移前后二进制各跑一遍):`tests/kernels/test_unpack_activation.py` 三场景 `[20,64]`/`[100,6144]`/`[20000,2048]` 全 PASS;非对齐探针 `[8,130]`(load pad、store 奇数字节 65)/`[5,34]`/`[3,96]`(load 32B 整块、store pad)迁移前后均 PASS,字节粒度搬运路径行为一致;固定 seed 的 7 组 shape 输出与迁移前基线**逐位一致**(`torch.equal`)。UB 包络(9×k_pad + 4×kh_pad)与迁移前一致。
 
 注意 k_pad 与 fp16 缓冲按 k 字节分配:一个 int8 字节展开成一个 fp16 值(两个 nibble 各一个),fp16 视图下 `fp16_rep = k_pad / VECTOR_MAX_NUM_OF_FP16`。
 

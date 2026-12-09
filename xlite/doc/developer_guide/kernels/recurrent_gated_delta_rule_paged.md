@@ -133,11 +133,11 @@ KDA safe-gate 用同一骨架的变体入口（当前 GLM-5.3-Flash 使用）,�
 - **L2 归一化核内完成**:q/k 在 kernel 内做 `rstd = rsqrt(sum(x^2) + norm_eps)` 归一化(基础变体要求调用者预归一化),q 额外乘 `scale` 标量;
 - **实现面已迁移 AscendC(路线 A)**:函数骨架、UB 布局(字节偏移逐字节一致)与事件编排保持不变,仅逐条调用替换——对齐拷贝直调共享 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(张量签名),`convert_input` 升精度在掩码安全点直调共享 `ConvertInput`,`convert_output` 降精度保留内联逐 dtype `Cast` 分派(f16 `CAST_NONE`、bf16 `CAST_RINT`;两拼写语义同为就近偶,dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写),行广播/跨步 `vmul`/`vadd`(src0/src1 stride=0 广播、行跨步 repStride)→ Level-0 `Mul`/`Add` 携带 `mask[]`(逐调用写入同一掩码寄存器值,尾部 `set_vector_mask` 恢复随每调用自管而删除),repeat=1 连续型 `SetMask` 窗口 → Level-2 精确 lane 计数(count 掩码折叠,同 lane 集),全掩码连续 repeat 型指令 → Level-2 包络计数(repeat×64 lane,保持尾部 lane 越写行为),单条 `vcadd` → `ReduceRepeat<ReduceType::SUM>`(逐实参平移),`vbrcb` → `Brcb`(delta/deltaBlocks 同址 uint32 双视图),`vector_dup` → `Duplicate`;入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 按保守保留判据保留,核信息沿用 `GetBlockIdx`/`GetBlockNum`(纯 AIV,subblockdim==1);共享的 `kernel_macro.h` 树归约 `ReduceSum` 为 `LocalTensor` 签名(KDA 变体的 L2Norm 直接以张量实参调用)。
 
-入口与基础变体一一对应:`recurrent_gated_delta_rule_kda_paged`(decode,raw 块表同样支持 `cached_lens`/`state_block_size`/`aligned`)与 `recurrent_gated_delta_rule_kda_prefill_paged`(packed prefill,`starts`/`initial` 契约相同)。维度约束与基础变体一致(K 16 的倍数 ≤128,V 64 的倍数 ≤128,Hk 整除 Hv);dtype 实例同为 FP32/FP16/BF16 三套(`csrc/kernels/recurrent_gated_delta_rule_kda_paged_{float,float16_t,bfloat16_t}.cpp`、`recurrent_gated_delta_rule_kda_prefill_paged_{float,float16_t,bfloat16_t}.cpp`)。测试见 `tests/kernels/recurrent_gated_delta_rule_kda_paged.py`。
+入口与基础变体一一对应:`recurrent_gated_delta_rule_kda_paged`(decode,raw 块表同样支持 `cached_lens`/`state_block_size`/`aligned`)与 `recurrent_gated_delta_rule_kda_prefill_paged`(packed prefill,`starts`/`initial` 契约相同)。维度约束与基础变体一致(K 16 的倍数 ≤128,V 64 的倍数 ≤128,Hk 整除 Hv);dtype 实例同为 FP32/FP16/BF16 三套(`csrc/kernels/recurrent_gated_delta_rule_kda_paged_{float,float16_t,bfloat16_t}.cpp`、`recurrent_gated_delta_rule_kda_prefill_paged_{float,float16_t,bfloat16_t}.cpp`)。测试见 `tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py`。
 
 ## 验证
 
-`tests/kernels/recurrent_gated_delta_rule_paged.py` 验证 dtype、分组头、维度、raw-table 页选择和非法 descriptor;`tests/kernels/gdn_prefill_paged.py` 对独立 FP32 recurrence 校验 fresh/续算/ragged/空段、混合单/多 token、null 页、分组头、pitch 与跨阶段交接;`tests/models/gdn_paged.py` 验证小型混合模型的 V1/V2 metadata 和分段执行一致性。
+`tests/kernels/test_recurrent_gated_delta_rule_paged.py` 验证 dtype、分组头、维度、raw-table 页选择和非法 descriptor;`tests/kernels/test_gdn_prefill_paged.py` 对独立 FP32 recurrence 校验 fresh/续算/ragged/空段、混合单/多 token、null 页、分组头、pitch 与跨阶段交接;`tests/models/gdn_paged.py` 验证小型混合模型的 V1/V2 metadata 和分段执行一致性。
 
 ## AscendC 迁移备注（路线 A，2026-11-26）
 
@@ -184,13 +184,13 @@ count=1 64-lane 包络），传精确 count 会静默修掉尾部 lane 刷新＝
 
 **验证结果（NPU 910B3，chip 5，迁移前后基线逐场景一致）**：
 
-- `tests/kernels/recurrent_gated_delta_rule_paged.py`（decode 入口 × legacy/none/align
+- `tests/kernels/test_recurrent_gated_delta_rule_paged.py`（decode 入口 × legacy/none/align
   三种 raw 表模式 × {bf16,fp16,fp32} × {激活 dtype, FP32 state} × K∈{16..128 步进
   16} 与 B=1/4/16 大 batch 组合，165 用例 495 递推步 + 8 descriptor 拒绝 + raw
   metadata 设备拒绝，168 条 PASS）：全部通过，PASS 行与迁移前基线逐字节一致；
-- `tests/kernels/gdn_native_pages.py`（decode 入口与已迁 conv1d 组合页路径，12 条
+- `tests/kernels/test_gdn_native_pages.py`（decode 入口与已迁 conv1d 组合页路径，12 条
   PASS）：全部通过，与基线一致；
-- `tests/kernels/gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
+- `tests/kernels/test_gdn_prefill_paged.py`（prefill 入口 + decode 同页交接 + layout2 +
   13 项拒绝校验，23 条 PASS）：全部通过，与基线一致；
 - 迁移后再复跑两轮（decode/prefill 各一轮 + clang-format 后重建产物全量三测），
   结果稳定不变。
@@ -207,4 +207,4 @@ count=1 64-lane 包络），传精确 count 会静默修掉尾部 lane 刷新＝
   读写集合不变；
 - KDA 变体（`recurrent_gated_delta_rule_kda_paged.h`）已由后续提交迁移为
   AscendC 实现（骨架同本核；其 fp16/bf16 舍入拼写、helper 直调与成员去重的
-  r11 修正见该内核源码，测试 `tests/kernels/recurrent_gated_delta_rule_kda_paged.py`）。
+  r11 修正见该内核源码，测试 `tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py`）。
