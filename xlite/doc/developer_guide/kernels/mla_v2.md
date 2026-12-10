@@ -12,7 +12,7 @@ oAbsorb = softmax_causal(QK) · kCache
 即先算两个吸收式矩阵乘之和再做 softmax,然后用同一份 latent K 左乘还原输出(oAbsorb 随后由 host/WUV 投影到 v_head_dim)。单 kernel 内统一两种 KV 布局(`dense` 标志,见 `csrc/kernels/mla_v2.h` 的 `MLAV2` 类注释,关键字 `dense`/`sparse`;原 mla_v3 的 dense 路径已合并进来,独立 mla_v3 算子已删除):
 
 - **sparse(dense=0,分页)**:经典 mla_v2 路径,KV 走 blockTables 分页寻址,可选 DSA top-k token 选择(topkIndices);
-- **dense(dense=1,连续)**:每 batch 起始于 dense cache 的 `b × dim-0 跨度` 处(连续布局时即占据 `[b*maxSeqLen, (b+1)*maxSeqLen)`,由 gather_sparse_kv_cache 收集或展开),blockTable 不使用。Top-K 选择独立于缓存布局；已收集所选 token 的 Decode 路径传 `topK=0`。
+- **dense(dense=1,连续)**:行布局由内核参数 `densePerQuery` 选择——每 query 一行(`[numQueryTokens, maxSeqLen, ...]`,行起点 = 查询行序号 × dim-0 跨度,由 gather_sparse_kv_cache 按查询行收集)或每请求一行(占据 `[b*maxSeqLen, (b+1)*maxSeqLen)`,由 gather_sparse_kv_cache 收集或 SFA-C8 完整展开恢复),blockTable 不使用。Top-K 选择独立于缓存布局;已收集所选 token 的 Decode 路径传 `topK=0`。
 
 该算子是"短序列"路径:总 KV 长 `ceil(maxTotalLens/blockSize) * blockSize ≤ tileSizeOfCachedKV`(即 `blockTables.shape[1] * blockSize`,运行期行宽,不取 block table 的分配跨度)时模型层选用(`csrc/model.cpp` 的 `ForwardAttnMLAV2`,短序列分支关键字 `<= rt._tileSizeOfCachedKV`),更长则走 flash_mla_v2;decode+DSA 长序列另行路由到 dense 路径(见"关键代码位置")。
 
@@ -44,14 +44,15 @@ mla_v2(
     scale,
     topk_indices,
     top_k,
-    weight_nz,
+    nz,
     enable_flash_attention=False,
     tile_size_of_cached_kv=8192,
     dense=False,
+    k_scale_cache=None,
 )
 ```
 
-调用块中的 `weight_nz` 即 Python 绑定的 `nz` 关键字参数(测试以局部变量 `nz=weight_nz` 传入):该参数已废弃并将被移除,传入值被忽略(`csrc/_C.cpp` 的 `MLAV2`,关键字 `(void)weightNz` 的 deprecated no-op 注释),`wuk_t`/`wuv` 的 FRACTAL_NZ 存储格式由 `InitXTensor` 自动检测。
+调用块中的 `nz` 关键字参数已废弃并将被移除:传入值被忽略(`csrc/_C.cpp` 的 `MLAV2`,关键字 `(void)weightNz` 的 deprecated no-op 注释),`wuk_t`/`wuv` 的 FRACTAL_NZ 存储格式由 `InitXTensor` 自动检测。
 
 host 封装 `MLAV2`(`csrc/_C.cpp` 的 `MLAV2`)的 `qAbsorb = einsum(q_nope, wukT)` 与 `output = einsum(oAbsorb, wuv)` 在 paged / dense 两条路径**均无条件执行**(对应 `XliteOpEinsumMhtHtdMhd` 分别位于 `if (dense)` 之前与所有分支之后);两条路径唯一区别是 dense(`dense=True`)在吸收前多一步 `gather_sparse_kv_cache` 收集 top-k token 到连续 `kDense`/`peDense`(见 `csrc/_C.cpp` 的 `MLAV2` `dense` 分支,关键字 `XliteOpGatherSparseKVCache`),随后以 `topK` 为 `maxSeqLen`、内核 `topK=0` 调 `XliteOpMLAV2`,输入/输出契约与 paged 相同。接口完整 docstring 见 `xlite/_C.pyi` 的 `mla_v2`(注意 Python API 不含 `max_seq_len`,host 取 `maxSeqLen = block_tables.shape[1] * blockSize`(`shape[1]` 为运行期宽度:V2 持久表由 PrepareAttn 收窄,standalone 由 lens 推导收窄),再传给 kernel)。kernel 签名(`csrc/kernels/mla_v2.h` 的 `mla_v2_<dtype>` 入口,宏 `MLA_V2_FUNC_DEFINE`):
 
@@ -68,8 +69,8 @@ mla_v2_<dtype>(qAbsorb, qr, kCache, peCache, topkIndices, qk, oAbsorb,
 |---|---|---|---|---|
 | qAbsorb | 输入 | `[total_tokens, nHeads, kvLoraRank]` | BF16 | 吸收 WUK 后的 Q latent 部分 |
 | qr | 输入 | `[total_tokens, nHeads, ropeHeadDim]` | BF16 | Q 的 RoPE 部分 |
-| kCache | 输入 | sparse: `[numBlocks, blockSize, kvLoraRank]`;dense: `[batch, maxSeqLen, kvLoraRank]` | BF16 | latent K cache |
-| peCache | 输入 | sparse: `[numBlocks, blockSize, ropeHeadDim]`;dense: `[batch, maxSeqLen, ropeHeadDim]` | BF16 | RoPE 后的 K cache |
+| kCache | 输入 | sparse: `[numBlocks, blockSize, kvLoraRank]`;dense: densePerQuery=1 `[numQueryTokens, maxSeqLen, kvLoraRank]`,densePerQuery=0 `[batch, maxSeqLen, kvLoraRank]` | BF16 | latent K cache |
+| peCache | 输入 | sparse: `[numBlocks, blockSize, ropeHeadDim]`;dense: densePerQuery=1 `[numQueryTokens, maxSeqLen, ropeHeadDim]`,densePerQuery=0 `[batch, maxSeqLen, ropeHeadDim]` | BF16 | RoPE 后的 K cache |
 | topkIndices | 输入(可选) | `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]` | INT32 | DSA 每行 query 的 top-k token 下标(升序),topK>0 时使用，与缓存布局无关；行距由 kernel 从 `topK` 派生为 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)`(GLM5 kpool: 2051→2176) |
 | qk | workspace | `[aicNum * XLITE_MAX_M0 * 2, maxSeqLen]` | BF16 | QK 分数缓冲;sparse 或 C8 完整展开时 `maxSeqLen = blockTables.shape[1] * blockSize`(运行期行宽,`shape[1]` 已由 PrepareAttn 收窄),Gather Decode 时 `maxSeqLen = indexTopK`(见 `csrc/_C.cpp` 的 `MLAV2` dense 分支,关键字 `rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}`) |
 | oAbsorb | 输出 | `[total_tokens, nHeads, kvLoraRank]` | BF16 | softmax(QK)·kCache |
@@ -85,8 +86,8 @@ mla_v2_<dtype>(qAbsorb, qr, kCache, peCache, topkIndices, qk, oAbsorb,
 | scale | 标量 | - | float | `(nopeHeadDim + ropeHeadDim)^-0.5` |
 | topK | 标量 | - | uint32 | DSA 逻辑 top-k 选择数;`calcLen > topK` 时走 sparse。kernel 内派生 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)`，用于 `topkIndices` 行寻址与 mask 宽度。启用 Top-K 选择时 host 要求 `maxSeqLen ≤ MAX_SOFTMAX_PINGPONG_LEN=10496`(见 `csrc/op.cpp` 的 `XliteOpMLAV2`,关键字 `MAX_SOFTMAX_PINGPONG_LEN`)。Python `dense=True` 仍要求 topK > 0，收集后以该值为 maxSeqLen、以 `topK=0` 调用内核；C8 完整展开保留原 topK 和索引 |
 | kCacheStride / peCacheStride | 标量 | - | uint32 | kCache / peCache 的 dim-0 跨度(元素数),块或 batch 基址 = 序号 × 跨度:sparse 为每物理块跨度(连续时等于 blockSize×kvLoraRank / blockSize×ropeHeadDim),dense 为每 batch 跨度(连续时等于 maxSeqLen×kvLoraRank / maxSeqLen×ropeHeadDim);非连续时由宿主传入真实跨距 |
-| dense | 标量 | - | uint32 | 1=dense cache(`[batch, maxSeqLen, ...]`,batch 起点 = b×kCacheStride,由 gather_sparse_kv_cache 收集,blockTable 不使用),0=paged(见 `csrc/op.cpp` 的 `XliteOpMLAV2`,关键字 `dense`) |
-| densePerQuery | 标量 | - | uint32 | dense 时选择缓存行布局：1=每 query 一行，0=每请求一行；SFA-C8 完整展开使用 0 |
+| dense | 标量 | - | uint32 | 1=dense cache(连续布局,blockTable 不使用;由 gather_sparse_kv_cache 收集或 SFA-C8 完整展开恢复,行布局由 densePerQuery 选择),0=paged(见 `csrc/op.cpp` 的 `XliteOpMLAV2`,关键字 `dense`) |
+| densePerQuery | 标量 | - | uint32 | dense 时选择缓存行布局:1=每 query 一行(`[numQueryTokens, maxSeqLen, ...]`,行起点 = 查询行序号 × kCacheStride,由 gather_sparse_kv_cache 按查询行收集,走下方"dense 编排"的 SubOp 驱动);0=每请求一行(`[batch, maxSeqLen, ...]`,batch 起点 = b×kCacheStride,SFA-C8 完整展开使用 0,同一 SubOp 协议按 task 粒度驱动——每 task 覆盖 `queryTileSize` 个 token、共享该 batch 的展开行,top-k 选择保持活跃) |
 | zeroGm | 标量 | - | GM | host 自动提供的零缓冲(`rt._attnZeroBuffer`),非 Python API 参数;`MlaAicHelper::Init` 用它预填零 L1B(见上文) |
 
 ## 支持的数据类型
@@ -109,9 +110,18 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 - 任务空间为 `queryNum`(每 batch),核间用 `firstCore = (GetBlockIdx()+GetBlockNum()-coreOffset) % GetBlockNum()` 的循环 stride 分配,`coreOffset` 跨 batch 累计保证相邻 batch 起始核轮转、负载均衡(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `firstCore`/`coreOffset`)。
 - dense 模式 `calcLen` clip 到 maxSeqLen(连续 cache 的每请求容量,见 `csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `dense && calcLen > maxSeqLen`);per-batch/per-query KV 视图 dense 时按 dim-0 跨度取 `kCache[cacheRow * kCacheStride]` 子视图(`cacheRow = densePerQuery ? queryTaskOffset : batchIdx`),sparse 时走 blockTable(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `batchKCache =`)。
 
+### dense 编排:SubOp 协议 + 单阶段助手(融合 gather_mla_v2)
+
+per-query dense(densePerQuery=1)的 QK→softmax→SV 流水线在**融合算子 gather_mla_v2**(`csrc/kernels/gather_mla_v2.h` 的 `FusionGatherMLAV2`)中以 FusionMatmulDequantPipeline 的形状组织:AIC/AIV 边界只存在于各协议方法内部的 `#if defined(__DAV_C220_CUBE__) / __DAV_C220_VEC__` 分支,统一签名 `Init` / `SetFlags` / `RunTileByIdx(batchIdx, firstIdx, rowStride, curRows, queryStart, cachedLen)` / `WaitFlags`(行 r = batch-local token `firstIdx + r*rowStride`;op.h 声明中 `XliteOpGatherMLAV2` 的 `compressRatio` 形参默认 1——`RunAivSoftmax` 对其无保护除法),每半边再分解为单阶段私有助手:
+
+- CUBE 半边:`AicRunDeferredSV`(等 flag1 + 对上一 tile-batch 的行做 SV,兼作 `WaitFlags` 的收尾 flush)+ `AicQkRows`(本 tile-batch 的 QK,逐行 set flag0,并把行几何晋升为下一轮的延迟 SV 批);
+- VEC 半边:`AivRunStagedSoftmax`(消费上一 tile-batch 的暂存 ctx:等 flag0×curRows + softmax + set flag1,兼作 `WaitFlags` flush)+ `AivBuildSoftmaxCtx`(暂存本 tile-batch 的 softmax 几何与 qk/expBuf 指针)+ `AivSoftmaxBatch`(单个批量 softmax 及其 flag 握手)。
+
+两条延迟链(SV 滞后 QK 一个 tile-batch、softmax 滞后暂存一个 tile-batch)都是类私有 loop-carried 状态。任务几何(`DenseTaskGeoAt`)为两半边共享的单一枚举源;`rowBase = MlaTileWsRowBase(...)` 是 dense 工作区行 0 对应的全局查询行(tile 级三缓冲工作区按相位推导,AIC 读侧与 AIV gather 侧共享同一公式)。融合算子把 gather 阶段与 mla 流水线逐 tile 交错(嵌入 `GatherSparseKVCache` 子对象的 fused 路径);AIV 半边的全部 UB 归其所有:softmax 区域大小由 `LayoutAivFusedUb` 调 `softmax_attn_aiv.h` 的 `PlanSoftmaxLongUb` 按 maxSeqLen **单源派生**(与 `RunAivSoftmaxLong` 自身布局同源,非手工保持同步)+ 2 组 gather pingpong 槽(`kBufs/peBufs/topkBufs`,私有,经 `RunRow` 形参传入、由算子轮转)。完整接口约束见 `GatherSparseKVCache` 类注释的 "fused gather_mla_v2 contract" 一节(融合 flag 通道选择、flag2 归算子、VEC 半边参数化 lens);wsPhase 锁步与暂存 ctx 槽位序列 aicCurr 的跟踪属 `FusionGatherMLAV2` 自身(gather_mla_v2.h)。
+
 ### AIC 侧:MlaAicHelper 的吸收式双 GEMM
 
-`MlaAicHelper`(`csrc/kernels/mla_aic_helper.h`)为 mla_v2/flash_mla_v2 共用,几何常量:`qkn0 = dense ? 128 : blockSize`(N 维 tile,dense 时块号即逻辑索引、N 维不受块大小约束)、`qkk0 = 256/sizeof(Dtype)`(K 维 tile)、`svn0 = 256`、`svk0 = 64`,L1/L0 共 12 个 ping-pong 缓冲在 `Init()`(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`)静态布局并返回 svk0。dense 标志与 kCacheStride/peCacheStride 由 mla_v2 的 Init 传入(`csrc/kernels/mla_v2.h` 的 `MLAV2::Init`,关键字 `aicHelper.Init`),qkStride 即 maxSeqLen(`csrc/kernels/mla_v2.h` 的 `MLAV2::Init`,关键字 `this->qkStride`)。
+`MlaAicHelper`(`csrc/kernels/mla_aic_helper.h`)为 mla_v2/flash_mla_v2 共用,几何常量:`qkn0 = dense ? 128 : blockSize`(N 维 tile,dense 时块号即逻辑索引、N 维不受块大小约束)、`qkk0 = 256/sizeof(Dtype)`(K 维 tile)、`svn0 = 256`、`svk0 = 64`,L1/L0 共 12 个 ping-pong 缓冲在 `Init()`(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`)静态布局并返回 svk0。dense 标志与 kCacheStride/peCacheStride 由 mla_v2 的 Init 传入(`csrc/kernels/mla_v2.h` 的 `MLAV2::Init`,关键字 `aicHelper.Init`),qk 工作区行距经 `qkStride` 成员(即 maxSeqLen)。
 
 **RunAicQK**(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::RunAicQK`):`QK = (qAbsorb·kCache^T + qr·peCache^T)`,m=queryTokens*nHeads, n=kvLen, 分两段:
 
@@ -133,6 +143,8 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 
 与 attention 相同:QK 完成 `CrossCoreSetFlag<2, PIPE_FIX>(0)` → AIV softmax → AIC `CrossCoreWaitFlag(1)` 后 SV,softmax 完成由 AIV `CrossCoreSetFlag<2, PIPE_MTE3>(1)` 回告(R15-2 换出,原 `ffts_cross_core_sync`/`wait_flag_dev`,flag 编排不变);相邻任务错峰,末尾补做(`csrc/kernels/mla_v2.h` 的 `RunAic`(关键字 `CrossCoreSetFlag`)与 `RunAiv`(关键字 `CrossCoreSetFlag`))。
 
+融合 gather_mla_v2(`csrc/kernels/gather_mla_v2.h` 的 `FusionGatherMLAV2`)的 dense 流水线使用三个 inner-group flag(mode=2,AIC:AIV=1:2),全部走 `CrossCoreSetFlag<mode, pipe>` / `CrossCoreWaitFlag` 类型化封装:flag0(AIC→AIV,逐行 QK 完成)骑 `PIPE_FIX`(QK 的 CopyToGm 退役后才触发)、flag1(AIV→AIC,每 tile-batch softmax 完成)与 flag2(AIV→AIC,gather tile-batch 完成)骑 `PIPE_MTE3`(存储退役后触发)——与 FusionMatmulDequantPipeline / FusedQuantMatmulDequant 的通知同构。flag0/flag1 是流水线内部握手,由阶段助手 set/wait,每核计数配平(每个 flag0 对应一次 `CrossCoreWaitFlag(flag0)`,每个 flag1 对应一次 SV;末批由 `WaitFlags` 两侧对称 flush——CUBE flush 尾批延迟 SV,VEC flush 尾批暂存 softmax);flag2 是 gather 阶段的接口(VEC set / CUBE wait 均在 `FusionGatherMLAV2::RunTileByIdx` 内)。
+
 ### AscendC 迁移说明（路线 A 收尾）
 
 本文件是 MIX 协同 wrapper：AIC 侧 GEMM 走 `MlaAicHelper`（`mla_aic_helper.h`，已 AscendC），AIV 侧 softmax 走 `softmax_attn_aiv.h`（R12 已迁）。第 13 轮收尾清理把 wrapper 自身残留的 CCE 内联迁到 AscendC，函数骨架、流水编排与入口签名不变：
@@ -153,10 +165,10 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 
 ### 关键代码位置
 
-- 主类/双模式说明:`csrc/kernels/mla_v2.h` 的 `MLAV2` 类注释(关键字 `dense`/`sparse`)、`MLAV2::RunAic`、`MLAV2::RunAiv`
+- 主类/双模式说明:`csrc/kernels/mla_v2.h` 的 `MLAV2` 类注释(关键字 `dense`/`sparse`)与入口 `MLAV2::Run`/`RunAic`/`RunAiv`(dense/sparse 两模式同入口);行块阶段助手 `RunTileByIdx`/`AicRunDeferredSV`/`AicQkRows`/`AivRunStagedSoftmax`/`AivSoftmaxBatch` 属 `csrc/kernels/gather_mla_v2.h` 的 `FusionGatherMLAV2`(融合算子本体,非 `MLAV2` 成员)
 - QK/SV 吸收式 GEMM:`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::RunAicQK` / `MlaAicHelper::RunAicSV` / `MlaAicHelper::Init`(缓冲布局)
 - softmax 全量/top-k:`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmax` / `RunAivSoftmaxPingPong`(其内部实现 `RunAivSoftmaxLong` 新增 SWA 段/压缩比/attnSink 参数为 cxa 算子服务,mla_v2 调用时均取默认值、行为不变)
-- host launch 与限制:`csrc/op.cpp` 的 `XliteOpMLAV2`(dense 校验关键字 `MAX_TOPK_NUM`);路由 `csrc/model.cpp` 的 `ForwardAttnMLAV2`(短序列分支)与 dense gather 路径(decode+DSA 长序列时启用,关键字 `XliteOpGatherSparseKVCache`,阈值 `XLITE_MLA_DENSE_THRESHOLD=280`,见 `csrc/model.cpp` 的 `XLITE_MLA_DENSE_THRESHOLD`)
+- host launch 与限制:`csrc/op.cpp` 的 `XliteOpMLAV2`(dense 校验关键字 `MAX_TOPK_NUM`)与 `XliteOpGatherMLAV2`(indexTopK ≤ MAX_TOPK_NUM 校验,关键字 `should be less than or equal to`——融合 AIV softmax 上下文由 `PlanSoftmaxLongUb` 按 maxSeqLen 单源派生,须整体落在 UB 之内、不得踩 gather 槽;另有 tile 几何校验 `XLITE_GATHER_MLA_ROW_TILE * nHeads + 4 ≤ XLITE_MAX_M0`,关键字 `scratch parking`;indexTopK 须为 16 的倍数(32B DMA 块 = 16 个 bf16 元素,SV softmax 按 32B 对齐块读 qk 行,calcLen 触顶 maxSeqLen 时非 16 对齐行宽会越行,关键字 `block-aligned`)、compressRatio 必须为 1(融合路径按非压缩 dense gather 几何计算,压缩比折算会静默错几何)与 kvLoraRank ≥ ropeHeadDim(融合核按位置绑定 K/PE 不换位,设备 assert 在 release 构建被 `-DNDEBUG` 裁剪,host 兜底));路由在 `csrc/model.cpp` 的 `ForwardAttnMLAV2`:模型层先按 `XLITE_MLA_DENSE_THRESHOLD=280`（每序列 cached KV 与 batch 的比值,gather 家族 vs paged/flash 家族的入口阈值）与 tile 阈值选家族,大 prefill 还需通过 cost model 门控（`GatherMlaLargePrefillFusedPays`:`maxCachedLen + maxQueryLen/2 > XLITE_GATHER_MLA_FUSED_WALK_EQUIV·topkWidth/nLocalHeads`,标定见 [gather_mla_v2.md](gather_mla_v2.md)）才进 gather 家族,否则降级 flash;家族内部 `XliteOpGatherMLA`(DSA 稀疏 gather 注意力)按融合资格（`GatherMlaV2FusedEligible`,覆盖上述全部几何前置）与 `XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD=12` 选融合 `gather_mla_v2` 或串行两算子（小 batch/小 prefill）,大 prefill 恒走融合（家族门控已放行）;`XliteOpMLA`(无 gather,内部按 `maxSeqLen ≤ tileSizeOfCachedKV` 选 paged `mla_v2` 或 `flash_mla_v2`)
 - 常量:`csrc/kernels/kernel_param.h`(`XLITE_MAX_M0`/`MAX_TOPK_NUM`/`MAX_SOFTMAX_PINGPONG_LEN`)
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)

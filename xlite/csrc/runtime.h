@@ -348,7 +348,8 @@ public:
     std::vector<uint32_t> _cachedLensHost;
     uint32_t _batch;
     uint32_t _maxTotalLens;
-    uint32_t _maxQueryLen;  // max query length across the batch this step (1 = pure decode)
+    uint32_t _maxQueryLen;   // max query length across the batch this step (1 = pure decode)
+    uint32_t _maxCachedLen;  // max cached KV length across the batch this step
     uint32_t _tileSizeOfCachedKV;
     // indexer_topk partitioning mode for this step (PickIndexerKvSplit):
     // 0 = serial (batch, query tile) tasks, 1 = (tile, chunk) with cross-core relay.

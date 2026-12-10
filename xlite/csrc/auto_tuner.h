@@ -12,6 +12,28 @@
 #define MIN_KV_TILE_SIZE 4096
 #define MAX_KV_TILE_SIZE 8192
 
+// Large-prefill fused-vs-flash cost model (single comparison, consumed by
+// GatherMlaLargePrefillFusedPays). Per query row the fused kernel materializes
+// exactly indexTopK latent-KV tokens via MTE2 (head-shared, DMA-bound, flat in
+// the cached base), so its launch cost is the RECTANGLE q*mu. Flash walks each
+// row's whole causal window (mma-bound with L2-resident K), launch cost the
+// TRIANGLE gamma*q*(c+q/2). The row count and dims cancel; fused pays iff
+//
+//     c + q/2 > L* = T * F_cube / (B_mte * nHeads)
+//
+// the walk length whose flash cost equals one topk materialization. L* folds
+// into one calibrated hardware ratio (this macro; 910B / CANN 9.2 / bf16):
+// L* = WALK_EQUIV * topkWidth / nHeads. WALK_EQUIV = 40 gives L* = 10240 at
+// T=2048/H=8, calibrated on the op-level device-time A/B (GLM per-card
+// geometry) so that every measured single-step and chunked shape routes to
+// the faster kernel: 8k/16k single-step stays flash, 32k+ single-step and
+// chunk-2+ go fused (full calibration grid in
+// doc/developer_guide/kernels/gather_mla_v2.md). The T/H scaling is the
+// model's prediction (higher head count raises flash's per-token compute
+// while the fused gather stays head-shared; wider topk raises the
+// materialization).
+#define XLITE_GATHER_MLA_FUSED_WALK_EQUIV 40
+
 // Sentinel for "use the auto tiling policy"; m0/n0/k0 passed as this value
 // (or left 0) make PickMatmulTiling derive the tiling itself.
 #define MATMUL_M0_N0_K0_DEFAULT_VALUE ((uint64_t)(-1))
@@ -73,4 +95,16 @@ bool FusedMatmulDeQuantBeneficial(uint64_t m, uint64_t k, bool dynQuant);
 // full calibration audit (g in {1..32} does not move the boundary) lives in
 // the kernel doc (fused_group_matmul_dequant.md).
 bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k);
+
+// Large-prefill route dispatch for the DSA fused gather_mla_v2 kernel
+// (ForwardAttnMLAV2): whether the fused gather kernel pays over the flash
+// (online-softmax) MLA family for a large prefill whose cached KV already
+// exceeds the tile (so it has left the paged route). Single cost-model
+// comparison (derivation and calibration at XLITE_GATHER_MLA_FUSED_WALK_EQUIV
+// above). Covers both regimes: chunked prefill ramps c past L* by its second
+// chunk, an un-chunked single step needs q > 2*(L* - c). nLocalHeads is the
+// per-card head count (the model's T/H scaling); maxCachedLen/maxQueryLen are
+// the batch-max tracked in the attn-meta prep.
+bool GatherMlaLargePrefillFusedPays(uint32_t maxQueryLen, uint32_t maxCachedLen, uint32_t topkWidth,
+                                    uint32_t nLocalHeads);
 #endif

@@ -3995,6 +3995,89 @@ def dsa_cp_gather_mla(
     """
     ...
 
+def gather_mla_fused_pays(
+    max_query_len: int,
+    max_cached_len: int,
+    topk_width: int,
+    n_local_heads: int,
+) -> bool:
+    """Host cost-model probe: fused-vs-flash for a large-DSA prefill.
+
+    Whether the tile-pipelined fused gather_mla_v2 kernel pays over the
+    flash (online-softmax) MLA family for a large prefill whose cached KV
+    already exceeded the tile: the effective walk
+    ``max_cached_len + max_query_len/2`` must clear
+    ``XLITE_GATHER_MLA_FUSED_WALK_EQUIV * topk_width / n_local_heads``
+    (L* = 10240 at the GLM calibration point T=2048/H=8; derivation and
+    calibration grid in doc/developer_guide/kernels/gather_mla_v2.md).
+    Pure host predicate -- no runtime or tensors involved. Pins the
+    routing-flip points in tests (the !793 revert root cause was exactly
+    this routing). ``n_local_heads`` of 0 (invalid TP/head config) returns
+    False (fail-safe flash).
+    """
+    ...
+
+def gather_mla_v2_fused_eligible(
+    index_topk: int,
+    n_heads: int,
+    kv_lora_rank: int,
+    rope_head_dim: int,
+    block_size: int,
+) -> bool:
+    """Host geometry probe: eligibility for the tile-pipelined fused kernel.
+
+    Mirrors every geometry condition ``XliteOpGatherMLAV2`` throws on
+    (``op.h``'s ``GatherMlaV2FusedEligible``): ``index_topk <=
+    MAX_TOPK_NUM`` and 16-aligned, ``ROW_TILE * n_heads + 4 <=
+    XLITE_MAX_M0``, ``kv_lora_rank >= rope_head_dim``, both dims 32B
+    aligned, ``block_size`` a multiple of 32. Pure host predicate -- no
+    runtime or tensors involved. Pins the predicate/throw-set sync in tests
+    (the deliberate fail-loud exception: ``index_topk == 0`` passes here
+    but still throws in the op).
+    """
+    ...
+
+def gather_mla_v2(
+    rt: Runtime,
+    q_with_qr: torch.Tensor,
+    qr: torch.Tensor,
+    k_cache: torch.Tensor,
+    pe_cache: torch.Tensor,
+    wuk_t: torch.Tensor,
+    wuv: torch.Tensor,
+    output: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lens: torch.Tensor,
+    cached_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    topk_indices: torch.Tensor,
+    n_heads: int,
+    rope_head_dim: int,
+    nope_head_dim: int,
+    v_head_dim: int,
+    kv_lora_rank: int,
+    block_size: int,
+    batch: int,
+    scale: float,
+    top_k: int,
+    nz: bool = False,
+) -> None:
+    """Gather the selected KV and run dense MLA v2 through one op (A/B entry).
+
+    Takes the same inputs as :func:`mla_v2` (``dense=True``) so both can be fed
+    identically for bit-exact comparison: ``mla_v2(dense=True)`` runs
+    gather_sparse_kv_cache + dense mla_v2 as two ops, while this entry is
+    fused-only -- every batch reaches the tile-pipelined fused gather_mla_v2
+    kernel (per-row gather DMA overlapped with per-row softmax on the AIV);
+    there is no batch routing. Host guards throw at any batch on: null
+    ``topk_indices``; ``top_k`` of 0, above MAX_TOPK_NUM, or not a multiple
+    of 16; ``kv_lora_rank``/``rope_head_dim`` not multiples of 16, or
+    ``kv_lora_rank < rope_head_dim``; ``block_size % 32``; head counts
+    failing the ROW_TILE*nHeads+4 <= XLITE_MAX_M0 geometry (nHeads over
+    XLITE_MAX_M0 included). The result is written in place to ``output``.
+    """
+    ...
+
 def gather_sparse_kv_cache(
     rt: Runtime,
     k_cache: torch.Tensor,

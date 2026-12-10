@@ -1641,10 +1641,11 @@ inline __aicore__ uint32_t GetOptimalM0(int queryLen, int cachedLen)
  *
  * attention/mla_v2/cxa tile the query dimension as `queryTileSize = m0 / nHeads`, and
  * one tile then occupies `mSize = queryTaskLen * nHeads` cube M rows. Every L1/L0 A
- * buffer is sized for XLITE_MAX_M0 rows (mla_aic_helper.h:47,52,76,119) and so is the
- * per-core qk GM workspace (model.cpp:510,519), while RunAivSoftmax parks its max/sum
- * scratch at qk rows [m0, m0 + 4) (mla_v2.h:271-273). The invariant all of that relies
- * on is therefore
+ * buffer is sized for XLITE_MAX_M0 rows (MlaAicHelper::Init's static layout)
+ * and so is the per-core qk GM workspace (ForwardAttnMLAV2's qk allocation),
+ * while RunAivSoftmax parks its max/sum scratch at qk rows [m0, m0 + 4)
+ * (RunAivSoftmax in softmax_attn_aiv.h, called by mla_v2.h's RunAiv). The
+ * invariant all of that relies on is therefore
  *     queryTaskLen * nHeads <= m0 <= XLITE_MAX_M0.
  *
  * GetOptimalM0 picks m0 purely from the sequence length and knows nothing about nHeads,

@@ -1168,13 +1168,61 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
  * SOFTMAX_LONG_SINK_MAX_N in kernel_param.h) and the off <= UB_SIZE /
  * totalSubBlockNum asserts below, so an over-bound row fails fast (issue #36).
  */
+// RunAivSoftmaxLong's UB layout, single-sourced: the function body allocates
+// through this plan; fused consumers (FusionGatherMLAV2::LayoutAivFusedUb)
+// take .total as their softmax-region watermark, not hand-kept constants.
+// total depends only on (maxSubCtx, sizeof(Dtype), totalSubBlockNum, hasSink);
+// calcDst halves the repeat budget in the V2 scatter form (two 32B outs/rep).
+// maxSubContextSize is clamped HERE (single point): both the runtime layout
+// and the fused-side watermark derive from the same clamped value, so the
+// reserved region always matches the actual occupancy.
+struct SoftmaxLongUbPlan {
+    uint32_t inOff;
+    uint32_t outOff;
+    uint32_t calcOff;
+    uint32_t calcDstOff;
+    uint32_t maxOff;
+    uint32_t sumOff;
+    uint32_t sinkOff;
+    uint32_t total;
+    uint32_t maxSubCtx;         // clamped per-row sub-context (the MAX_SUB_CONTEXT_SIZE input)
+    uint32_t totalSubBlockNum;  // sub-blocks for worstOutN under maxSubCtx
+};
+
+template <typename Dtype>
+inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubContextSize,
+                                                      uint32_t worstOutN, bool hasSink)
+{
+    constexpr uint32_t calcPad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);
+    const uint32_t maxSubCtx = maxSubContextSize > 0
+                                   ? MIN(maxSubContextSize, (VECTOR_MAX_REPEAT - 1) * calcPad)
+                                   : (VECTOR_MAX_REPEAT - 1) * calcPad;
+    const uint32_t totalSubBlockNum = MAX(DIV_ROUND_UP(worstOutN, maxSubCtx), 1u);
+    SoftmaxLongUbPlan p{};
+    p.inOff = 0;
+    p.outOff = p.inOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcOff = p.outOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcDstOff = p.calcOff + maxSubCtx * (uint32_t)sizeof(float);
+    p.maxOff =
+        p.calcDstOff + (totalSubBlockNum <= 65
+                            ? (VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE
+                            : DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE);
+    p.sumOff = p.maxOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.sinkOff = p.sumOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.total = p.sinkOff + (hasSink ? VECTOR_MAX_BYTESIZE : 0);
+    p.maxSubCtx = maxSubCtx;
+    p.totalSubBlockNum = totalSubBlockNum;
+    return p;
+}
+
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
     __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
     uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
     bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
     __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0, uint32_t winCalcLen = 0,
-    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
+    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
 {
     SetAtomicNone();
     // Conservative mask init kept (see RunAivSoftmaxPingPong note)
@@ -1191,35 +1239,32 @@ inline __aicore__ void RunAivSoftmaxLong(
 
     // VECTOR_MAX_REPEAT - 1 for Dtype size 2, float size 4
     uint32_t maxRepeat = VECTOR_MAX_REPEAT - 1;
-    const uint32_t MAX_SUB_CONTEXT_SIZE = maxRepeat * calcPad;
-    uint32_t totalSubBlockNum = DIV_ROUND_UP(outN, MAX_SUB_CONTEXT_SIZE);
+    auto ub = PlanSoftmaxLongUb<Dtype>(maxSubContextSize, outN, attnSink != nullptr);
+    const uint32_t MAX_SUB_CONTEXT_SIZE = ub.maxSubCtx;
+    uint32_t totalSubBlockNum = ub.totalSubBlockNum;
+    // maxSubContextSize contract: a nonzero cap must keep every row single
+    // sub-block (maxSubContextSize >= the row's actualCalcLen after the
+    // clamp). The vector ops below read/write in/calc at the fixed
+    // curRepeat = maxRepeat granularity on non-final blocks (254*64
+    // elements), which would run past a region sized to the clamped
+    // MAX_SUB_CONTEXT_SIZE and silently corrupt the adjacent UB area. The
+    // only nonzero caller (the fused gather's staged softmax) is host-gated
+    // to single-sub-block rows (indexTopK <= MAX_TOPK_NUM); keep this assert
+    // so a future multi-sub-block caller fails loud instead.
+    assert(maxSubContextSize == 0 || totalSubBlockNum == 1);
 
-    uint32_t off = 0;
-    auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(Dtype);
-    auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(Dtype);
-    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += MAX_SUB_CONTEXT_SIZE * sizeof(float);
-    __ubuf__ float *calcDst = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    int useV2 = 0;
-    if (totalSubBlockNum <= 65) {
-        useV2 = 1;
-        off += (VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE;
-        ;
-    } else {
-        off += DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE;
-    }
-    auto *max = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
-    auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
-    __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-    off += attnSink != nullptr ? VECTOR_MAX_BYTESIZE : 0;
+    auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.inOff);
+    auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.outOff);
+    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcOff);
+    __ubuf__ float *calcDst = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcDstOff);
+    auto *max = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.maxOff);
+    auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sumOff);
+    __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sinkOff);
+    int useV2 = totalSubBlockNum <= 65 ? 1 : 0;
     // Capacity formula mirror (header comment above): with the sink slot the
     // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
     // past the UB limit.
-    assert(off <= UB_SIZE);
+    assert(ub.total <= UB_SIZE);
     // The stage1/stage2 merge flags below hold one slot per sub-block: rows
     // beyond SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of
     // bounds. On C220 this is subsumed by the UB assert above (the UB-fitting
@@ -1620,11 +1665,12 @@ inline __aicore__ void RunAivSoftmax(__gm__ Dtype *buf, __gm__ float *expBuf, ui
                                      float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
                                      __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0,
                                      uint32_t winCalcLen = 0, uint32_t compressRatio = 1,
-                                     __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
+                                     __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0,
+                                     uint32_t maxSubContextSize = 0)
 {
     RunAivSoftmaxLong<Dtype>(buf, expBuf, m, n, calcLen, outN, seqHead, maskOff, maskStride,
                              hasScale, scale, kvOffset, topK, topkIndices, winSize, winCalcLen,
-                             compressRatio, attnSink, swaSegWidth);
+                             compressRatio, attnSink, swaSegWidth, maxSubContextSize);
 }
 
 #else
@@ -1644,7 +1690,8 @@ inline __aicore__ void RunAivSoftmaxLong(
     uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
     bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
     __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0, uint32_t winCalcLen = 0,
-    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0)
+    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
 {
 }
 #endif

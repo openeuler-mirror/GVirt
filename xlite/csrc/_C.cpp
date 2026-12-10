@@ -2754,6 +2754,67 @@ void GatherSparseKVCache(XRuntime &rt, at::Tensor &kCache, at::Tensor &peCache,
     rt.Synchronize();
 }
 
+// Gather + MLA decode (dense path). Mirrors the MLAV2(..., dense=true) entry so the
+// same inputs feed both for bit-exact A/B comparison: golden = MLAV2(dense=true)
+// (internally XliteOpGatherSparseKVCache + XliteOpMLAV2), test = GatherMLAV2 (this
+// binding is FUSED-ONLY: every batch reaches the tile-level fused kernel, so
+// XliteOpGatherMLAV2's geometry/width guards throw at any batch -- the small-batch
+// serial routing lives in the model call site (ForwardAttnMLAV2) only). Compare via
+// `output` (post wuv einsum); qk is not exposed.
+// compressRatio precondition: this binding reaches the fused kernel, which
+// requires compressRatio == 1 (XliteOpGatherMLAV2 throws otherwise: both
+// kernel consumers fold by the ratio, silently computing wrong geometry).
+// A general-purpose caller of THIS entry must not pass compressed caches.
+void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache,
+                 at::Tensor &peCache, at::Tensor &wukT, at::Tensor &wuv, at::Tensor &output,
+                 at::Tensor &queryStartLoc, at::Tensor &lens, at::Tensor &cachedLens,
+                 at::Tensor &blockTables, at::Tensor &topkIndices, uint32_t nHeads,
+                 uint32_t ropeHeadDim, uint32_t nopeHeadDim, uint32_t vHeadDim, uint32_t kvLoraRank,
+                 uint32_t blockSize, uint32_t batch, float scale, uint32_t topK, bool weightNz)
+{
+    (void)weightNz;  // deprecated no-op: nz is auto-detected from the weight format
+    XTensor _qWithQr, _qr, _kCache, _peCache, _wukT, _wuv, _output, _queryStartLoc, _lens,
+        _cachedLens, _blockTables, _topkIndices;
+    InitXTensor(_qWithQr, qWithQr, DBG_LOC);
+    InitXTensor(_qr, qr, DBG_LOC);
+    InitXTensor(_kCache, kCache, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_peCache, peCache, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_wukT, wukT, DBG_LOC);
+    InitXTensor(_wuv, wuv, DBG_LOC);
+    InitXTensor(_output, output, DBG_LOC);
+    InitXTensor(_queryStartLoc, queryStartLoc, DBG_LOC);
+    InitXTensor(_lens, lens, DBG_LOC);
+    InitXTensor(_cachedLens, cachedLens, DBG_LOC);
+    InitXTensor(_blockTables, blockTables, DBG_LOC, /*allowPitched=*/true);
+    InitXTensor(_topkIndices, topkIndices, DBG_LOC);
+
+    XTensor &qAbsorb =
+        rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+    XliteOpEinsumMhtHtdMhd(rt, _qWithQr, _wukT, qAbsorb, _qWithQr.shape[0], nHeads, nopeHeadDim,
+                           kvLoraRank, static_cast<int>(nopeHeadDim + ropeHeadDim));
+
+    XTensor &oAbsorb =
+        rt.GetTensor({_qWithQr.shape[0], nHeads * kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+
+    const uint32_t tileWsRows =
+        XLITE_GATHER_MLA_TILE_WS_PHASES * XLITE_GATHER_MLA_ROW_TILE * rt.aicNum;
+    XTensor &kDense = rt.GetTensor({tileWsRows, topK, kvLoraRank}, XDtypeOf(qWithQr), DBG_LOC);
+    XTensor &peDense = rt.GetTensor({tileWsRows, topK, ropeHeadDim}, XDtypeOf(qWithQr), DBG_LOC);
+    XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, topK}, XDtypeOf(qWithQr), DBG_LOC);
+    XliteOpGatherMLAV2(rt, qAbsorb, _qr, _kCache, _peCache, _topkIndices, _blockTables,
+                       _queryStartLoc, _lens, _cachedLens, kDense, peDense, qk, oAbsorb, batch,
+                       topK, blockSize, kvLoraRank, ropeHeadDim, nHeads, scale);
+    rt.PutTensor(qk);
+    rt.PutTensor(peDense);
+    rt.PutTensor(kDense);
+
+    XliteOpEinsumMhtHtdMhd(rt, oAbsorb, _wuv, _output, _qWithQr.shape[0], nHeads, kvLoraRank,
+                           vHeadDim);
+    rt.Synchronize();
+    rt.PutTensor(qAbsorb);
+    rt.PutTensor(oAbsorb);
+}
+
 void CXA(XRuntime &rt, at::Tensor &q, at::Tensor &swaKCache, at::Tensor &compressKCache,
          at::Tensor &swaBlockTables, at::Tensor &compressBlockTables, uint32_t swaBlockSize,
          uint32_t compressBlockSize, at::Tensor &attnSink, at::Tensor &output, uint32_t batch,
@@ -5675,6 +5736,36 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("pe_cache"), torch::arg("output"), torch::arg("query_start_loc"),
               torch::arg("query_lens"), torch::arg("cached_lens"), torch::arg("block_tables"),
               torch::arg("topk_indices"), torch::arg("scale")})
+        .def("gather_mla_fused_pays", op<&GatherMlaLargePrefillFusedPays>,
+             {torch::arg("max_query_len"), torch::arg("max_cached_len"), torch::arg("topk_width"),
+              torch::arg("n_local_heads")})
+        .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
+             {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
+              torch::arg("rope_head_dim"), torch::arg("block_size")})
+        .def("gather_mla_v2", op<&GatherMLAV2>,
+             {torch::arg("rt"),
+              torch::arg("q_with_qr"),
+              torch::arg("qr"),
+              torch::arg("k_cache"),
+              torch::arg("pe_cache"),
+              torch::arg("wuk_t"),
+              torch::arg("wuv"),
+              torch::arg("output"),
+              torch::arg("query_start_loc"),
+              torch::arg("lens"),
+              torch::arg("cached_lens"),
+              torch::arg("block_tables"),
+              torch::arg("topk_indices"),
+              torch::arg("n_heads"),
+              torch::arg("rope_head_dim"),
+              torch::arg("nope_head_dim"),
+              torch::arg("v_head_dim"),
+              torch::arg("kv_lora_rank"),
+              torch::arg("block_size"),
+              torch::arg("batch"),
+              torch::arg("scale"),
+              torch::arg("top_k"),
+              torch::arg("nz") = false})
         .def("gather_sparse_kv_cache", op<&GatherSparseKVCache>,
              {torch::arg("rt"), torch::arg("k_cache"), torch::arg("pe_cache"),
               torch::arg("block_tables"), torch::arg("topk_indices"), torch::arg("query_start_loc"),

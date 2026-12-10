@@ -352,3 +352,22 @@ bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k)
 {
     return m >= 4096 && k >= 1024 && n >= 2048;
 }
+
+bool GatherMlaLargePrefillFusedPays(uint32_t maxQueryLen, uint32_t maxCachedLen, uint32_t topkWidth,
+                                    uint32_t nLocalHeads)
+{
+    // Fused pays iff the effective walk c+q/2 clears L* = WALK_EQUIV*topk/nHeads
+    // (the walk length whose flash cost equals one topk materialization). See
+    // the cost-model derivation at XLITE_GATHER_MLA_FUSED_WALK_EQUIV in
+    // auto_tuner.h. At the GLM calibration point (T=2048/H=8, L*=10240): 8k/16k
+    // single-step stays flash, 32k+ single-step and chunk-2+ go fused.
+    // nLocalHeads == 0 (nHeads == 0 with defTpSize > 0) would SIGFPE the host
+    // below; fail safe to the flash baseline instead. ForwardAttnMLAV2DsaCp
+    // rejects the config, but ForwardAttnMLACommonV2's divisibility check
+    // passes 0 % defTpSize == 0, so it can reach this predicate.
+    if (nLocalHeads == 0) {
+        return false;
+    }
+    return static_cast<uint64_t>(maxCachedLen) + static_cast<uint64_t>(maxQueryLen) / 2 >
+           static_cast<uint64_t>(XLITE_GATHER_MLA_FUSED_WALK_EQUIV) * topkWidth / nLocalHeads;
+}
