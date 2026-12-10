@@ -217,7 +217,7 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 
 | 文件 | 职责 |
 |------|------|
-| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板。R15-2 将其核内同步原语（`pipe_barrier` ×22、`set_flag`/`wait_flag` ×20）换为 AscendC `PipeBarrier<PIPE_ALL/PIPE_V>` 与 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE2_MTE3/MTE3_MTE2/MTE2_V>`（映射逐条平移，指令不变；MTE/VEC body 仅在 AIV flavor 编译，AIC no-op 守卫不触达） |
+| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板。R15-2 将其核内同步原语（`pipe_barrier` ×22、`set_flag`/`wait_flag` ×20）换为 AscendC `PipeBarrier<PIPE_ALL/PIPE_V>` 与 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE2_MTE3/MTE3_MTE2/MTE2_V>`（映射逐条平移，指令不变；MTE/VEC body 仅在 AIV flavor 编译，AIC no-op 守卫不触达）；向量族计算内建（`vadd`/`vmul`/`vsqrt`/`vexp`）后换为 AscendC Level-0 `Add`/`Mul`/`Sqrt`/`Exp`（`isSetMask=false` + body 顶部钉满掩码，quant.h 同款）——CCE BuiltIn 无跨代兼容保证且 dav_3510 无实现，timed 向量族此前仅在 2201 可编（issue #47 T5）；910B 实测 A/B：二元链四变体全部档位 ≤1%（dav_c220 Level-0 实现即同一条内建指令），sqrt/exp 载体链（双算子依赖链）有固定 ~13 ns/chunk 代码生成附加（64 元素档 +70%、16384 元素饱和档 +4%），载体数字自成新基线、勿与旧 log 互比 |
 | `csrc/kernels/kernel_param.h` | 共享常量与枚举；`BenchOp` 枚举（`BENCH_OP_*`），host 与 kernel 共用 |
 | `csrc/kernels/kernel_macro.h` | 通用 kernel 内 SYS_CNT 采样（`BENCH_TICK*`） |
 | `csrc/kernels/bench_aic.cpp` | 1 个 `bench_aic` kernel，`switch(op)` 分发 AIC 有效 op |
