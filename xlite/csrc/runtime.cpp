@@ -185,6 +185,15 @@ void XRuntime::ParseRuntimeEnv(void)
         }
     }
 
+    const char *envMhcCommOptimizeLen = std::getenv("XLITE_MHC_COMM_OPTIMIZE_LEN");
+    if (envMhcCommOptimizeLen) {
+        char *endPtr = nullptr;
+        long val = strtol(envMhcCommOptimizeLen, &endPtr, 10);
+        if (endPtr != envMhcCommOptimizeLen && *endPtr == '\0' && val >= 0) {
+            mhcCommOptimizeLen = static_cast<uint32_t>(val);
+        }
+    }
+
     const char *envMoEAllToAll = std::getenv("XLITE_MOE_ALLTOALL");
     if (isEnvironmentVariableTrue(envMoEAllToAll)) {
         enableMoEAllToAll = true;

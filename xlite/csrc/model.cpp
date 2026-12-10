@@ -528,6 +528,28 @@ XTensor DsaCpTensorRows(const XTensor &tensor, size_t rowBegin, size_t rowEnd)
                                      rowBegin * tensor.stride[0] * XDtypeBit(tensor.dtype) / 8)};
 }
 
+// True if a 2-D weight matches the replicated shape in either orientation.
+// Throws on any other shape; both dims are checked to avoid square ambiguity.
+bool IsReplicatedWeight(const XTensor &t, uint64_t fullOther, uint64_t full, uint64_t shard,
+                        const std::string &name)
+{
+    if (t.shape.size() != 2) {
+        throw std::invalid_argument(name + " must be 2D, got rank " +
+                                    std::to_string(t.shape.size()));
+    }
+    const uint64_t d0 = t.shape[0], d1 = t.shape[1];
+    if ((d0 == fullOther && d1 == full) || (d0 == full && d1 == fullOther)) {
+        return true;
+    }
+    if ((d0 == fullOther && d1 == shard) || (d0 == shard && d1 == fullOther)) {
+        return false;
+    }
+    throw std::invalid_argument(name + " shape=[" + std::to_string(d0) + "," + std::to_string(d1) +
+                                "] matches neither full [" + std::to_string(fullOther) + "," +
+                                std::to_string(full) + "] nor shard [" + std::to_string(fullOther) +
+                                "," + std::to_string(shard) + "]");
+}
+
 }  // namespace
 
 bool XModel::RunDsaCp(const XRuntime &rt) const
@@ -1472,9 +1494,8 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
         rt.PutTensor(core);
     }
 
-    // Step 5: output projection (wo, row-parallel) + TP all-reduce. The MHC path keeps
-    // CommOptimize off (see ForwardEmbedAndLayers), so the ReduceScatter branch below is
-    // unreachable for GLM5; kept for structural parity with ForwardAttnLinear.
+    // Step 5: output projection + TP reduction. ReduceScatter only comes from the
+    // MHC SP loop; the naive MHC path uses all-reduce.
     {
         ForwardLinear(rt, layer, gated, linearOutProj, hiddenState);
         rt.PutTensor(gated);
@@ -2617,9 +2638,7 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         throw std::runtime_error(
             "MoE AllToAll with TP > 1 requires full (TP-replicated) shared expert weights");
     }
-    // Hyper-connection models never enable commOptimize, so AllToAll + TP>1 would run
-    // the naive layout with per-rank full-token dispatch instead of the row-sliced
-    // layout the AllToAll path is built for; reject it instead of computing garbage.
+    // UseMhcSp excludes AllToAll; that layout is unvalidated for hcMult models.
     if (rt.enableMoEAllToAll && _c.defTpSize > 1 && _c.hcMult != 0) {
         throw std::runtime_error("MoE AllToAll with TP > 1 is not supported for hcMult != 0");
     }
@@ -2852,10 +2871,47 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
     }
 }
 
+// Detect FlashComm1-replicated dense-MLP weights (all dense layers must agree,
+// else fail-fast) and set spDenseMlpReplicated.
+void XModel::DetectSpDenseMlpReplicated()
+{
+    if (_c.defTpSize == 1 || _c.nDenseLayers == 0) {
+        return;
+    }
+    const uint64_t inter = _c.intermediateSize;
+    const uint64_t fused = 2 * inter;
+    uint32_t nReplicated = 0;
+    for (uint32_t i = 0; i < _c.nDenseLayers; i++) {
+        const std::string layerTag = "[" + std::to_string(i) + "]";
+        const bool upReplicated =
+            IsReplicatedWeight(mlpUpGate[i].weight, _c.hiddenSize, fused, fused / _c.defTpSize,
+                               "mlpUpGate.weight" + layerTag);
+        const bool downReplicated =
+            IsReplicatedWeight(mlpDown[i].weight, _c.hiddenSize, inter, inter / _c.defTpSize,
+                               "mlpDown.weight" + layerTag);
+        if (upReplicated != downReplicated) {
+            throw std::invalid_argument("dense MLP layer " + std::to_string(i) +
+                                        ": gate_up and down replicated/shard state mismatch");
+        }
+        nReplicated += upReplicated ? 1 : 0;
+    }
+    if (nReplicated != 0 && nReplicated != _c.nDenseLayers) {
+        throw std::invalid_argument("dense MLP layers mix replicated and TP-sharded weights (" +
+                                    std::to_string(nReplicated) + "/" +
+                                    std::to_string(_c.nDenseLayers) + " replicated)");
+    }
+    spDenseMlpReplicated = nReplicated == _c.nDenseLayers;
+}
+
 void XModel::ForwardFFN(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
 {
     if (layer < _c.nDenseLayers) {
-        ForwardMLP(rt, layer, hiddenState, mlpUpGate, mlpDown, true);
+        if (spDenseMlpReplicated) {
+            // Replicated dense: TP-shard views + allreduce.
+            ForwardMLP(rt, layer, hiddenState, mlpUpGateSp, mlpDownSp, true);
+        } else {
+            ForwardMLP(rt, layer, hiddenState, mlpUpGate, mlpDown, true);
+        }
     } else {
         ForwardMoE(rt, layer, hiddenState);
     }
@@ -2883,37 +2939,79 @@ bool XModel::IsAuxLayer(uint32_t layer) const
                        [layer](uint32_t id) { return id == layer; });
 }
 
+// Binds hiddenStatePad/Slice on a pooled output pad; caller must PutTensor it.
+XTensor *XModel::InitCommOptimizeBuffers(XRuntime &rt, size_t mPad, size_t &M)
+{
+    M = std::max(mPad, rt.maxTokensDp);
+    const size_t mPadPerTp = mPad / _c.defTpSize;
+    const size_t sizePerTp = mPad * _c.hiddenSize / _c.defTpSize * XDtypeBit(embed.dtype) / 8;
+    XTensor &outputPad = rt.GetTensor({M, _c.hiddenSize}, embed.dtype, DBG_LOC);
+    rt.hiddenStatePad.Init({M, _c.hiddenSize}, embed.dtype, outputPad.ptr).View(mPad);
+    void *slicePtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(rt.hiddenStatePad.ptr) +
+                                              (rt.rankId() % _c.defTpSize) * sizePerTp);
+    rt.hiddenStateSlice.Init({mPadPerTp, _c.hiddenSize}, rt.hiddenStatePad.dtype, slicePtr);
+    return &outputPad;
+}
+
+void XModel::FinishCommOptimizeOutput(XRuntime &rt, XTensor &output)
+{
+    XliteOpAllGather(rt, rt.hiddenStateSlice, rt.hiddenStatePad, TP, false, DBG_LOC);
+    aclrtMemcpyAsync(output.ptr, output.bytes, rt.hiddenStatePad.ptr, output.bytes,
+                     ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
+}
+
+void XModel::ForwardMhcAttn(XRuntime &rt, uint32_t layer,
+                            std::vector<std::vector<XTensor>> &kvCache,
+                            std::vector<XTensor> &freqsCis, XTensor &h)
+{
+    // KDA-linear vs sparse-MLA dispatch; other MHC attn types use ForwardAttnCXA.
+    if (_c.attnType == XMODEL_ATTN_HYBRID_KDA) {
+        if (_layerTypes[layer] == XMODEL_LAYER_ATTN_LINEAR) {
+            ForwardAttnLinearKda(rt, layer, kvCache, freqsCis[layer], h);
+        } else {
+            ForwardAttnMLAV2(rt, layer, kvCache, freqsCis[layer], h);
+        }
+    } else {
+        ForwardAttnCXA(rt, layer, kvCache[layer], freqsCis[layer], h);
+    }
+}
+
+// MHC tail: mean collapse, final norm, optional SP output gather.
+void XModel::FinishMhcOutput(XRuntime &rt, XTensor &residual, XTensor &hidden, XTensor &output,
+                             bool sp)
+{
+    XliteOpHcMeanCollapse(rt, residual, hidden, hidden.shape[0], _c.hcMult, _c.hiddenSize);
+    if (sp) {
+        XliteOpRmsNorm(rt, hidden, norm, hidden, _c.normEps, _c.hiddenSize, true, normBias);
+        FinishCommOptimizeOutput(rt, output);
+    } else {
+        XliteOpRmsNorm(rt, hidden, norm, output, _c.normEps, _c.hiddenSize, true, normBias);
+    }
+}
+
 void XModel::ForwardLayersCommOptimize(XRuntime &rt, XTensor &xPad,
                                        std::vector<std::vector<XTensor>> &kvCache,
                                        std::vector<XTensor> &deepstackInputEmbeds,
                                        XTensor &freqsCis, XTensor &output)
 {
-    // m: actual token num (x, h, output)
-    // mPad: token num padded to match TP size (xPad, hiddenStatePad)
-    // mPadPerTp: mPad / TP size (xSlice, hiddenStateSlice)
-    // M: max possible token num considering both TP and DP (outputPad, original h/hiddenStatePad)
-    XTensor xSlice;
-    size_t m = rt.currTokens, mPad = xPad.shape[0], M = std::max(mPad, rt.maxTokensDp);
-    size_t mPadPerTp = mPad / _c.defTpSize;
     // Token CP completes local tokens; head TP needs complete input activations.
+    const size_t m = rt.currTokens;
     const bool useLocalAttnInput = RunDsaCp(rt);
-    size_t sizePerTp = mPad * _c.hiddenSize / _c.defTpSize * XDtypeBit(embed.dtype) / 8;
     if (_c.enableDsaCp && !rt.IsDummyRuntime()) {
         xPad.Memset(0, rt.stream, m * _c.hiddenSize);
     }
+    size_t M = 0;
+    XTensor &outputPad = *InitCommOptimizeBuffers(rt, xPad.shape[0], M);
+    const size_t sizePerTp =
+        xPad.shape[0] * _c.hiddenSize / _c.defTpSize * XDtypeBit(embed.dtype) / 8;
     XTensor x, h;
     x.Init({m, _c.hiddenSize}, embed.dtype, xPad.ptr);
-
-    XTensor &outputPad = rt.GetTensor({M, _c.hiddenSize}, embed.dtype, DBG_LOC);
     h.Init({M, _c.hiddenSize}, embed.dtype, outputPad.ptr).View(m);
-    rt.hiddenStatePad.Init({M, _c.hiddenSize}, embed.dtype, outputPad.ptr).View(mPad);
 
-    void *slicePtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(rt.hiddenStatePad.ptr) +
+    void *slicePtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(xPad.ptr) +
                                               (rt.rankId() % _c.defTpSize) * sizePerTp);
-    rt.hiddenStateSlice.Init({mPadPerTp, _c.hiddenSize}, rt.hiddenStatePad.dtype, slicePtr);
-    slicePtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(xPad.ptr) +
-                                        (rt.rankId() % _c.defTpSize) * sizePerTp);
-    xSlice.Init({mPadPerTp, _c.hiddenSize}, xPad.dtype, slicePtr);
+    XTensor xSlice;
+    xSlice.Init({xPad.shape[0] / _c.defTpSize, _c.hiddenSize}, xPad.dtype, slicePtr);
 
     XTensor &attnInput = useLocalAttnInput ? rt.hiddenStateSlice : h;
     for (uint32_t i = 0; i < _c.nLayers; i++) {
@@ -2964,9 +3062,7 @@ void XModel::ForwardLayersCommOptimize(XRuntime &rt, XTensor &xPad,
         XliteOpAllGather(rt, xSlice, xPad, TP, false, DBG_LOC);
         MaybeCaptureAuxHidden(rt, _c.nLayers, xPad);
     }
-    XliteOpAllGather(rt, rt.hiddenStateSlice, rt.hiddenStatePad, TP, false, DBG_LOC);
-    aclrtMemcpyAsync(output.ptr, output.bytes, rt.hiddenStatePad.ptr, output.bytes,
-                     ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
+    FinishCommOptimizeOutput(rt, output);
     rt.PutTensor(outputPad);
 }
 
@@ -3047,6 +3143,72 @@ void XModel::ForwardHcPost(XRuntime &rt, XTensor &input, XTensor &post, XTensor 
     XliteOpHcPost(rt, input, post, comb, residual, output, m, _c.hcMult, _c.hiddenSize);
 }
 
+void XModel::ForwardLayersMhcCommOptimize(XRuntime &rt, XTensor &xPad,
+                                          std::vector<std::vector<XTensor>> &kvCache,
+                                          std::vector<XTensor> &freqsCis, XTensor &output)
+{
+    // Token-sliced MHC loop: HC on TP row slices, GEMM on the pad with AG/RS.
+    if (xPad.shape.size() != 2) {
+        throw std::runtime_error(
+            "ForwardLayersMhcCommOptimize: only the 2-D text path is token-sliceable");
+    }
+    const size_t mPad = xPad.shape[0];
+    const size_t mPadPerTp = mPad / _c.defTpSize;
+    const uint32_t hcDim = _c.hcMult * _c.hiddenSize;
+    const size_t sizePerTp = mPad * _c.hiddenSize / _c.defTpSize * XDtypeBit(embed.dtype) / 8;
+    size_t M = 0;
+    XTensor &outputPad = *InitCommOptimizeBuffers(rt, mPad, M);
+    XTensor h;
+    h.Init({M, _c.hiddenSize}, embed.dtype, outputPad.ptr).View(rt.currTokens);
+
+    XTensor &residual = rt.GetTensor({mPadPerTp, hcDim}, embed.dtype, DBG_LOC);
+    XTensor &post = rt.GetTensor({mPadPerTp, _c.hcMult}, FP32, DBG_LOC);
+    XTensor &comb = rt.GetTensor({mPadPerTp, _c.hcMult * _c.hcMult}, FP32, DBG_LOC);
+
+    // x is replicated; the row slice needs no collective.
+    void *xSlicePtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(xPad.ptr) +
+                                               (rt.rankId() % _c.defTpSize) * sizePerTp);
+    XTensor xSlice;
+    xSlice.Init({mPadPerTp, _c.hiddenSize}, embed.dtype, xSlicePtr);
+    XliteOpConcatCol(rt, std::vector<XTensor>(_c.hcMult, xSlice), residual);
+
+    for (uint32_t i = 0; i < _c.nLayers; i++) {
+        XDEBUG_SET_STATE(_rankId == 0 && (i == 0 || i == _c.nDenseLayers));
+        XDEBUG_PRINT_X(rt, residual, ("L" + std::to_string(i) + " in").c_str(), 1e6f);
+        ForwardHcPre(rt, residual, hcAttnFn[i], hcAttnScale[i], hcAttnBase[i], rt.hiddenStateSlice,
+                     post, comb);
+        XliteOpRmsNorm(rt, rt.hiddenStateSlice, attnNorm[i], rt.hiddenStateSlice, _c.normEps,
+                       _c.hiddenSize, true, attnNormBias[i]);
+        // attention on the pad: AG in, CommOptimize RS out.
+        XliteOpAllGather(rt, rt.hiddenStateSlice, rt.hiddenStatePad, TP, false, DBG_LOC);
+        ForwardMhcAttn(rt, i, kvCache, freqsCis, h);
+        XDEBUG_PRINT_X(rt, rt.hiddenStateSlice, ("L" + std::to_string(i) + " after attn").c_str(),
+                       1e6f);
+        ForwardHcPost(rt, rt.hiddenStateSlice, post, comb, residual, residual);
+
+        ForwardHcPre(rt, residual, hcFfnFn[i], hcFfnScale[i], hcFfnBase[i], rt.hiddenStateSlice,
+                     post, comb);
+        XliteOpRmsNorm(rt, rt.hiddenStateSlice, mlpNorm[i], rt.hiddenStateSlice, _c.normEps,
+                       _c.hiddenSize, true, mlpNormBias[i]);
+        if (i < _c.nDenseLayers && spDenseMlpReplicated) {
+            // replicated dense: full output on this rank's slice, no collective
+            ForwardMLP(rt, i, rt.hiddenStateSlice, mlpUpGate, mlpDown, false);
+        } else {
+            // FFN on the pad: AG in, CommOptimize RS out.
+            XliteOpAllGather(rt, rt.hiddenStateSlice, rt.hiddenStatePad, TP, false, DBG_LOC);
+            ForwardFFN(rt, i, h);
+        }
+        XDEBUG_PRINT_X(rt, rt.hiddenStateSlice, ("L" + std::to_string(i) + " after ffn").c_str(),
+                       1e6f);
+        ForwardHcPost(rt, rt.hiddenStateSlice, post, comb, residual, residual);
+    }
+    FinishMhcOutput(rt, residual, rt.hiddenStateSlice, output, true);
+    rt.PutTensor(comb);
+    rt.PutTensor(post);
+    rt.PutTensor(residual);
+    rt.PutTensor(outputPad);
+}
+
 void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<XTensor>> &kvCache,
                               std::vector<XTensor> &freqsCis, XTensor &output)
 {
@@ -3063,17 +3225,7 @@ void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<
         XDEBUG_PRINT_X(rt, i == 0 ? x : residual, ("L" + std::to_string(i) + " in").c_str(), 1e6f);
         ForwardHcPre(rt, residual, hcAttnFn[i], hcAttnScale[i], hcAttnBase[i], h, post, comb);
         XliteOpRmsNorm(rt, h, attnNorm[i], h, _c.normEps, _c.hiddenSize, true, attnNormBias[i]);
-        // GLM5: per-layer KDA-linear vs sparse-MLA dispatch (sparse-MLA reuses ForwardAttnMLAV2;
-        // rope=0 makes qPe/peCache 0-size). Other MHC attn types use ForwardAttnCXA.
-        if (_c.attnType == XMODEL_ATTN_HYBRID_KDA) {
-            if (_layerTypes[i] == XMODEL_LAYER_ATTN_LINEAR) {
-                ForwardAttnLinearKda(rt, i, kvCache, freqsCis[i], h);
-            } else {
-                ForwardAttnMLAV2(rt, i, kvCache, freqsCis[i], h);
-            }
-        } else {
-            ForwardAttnCXA(rt, i, kvCache[i], freqsCis[i], h);
-        }
+        ForwardMhcAttn(rt, i, kvCache, freqsCis, h);
         XDEBUG_PRINT_X(rt, h, ("L" + std::to_string(i) + " after attn").c_str(), 1e6f);
         ForwardHcPost(rt, h, post, comb, residual, residual);
 
@@ -3083,14 +3235,13 @@ void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<
         XDEBUG_PRINT_X(rt, h, ("L" + std::to_string(i) + " after ffn").c_str(), 1e6f);
         ForwardHcPost(rt, h, post, comb, residual, residual);
     }
-    // GLM5 head: weight-free mean collapse over hcMult streams (checkpoint has no hc_head).
-    // Other MHC attn types use the parameterized ForwardHcPre(head) path.
+    // KDA head: mean collapse; other MHC types use ForwardHcPre(head).
     if (_c.attnType == XMODEL_ATTN_HYBRID_KDA) {
-        XliteOpHcMeanCollapse(rt, residual, h, x.shape[0], _c.hcMult, _c.hiddenSize);
+        FinishMhcOutput(rt, residual, h, output, false);
     } else {
         ForwardHcPre(rt, residual, hcHeadFn, hcHeadScale, hcHeadBase, h, post, comb);
+        XliteOpRmsNorm(rt, h, norm, output, _c.normEps, _c.hiddenSize, true, normBias);
     }
-    XliteOpRmsNorm(rt, h, norm, output, _c.normEps, _c.hiddenSize, true, normBias);
     rt.PutTensor(comb);
     rt.PutTensor(post);
     rt.PutTensor(h);
@@ -3248,6 +3399,19 @@ void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
                                    std::vector<XTensor> &freqsCis, XTensor &h)
 {
     _inputIds.Init(input.shape, input.dtype, input.ptr);
+    // GLM5 shares one RoPE; normalize 1 or nLayers entries for per-layer indexing.
+    std::vector<XTensor> freqs;
+    if (_c.hcMult != 0) {
+        if (freqsCis.size() == 1) {
+            freqs.assign(_c.nLayers, freqsCis[0]);
+        } else if (freqsCis.size() >= _c.nLayers) {
+            freqs = freqsCis;
+        } else {
+            throw std::invalid_argument("ForwardEmbedAndLayers: freqsCis has " +
+                                        std::to_string(freqsCis.size()) + " entries, need 1 or " +
+                                        std::to_string(_c.nLayers));
+        }
+    }
     if (_c.hcMult == 0) {
         // under DP, different ranks may routed differently with `enableCommOptimize`
         // enabled/disabled;
@@ -3265,20 +3429,26 @@ void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
             ForwardLayersNaive(rt, x, kvCache, deepstackInputEmbeds, freqsCis[0], h);
             rt.PutTensor(x);
         }
+    } else if (UseMhcSp(rt)) {
+        // MHC long-prefill SP: token-sliced loop over the padded embed output.
+        size_t m = rt.currTokens, mPad = ROUND_UP(m, _c.defTpSize);
+        XTensor &xPad = rt.GetTensor({mPad, _c.hiddenSize}, embed.dtype, DBG_LOC);
+        ForwardParallelEmbed(rt, input, embed, xPad.View(m));
+        // View mutates in place; restore the padded shape for the SP loop.
+        xPad.View(mPad);
+        ForwardLayersMhcCommOptimize(rt, xPad, kvCache, freqs, h);
+        rt.PutTensor(xPad);
     } else {
-        // MHC path: ForwardLayersMhc never inits rt.hiddenStatePad/Slice (only
-        // ForwardLayersCommOptimize does), so keep CommOptimize off to route wo
-        // all-reduce through AllReduceSum; otherwise batch*seqlen >= commOptimizeLen
-        // (6144) would hit ReduceScatter on an uninitialized buffer (batch>1 crash).
+        // Naive MHC leaves pad buffers uninitialized; keep CommOptimize off.
         rt.enableCommOptimize = false;
         XTensor &x = rt.GetTensor({rt.currTokens, _c.hiddenSize}, embed.dtype, DBG_LOC);
         ForwardParallelEmbed(rt, input, embed, x);
         // V4.1 (engramLayerIds non-empty) dispatches the pipelined-mHC + engram orchestration;
         // V4 (engramLayerIds empty) keeps the original ForwardLayersMhc path (byte-identical).
         if (!_c.engramLayerIds.empty()) {
-            ForwardLayersMhcEngram(rt, x, kvCache, freqsCis, h);
+            ForwardLayersMhcEngram(rt, x, kvCache, freqs, h);
         } else {
-            ForwardLayersMhc(rt, x, kvCache, freqsCis, h);
+            ForwardLayersMhc(rt, x, kvCache, freqs, h);
         }
         rt.PutTensor(x);
     }
@@ -3361,13 +3531,17 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
     if (inputIds.ptr != nullptr && inputIds.numel != 0) {
         _inputIds.Init(inputIds.shape, inputIds.dtype, inputIds.ptr);
     }
-    if (_c.hcMult > 0) {
-        // GLM5 (MHC): the naive/CommOptimize layer loops route attention through
-        // ForwardAttn, which has no GLM5 dispatch; reuse the MHC loop exactly like
-        // Forward() does. enableCommOptimize stays off (same rationale as in Forward:
-        // ReduceScatter would hit uninitialized MHC pad buffers).
-        // vLLM always feeds embeds for multimodal models (even text-only requests), so
-        // this is GLM5's main serving path, not a corner case.
+    if (UseMhcSp(rt)) {
+        // MHC SP over padded embeds; copy to a pooled pad to preserve caller data.
+        size_t m = input.shape[0], mPad = ROUND_UP(m, _c.defTpSize);
+        XTensor *xPadPtr = &rt.GetTensor({mPad, _c.hiddenSize}, embed.dtype, DBG_LOC);
+        aclrtMemcpyAsync(xPadPtr->ptr, input.bytes, input.ptr, input.bytes,
+                         ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
+        std::vector<XTensor> freqs(_c.nLayers, freqsCis);
+        ForwardLayersMhcCommOptimize(rt, *xPadPtr, kvCache, freqs, output);
+        rt.PutTensor(*xPadPtr);
+    } else if (_c.hcMult > 0) {
+        // vLLM feeds embeds: keep CommOptimize off for the naive MHC path.
         rt.enableCommOptimize = false;
         std::vector<XTensor> freqs(_c.nLayers, freqsCis);
         ForwardLayersMhc(rt, input, kvCache, freqs, output);
@@ -4254,6 +4428,11 @@ size_t XModel::DummyRun()
 
     auto runPrefill = [&]() -> size_t {
         size_t single = runPrefillAs(1u, _c.maxBatchedTokens);
+        // Probe SP and the largest sub-threshold fallback pool profile.
+        if (_c.hcMult > 0 && _c.defTpSize > 1 && rt.mhcCommOptimizeLen > 1 &&
+            rt.mhcCommOptimizeLen - 1 < _c.maxBatchedTokens) {
+            single = std::max(single, runPrefillAs(1u, rt.mhcCommOptimizeLen - 1));
+        }
         // Multi-seq concurrent prefill: maxBatch seqs each sized to their equal
         // share of MNT (buildV2AttnMeta clamps the tail so the total stays <= MNT).
         // Guard maxBatch==0 (e.g. decode-only configs) and queryLen==0 (MNT<maxBatch).

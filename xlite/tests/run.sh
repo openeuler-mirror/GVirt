@@ -685,6 +685,13 @@ function run_glm53_flash_w8a8()
     rm $test_config_path
 }
 
+function run_glm53_flash_w8a8_sp()
+{
+    export XLITE_MHC_COMM_OPTIMIZE_LEN=1
+    export XLITE_SP_DENSE_REPLICATED=1
+    run_glm53_flash_w8a8
+}
+
 function run_minimax_m2()
 {
     echo '{

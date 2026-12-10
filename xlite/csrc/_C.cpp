@@ -50,7 +50,8 @@
 #include "xlite.h"          // InitXTensor, XTensor
 #include "runtime.h"        // XRuntime (public; wrapped, not inherited)
 #include "model.h"          // XModel, XModelConfig, MatmulWeight, XModelAttnMeta
-#include "dsa_cp_weight.h"  // DsaCpWeightStorageShape
+#include "nz_layout.h"      // NzStorageShape
+#include "dsa_cp_weight.h"  // DsaCpWeightStorageShape (compat wrapper)
 #include "op.h"             // XliteOp* declarations
 #include "core_assigner.h"  // XCoreAssigner (public; wrapped)
 #include "auto_tuner.h"     // GetTileSizeOfCachedKV (vector<uint32_t> args)
@@ -304,6 +305,9 @@ private:
     // shards here when their physical blocks are not adjacent in the source.
     std::vector<at::Tensor> dsaCpDecodeWeightStorage;
     void PrepareDsaCpDecodeWeights(const XModelConfig &c, uint32_t tpRank, uint32_t layer);
+    // Keeps the sp-dense shard views/copies alive.
+    std::vector<at::Tensor> spDenseShardStorage;
+    void PrepareSpDenseShardWeights(const XModelConfig &c, uint32_t tpRank);
     std::vector<std::vector<XTensor>> _kv;
     std::vector<XTensor> _deepstackInputEmbeds;
     void Forward(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
@@ -940,6 +944,13 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                          tpRank);
         InitMatmulWeight("mlpDown", mlpDown, mlpDownInputScale, mlpDownInputOffset,
                          mlpDownQuantBias, mlpDownDeqScale, _model->mlpDown, i, true, tpRank);
+    }
+    // Layout probe assumes GLM5 dense shapes; other models must not hit its throws.
+    if (IsHybridKda(c.attnType)) {
+        _model->DetectSpDenseMlpReplicated();
+        if (_model->spDenseMlpReplicated) {
+            PrepareSpDenseShardWeights(c, tpRank);
+        }
     }
 
     // EPLB (numRedundantExperts>0) requires a log2phy map for every MoE layer.
@@ -1673,14 +1684,22 @@ std::vector<int64_t> _CModel::GetCollectiveMsgBytes() const
     return _model->GetCollectiveMsgBytes();
 }
 
+static void NzShardCopyStrided(const uint8_t *src, uint8_t *dst, size_t chunks, size_t chunkBytes,
+                               size_t srcStride, size_t dstStride)
+{
+    for (size_t i = 0; i < chunks; ++i) {
+        CHECK_ACL(aclrtMemcpy(dst + i * dstStride, chunkBytes, src + i * srcStride, chunkBytes,
+                              ACL_MEMCPY_DEVICE_TO_DEVICE));
+    }
+}
+
+// Temporary DSA-CP compatibility wrapper; will be removed with the legacy DSA-CP path.
+// Syncs pending H2D, then uses the shared NZ copy helper.
 static void DsaCpMaterializeNzShard(const uint8_t *src, uint8_t *dst, size_t outer,
                                     size_t shardBytes, size_t sourceStride)
 {
     CHECK_ACL(aclrtSynchronizeDevice());
-    for (size_t i = 0; i < outer; ++i) {
-        CHECK_ACL(aclrtMemcpy(dst + i * shardBytes, shardBytes, src + i * sourceStride, shardBytes,
-                              ACL_MEMCPY_DEVICE_TO_DEVICE));
-    }
+    NzShardCopyStrided(src, dst, outer, shardBytes, sourceStride, shardBytes);
 }
 
 void _CModel::PrepareDsaCpDecodeWeights(const XModelConfig &c, uint32_t tpRank, uint32_t layer)
@@ -1767,6 +1786,229 @@ void _CModel::PrepareDsaCpDecodeWeights(const XModelConfig &c, uint32_t tpRank, 
     InitMatmulWeight("attnOutDecodeTp", attnOut, attnOutInputScale, attnOutInputOffset,
                      attnOutQuantBias, attnOutDeqScale, _model->attnOutDecodeTp, layer, true,
                      tpRank);
+}
+
+namespace
+{
+struct SpDenseShardCtx {
+    size_t tp;
+    size_t rank;
+    size_t hidden;
+    size_t inter;
+    size_t partLen;  // inter per rank; one fused-gate_up part = one silu half
+    std::vector<at::Tensor> *storage;
+};
+
+// Per-channel params (pack elements per channel): nPart=1 SliceViews this rank's
+// shard; nPart=2 materializes the fused gate_up's two disjoint channel ranges.
+void ShardSpParam(const SpDenseShardCtx &ctx, XTensor &out, const at::Tensor &param, size_t pack,
+                  size_t nPart)
+{
+    InitXTensor(out, param, DBG_LOC);
+    if (out.numel <= pack) {
+        return;
+    }
+    if (out.numel % pack != 0) {
+        throw std::invalid_argument(DBG_PREFIX + ": sp dense shard param numel " +
+                                    std::to_string(out.numel) + " not a multiple of pack " +
+                                    std::to_string(pack));
+    }
+    const size_t channels = out.numel / pack;
+    const size_t shardCount = nPart * ctx.tp;
+    if (channels % shardCount != 0) {
+        throw std::invalid_argument(DBG_PREFIX + ": sp dense shard param channels " +
+                                    std::to_string(channels) + " not divisible by " +
+                                    std::to_string(shardCount));
+    }
+    const size_t partChannels = channels / shardCount;
+    const size_t partElems = partChannels * pack;
+    if (nPart == 1) {
+        out.View(std::vector<size_t>{out.numel});
+        out.SliceView(ctx.rank * partElems, (ctx.rank + 1) * partElems);
+        return;
+    }
+    auto flat = param.reshape({static_cast<int64_t>(channels * pack)});
+    auto shard = at::empty({static_cast<int64_t>(nPart * partElems)}, param.options());
+    for (size_t p = 0; p < nPart; ++p) {
+        const size_t srcOff = (p * ctx.tp + ctx.rank) * partChannels * pack;
+        shard.narrow(0, static_cast<int64_t>(p * partElems), static_cast<int64_t>(partElems))
+            .copy_(flat.narrow(0, static_cast<int64_t>(srcOff), static_cast<int64_t>(partElems)));
+    }
+    out.Init({nPart * partElems}, XDtypeOf(param), TensorPtr(shard));
+    ctx.storage->push_back(std::move(shard));
+}
+
+void ShardSpWeightNd(const SpDenseShardCtx &ctx, XTensor &out, const at::Tensor &srcT,
+                     const XTensor &src, size_t dim, size_t nPart)
+{
+    const size_t shardLen = nPart * ctx.partLen;
+    std::vector<int64_t> shape = {srcT.size(0), srcT.size(1)};
+    shape[dim] = static_cast<int64_t>(shardLen);
+    auto shard = at::empty(shape, srcT.options());
+    for (size_t p = 0; p < nPart; ++p) {
+        const size_t srcOff = p * ctx.inter + ctx.rank * ctx.partLen;
+        const size_t dstOff = p * ctx.partLen;
+        shard
+            .narrow(static_cast<int64_t>(dim), static_cast<int64_t>(dstOff),
+                    static_cast<int64_t>(ctx.partLen))
+            .copy_(srcT.narrow(static_cast<int64_t>(dim), static_cast<int64_t>(srcOff),
+                               static_cast<int64_t>(ctx.partLen)));
+    }
+    out.Init({static_cast<size_t>(shape[0]), static_cast<size_t>(shape[1])}, src.dtype,
+             TensorPtr(shard));
+    ctx.storage->push_back(std::move(shard));
+}
+
+void ShardSpWeightNz(const SpDenseShardCtx &ctx, XTensor &out, const at::Tensor &srcT,
+                     const XTensor &src, size_t dim, size_t nPart)
+{
+    const auto nzShape = NzStorageShape(src, true);
+    const size_t cB = nzShape[0];
+    const size_t rB = nzShape[1];
+    const size_t columnBlock = nzShape[3];
+    const size_t blockBytes = NZ_WEIGHT_ROWS * columnBlock * srcT.element_size();
+    const size_t shardLen = nPart * ctx.partLen;
+    const auto *srcBase = static_cast<const uint8_t *>(src.ptr);
+
+    if (dim == 1) {
+        // A column range is one contiguous block run per part; the shard keeps
+        // whole NZ column blocks.
+        if (ctx.partLen % columnBlock != 0 || ctx.inter % columnBlock != 0) {
+            throw std::invalid_argument(DBG_PREFIX + ": sp dense NZ shard of " +
+                                        std::to_string(ctx.partLen) +
+                                        " columns does not cover whole NZ column blocks");
+        }
+        const size_t partColBlocks = ctx.partLen / columnBlock;
+        const size_t srcHalfColBlocks = ctx.inter / columnBlock;
+        const size_t partBytes = partColBlocks * rB * blockBytes;
+        const size_t srcPartStride = srcHalfColBlocks * rB * blockBytes;
+        const size_t cBshard = nPart * partColBlocks;
+        auto shard = at::empty({static_cast<int64_t>(cBshard * rB * NZ_WEIGHT_ROWS * columnBlock)},
+                               srcT.options());
+        auto *dst = static_cast<uint8_t *>(TensorPtr(shard));
+        NzShardCopyStrided(srcBase + ctx.rank * partBytes, dst, nPart, partBytes, srcPartStride,
+                           partBytes);
+        out.Init({src.shape[0], shardLen}, src.dtype, TensorPtr(shard));
+        out.nz = true;
+        ctx.storage->push_back(std::move(shard));
+        return;
+    }
+
+    // Row ranges are scattered across column blocks; materialize this rank's
+    // blocks per part, keeping the NZ byte layout.
+    if (ctx.partLen % NZ_WEIGHT_ROWS != 0 || ctx.inter % NZ_WEIGHT_ROWS != 0) {
+        throw std::invalid_argument(DBG_PREFIX + ": sp dense NZ shard of " +
+                                    std::to_string(ctx.partLen) +
+                                    " rows does not cover whole NZ row blocks");
+    }
+    const size_t partRowBlocks = ctx.partLen / NZ_WEIGHT_ROWS;
+    const size_t shardRowBlocks = shardLen / NZ_WEIGHT_ROWS;
+    const size_t srcHalfRowBlocks = ctx.inter / NZ_WEIGHT_ROWS;
+    const size_t partBytes = partRowBlocks * blockBytes;
+    auto shard = at::empty(
+        {static_cast<int64_t>(cB * shardRowBlocks * NZ_WEIGHT_ROWS * columnBlock)}, srcT.options());
+    auto *dst = static_cast<uint8_t *>(TensorPtr(shard));
+    for (size_t p = 0; p < nPart; ++p) {
+        const size_t srcStart = (p * srcHalfRowBlocks + ctx.rank * partRowBlocks) * blockBytes;
+        const size_t dstStart = p * partBytes;
+        NzShardCopyStrided(srcBase + srcStart, dst + dstStart, cB, partBytes, rB * blockBytes,
+                           shardRowBlocks * blockBytes);
+    }
+    out.Init({shardLen, src.shape[1]}, src.dtype, TensorPtr(shard));
+    out.nz = true;
+    ctx.storage->push_back(std::move(shard));
+}
+
+void ShardSpWeight(const SpDenseShardCtx &ctx, XTensor &out, const at::Tensor &srcT, size_t nPart,
+                   const char *what)
+{
+    XTensor src;
+    InitXTensor(src, srcT, DBG_LOC);
+    if (src.shape.size() != 2) {
+        throw std::invalid_argument(
+            DBG_PREFIX + ": sp dense " + what +
+            " expects a 2-D weight (dims=" + std::to_string(src.shape.size()) + ")");
+    }
+    const size_t dim = (src.shape[0] == ctx.hidden) ? 1 : 0;
+    if (src.shape[1 - dim] != ctx.hidden || src.shape[dim] != nPart * ctx.inter) {
+        throw std::invalid_argument(
+            DBG_PREFIX + ": sp dense " + what + " shape " + std::to_string(src.shape[0]) + "x" +
+            std::to_string(src.shape[1]) + " does not match hidden=" + std::to_string(ctx.hidden) +
+            ", inter=" + std::to_string(ctx.inter));
+    }
+    if (src.nz) {
+        ShardSpWeightNz(ctx, out, srcT, src, dim, nPart);
+    } else {
+        ShardSpWeightNd(ctx, out, srcT, src, dim, nPart);
+    }
+}
+}  // namespace
+
+// TP-shard views/copies of the replicated dense MLP weights (naive loop).
+void _CModel::PrepareSpDenseShardWeights(const XModelConfig &c, uint32_t tpRank)
+{
+    at::NoGradGuard noGrad;
+    const size_t tp = c.defTpSize;
+    if (tp == 0) {
+        throw std::invalid_argument(DBG_PREFIX + ": TP size must be non-zero");
+    }
+    const size_t inter = c.intermediateSize;
+    if (inter % tp != 0) {
+        throw std::invalid_argument(DBG_PREFIX + ": dense MLP intermediate size " +
+                                    std::to_string(inter) + " not divisible by TP " +
+                                    std::to_string(tp));
+    }
+    // Shard copies read weight pages written by the offloader's async prefetch
+    // H2D on its own stream; sync up front to order every copy against them.
+    CHECK_ACL(aclrtSynchronizeDevice());
+    SpDenseShardCtx ctx{tp, tpRank % tp, c.hiddenSize, inter, inter / tp, &spDenseShardStorage};
+
+    _model->mlpUpGateSp.resize(c.nDenseLayers);
+    _model->mlpDownSp.resize(c.nDenseLayers);
+    spDenseShardStorage.reserve(c.nDenseLayers * 6);
+
+    for (uint32_t i = 0; i < c.nDenseLayers; i++) {
+        const MatmulWeight &up = _model->mlpUpGate[i];
+        const MatmulWeight &dn = _model->mlpDown[i];
+        MatmulWeight &upSp = _model->mlpUpGateSp[i];
+        MatmulWeight &dnSp = _model->mlpDownSp[i];
+        upSp.name = up.name + ".spShard";
+        dnSp.name = dn.name + ".spShard";
+
+        {
+            // gate_up: cut the output-channel axis into [gate_r; up_r]
+            ShardSpWeight(ctx, upSp.weight, mlpUpGate[i], 2, "gate_up");
+            if (up.quantBias.ptr != nullptr) {
+                ShardSpParam(ctx, upSp.quantBias, mlpUpGateQuantBias[i], 1, 2);
+            }
+            if (up.deqScale.ptr != nullptr) {
+                ShardSpParam(ctx, upSp.deqScale, mlpUpGateDeqScale[i], 2, 2);  // deq packs 2 FP32
+            }
+            if (up.inputScale.ptr != nullptr) {
+                InitXTensor(upSp.inputScale, mlpUpGateInputScale[i], DBG_LOC);
+            }
+            if (up.inputOffset.ptr != nullptr) {
+                InitXTensor(upSp.inputOffset, mlpUpGateInputOffset[i], DBG_LOC);
+            }
+        }
+        {
+            // down: cut the intermediate axis
+            ShardSpWeight(ctx, dnSp.weight, mlpDown[i], 1, "down");
+            if (dn.inputScale.ptr != nullptr) {
+                ShardSpParam(ctx, dnSp.inputScale, mlpDownInputScale[i], 1, 1);
+            }
+            if (dn.inputOffset.ptr != nullptr) {
+                ShardSpParam(ctx, dnSp.inputOffset, mlpDownInputOffset[i], 1, 1);
+            }
+            // hidden-side params are full-width; quantBias on the TP lead rank
+            if (dn.deqScale.ptr != nullptr) {
+                InitXTensor(dnSp.deqScale, mlpDownDeqScale[i], DBG_LOC);
+            }
+            if (ctx.rank == 0 && dn.quantBias.ptr != nullptr) {
+                InitXTensor(dnSp.quantBias, mlpDownQuantBias[i], DBG_LOC);
+            }
+        }
+    }
 }
 
 void _CModel::InitMatmulWeight(const std::string &name, std::vector<at::Tensor> &w,

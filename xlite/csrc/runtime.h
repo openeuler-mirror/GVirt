@@ -16,6 +16,8 @@
 
 #define XLITE_DEFAULT_PORT 10266
 #define XLITE_DEFAULT_COMM_OPTIMIZE_LEN 6144
+// Default token threshold for the MHC SP loop.
+#define XLITE_DEFAULT_MHC_COMM_OPTIMIZE_LEN 512
 #define XLITE_ACTIVE_TOKENS_RATIO_PER_EP_THRESHOLD 1024
 #define XLITE_FWD_POOL_SIZE 8
 
@@ -294,6 +296,8 @@ public:
     HcclComm _dpComm = nullptr;
     HcclComm _epComm = nullptr;
     uint32_t commOptimizeLen = XLITE_DEFAULT_COMM_OPTIMIZE_LEN;
+    // MHC SP threshold (env XLITE_MHC_COMM_OPTIMIZE_LEN)
+    uint32_t mhcCommOptimizeLen = XLITE_DEFAULT_MHC_COMM_OPTIMIZE_LEN;
     bool enableCommOptimize;
     XTensor hiddenStatePad;
     XTensor hiddenStateSlice;

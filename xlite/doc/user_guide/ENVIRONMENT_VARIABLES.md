@@ -12,6 +12,7 @@
 | `XLITE_NODE_IPS` | 字符串 | `127.0.0.1` | 多节点推理时的节点 IP 地址列表，以逗号分隔。当 `rankSize > nDevPerNode` 时必须设置。 |
 | `XLITE_PORT` | 整数 | `10266` | 通信基础端口号。TP 通信使用 `port + rankId/tpSize`，DP 通信使用 `port + 200 + rankId%tpSize`，XCCL 通信使用 `port + 400`。 |
 | `XLITE_COMM_OPTIMIZE_LEN` | 整数 | `6144` | 通信优化阈值长度。用于优化prefill阶段长序列的通信性能。 |
+| `XLITE_MHC_COMM_OPTIMIZE_LEN` | 整数 | `512` | MHC（`hcMult != 0`）模型 SP 主循环的独立 token 阈值。达到该阈值且 `UseMhcSp` 条件满足时走 `ForwardLayersMhcCommOptimize`，否则走 `ForwardLayersMhc`。与 `XLITE_COMM_OPTIMIZE_LEN` 独立。设为 `0` 表示 `UseMhcSp` 条件满足时所有 token 数均走 SP，仅建议测试时使用。 |
 | `XLITE_DISABLE_XCCL` | 布尔 | `false` | 是否禁用 XCCL（XLite 自定义通信算子）。设置为 `true` 时禁用，回退到 HCCL。注意：外部环境变量 `HCCL_DETERMINISTIC` 被设为 `true` 时同样会禁用 XCCL（因 xccl 非确定性，与确定性模式冲突，见 `runtime.cpp` 的 `InitXcclComm`/`InitDummyXcclComm`）。 |
 | `XLITE_ENABLE_GRAPH_COMM` | 布尔 | `false` | 是否启用 HCCL 通信算子入图（ACL Graph 捕获+重放，主流上 capture 与 replay）。开启时：DP 路径的 AllGather/ReduceScatter 入图（且此时 DP XCCL 不初始化，xccl self-kernel 不可被 ACL Graph 捕获）；TP 路径的 AllReduce 在 `tpSize>1` 时仍走 eager XCCL。如需让 TP AllReduce 也入图，另设 `XLITE_DISABLE_XCCL=true`（全局禁用 xccl，含 TP，则 ar 也入图）。设为 `true`/`1`/`yes`/`on`（不区分大小写）时启用。dummy runtime 评估 `get_tensor_pool_size` 时恒走 eager（不入图）。 |
 | `XLITE_FORWARD_THREAD` | 布尔 | `true` | 是否将模型前向卸载到专用 forward 线程异步执行。异步路径仅在同时满足以下三条件时才走：① forward 线程已启用；② `multiTaskParallel` 为假；③ 调用方提供了非默认 stream（`currStream != 0`）；否则静默回退到同步路径。PyTorch stream 与 `rt.stream` 之间的同步顺序由调用方（Python 侧）负责，需在调用后插入相应的stream sync。 |
