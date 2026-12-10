@@ -1589,8 +1589,21 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
             }
 
+#if __NPU_ARCH__ == 3510
+            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp
+            // exonerated by A/B); 1/sum once via GetValue — its
+            // __inout_pipe__(S) fences the S read against the V writes, and
+            // the following V-pipe Muls reuses that ordering.
+            const float invTotalSum = 1.0f / totalSumLt.GetValue(0);
+            Muls<float, false>(calcLt, calcLt, invTotalSum, maskFull, (uint8_t)curRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
+#else
+            // dav_c220: vdiv is accurate here; keep the broadcast Div and
+            // skip the S-pipe scalar read (its implicit pipe dependency has a
+            // known 2201 perf cost).
             Div<float, false>(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+#endif
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
             ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);
