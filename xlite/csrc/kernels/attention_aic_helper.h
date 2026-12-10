@@ -196,7 +196,7 @@ public:
     __aicore__ inline void RunAicSV(GlobalTensor<Dtype> qk, GlobalTensor<Dtype> vCache,
                                     int queryLen, int kvHeadIdx, __gm__ uint32_t *blockTable,
                                     int kvOffset, int kvLen, GlobalTensor<Dtype> out,
-                                    bool gqaScatter, GlobalTensor<Dtype> zeroGm)
+                                    bool gqaScatter)
     {
         constexpr int kBlockSize = 32 / sizeof(Dtype);
         int mActual = queryLen * headNumInGroup;

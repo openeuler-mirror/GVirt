@@ -469,7 +469,6 @@ private:
     // selected inside it by attnType == XMODEL_ATTN_HYBRID_KDA).
     void ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hiddenState,
                                  XTensor &attnNormQc, std::vector<XTensor> &layerCache);
-    void XliteOpQKNorm(XRuntime &rt, uint32_t layer, XTensor &qkv);
     void ForwardAttnMHA(XRuntime &rt, uint32_t layer, std::vector<std::vector<XTensor>> &kvCache,
                         XTensor &freqsCis, XTensor &hiddenState);
     void ForwardAttnLinear(XRuntime &rt, uint32_t layer, std::vector<std::vector<XTensor>> &kvCache,
@@ -517,8 +516,6 @@ private:
                                std::vector<std::vector<XTensor>> &kvCache,
                                std::vector<XTensor> &deepstackInputEmbeds,
                                std::vector<XTensor> &freqsCis, XTensor &h);
-    void ForwardLayers(XRuntime &rt, XTensor &x, std::vector<std::vector<XTensor>> &kvCache,
-                       std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis, XTensor &h);
     void ForwardLayersNaive(XRuntime &rt, XTensor &x, std::vector<std::vector<XTensor>> &kvCache,
                             std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
                             XTensor &output);

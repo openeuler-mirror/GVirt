@@ -150,8 +150,7 @@ public:
                     dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n", block_idx,
                                lastkvHeadIdx, lastCalcLen, lastQkIdx);
                     aicHelper.RunAicSV(qk[lastQkIdx], this->vCache, lastQueryTaskLen, lastkvHeadIdx,
-                                       lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true,
-                                       this->zeroGm);
+                                       lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true);
                 }
 
                 lastOutOffset = queryTaskOffset * headSize * nHeads + kvHeadOffset;
@@ -174,8 +173,7 @@ public:
             dbg_printf("block%d: do SV kvHeadIdx %u calcLen %u, use %d qk buf\n", block_idx,
                        lastkvHeadIdx, lastCalcLen, lastQkIdx);
             aicHelper.RunAicSV(qk[lastQkIdx], this->vCache, lastQueryTaskLen, lastkvHeadIdx,
-                               lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true,
-                               this->zeroGm);
+                               lastBlockTable, 0, lastCalcLen, output[lastOutOffset], true);
         }
     }
 
