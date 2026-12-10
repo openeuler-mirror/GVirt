@@ -191,8 +191,10 @@ class ModelConfig:
         n_dense_layers (int): Number of dense FFN layers.
         n_routed_experts (int): Number of routed experts.
         num_redundant_experts (int): EPLB redundant expert slots (total across EP ranks).
-            0 = non-EPLB; total physical slots = n_routed_experts + num_redundant_experts,
-            divided evenly across moe_ep_size ranks.
+            Total physical slots = n_routed_experts + num_redundant_experts, divided evenly
+            across moe_ep_size ranks. Informational for slot sizing only: remap is active iff
+            :attr:`Model.expert_replica_routing_table` is bound (upstream EPLB permutes experts
+            across ranks even with zero redundancy).
         n_shared_experts (int): Number of shared experts.
         n_expert_groups (int): Number of expert groups.
         n_limited_groups (int): Number of limited routing groups.
@@ -326,8 +328,10 @@ class ModelConfig:
     n_routed_experts: int = ...
     """Number of routed experts."""
     num_redundant_experts: int = ...
-    """EPLB redundant expert slots (total across EP ranks). 0 = non-EPLB; total physical slots =
-    n_routed_experts + num_redundant_experts, divided evenly across moe_ep_size ranks."""
+    """EPLB redundant expert slots (total across EP ranks). Total physical slots =
+    n_routed_experts + num_redundant_experts, divided evenly across moe_ep_size ranks.
+    Informational for slot sizing only: remap is active iff
+    :attr:`Model.expert_replica_routing_table` is bound."""
     n_shared_experts: int = ...
     """Number of shared experts."""
     n_expert_groups: int = ...
@@ -1144,11 +1148,26 @@ class Model:
     same flat ordering as :attr:`re_down`. Each ``[hidden_size, 1]`` fp32. Bound only
     when the down weight is INT4-packed (W4A8); auto-detected from weight dtype +
     non-null scale_bias. Empty for non-W4A8 layers."""
-    log2phy: List[torch.Tensor] = ...
-    """EPLB per-MoE-layer logical→physical expert map, shape ``[n_routed_experts]``, int32. One
-    entry per MoE layer (MoE-layer-major, aligned with :attr:`moe_gate`). ``log2phy[L]`` is the
-    global physical slot for logical expert L on this rank. Undefined/empty for non-EPLB layers
-    (remap skipped)."""
+    expert_replica_routing_table: List[torch.Tensor] = ...
+    """EPLB per-MoE-layer logical→physical expert routing table (the upstream
+    ``expert_replica_routing_table``), shape ``[num_rows, n_routed_experts]``, int32, one entry
+    per MoE layer (MoE-layer-major, aligned with :attr:`moe_gate`). The gate scatters token row
+    ``t`` through ``table[t % num_rows]`` (per-row replica rotation baked in upstream), so a
+    duplicated expert's traffic alternates between its replicas. Zero-captured: upstream
+    refreshes it in place after each rearrangement, so captured graphs stay live. Empty/undefined
+    for non-EPLB layers — remap is active iff the table is bound, *not* iff
+    ``num_redundant_experts > 0`` (upstream EPLB permutes experts across ranks even with zero
+    redundancy)."""
+    expert_load: List[torch.Tensor] = ...
+    """EPLB per-MoE-layer expert-load accumulation view (the upstream ``expert_load_view``),
+    shape ``[n_routed_experts + num_redundant_experts]``, int32. The fused MoE dispatch
+    accumulates this rank's per-physical-expert token counts in place, gated by
+    :attr:`record_expert_load`. Binds independently of the routing table."""
+    record_expert_load: torch.Tensor = ...
+    """EPLB shared should-record flag (the upstream ``should_record_tensor``), 1-element int32
+    or int8 (the upstream bool scalar binds as a zero-copy int8 view). One byte is read on
+    device every step, so captured graphs record exactly on the steps the EPLB controller
+    enabled."""
 
     # DeepSeek-V4 (CxA)
     attn_sink: List[torch.Tensor] = ...
@@ -2560,8 +2579,9 @@ def softmax_topk(
     out_routing: torch.Tensor,
     top_k: int,
     norm_top_k_prob: bool,
+    expert_replica_routing_table: Optional[torch.Tensor] = None,
 ) -> None:
-    """Compute top-k routing with softmax scores.
+    """Compute top-k routing with softmax scores, optionally EPLB-remapped.
 
     Args:
         rt (Runtime): Native runtime handle.
@@ -2570,12 +2590,20 @@ def softmax_topk(
         indices (torch.Tensor): Identity helper, shape ``[n_routed_experts]``, int32
             (``0..N-1``, sort-key payload).
         out_weights (torch.Tensor): Output SPARSE top-k weight tensor, shape
-            ``[tokens, n_routed_experts]``, same dtype as ``scores`` (only selected slots
-            hold nonzero values).
-        out_routing (torch.Tensor): Output routing bitmap, shape
-            ``[tokens, ceil(n_routed_experts/64)]``, int64 (one bit per expert).
+            ``[tokens, n_routed_experts]`` (or ``[tokens, n_physical_experts]`` when
+            ``expert_replica_routing_table`` is given), same dtype as ``scores`` (only
+            selected slots hold nonzero values).
+        out_routing (torch.Tensor): Output routing bitmap, one bit per expert column of
+            ``out_weights`` (BIT1; carry as ``[tokens, ceil(cols/8)]`` int8/… bytes — the
+            kernel writes ``ceil(cols/8)`` bytes per row).
         top_k (int): Number of experts selected per token.
         norm_top_k_prob (bool): Whether to normalize selected probabilities.
+        expert_replica_routing_table (Optional[torch.Tensor]): EPLB logical→physical routing
+            table ``[num_rows, n_routed_experts]`` int32. Token row ``t`` scatters through
+            ``table[t % num_rows]``, mirroring ``ascend_eplb_map_to_physical`` including the
+            per-token-row replica rotation (a duplicated expert's traffic alternates between
+            its replicas). ``None`` = no remap; outputs are logical-id-major at
+            ``n_routed_experts`` width.
 
     Returns:
         None: Output tensors are written in place.
@@ -2594,8 +2622,9 @@ def sigmoid_topk(
     n_topk_group: int,
     top_k: int,
     norm_top_k_prob: bool,
+    expert_replica_routing_table: Optional[torch.Tensor] = None,
 ) -> None:
-    """Compute top-k routing with sigmoid scores.
+    """Compute top-k routing with sigmoid scores, optionally EPLB-remapped.
 
     Args:
         rt (Runtime): Native runtime handle.
@@ -2607,14 +2636,18 @@ def sigmoid_topk(
             ``[n_routed_experts]``, fp32.
         scale (float): Scale factor applied to scores.
         out_weights (torch.Tensor): Output top-k weight tensor, shape
-            ``[tokens, n_routed_experts]``, same dtype as ``scores`` (sparse, selected
-            slots only).
-        out_routing (torch.Tensor): Output routing bitmap, shape
-            ``[tokens, ceil(n_routed_experts/64)]``, int64 (one bit per expert).
+            ``[tokens, n_routed_experts]`` (or ``[tokens, n_physical_experts]`` when
+            ``expert_replica_routing_table`` is given), same dtype as ``scores`` (sparse,
+            selected slots only).
+        out_routing (torch.Tensor): Output routing bitmap, one bit per expert column of
+            ``out_weights`` (BIT1; ``ceil(cols/8)`` bytes per row).
         n_group (int): Number of routing groups.
         n_topk_group (int): Number of groups participating in top-k.
         top_k (int): Number of experts selected per token.
         norm_top_k_prob (bool): Whether to normalize selected probabilities.
+        expert_replica_routing_table (Optional[torch.Tensor]): EPLB logical→physical routing
+            table ``[num_rows, n_routed_experts]`` int32 (see :func:`softmax_topk`).
+            ``None`` = no remap.
 
     Returns:
         None: Output tensors are written in place.
@@ -2633,6 +2666,7 @@ def sqrtsoftplus_hash_topk(
     scale: float,
     top_k: int,
     hash: bool,
+    expert_replica_routing_table: Optional[torch.Tensor] = None,
 ) -> None:
     """Compute V4 MoE gate routing (the part below the matmul), sqrtsoftplus only.
 
@@ -2642,6 +2676,8 @@ def sqrtsoftplus_hash_topk(
     Two outputs: a sparse ``[M, n_routed_experts]`` weight row (only the top-k expert
     slots hold a value, rest 0) and a ``[M, n_routed_experts]`` BIT1 routing bitmap (one
     bit per selected expert). The dense top-k indices are internal and NOT a GM output.
+    With ``expert_replica_routing_table`` both outputs become physical-slot-major at
+    ``[M, n_routed_experts + num_redundant_experts]`` width.
 
     Args:
         rt (Runtime): Native runtime handle.
@@ -2657,14 +2693,18 @@ def sqrtsoftplus_hash_topk(
             ``[vocab_size, n_activated_experts]`` int32. Only read when ``hash`` is True;
             pass an empty tensor on non-hash layers.
         scale (float): ``route_scale`` multiplier applied after normalization.
-        out_weights (torch.Tensor): Output SPARSE weights ``[M, n_routed_experts]`` (same
-            dtype as ``scores``) — only the top-k selected experts hold a nonzero weight,
-            the rest are 0.
-        routing_map (torch.Tensor): Output routing bitmap ``[M, n_routed_experts]`` uint32
-            (BIT1, one bit per expert; set for the top-k selected experts).
+        out_weights (torch.Tensor): Output SPARSE weights ``[M, n_routed_experts]`` (or
+            ``[M, n_physical_experts]`` with ``expert_replica_routing_table``; same dtype as
+            ``scores``) — only the top-k selected experts hold a nonzero weight, the rest
+            are 0.
+        routing_map (torch.Tensor): Output routing bitmap (BIT1, one bit per expert column
+            of ``out_weights``; ``ceil(cols/8)`` bytes per row).
         top_k (int): Number of experts selected per token (``n_activated_experts``).
         hash (bool): If True, route via ``tid2eid[input_ids]`` (first ``n_hash_layers``);
             else route via ``scores.topk``.
+        expert_replica_routing_table (Optional[torch.Tensor]): EPLB logical→physical
+            routing table ``[num_rows, n_routed_experts]`` int32 (see
+            :func:`softmax_topk`). ``None`` = no remap.
 
     Returns:
         None: Output tensors are written in place.
@@ -2753,8 +2793,10 @@ def permutation(
     *,
     scale_in: Optional[torch.Tensor] = None,
     scale_out: Optional[torch.Tensor] = None,
+    expert_load: Optional[torch.Tensor] = None,
+    record_flag: Optional[torch.Tensor] = None,
 ) -> None:
-    """Permute token rows into expert-local layout.
+    """Permute token rows into expert-local layout, optionally recording EPLB expert load.
 
     Args:
         rt (Runtime): Native runtime handle.
@@ -2785,6 +2827,15 @@ def permutation(
         scale_out (Optional[torch.Tensor]): Permuted scales, shape ``[permuted_tokens]``,
             float32. Must be provided when ``scale_in`` is. Ignored (``None``) on the BF16
             path.
+        expert_load (Optional[torch.Tensor]): EPLB per-layer expert-load accumulation view
+            (the upstream ``expert_load_view``), shape ``[n_experts]`` int32 matching
+            ``counts``. When provided, the counts this op just computed are accumulated
+            in place — ``expert_load[i] += counts[i] * record_flag`` — fused into the
+            kernel's count phase (no extra launch or counts re-read). ``None`` disables
+            recording.
+        record_flag (Optional[torch.Tensor]): EPLB shared should-record flag, 1-element
+            int32 or int8, read on device so captured graphs record exactly on
+            controller-enabled steps. Paired with ``expert_load``: provide both or neither.
 
     Returns:
         None: Output tensors are written in place.
@@ -2822,40 +2873,6 @@ def unpermutation(
 
     Returns:
         None: `out` is written in place.
-    """
-    ...
-
-def remap_gate_outputs(
-    rt: Runtime,
-    w_in: torch.Tensor,
-    r_in: torch.Tensor,
-    w_out: torch.Tensor,
-    r_out: torch.Tensor,
-    log2phy: torch.Tensor,
-) -> None:
-    """Scatter ForwardMoEGate outputs from logical to physical expert columns.
-
-    Applies the EPLB ``log2phy`` (logical→physical slot) map to the gate outputs
-    so that column index becomes a physical slot id before Dispatch reads the
-    physical-slot-major weight table ``ws[j]``. ``w_out[t, log2phy[L]] = w_in[t, L]``
-    and ``r_out`` bit ``(t, log2phy[L])`` is set iff ``r_in`` bit ``(t, L)`` is set.
-
-    Args:
-        rt (Runtime): Native runtime handle.
-        w_in (torch.Tensor): Logical gate weights, shape ``[tokens, n_routed_experts]``,
-            bf16 or fp32.
-        r_in (torch.Tensor): Logical routing bitmap (BIT1 packed), shape
-            ``[tokens, ceil(n_routed_experts/8)]`` bytes (one bit per logical expert).
-        w_out (torch.Tensor): Physical gate weights output, shape
-            ``[tokens, total_physical_experts]``, same dtype as ``w_in``.
-        r_out (torch.Tensor): Physical routing bitmap output (BIT1 packed), shape
-            ``[tokens, ceil(total_physical_experts/8)]`` bytes. Each row is zeroed
-            in-UB before bit-set.
-        log2phy (torch.Tensor): Logical→physical slot map, shape ``[n_routed_experts]``,
-            int32. A bijection on this rank, so the scatter is collision-free.
-
-    Returns:
-        None: `w_out` and `r_out` are written in place.
     """
     ...
 

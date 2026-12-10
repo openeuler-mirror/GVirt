@@ -68,16 +68,17 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
                        float swigluLimit = 0.0f);
 void XliteOpCastDown(XRuntime &rt, XTensor &in, XTensor &out, XTensor &outScale);
 void XliteOpCastUp(XRuntime &rt, XTensor &in, XTensor &inScale, XTensor &out);
+// EPLB: when expertLoad is bound, Permutation additionally records this rank's per-physical-expert
+// dispatch counts in place — expertLoad[i] += counts[i] * recordFlag — reading the shared
+// device-side flag so captured graphs record exactly on controller-enabled steps. expertLoad is
+// [counts.shape[0]] INT32 (the upstream per-layer load view); recordFlag is 1-element INT32/INT8.
 void XliteOpPermutation(XRuntime &rt, XTensor &in, XTensor &routing, uint32_t start, uint32_t end,
                         XTensor &out, XTensor &unpIdx, XTensor &counts,
-                        const XTensor &scaleIn = XTensor(), const XTensor &scaleOut = XTensor());
+                        const XTensor &scaleIn = XTensor(), const XTensor &scaleOut = XTensor(),
+                        const XTensor &expertLoad = XTensor(),
+                        const XTensor &recordFlag = XTensor());
 void XliteOpUnpermutation(XRuntime &rt, XTensor &in, XTensor &unpIdx, XTensor &routing,
                           XTensor &weights, uint32_t start, uint32_t end, XTensor &out);
-// EPLB: scatter gate outputs from logical [M, nRoutedExperts] to physical [M, totalPhysicalExperts]
-// columns via log2phy (logical→physical). wIn/wOut are BF16/FP32; rIn/rOut are BIT1. rOut is
-// zeroed by the op. log2phy is [nRoutedExperts] INT32.
-void XliteOpRemapGateOutputs(XRuntime &rt, XTensor &wIn, XTensor &rIn, XTensor &wOut, XTensor &rOut,
-                             const XTensor &log2phy);
 // weights is an INT64 pointer table with no layout info: the caller passes the
 // first local expert's nz flag.
 void XliteOpGroupMatmul(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &deqScales,
@@ -242,14 +243,22 @@ void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XT
 void XliteOpAddBias(XRuntime &rt, XTensor &input, XTensor &weight, XTensor &output);
 void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor &norm,
                           float normEps, XTensor &out, const XTensor &normBias = XTensor());
+// EPLB: expertReplicaRoutingTable is the per-layer [numRows, nRoutedExperts] INT32
+// logical->physical table (upstream expert_replica_routing_table, replica rotation baked in).
+// When bound, the gate scatters each token row t through table[t % numRows] and outputs
+// physical-width [numTokens, outWeights.shape[1]] tensors; when empty, logical ids at
+// nRoutedExperts width.
 void XliteOpSoftmaxTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &outWeights,
-                        XTensor &outRouting, uint32_t topK, bool normTopKProb);
+                        XTensor &outRouting, uint32_t topK, bool normTopKProb,
+                        const XTensor &expertReplicaRoutingTable = XTensor());
 void XliteOpSigmoidTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &bias, float scale,
                         XTensor &outWeights, XTensor &outRouting, uint32_t nGroup,
-                        uint32_t nTopkGroup, uint32_t topK, bool normTopKProb);
+                        uint32_t nTopkGroup, uint32_t topK, bool normTopKProb,
+                        const XTensor &expertReplicaRoutingTable = XTensor());
 void XliteOpSqrtsoftplusHashTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &bias,
                                  XTensor &inputIds, const XTensor &tid2eid, XTensor &outWeights,
-                                 XTensor &routingMap, float scale, uint32_t topK, bool hash);
+                                 XTensor &routingMap, float scale, uint32_t topK, bool hash,
+                                 const XTensor &expertReplicaRoutingTable = XTensor());
 void XliteOpTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &outIndices,
                  XTensor &queryLens, XTensor &cachedLens, uint32_t batch, size_t k);
 void XliteOpSoftmax(XRuntime &rt, uint32_t calcLen, XTensor &x);

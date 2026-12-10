@@ -75,7 +75,8 @@ XModel::XModel(struct XModelConfig &c, uint32_t rankId) : _c(c), _rankId(rankId)
     _moeREDownDeqScale.resize(c.nLayers);
     _moeREUpGateScaleBias.resize(c.nLayers);
     _moeREDownScaleBias.resize(c.nLayers);
-    log2phy.resize(c.nLayers);
+    expertReplicaRoutingTable.resize(c.nLayers);
+    expertLoad.resize(c.nLayers);
     for (uint32_t i = 0; i < c.nLayers; i++) {
         // Indexed by GLOBAL physical slot; each EP rank fills its [start, end) slice.
         moeREUpGate[i].resize(totalPhysicalExperts);
@@ -225,6 +226,80 @@ void XModel::Init(void)
     }
 
     size = totalPhysicalExperts * XDtypeBit(INT64) / 8;
+    // EPLB binding validation: remap is active iff the table is bound (not iff
+    // numRedundantExperts > 0 — upstream EPLB permutes experts even with zero redundancy).
+    // The table must cover every MoE layer (a partial binding would silently leave some layers
+    // routing logical ids against a permuted physical layout); recording binds independently of
+    // the table but needs load views + the shared flag together.
+    bool anyTable = false, anyLoad = false;
+    for (uint32_t i = _c.nDenseLayers; i < _c.nLayers; i++) {
+        const XTensor &table = expertReplicaRoutingTable[i];
+        if (table.ptr != nullptr) {
+            anyTable = true;
+            if (table.dtype != INT32 || table.shape.size() != 2 ||
+                table.shape[1] != _c.nRoutedExperts || table.shape[0] == 0) {
+                throw std::invalid_argument(
+                    std::string(__func__) +
+                    ": EPLB routing table must be [numRows, n_routed_experts] "
+                    "INT32, got a table with shape[1]=" +
+                    std::to_string(table.shape.size() == 2 ? table.shape[1] : 0));
+            }
+        }
+        const XTensor &load = expertLoad[i];
+        if (load.ptr != nullptr) {
+            anyLoad = true;
+            if (load.dtype != INT32 || load.numel != totalPhysicalExperts) {
+                throw std::invalid_argument(std::string(__func__) +
+                                            ": EPLB expert load view must be [n_routed_experts + "
+                                            "num_redundant_experts] INT32");
+            }
+        }
+    }
+    if (_c.numRedundantExperts > 0 && !anyTable) {
+        throw std::invalid_argument(std::string(__func__) +
+                                    ": EPLB num_redundant_experts > 0 requires "
+                                    "expert_replica_routing_table bindings for every MoE layer");
+    }
+    if (anyTable) {
+        // The gate kernels write BIT1 routing rows at ceil(nOut/8) bytes while
+        // permutation/unpermutation read them at nOut/8 stride: nOut must be a multiple of 8.
+        if (totalPhysicalExperts % 8 != 0) {
+            throw std::invalid_argument(std::string(__func__) +
+                                        ": EPLB requires n_routed_experts + num_redundant_experts "
+                                        "to be a multiple of 8");
+        }
+        for (uint32_t i = _c.nDenseLayers; i < _c.nLayers; i++) {
+            if (expertReplicaRoutingTable[i].ptr == nullptr) {
+                throw std::invalid_argument(std::string(__func__) +
+                                            ": EPLB routing tables must cover every MoE layer");
+            }
+        }
+    }
+    if (anyLoad) {
+        for (uint32_t i = _c.nDenseLayers; i < _c.nLayers; i++) {
+            if (expertLoad[i].ptr == nullptr) {
+                throw std::invalid_argument(std::string(__func__) +
+                                            ": EPLB expert load views must cover every MoE layer");
+            }
+        }
+    }
+    if ((anyTable || anyLoad) && isEnvironmentVariableTrue(std::getenv("XLITE_MOE_ALLTOALL"))) {
+        throw std::runtime_error("EPLB + MoE AllToAll is not yet supported");
+    }
+    if (recordExpertLoad.ptr != nullptr &&
+        ((recordExpertLoad.dtype != INT32 && recordExpertLoad.dtype != INT8) ||
+         recordExpertLoad.numel != 1)) {
+        throw std::invalid_argument(std::string(__func__) +
+                                    ": EPLB record flag must be a 1-element INT32 or INT8 tensor");
+    }
+    if (anyLoad && recordExpertLoad.ptr == nullptr) {
+        throw std::invalid_argument(std::string(__func__) +
+                                    ": EPLB expert load views require the shared record flag");
+    }
+    if (recordExpertLoad.ptr != nullptr && !anyLoad) {
+        throw std::invalid_argument(std::string(__func__) +
+                                    ": EPLB record flag requires expert load views");
+    }
     for (uint32_t i = _c.nDenseLayers; i < _c.nLayers; i++) {
         weights.resize(totalPhysicalExperts);
         CHECK_ACL(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
@@ -2140,10 +2215,16 @@ std::tuple<XTensor &, XTensor &> XModel::ForwardMoEGate(XRuntime &rt, uint32_t l
                                                         XTensor &input)
 {
     uint32_t m = input.shape[0], M = rt.maxTokensDp;  // input may or may not be padded to match DPs
-    XTensor &weights = rt.GetTensor({M, _c.nRoutedExperts}, moeGate[layer].dtype, DBG_LOC).View(m);
-    XTensor &routing = rt.GetTensor({M, _c.nRoutedExperts}, BIT1, DBG_LOC);
+    // EPLB: a bound routing table makes the gate scatter token row t through table[t % numRows],
+    // so its outputs are physical-slot-major at totalPhysicalExperts width; without a table the
+    // gate writes logical ids at nRoutedExperts width (zero EPLB overhead).
+    const XTensor &table = expertReplicaRoutingTable[layer];
+    uint32_t nOut =
+        table.ptr != nullptr ? (_c.nRoutedExperts + _c.numRedundantExperts) : _c.nRoutedExperts;
+    XTensor &weights = rt.GetTensor({M, nOut}, moeGate[layer].dtype, DBG_LOC).View(m);
+    XTensor &routing = rt.GetTensor({M, nOut}, BIT1, DBG_LOC);
     if (!rt.IsDummyRuntime()) {
-        (void)routing.Memset(0, rt.stream, m * _c.nRoutedExperts);
+        (void)routing.Memset(0, rt.stream, m * nOut);
     }
     (void)routing.View(m);
     XTensor &scores = rt.GetTensor({M, _c.nRoutedExperts}, moeGate[layer].dtype, DBG_LOC).View(m);
@@ -2161,14 +2242,14 @@ std::tuple<XTensor &, XTensor &> XModel::ForwardMoEGate(XRuntime &rt, uint32_t l
         }
         XliteOpSqrtsoftplusHashTopK(rt, scores, _gateIndices, moeGateBias[layer], _inputIds,
                                     tid2eid, weights, routing, _c.routeScale, _c.nActExperts,
-                                    isHash);
+                                    isHash, table);
     } else if (_c.scoringFunc == XMODEL_SCORING_FUNC_SIGMOID) {
         XliteOpSigmoidTopK(rt, scores, _gateIndices, moeGateBias[layer], _c.routeScale, weights,
                            routing, _c.nExpertGroups, _c.nLimitedGroups, _c.nActExperts,
-                           _c.normTopKProb);
+                           _c.normTopKProb, table);
     } else {
         XliteOpSoftmaxTopK(rt, scores, _gateIndices, weights, routing, _c.nActExperts,
-                           _c.normTopKProb);
+                           _c.normTopKProb, table);
     }
 
     rt.PutTensor(scores);
@@ -2177,7 +2258,8 @@ std::tuple<XTensor &, XTensor &> XModel::ForwardMoEGate(XRuntime &rt, uint32_t l
 
 std::tuple<XTensor &, XTensor &, XTensor &, XTensor &, XTensor &, XTensor *, MoEAlltoAllMeta>
     XModel::ForwardMoEDispatch(XRuntime &rt, XTensor &tokenSorted, XTensor &weights,
-                               XTensor &routing, enum XDtype moeReDtype)
+                               XTensor &routing, enum XDtype moeReDtype, const XTensor &expertLoad,
+                               const XTensor &recordFlag)
 {
     // NOTE: the input XTensor's must already be viewed/padded to match DPs, if needed
     uint32_t m = rt.maxTokensDp;  // should equal to `tokenSorted.shape[0]`
@@ -2306,10 +2388,10 @@ std::tuple<XTensor &, XTensor &, XTensor &, XTensor &, XTensor &, XTensor *, MoE
         XTensor &expertsScale = rt.GetTensor({shape0}, FP32, DBG_LOC);
         expertsScalePtr = &expertsScale;
         XliteOpPermutation(rt, *permInput, *permRouting, start, end, expertsSorted, unpIdx,
-                           expertsCounts, *permScale, expertsScale);
+                           expertsCounts, *permScale, expertsScale, expertLoad, recordFlag);
     } else {
         XliteOpPermutation(rt, *permInput, *permRouting, start, end, expertsSorted, unpIdx,
-                           expertsCounts);
+                           expertsCounts, XTensor(), XTensor(), expertLoad, recordFlag);
     }
     if (hoistQuant || _c.defDpSize > 1) {
         rt.PutTensor(*permInput);
@@ -2626,8 +2708,9 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
     enum XDtype moeReDtype = moeREUpGate[layer][start].dtype;
 
     // EPLB + MoE AllToAll is not yet supported (the AllToAll path is un-adapted for
-    // totalPhysicalExperts). EPLB + DP>1 (non-AllToAll) is supported.
-    if (_c.numRedundantExperts > 0 && rt.enableMoEAllToAll) {
+    // totalPhysicalExperts). Belt-and-braces runtime guard; Model::Init fails earlier when any
+    // table is bound and XLITE_MOE_ALLTOALL is set. EPLB + DP>1 (non-AllToAll) is supported.
+    if (expertReplicaRoutingTable[layer].ptr != nullptr && rt.enableMoEAllToAll) {
         throw std::runtime_error("EPLB + MoE AllToAll is not yet supported");
     }
 
@@ -2646,19 +2729,10 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         throw std::runtime_error("MoE AllToAll with TP > 1 is not supported for hcMult != 0");
     }
 
+    // The gate remaps logical->physical in place when the layer's routing table is bound (see
+    // ForwardMoEGate), so Dispatch consumes physical-slot-major gate outputs directly.
     auto [w, r] = ForwardMoEGate(rt, layer, hiddenState);
-    // Remap gate outputs from logical to physical columns via log2phy so Dispatch indexes the
-    // correct physical weight slots. Skipped (zero overhead) when log2phy is absent (non-EPLB).
     XTensor *wIn = &w, *rIn = &r;
-    if (log2phy[layer].ptr != nullptr) {
-        XTensor &wPhy = rt.GetTensor({M, totalPhysicalExperts}, w.dtype, DBG_LOC);
-        XTensor &rPhy = rt.GetTensor({M, totalPhysicalExperts}, BIT1, DBG_LOC);
-        XliteOpRemapGateOutputs(rt, w, r, wPhy, rPhy, log2phy[layer]);
-        rt.PutTensor(w);
-        rt.PutTensor(r);
-        wIn = &wPhy;
-        rIn = &rPhy;
-    }
     // expertsScale is nullptr on non-hoist paths (AllToAll / non-INT8 / hiddenSize not a multiple
     // of 32 / graph-comm-enabled / env-disabled); a non-null pointer marks the hoisted per-token
     // scale the caller consumes.
@@ -2678,8 +2752,8 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         expertsCountsPtr = &ec;
         meta = m;
     } else {
-        auto [w, r, ui, es, ec, sc, m] =
-            ForwardMoEDispatch(rt, hiddenState.View(M), *wIn, *rIn, moeReDtype);
+        auto [w, r, ui, es, ec, sc, m] = ForwardMoEDispatch(
+            rt, hiddenState.View(M), *wIn, *rIn, moeReDtype, expertLoad[layer], recordExpertLoad);
         weightsPtr = &w;
         routingPtr = &r;
         unpIdxPtr = &ui;
