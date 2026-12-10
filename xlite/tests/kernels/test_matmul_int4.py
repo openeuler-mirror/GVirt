@@ -18,7 +18,7 @@ import pytest
 import torch
 import torch_npu
 
-from tests.models.weight_utils import nd2nz_or_skip, require_nz_format
+from tests.models.weight_utils import int4_matmul_skip_reason, nd2nz_or_skip, require_nz_format
 from xlite._C import matmul_dequant
 
 # [M, N, K]; the [64, 64, 2048] geometry appears twice on purpose.
@@ -75,6 +75,12 @@ def npu_quant_matmul_cpu(
 @pytest.mark.parametrize("transpose", [True, False], ids=lambda x: f"T{int(x)}")
 @pytest.mark.parametrize("m,n,k", CASES)
 def test_matmul_int4(runtime, m, n, k, transpose, weight_nz):
+    # Before any int4pack conversion: A5/Ascend950 fails INT4 requests at the
+    # host dispatch, so the whole case (including the int4pack build) is moot.
+    reason = int4_matmul_skip_reason()
+    if reason:
+        pytest.skip(reason)
+
     x = torch.randint(low=-8, high=8, size=(m, k), dtype=torch.int8)
     x_i32 = x.to(torch.int32)
 

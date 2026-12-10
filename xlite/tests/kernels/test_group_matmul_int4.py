@@ -18,7 +18,7 @@ import pytest
 import torch
 import torch_npu
 
-from tests.models.weight_utils import nd2nz_or_skip, require_nz_format
+from tests.models.weight_utils import int4_matmul_skip_reason, nd2nz_or_skip, require_nz_format
 from xlite._C import group_matmul, msd_merge_dequant, unpack_activation
 
 M = 20
@@ -89,6 +89,12 @@ def w4a8_msd_ref(x, weights, counts_list, deq_scales, scale_biases, per_token_sc
 @pytest.mark.parametrize("transpose", [False, True], ids=lambda x: f"T{int(x)}")
 @pytest.mark.parametrize("weight_nz", [True, False], ids=lambda x: f"nz{int(x)}")
 def test_group_matmul_int4(runtime, weight_nz, transpose):
+    # Before any int4pack conversion: A5/Ascend950 fails the INT4 group_matmul
+    # stage at the host dispatch, so the whole three-stage case is moot.
+    reason = int4_matmul_skip_reason()
+    if reason:
+        pytest.skip(reason)
+
     counts = make_counts()
     counts_cpu = counts.cpu().tolist()
 
