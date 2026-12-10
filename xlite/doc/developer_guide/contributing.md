@@ -167,3 +167,5 @@ python .gitcode/run_static_checks.py              # 提交 PR 前运行全部检
 ```
 
 详见 [静态检查说明](static_checker.md)。
+
+CI 的托管流水线层（GitCode Actions 工作流，`.gitcode/workflows/`）说明见 [GitCode Actions 工作流说明](gitcode_actions.md)。
