@@ -45,7 +45,7 @@ host 侧仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_static_bfloat1
 
 - **k 维切块**:`maxOneRowKTile = ROUND_DOWN(UB_SIZE/24, VECTOR_REPEAT_BYTESIZE/sizeof(dtype))`([csrc/kernels/quant.h](../../../csrc/kernels/quant.h) 的 `Quant::TaskTilesInit`,关键字 `maxOneRowKTile`),`kLoop = ceil(k / maxOneRowKTile)`;`kPad = ROUND_UP(ceil(k/kLoop), align)`(`align = VECTOR_REPEAT_BYTESIZE/sizeof(dtype)`),整 tile 按 `kPad` 宽度做向量计算,尾部按实际 `kSize` 搬运/写出。
 - **m 维多 Block 并行**:`Run` 中 `for (idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum())`([csrc/kernels/quant.h](../../../csrc/kernels/quant.h) 的 `Quant::Run`);每 tile 处理 `tileRows` 行,多行路径 tile 内再按 `rows`(UB 容量上限)分组。
-- **rows 适配(多行路径)**:`rMax = MAX(1, (UB_SIZE - 12*kPad) / (12*kPad))`,`rows = MIN(rMax, tileRows)`([csrc/kernels/quant.h](../../../csrc/kernels/quant.h) 的 `Quant::TaskTilesInitMultiRow`,关键字 `rMax`)。
+- **rows 适配(多行路径)**:`rMax = MAX(1, (UB_SIZE - 12*kPad) / (12*kPad))`,`repeatMax = VECTOR_MAX_REPEAT*VECTOR_MAX_NUM_OF_FP32 / kPad`,`rows = MIN(MIN(rMax, repeatMax), tileRows)`([csrc/kernels/quant.h](../../../csrc/kernels/quant.h) 的 `Quant::TaskTilesInitMultiRow`,关键字 `rMax`)。`repeatMax` 把批量 vconv 包络 `rows*kPad/VECTOR_MAX_NUM_OF_FP32` 压在 uint8 repeat 上限(255)以内——2201 的 192KB UB 下 `rMax*kRepeats ≤ 254` 恒成立(该 clamp 为 no-op),3510 的 248KB UB 会让 `rMax` 越过 255,使 `(uint8_t)rRepeats` 回绕、批内超出回绕前缀的行读陈旧 UB(与 quant_dyn 的 `repeatMax` 同款约束,issue #47)。
 
 ### UB 内存布局
 

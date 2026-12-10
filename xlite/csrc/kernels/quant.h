@@ -105,7 +105,10 @@ private:
     __aicore__ inline void TaskTilesInitMultiRow()
     {
         uint32_t rMax = MAX(1, (UB_SIZE - 12 * this->kPad) / (12 * this->kPad));
-        this->rows = MIN(rMax, (uint32_t)this->tileRows);
+        // The batched vconv repeat count wraps at uint8: clamp rows so
+        // rows*kPad/VECTOR_MAX_NUM_OF_FP32 <= VECTOR_MAX_REPEAT (issue #47).
+        uint32_t repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / this->kPad;
+        this->rows = MIN(MIN(rMax, repeatMax), (uint32_t)this->tileRows);
 
         // ** UB layout **
         // all buffers sized by the *actual* kPad (not a worst-case constant),
