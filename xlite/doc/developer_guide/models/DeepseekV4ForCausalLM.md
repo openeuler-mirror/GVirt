@@ -387,7 +387,7 @@ flowchart TB
 - 门控权重 `moeGate` 为 FP32（checkpoint bf16 转 fp32，打分稳定），打分为普通 `XliteOpMatmul`（h × moeGate → scores [M,E] FP32，无量化）；`sqrtsoftplus` 语义：`s0 = √softplus(scores)`（[sqrtsoftplus_hash_topk](../kernels/sqrtsoftplus_hash_topk.md)）。
 - hash 层（层 0..nHashLayers-1）indices 直接取 `tid2eid[input_ids]`（[V, nA] int32 表，bias 不参与）；非 hash 层 indices = topk(s0 + bias)——**bias 仅导向 topk 选路，权重取 pre-bias 原值**；两种模式的权重都归一化后再 ×`routeScale`（1.5）。
 - hash 层要求真实 input_ids：`ForwardMoEGate` 在 hash 层且未传 inputIds 时抛错（`forward_with_inputs_embeds` 可选携带 inputIds 即为此设）。
-- EPLB `log2phy` 重映射存在但本配置无冗余专家，零开销跳过。
+- EPLB 路由表未绑定（本配置无冗余专家），gate 融合的 log→physical 查表重映射零开销跳过。
 - Dispatch 走 `XliteOpPermutation` 非 AllToAll（run.sh 未开 moe AllToAll）：EP=8 下每 rank 只排 `[rank·E_loc, (rank+1)·E_loc)` 段（P 为本 rank 分片行数，总路由行数 ≈ M·nA）。
 - **w8a8 quant-hoist**（`moeReDtype==INT8` 且 `hiddenSize%32==0`，非 AllToAll / graph 通信，默认启用，run.sh 即走此路）：`XliteOpQuantDyn` 前置到 permutation 之前（per-token 量化 hiddenState），permutation 收集 INT8 行并把 per-token scale 搭带散射到对应专家槽，`expertsSorted` 为 INT8、另有 `expertsScale [P]` FP32（`expertsSorted` 缓冲减半、量化 M 行而非 P 行、DP>1 AllGather 载荷减半）；`XLITE_DISABLE_MOE_QUANT_HOIST` 可回退 legacy BF16 收集。
 - w8a8（INT8）路径：up/gate 段 quant-hoist 生效时直接 `XliteOpGroupMatmulDeQuant`（`expertsScale` 参与解量化），未 hoist（AllToAll / graph 通信 / 显式禁用）才段内 `XliteOpQuantDyn`；down 段 `h2` 恒段内 `XliteOpQuantDyn` + `XliteOpGroupMatmulDeQuant`；BF16 路径为 `XliteOpGroupMatmul`；INT4 MSD 走 `ForwardMoEMSD`（本配置不走）。

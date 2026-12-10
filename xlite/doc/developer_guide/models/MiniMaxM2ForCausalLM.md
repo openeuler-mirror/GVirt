@@ -267,7 +267,7 @@ flowchart TB
 
 **关键点**：
 
-- **恒定项（不画分支）**：`norm_topk_prob=True`（normTopK 归一）；无分组路由（`n_group=topk_group=1`）、`routeScale=1`；无 EPLB 冗余专家（gate 后 log→physical 重映射 `XliteOpRemapGateOutputs` 零开销跳过）。
+- **恒定项（不画分支）**：`norm_topk_prob=True`（normTopK 归一）；无分组路由（`n_group=topk_group=1`）、`routeScale=1`；无 EPLB（`expert_replica_routing_table` 未绑定，gate 的 log→physical 查表重映射零开销跳过）。
 - **打分 dtype**：`XliteOpSigmoidTopK` 语义见 [sigmoid_topk.md](../kernels/sigmoid_topk.md)；生产 vLLM `GateLinear` 为 FP32，run.sh 测试为 BF16（核内 FP32 计算）；`_gateIndices` 为 host 侧预置 `[0..E)` 恒等索引表。
 - **e_score_correction_bias 加载**：生产适配器从 `block_sparse_moe.e_score_correction_bias` 捕获（`_decoder_layer_mlp_module="block_sparse_moe"`，即代码 "for MiniMax-2.x compatibility" 的回落名——vLLM 把 bias 注册在 MoE 块上而非 gate 下）并转 FP32；`moeGateBias` 由 sigmoid（及 sqrtsoftplus）分支消费，softmax 分支不消费。
 - **Dispatch**：`enableMoEAllToAll=false`（run.sh / 默认）走 `XliteOpPermutation` 重排为 expert 分组的 `expertsSorted`（`mAllDp ≥ 1024` 时按 `activeTokensRatioPerEp` 压缩预分配行数）；DP=1（run.sh）无 dispatch 前的 `XliteOpConcat → AllGather → XliteOpSplit` 打包分发（DP>1 时有，图中省略）。

@@ -297,7 +297,7 @@ flowchart LR
 
 ### 3.2 MoE（layer >= 3，ForwardMoE）
 
-sigmoid 打分（`scoringFunc=SIGMOID`）+ noaux_tc bias（`gate_bias`，即 `e_score_correction_bias`，只引导选路不进权重）+ `normTopKProb` 归一 + `routeScale=2.5`；`nExpertGroups=1`/`nLimitedGroups=1`（无分组限制，`XliteOpSigmoidTopK` 的组约束退化）。**有 shared expert**（`nSharedExperts=1`，replicated 不分片、无 `moeSEGate` 门控——当前所有 GLM-5 接入路径均未绑定该权重，`XliteOpSigmoidGateMul` 跳过，routed 与 shared 直接相加）。无 EPLB 冗余专家（`numRedundantExperts=0`，`log2phy` 为空时 `XliteOpRemapGateOutputs`（[remap_gate_outputs.md](../kernels/remap_gate_outputs.md)）零开销跳过，不画菱形）。GLM-5-w8a8（EP=16/TP=1）：`E=256`、`E_loc=16`、`nA=8`、`IS=2048`（`moeTPSize=1`）。
+sigmoid 打分（`scoringFunc=SIGMOID`）+ noaux_tc bias（`gate_bias`，即 `e_score_correction_bias`，只引导选路不进权重）+ `normTopKProb` 归一 + `routeScale=2.5`；`nExpertGroups=1`/`nLimitedGroups=1`（无分组限制，`XliteOpSigmoidTopK` 的组约束退化）。**有 shared expert**（`nSharedExperts=1`，replicated 不分片、无 `moeSEGate` 门控——当前所有 GLM-5 接入路径均未绑定该权重，`XliteOpSigmoidGateMul` 跳过，routed 与 shared 直接相加）。无 EPLB（`expert_replica_routing_table` 未绑定时 gate 融合的逐 token 行 log→physical 查表重映射零开销跳过，不画菱形）。GLM-5-w8a8（EP=16/TP=1）：`E=256`、`E_loc=16`、`nA=8`、`IS=2048`（`moeTPSize=1`）。
 
 ```mermaid
 flowchart TB

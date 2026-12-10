@@ -98,19 +98,18 @@
 | 算子 | 文档 | 说明 |
 |---|---|---|
 | topk | [topk.md](topk.md) | TopK 选取 |
-| softmax_topk | [softmax_topk.md](softmax_topk.md) | Softmax + TopK 融合 |
-| sigmoid_topk | [sigmoid_topk.md](sigmoid_topk.md) | Sigmoid + TopK 融合 |
-| sqrtsoftplus_hash_topk | [sqrtsoftplus_hash_topk.md](sqrtsoftplus_hash_topk.md) | SqrtSoftplus + Hash TopK |
+| softmax_topk | [softmax_topk.md](softmax_topk.md) | Softmax + TopK 融合(含 EPLB 逻辑→物理查表重映射) |
+| sigmoid_topk | [sigmoid_topk.md](sigmoid_topk.md) | Sigmoid + TopK 融合(含 EPLB 逻辑→物理查表重映射) |
+| sqrtsoftplus_hash_topk | [sqrtsoftplus_hash_topk.md](sqrtsoftplus_hash_topk.md) | SqrtSoftplus + Hash TopK(含 EPLB 逻辑→物理查表重映射) |
 
 ### MoE 与重排
 
 | 算子 | 文档 | 说明 |
 |---|---|---|
-| permutation | [permutation.md](permutation.md) | Token 按索引重排 |
+| permutation | [permutation.md](permutation.md) | Token 按索引重排(含 EPLB expert-load 融合录制) |
 | unpermutation | [unpermutation.md](unpermutation.md) | Token 逆重排 |
 | reorder_moe | [reorder_moe.md](reorder_moe.md) | MoE Token 重排 |
 | experts_counts_sum | [experts_counts_sum.md](experts_counts_sum.md) | 专家计数求和 |
-| remap_gate_outputs | [remap_gate_outputs.md](remap_gate_outputs.md) | EPLB 门控输出逻辑→物理专家列散列(权重 + 路由位) |
 
 ### 通信
 

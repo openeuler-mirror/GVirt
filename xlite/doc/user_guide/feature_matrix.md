@@ -47,4 +47,5 @@
 
 - KV Cache Pool/Disaggregated Prefill：kv connector仅支持非layerwise方式
 - Speculative Decoding：仅支持线性因果关系的投机推理，暂不支持树形投机；draft model依赖vllm-ascend的实现
+- EPLB：仅支持上游 MRV2（vllm-ascend Model Runner V2）`--enable-eplb` + `--eplb-config`（legacy V1 `eplb_config` 不支持）；要求 `n_routed_experts + num_redundant_experts` 为 8 的倍数（否则 init 拒绝），且与 `XLITE_MOE_ALLTOALL` 互斥。量化模型（W8A8/W4A8）动态重排后存在已知 deq scale 滞后（静态 EPLB 不受影响）。
 - N/A: 由于xlite full mode已经接管了全部forward流程，对应特性在xlite中有相关实现，因此无需再手动开启vllm ascend的特性

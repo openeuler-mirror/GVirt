@@ -319,7 +319,7 @@ flowchart TB
 **关键点**：
 
 - Gate：`XliteOpSoftmaxTopK` 一次完成 softmax 打分、top-`nA` 选路与 normTopK 归一化，输出归一化系数 `weights` 与 BIT1 掩码 `routing`；softmax 路径无 `e_score_correction_bias`（不消费 gate bias）。
-- 无 shared expert（`nSharedExperts=0` 直接跳过；GLM5.2 等架构在此处还有 `routed + sigmoid(se_gate)·shared` 路径）；无 EPLB 冗余专家（`log2phy` 缺席，gate 后的 log→physical 重映射 `XliteOpRemapGateOutputs` 零开销跳过）。
+- 无 shared expert（`nSharedExperts=0` 直接跳过；GLM5.2 等架构在此处还有 `routed + sigmoid(se_gate)·shared` 路径）；无 EPLB（`expert_replica_routing_table` 未绑定，gate 的 log→physical 查表重映射零开销跳过）。
 - Dispatch：`P ≈ M·nA`；`mAllDp` 超过阈值（1024）时按 `activeTokensRatioPerEp` 压缩预分配行数。EP>1 时仅排本 rank 物理专家段 `[start, end)`（`start = rankId/moeTPSize · E_loc`；`moeTPSize=1` 时即 `rankId·E_loc`，每 rank 16 个专家）。
 - **w8a8 quant-hoist**（`moeReDtype==INT8` 且 `hiddenSize%32==0`，非 AllToAll / graph 通信，默认启用）：`XliteOpQuantDyn` 前置到 permutation 之前（per-token 量化 hiddenState），permutation 收集 INT8 行并把 per-token scale 搭带散射到对应专家槽，`expertsSorted` 为 INT8、另有 `expertsScale [P]` FP32（`expertsSorted` 缓冲减半、量化 M 行而非 P 行、DP>1 AllGather 载荷减半）；`XLITE_DISABLE_MOE_QUANT_HOIST` 可回退 legacy BF16 收集。
 - Experts：按 `moeReDtype` 三分支——BF16（run.sh）`XliteOpGroupMatmul`；INT8（生产 w8a8，权重由 `tools/quantize_moe_w8a8.py` 离线量化）up/gate 段 hoist 时直接 `XliteOpGroupMatmulDeQuant`（`expertsScale` 参与解量化），未 hoist 才段内 `XliteOpQuantDyn`；INT4（W4A8）走 `ForwardMoEMSD`。分组 matmul 语义见 [group_matmul.md](../kernels/group_matmul.md)。

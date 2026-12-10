@@ -21,16 +21,32 @@ topkW = topkW / sum(topkW) * scale     # normTopKProb 时归一,再乘 scale
 Python 侧调用(`tests/kernels/test_sigmoid_topk.py` 中 `sigmoid_topk(rt, ...)` 调用):
 
 ```python
-sigmoid_topk(rt, scores, indices, bias, scale, weights_out, indices_out, n_group, topk_group, topK, True)
+sigmoid_topk(
+    rt,
+    scores,
+    indices,
+    bias,
+    scale,
+    weights_out,
+    indices_out,
+    n_group,
+    topk_group,
+    topK,
+    True,
+    expert_replica_routing_table=None,
+)
 ```
+
+EPLB(上游 MRV2 `--enable-eplb`)下,门控把逻辑→物理专家重映射融合进本 kernel(与 `softmax_topk.md` 的融合重映射一节同机制):传入 `expert_replica_routing_table` 路由表(`[numRows, nRoutedExperts]` int32)时,token 行 `t` 的散列目标为 `phy = expert_replica_routing_table[t % numRows][topkI[j]]`(含逐 token 行副本轮转),输出宽度变为物理槽数;未绑定时行为与旧版完全一致(零额外开销)。测试见 `tests/kernels/test_eplb_gate_topk.py`。
 
 host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`。kernel 签名(`csrc/kernels/sigmoid_topk.h` 的 `SIGMOID_TOPK_FUNC_DEFINE` 宏 / `sigmoid_topk_<dtype>` 入口):
 
 ```cpp
 sigmoid_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias, float scale,
-                     GM_ADDR weightsMap, GM_ADDR routingMap, uint32_t numTokens,
-                     uint32_t numRoutedExperts, uint32_t nGroup, uint32_t nTopkGroup,
-                     uint32_t topK, bool normTopKProb)
+                     GM_ADDR weightsMap, GM_ADDR routingMap, GM_ADDR routingTable,
+                     uint32_t numTokens, uint32_t numRoutedExperts,
+                     uint32_t numPhysicalExperts, uint32_t numRows, uint32_t nGroup,
+                     uint32_t nTopkGroup, uint32_t topK, bool normTopKProb)
 ```
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
@@ -39,9 +55,10 @@ sigmoid_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias, float scale,
 | indices | 输入 | `[numRoutedExperts]` | int32 | `arange` 恒等索引表(host 传 `indices.shape[0]` 作为专家数) |
 | bias | 输入(可选) | `[numRoutedExperts]` | fp32 | 专家 bias(加性校正,只影响选路)。**可传空 tensor**:host 侧 `TensorPtr()` 得到 `nullptr`,device 端跳过搬运并把 UB 的 `biasIn` 一次性清零,使 bias 加法成为精确 no-op。无 `e_score_correction_bias` 的模型(如 GLM-4.7-Flash 的 `noaux_tc`)走此路径 |
 | scale | — | 标量 | float | 权重缩放(route_scale),归一化后相乘 |
-| weightsMap | 输出 | `[numTokens, numRoutedExperts]` | 与 scores 同 dtype | 稀疏权重行:被选 topK 槽位为归一化×scale 的权重,其余 0 |
-| routingMap | 输出 | `[numTokens, ceil(numRoutedExperts/32)]` | BIT1(u32 位图) | 每个被选专家置 1 bit |
-| numTokens / numRoutedExperts / nGroup / nTopkGroup / topK / normTopKProb | — | 标量 | uint32 / bool | 测试配置:(160,1,1,8)、(256,8,4,8)、(256,1,1,8)、(64,1,1,4)(GLM-4.7-Flash,含有 bias / 无 bias 两种),即专家数 64/160/256、组数 1/8、组选数 1/4、topK=4/8;`nExpertsPerGroup = numRoutedExperts / nGroup`,候选得分长度 `nScores = nGroup==1 ? numRoutedExperts : nTopkGroup*nExpertsPerGroup`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`,关键字 `nScores`),而**实际参与排序的宽度**是 `nSortScores = max(nScores, 4*SORT_BLOCK_SIZE)`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`,关键字 `nSortScores`,详见下文 SelectTopK) |
+| weightsMap | 输出 | `[numTokens, numRoutedExperts]`(EPLB 时 `[numTokens, numPhysicalExperts]`) | 与 scores 同 dtype | 稀疏权重行:被选物理槽位为归一化×scale 的权重,其余 0 |
+| routingMap | 输出 | BIT1 打包,每行 `ceil(输出列数/8)` 字节 | BIT1 | 每个被选物理槽位置 1 bit |
+| expert_replica_routing_table | 输入(可选) | `[numRows, numRoutedExperts]` | int32 | EPLB 逐 token 行逻辑→物理路由表;null = 不重映射 |
+| numTokens / numRoutedExperts / numPhysicalExperts / numRows / nGroup / nTopkGroup / topK / normTopKProb | — | 标量 | uint32 / bool | 测试配置:(160,1,1,8)、(256,8,4,8)、(256,1,1,8)、(64,1,1,4)(GLM-4.7-Flash,含有 bias / 无 bias 两种),即专家数 64/160/256、组数 1/8、组选数 1/4、topK=4/8;`nExpertsPerGroup = numRoutedExperts / nGroup`,候选得分长度 `nScores = nGroup==1 ? numRoutedExperts : nTopkGroup*nExpertsPerGroup`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`,关键字 `nScores`),而**实际参与排序的宽度**是 `nSortScores = max(nScores, 4*SORT_BLOCK_SIZE)`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`,关键字 `nSortScores`,详见下文 SelectTopK) |
 
 ## 支持的数据类型
 
@@ -72,7 +89,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
    - `for i in 4..4+tailLen`:`MrgSort` 二路归并("累计结果" + "下一块",`validBit=0b11`,长度编码 `32*i | 32<<16`)逐块并入(`SigmoidTopK::SelectTopK` 内 `for (i = 4; ...)` 归并循环)——tailLen = `nSortScores/32 - 4`,实现为 `nSortBlocks > 4 ? nSortBlocks - 4 : 0`,避免 `nScores < 128` 时 uint64 下溢;
    - 奇 lane 抽 topK 索引 `indicesTopK`(dav_c220 `KmGatherMask`/dav_c310 `KmGatherMaskDintlv` 分叉);`Muls`(int32 视图, Level-0)把索引 ×4 转字节偏移,`Gather` 从 `calc_unbiased`(pre-bias sigmoid)按索引收集权重 `weightsTopK`(`SigmoidTopK::SelectTopK` 内 `Gather`(src 取 `calcUnbiasedUb.ReinterpretCast<uint32_t>()`) 段);
    - `normTopKProb` 时 `ReduceSum`(helper)+`Brcb`+`Div`(Level-0) 归一;`Muls` 乘 `scale`;
-6. **`FillOutMap` / `CopyOutMap`**(`SigmoidTopK::FillOutMap` 与 `CopyOutMap`):S 管线标量循环 `bitmapSet` + 稀疏权重 scatter,bf16 转换后位图与权重行搬出到 GM。
+6. **`FillOutMap` / `CopyOutMap`**(`SigmoidTopK::FillOutMap` 与 `CopyOutMap`):S 管线标量循环 `bitmapSet` + 稀疏权重 scatter —— EPLB 时索引先经 `tableRowUb.GetValue(idx)` 译为物理槽位(表行在 `CopyInScores` 经 S↔MTE2 EVENT_ID2 槽位环搬入,机制同 `softmax_topk.md`);bf16 转换后位图与权重行经 `DataCopyPad` 搬出到 GM——位图行宽 `DIV_ROUND_UP(nOut, 8)` 字节、经 uint8 视图 `routingMapBytesGm` 定址(行距非 4B 倍数时 u32 元素索引无法逐行定址),权重行经 `weightsMapGm` 元素索引(与上游原生拼写一致;无 EPLB 时 `nOut == nRoutedExperts`)。
 
 ### CCE→AscendC 迁移面与保留面
 
@@ -104,13 +121,13 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 
 **迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如已删除的 raw 成员 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。
 
-`Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配:`scoresIn`/`biasIn`/`routingMapOut`/`weightsOut`/`calc_unbiased`/`calc`/`reduceTmp` 各一份 pad;**被排序触碰的** `indicesIn`/`scores`/`indices` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmp`/`sortMrgTmp` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScores`/`groupIndices`/`weightsTopK`/`indicesTopK` 各一个 256B 向量块;bf16 额外 `scoresInTmp`/`weightsOutTmp`。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
+`Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配:`scoresIn`/`biasIn`/`calc_unbiased`/`calc`/`reduceTmp` 各一份 pad;**被排序触碰的** `indicesIn`/`scores`/`indices` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmp`/`sortMrgTmp` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScores`/`groupIndices`/`weightsTopK`/`indicesTopK` 各一个 256B 向量块;bf16 额外 `scoresInTmp`。输出侧缓冲(`routingMapOut`/`weightsOut`/`weightsOutTmp`/`tableRow`)按物理槽数上界 `padOut` 分配(无 EPLB 时等于 `pad`,布局不变)。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
 
-同步轨道:V↔MTE2 EVENT_ID0(得分搬入)、MTE3↔V EVENT_ID0/1(位图/权重搬出)、V↔S EVENT_ID0(排序结果供标量读,如组 top2、被选组拼接)。`CalcSigmoid` 中提前释放 MTE2 轨道实现 token 间搬入/计算重叠是本算子流水的一个特点(`SigmoidTopK::CalcSigmoid` 内 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 提前释放段)。
+同步轨道:V↔MTE2 EVENT_ID0(得分搬入)、MTE3↔V EVENT_ID0/1(位图/权重搬出)、V↔S EVENT_ID0(排序结果供标量读,如组 top2、被选组拼接)、S↔MTE2 EVENT_ID2(EPLB 表行槽位环,机制同 `softmax_topk.md`)。`CalcSigmoid` 中提前释放 MTE2 轨道实现 token 间搬入/计算重叠是本算子流水的一个特点(`SigmoidTopK::CalcSigmoid` 内 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 提前释放段)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`)自偏移 0 起在 UB 上顺序累进排布:普通行缓冲以 `pad = ROUND_UP(numRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`scores`/`indices` 及 `sortTmp`/`sortMrgTmp` 按 `idxPad = MAX(pad, ROUND_UP(nSortScores,64)*4)` 定尺;计算与排序全程 fp32,bf16 仅多两个 Dtype 中转槽。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/weightsMap 元素类型(fp32/bf16),`padDtype = ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;`bias` 恒为 fp32(`biasIn` 与 dtype 路径无关),`numTokens` 不参与定尺。典型配置:numRoutedExperts=256、nGroup=8、nTopkGroup=4、topK=8、带 bias(DeepSeek-V3 门控)——`nScores = nTopkGroup*nExpertsPerGroup = 128` 恰触 vmrgsort4 下限、`idxPad == pad`;两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽。
+`Init`(`csrc/kernels/sigmoid_topk.h` 的 `SigmoidTopK::Init`)自偏移 0 起在 UB 上顺序累进排布:普通行缓冲以 `pad = ROUND_UP(numRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`scores`/`indices` 及 `sortTmp`/`sortMrgTmp` 按 `idxPad = MAX(pad, ROUND_UP(nSortScores,64)*4)` 定尺;计算与排序全程 fp32,bf16 仅多两个 Dtype 中转槽。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/weightsMap 元素类型(fp32/bf16),`padDtype = ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;`bias` 恒为 fp32(`biasIn` 与 dtype 路径无关),`numTokens` 不参与定尺。典型配置:numRoutedExperts=256、nGroup=8、nTopkGroup=4、topK=8、带 bias(DeepSeek-V3 门控)——`nScores = nTopkGroup*nExpertsPerGroup = 128` 恰触 vmrgsort4 下限、`idxPad == pad`;两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽;下表为无 EPLB 基准,EPLB 时输出侧缓冲(`routingMapOut`/`weightsOut`/`weightsOutTmp`)改按 `padOut = ROUND_UP(numPhysicalExperts, 64)*4` 定尺并追加 `tableRow`(逻辑宽度 `pad`),占用增量约 +1.3KB。
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 
@@ -119,8 +136,8 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 | `scoresIn` | 256 float | float | 1 | `pad` | 1024 | 1024 |
 | `biasIn` | 256 float | float | 1 | `pad` | 1024 | 1024 |
 | `indicesIn` | 256 uint32 | uint32 | 1 | `idxPad` | 1024 | 1024 |
-| `routingMapOut` | 8 uint32(位图,按 pad 定尺) | uint32 | 1 | `pad` | 1024 | 1024 |
-| `weightsOut` | 256 float | float | 1 | `pad` | 1024 | 1024 |
+| `routingMapOut` | 8 uint32(位图,按 pad 定尺) | uint32 | 1 | `pad`(EPLB 时 `padOut`) | 1024 | 1024 |
+| `weightsOut` | 256 float | float | 1 | `pad`(EPLB 时 `padOut`) | 1024 | 1024 |
 | `calc_unbiased` | 256 float | float | 1 | `pad` | 1024 | 1024 |
 | `calc` | 256 float | float | 1 | `pad` | 1024 | 1024 |
 | `scores` | 128 float(nScores 候选区) | float | 1 | `idxPad` | 1024 | 1024 |
@@ -133,8 +150,9 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 | `weightsTopK` | 64 float 槽位(topK=8 载荷) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
 | `indicesTopK` | 64 uint32 槽位(topK=8 载荷;fp32 路径为末尾槽,仅 bf16 路径其后还有 `scoresInTmp`/`weightsOutTmp`) | uint32 | 1 | `pad` | 1024 | 1024 |
 | `scoresInTmp` | 256 Dtype(仅 bf16) | Dtype | 1 | `padDtype` | — | 512 |
-| `weightsOutTmp` | 256 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype` | — | 512 |
-| **合计** | | | | | **16128** | **17152** |
+| `weightsOutTmp` | 256 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype`(EPLB 时 `padDtypeOut`) | — | 512 |
+| `tableRow`(EPLB) | 256 uint32(逻辑宽度行) | uint32 | 1 | `pad` | +1024 | +1024 |
+| **合计** | | | | | **16128**(EPLB ~17.4KB) | **17152**(EPLB ~18.7KB) |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
 
@@ -146,4 +164,5 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 
 - **8 个 `pad` 定尺的行缓冲是占用主体**(合计 8192 B,占 fp32 路径的 51%),`sortTmp`/`sortMrgTmp` 各 2048 B 次之(合计 25%);分组路径特有的 `groupScores`/`groupIndices` 与 `weightsTopK` 三个 256B 向量块占比极小;
 - DeepSeek-V3 配置下 `nScores=128` 恰等于 vmrgsort4 归并下限,`idxPad == pad`;`nGroup==1` 且专家数 <128(如 GLM-4.7-Flash 的 64)时 `idxPad` 改由补齐宽度(512)接管定尺;
-- 无 kernel 断言、无 host 容量校验(`csrc/op.cpp` 的 `XliteOpSigmoidTopK` 只校验 dtype/BIT1),布局随 `numRoutedExperts` 线性缩放,现实专家数下占用 <9%,容量风险不存在。
+- EPLB 增量:输出侧缓冲按 `padOut` 增长(256+16=272 → `padOut`=1280B vs `pad`=1024B)+ `tableRow` 1KB,占用仍 <9.8%;
+- 防线:kernel 侧查表后 `idx >= nOut` 跳过;host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数),布局随 `numRoutedExperts` 线性缩放,现实专家数下占用 <9%,容量风险不存在。

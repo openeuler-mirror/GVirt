@@ -12,29 +12,40 @@ weightsMap[i, topkI[j]] = topkW[j]        # 稀疏权重(其余为 0)
 routingMap[i] |= bit(topkI[j])            # 位图路由
 ```
 
+EPLB(上游 MRV2 `--enable-eplb`)下,门控进一步把逻辑→物理专家重映射**融合进本 kernel**:传入 `expert_replica_routing_table` 路由表(`[numRows, nRoutedExperts]` int32)时,token 行 `t` 的散列目标为 `phy = expert_replica_routing_table[t % numRows][topkI[j]]`(与原生路径 `ascend_eplb_map_to_physical` 字节等价,含逐 token 行的副本轮转 —— 冗余专家的流量在两个副本间交替而非固定命中其一),输出宽度变为物理槽数:
+
+```text
+weightsMap[i, expert_replica_routing_table[i % numRows][topkI[j]]] = topkW[j]
+routingMap[i] |= bit(expert_replica_routing_table[i % numRows][topkI[j]])
+```
+
+`expert_replica_routing_table` 未绑定时行为与旧版完全一致(逻辑 id 直写,零额外开销)。测试见 `tests/kernels/test_eplb_gate_topk.py`。
+
 ## 输入输出参数
 
 Python 侧调用(`tests/kernels/test_softmax_topk.py` 中 `softmax_topk(rt, ...)` 调用):
 
 ```python
-softmax_topk(rt, scores, indices, weights_out, indices_out, topK, normTopKProb)
+softmax_topk(rt, scores, indices, weights_out, indices_out, topK, normTopKProb, expert_replica_routing_table=None)
 ```
 
 host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`。kernel 签名(`csrc/kernels/softmax_topk.h` 的 `SOFTMAX_TOPK_FUNC_DEFINE` 宏 / `softmax_topk_<dtype>` 入口):
 
 ```cpp
 softmax_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR weightsMap,
-                     GM_ADDR routingMap, uint32_t numTokens, uint32_t numRoutedExperts,
-                     uint32_t topK, bool normTopKProb)
+                     GM_ADDR routingMap, GM_ADDR routingTable, uint32_t numTokens,
+                     uint32_t numRoutedExperts, uint32_t numPhysicalExperts,
+                     uint32_t numRows, uint32_t topK, bool normTopKProb)
 ```
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 | --- | --- | --- | --- | --- |
 | scores(即 scores) | 输入 | `[numTokens, numRoutedExperts]` | fp32 / bf16 | router logits |
 | indices | 输入 | `[numRoutedExperts]` | int32 | `arange` 恒等索引表(host 传 `indices.shape[0]` 作为专家数) |
-| weightsMap | 输出 | `[numTokens, numRoutedExperts]` | 与 scores 同 dtype | 稀疏权重行:topK 个被选槽位为归一化后的概率,其余为 0 |
-| routingMap | 输出 | `[numTokens, ceil(numRoutedExperts/32)]`(BIT1 打包) | BIT1(uint32 位图) | 每个被选专家置 1 bit。注意:BIT1 语义下每 32 个专家打包为 1 个 u32(测试 `tests/kernels/test_softmax_topk.py` BIT1 打包段,关键字 `elem / 64`、`1 << (elem % 64)` 是因为 BIT1 张量在 torch 侧被视作 int64 承载) |
-| numTokens / numRoutedExperts / topK / normTopKProb | — | 标量 | uint32 / bool | 测试配置:nRoutedExperts=64/128/192/256/512(64 覆盖 <128 的补齐路径,192/256/512 覆盖尾块累积归并),topK=8,normTopKProb=True。测试仅取 64 的倍数是测试侧 BIT1 位图以 int64 承载的约束:kernel 本身按 `nRoutedExperts/32` 个 u32 步进 GM、每 token DMA 精确 `nRoutedExperts/8` 字节,非 64 倍数时 int64 载体凑不成整字(`tests/kernels/test_sqrtsoftplus_hash_topk.py` 的 int32 载体即覆盖 96 专家) |
+| weightsMap | 输出 | `[numTokens, numRoutedExperts]`(EPLB 时 `[numTokens, numPhysicalExperts]`) | 与 scores 同 dtype | 稀疏权重行:被选物理槽位为归一化后的概率,其余为 0 |
+| routingMap | 输出 | BIT1 打包,每行 `ceil(输出列数/8)` 字节 | BIT1 | 每个被选物理槽位置 1 bit。注意:BIT1 语义下每 32 个专家打包为 1 个 u32(测试 `tests/kernels/test_softmax_topk.py` BIT1 打包段,关键字 `elem / 64`、`1 << (elem % 64)` 是因为 BIT1 张量在 torch 侧被视作 int64 承载);kernel 每 token DMA 精确 `ceil(输出列数/8)` 字节,EPLB 物理槽数非 32 倍数时(如 256+16=272 → 34B/行)行距非 4B 倍数,经 uint8 字节视图以原生 `DataCopyPad` 按字节精确读写,测试侧载体须按字节承载(`tests/kernels/test_eplb_gate_topk.py` 的 int8 载体) |
+| expert_replica_routing_table | 输入(可选) | `[numRows, numRoutedExperts]` | int32 | EPLB 逐 token 行逻辑→物理路由表;null = 不重映射 |
+| numTokens / numRoutedExperts / numPhysicalExperts / numRows / topK / normTopKProb | — | 标量 | uint32 / bool | 测试配置:nRoutedExperts=64/128/192/256/512(64 覆盖 <128 的补齐路径,192/256/512 覆盖尾块累积归并),topK=8,normTopKProb=True。测试仅取 64 的倍数是测试侧 BIT1 位图以 int64 承载的约束:kernel 本身按 `nRoutedExperts/32` 个 u32 步进 GM、每 token DMA 精确 `nRoutedExperts/8` 字节,非 64 倍数时 int64 载体凑不成整字(`tests/kernels/test_sqrtsoftplus_hash_topk.py` 的 int32 载体与 `tests/kernels/test_eplb_gate_topk.py` 的 int8 字节载体即覆盖 96/80 专家) |
 
 ## 支持的数据类型
 
@@ -56,7 +67,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 每个 token 依次经过 6 个阶段(`SoftmaxTopK::Run` 内阶段调用序列):
 
 1. **`InitOutBuf`**(`SoftmaxTopK::InitOutBuf`):`Duplicate`(Level-2 count 形态,包络 = 原全掩码 repeat 覆盖的 lane 数)清零 `routingMapOut` 与 `weightsOut`,经 MTE3→V 事件确保上一轮 DMA 搬出已完成;
-2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(`DataCopyPad` 字节粒度搬运;bf16 走 `socresInTmpUb` 中转、按 sizeof(Dtype)==2 落 b16 原语——与迁移前直调 b32 同字节不同原语,设备逐位一致;topk.h 同款备案;fp32 直入 `socresInUb`、落 b32 原语不变);
+2. **`CopyInScores`**(`SoftmaxTopK::CopyInScores`):该 token 的得分行 GM→UB(`DataCopyPad` 字节粒度搬运;bf16 走 `socresInTmpUb` 中转、按 sizeof(Dtype)==2 落 b16 原语——与迁移前直调 b32 同字节不同原语,设备逐位一致;topk.h 同款备案;fp32 直入 `socresInUb`、落 b32 原语不变);EPLB 时再经 S↔MTE2 EVENT_ID2 槽位环把 `routingTable[t % numRows]` 行(≤1KB)搬入 `tableRowUb`;
 3. **`CalcSoftmax`**(`SoftmaxTopK::CalcSoftmax`):bf16 先经共享 `ConvertInput`(升精度 `CAST_NONE`)升 fp32;`ReduceMax` + `Brcb`(标量广播到整 block,2201 上落同一条 vbrcb 原语)求 max;`Sub` 减 max(Level-0 形态保真原 `vsub` 的 `src1BlkStride=0` 块内广播)后 `Exp`;`ReduceSum` + `Brcb` 求和;`Div` 归一(同 Level-0 广播形态)—— 标准的数值稳定 softmax,全程 fp32;
 4. **`SelectTopK`**(`SoftmaxTopK::SelectTopK`)—— **排序式 topk**(小专家数整行一次排完):
    - 排序宽度 `nSortScores = max(numRoutedExperts, 4*SORT_BLOCK_SIZE)`(`SORT_BLOCK_SIZE=32`,定义于 `csrc/kernels/kernel_macro.h`,即下限 128)。`vmrgsort4` 是无条件 4 路归并,候选不足 4 块时归并会消费未初始化 lane、静默污染 topK,故宽度补齐;
@@ -65,14 +76,14 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
    - 归并(`SoftmaxTopK::SelectTopK`):`Sort32` 之后统一调用 `MrgSort`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`)——它按 4 叉平衡树逐层归并 `nSortScores/SORT_BLOCK_SIZE` 个块;多 repeat 层为四队列等长全宽归并,仅在 `fullRepeat==1` 的末层与 remain 尾路径按 `topLen` 剪枝到 topK,因此候选数超过 128 时既不需要手写折叠循环,也不受 `vmrgsort4` 单次 4 队列的限制;函数通过出参返回结果所在缓冲(`sortTmpUb` 或 `sortMrgTmpUb`,取决于归并层数),后续奇/偶抽取从该张量(经 `ReinterpretCast<uint32_t>`)进行;
    - 奇/偶 lane 两次抽取(mode=2 隔 2 取索引、mode=1 取值)分别得到 topK 的**索引载荷** `indicesTopK` 与**值载荷** `weightsTopK`;双架构分叉:dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定),dav_c310 走 Reg 层 **`KmGatherMaskDintlv`**(`vlds DIST_DINTLV_B32` 解交织:一条 load 同出偶/奇两流,零掩码指令/零 tempBuf/零残留,两次抽取合并为一次调用);
    - `normTopKProb` 时 `ReduceSum` + `Brcb` + `Div`(Level-0 广播形态)对 topK 权重归一化;
-5. **`FillOutMap`**(`SoftmaxTopK::FillOutMap`):S 管线标量循环 topK 次,`bitmapSet`(`csrc/kernels/kernel_macro.h` 的 `bitmapSet`,u64 字内置位)写路由位图,并按索引 scatter 权重到 `weightsOut` 稀疏槽位;bf16 时再经共享 `ConvertOutput`(bf16 `CAST_RINT`,round-to-nearest-even,对应原 `vconv_f322bf16r`)转换输出;
-6. **`CopyOutMap`**(`SoftmaxTopK::CopyOutMap`):位图(`nRoutedExperts/32` 个 u32)与稀疏权重行 GM 搬出。
+5. **`FillOutMap`**(`SoftmaxTopK::FillOutMap`):S 管线标量循环 topK 次,`bitmapSet`(`csrc/kernels/kernel_macro.h` 的 `bitmapSet`,u64 字内置位)写路由位图,并按索引 scatter 权重到 `weightsOut` 稀疏槽位 —— EPLB 时索引先经 `tableRowUb.GetValue(idx)` 译为物理槽位(逐行查表是双射,散列无冲突);bf16 时再经共享 `ConvertOutput`(bf16 `CAST_RINT`,round-to-nearest-even,对应原 `vconv_f322bf16r`)转换输出;
+6. **`CopyOutMap`**(`SoftmaxTopK::CopyOutMap`):位图与稀疏权重行经 `DataCopyPad` GM 搬出。位图行宽 `DIV_ROUND_UP(nOut, 8)` 字节,经 uint8 视图 `routingMapBytesGm` 定址——行距非 4B 倍数时(272 专家 → 34B)u32 元素索引无法逐行定址;权重行经 `weightsMapGm` 元素索引(与上游原生拼写一致;无 EPLB 时 `nOut == nRoutedExperts`)。
 
 ### UB 内存布局与同步
 
-`Init`(`SoftmaxTopK::Init`)按 `nRoutedExperts` 上界分配:`socresIn`/`routingMapOut`/`weightsOut` 以 `pad = ROUND_UP(nRoutedExperts, 64) * 4` 字节定尺,bf16 额外有 `socresInTmp`/`weightsOutTmp`;`reduceTmp` 与 `weightsTopK` 各固定一个 `VECTOR_MAX_BYTESIZE`(256B),`indicesTopK` 则是 fp32 路径的末尾分配,其后无 off 增量。被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp`(各 2 倍)按补齐宽度定尺(`idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`);`numRoutedExperts >= 128` 时 `idxPad == pad`,UB 布局与旧版逐字节一致。
+`Init`(`SoftmaxTopK::Init`)按 `nRoutedExperts` 上界分配:`socresIn`/`routingMapOut`/`weightsOut` 以 `pad = ROUND_UP(nRoutedExperts, 64) * 4` 字节定尺,bf16 额外有 `socresInTmp`/`weightsOutTmp`;`reduceTmp` 与 `weightsTopK` 各固定一个 `VECTOR_MAX_BYTESIZE`(256B),`indicesTopK` 则是 fp32 路径的末尾分配,其后无 off 增量。被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp`(各 2 倍)按补齐宽度定尺(`idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`);`numRoutedExperts >= 128` 时 `idxPad == pad`,UB 布局与旧版逐字节一致。EPLB 时输出侧缓冲(`routingMapOut`/`weightsOut`/`weightsOutTmp`)与表行 `tableRow` 按物理槽数上界 `padOut = ROUND_UP(numPhysicalExperts, 64) * 4` 定尺(`tableRow` 为逻辑宽度 `pad`),无 EPLB 时 `numPhysicalExperts == numRoutedExperts`、`padOut == pad`,布局不变。
 
-同步:MTE2 搬入用 V↔MTE2 的 EVENT_ID0;搬出用 MTE3↔V 的 EVENT_ID0(位图)/EVENT_ID1(权重);S 管线消费 V 产出的 `indicesTopK` 前有 `SetFlag<HardEvent::V_S>` / `WaitFlag` 配对(`SelectTopK` 末尾与 `FillOutMap` 开头),保证标量读到的位图/权重已完成。循环结束统一 `WaitFlag` 清算 + `PipeBarrier<PIPE_ALL>`(`SoftmaxTopK::Run` 末尾 drain 段)。
+同步:MTE2 搬入用 V↔MTE2 的 EVENT_ID0;搬出用 MTE3↔V 的 EVENT_ID0(位图)/EVENT_ID1(权重);S 管线消费 V 产出的 `indicesTopK` 前有 `SetFlag<HardEvent::V_S>` / `WaitFlag` 配对(`SelectTopK` 末尾与 `FillOutMap` 开头),保证标量读到的位图/权重已完成。EPLB 表行槽位环:S 管线在 `FillOutMap` 消费 `tableRowUb` 后经 S→MTE2 EVENT_ID2 释放,`CopyInScores` 搬入下一个 token 的行前 `WaitFlag` 该释放,形成单槽环(`Run` 开头预置、末尾 drain 清算,计数旗标不跨 launch 泄漏)。循环结束统一 `WaitFlag` 清算 + `PipeBarrier<PIPE_ALL>`(`SoftmaxTopK::Run` 末尾 drain 段)。
 
 ### AscendC 迁移注记(路线 A)
 
@@ -83,10 +94,11 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 - **Level-0 广播保真**:`Sub`/`Div` 的原 `vsub`/`vdiv` 携带 `src1BlkStride=0`(每 32B 块读 `reduceTmp` 块 0)块内广播,Level-2 的连续 stride 会读出 `Brcb` 广播窗之外,故这两处用 Level-0 `BinaryRepeatParams{1,1,0,8,8,0}` 逐实参保真;
 - **count 包络**:`Duplicate`/`Exp` 的 Level-2 count 取原全掩码 repeat 覆盖的 lane 包络(repeat×64),不做精确截断,保证尾部 lane 覆盖与迁移前一致;dtype 转换经共享 `ConvertInput`/`ConvertOutput`(Level-0 全掩码 repeat 形态,包络同上);
 - **`Brcb`(新映射)**:`vbrcb(dst, src, dstBlkStride, dstRepStride, repeat)` → `Brcb(dst, src, repeat, BrcbRepeatParams(dstBlkStride, dstRepStride))`,2201 上经 `BrcbImpl` 落同一条 vbrcb 原语,参数序一致。
+- **EPLB 增量**:`tableRowUb`(逻辑宽表行)+ GM 字节视图成员 `routingMapBytesGm`(位图行字节粒度定址)驱动输出侧;输出侧缓冲以 `padOut = ROUND_UP(nOut, 64)*4` 定尺,无 EPLB 时 `nOut == nRoutedExperts`、`padOut == pad`,布局与迁移前一致;
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/softmax_topk.h` 的 `SoftmaxTopK::Init`)自偏移 0 起在 UB 上顺序累进排布:普通行缓冲以 `pad = ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp` 按补齐宽度 `idxPad = MAX(pad, ROUND_UP(nSortScores,64)*4)` 定尺;计算与排序全程 fp32,bf16 仅多两个 Dtype 中转槽。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/weightsMap 元素类型(fp32/bf16),`padDtype = ROUND_UP(nRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;`numTokens` 不参与定尺(token 维跨核交错)。典型配置:numRoutedExperts=64、topK=8、normTopKProb=True(GLM-4.7-Flash 门控,触发 <128 的补齐路径:`nSortScores=128`,`idxPad=512 > pad=256`);两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽。
+`Init`(`csrc/kernels/softmax_topk.h` 的 `SoftmaxTopK::Init`)自偏移 0 起在 UB 上顺序累进排布:普通行缓冲以 `pad = ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp` 按补齐宽度 `idxPad = MAX(pad, ROUND_UP(nSortScores,64)*4)` 定尺;计算与排序全程 fp32,bf16 仅多两个 Dtype 中转槽。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/weightsMap 元素类型(fp32/bf16),`padDtype = ROUND_UP(nRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;`numTokens` 不参与定尺(token 维跨核交错)。典型配置:numRoutedExperts=64、topK=8、normTopKProb=True(GLM-4.7-Flash 门控,触发 <128 的补齐路径:`nSortScores=128`,`idxPad=512 > pad=256`);两条 dtype 路径同取该配置,占用差异仅来自 bf16 中转槽;下表为无 EPLB 基准,EPLB 时输出侧缓冲(`routingMapOut`/`weightsOut`/`weightsOutTmp`)改按 `padOut = ROUND_UP(numPhysicalExperts, 64)*4` 定尺并追加 `tableRow`,占用增量约 +1KB,占比变化可忽略。
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 
@@ -94,8 +106,8 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 |---|---|---|---|---|---|---|
 | `socresInUb` | 64 float | float | 1 | `pad` | 256 | 256 |
 | `indicesInUb` | 128 uint32(补齐到 nSortScores) | uint32 | 1 | `idxPad` | 512 | 512 |
-| `routingMapOutUb` | 2 uint32 | uint32 | 1 | `pad` | 256 | 256 |
-| `weightsOutUb` | 64 float | float | 1 | `pad` | 256 | 256 |
+| `routingMapOutUb` | 2 uint32 | uint32 | 1 | `pad`(EPLB 时 `padOut`) | 256 | 256 |
+| `weightsOutUb` | 64 float | float | 1 | `pad`(EPLB 时 `padOut`) | 256 | 256 |
 | `calcUb` | 128 float(补齐到 nSortScores) | float | 1 | `idxPad` | 512 | 512 |
 | `reduceTmpUb` | 64 float 槽位 | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
 | `sortTmpUb` | 256 float(128 值+索引交错对) | float | 1 | `2*idxPad` | 1024 | 1024 |
@@ -103,8 +115,9 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 | `weightsTopKUb` | 64 float 槽位(topK=8 载荷) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
 | `indicesTopKUb` | 64 uint32 槽位(topK=8 载荷) | uint32 | 1 | `pad`(fp32 路径为末尾槽) | 256 | 256 |
 | `socresInTmpUb` | 64 Dtype(仅 bf16) | Dtype | 1 | `padDtype` | — | 256 |
-| `weightsOutTmpUb` | 64 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype` | — | 256 |
-| **合计** | | | | | **4608** | **5120** |
+| `weightsOutTmpUb` | 64 Dtype(仅 bf16,末尾槽) | Dtype | 1 | `padDtype`(EPLB 时 `padDtypeOut`) | — | 256 |
+| `tableRowUb`(EPLB) | 64 uint32(逻辑宽行) | uint32 | 1 | `pad` | +256 | +256 |
+| **合计** | | | | | **4608**(EPLB ~5.4KB) | **5120**(EPLB ~5.9KB) |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
 
@@ -116,4 +129,5 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSoftmaxTopK`(dtype 分派分支):要�
 
 - **UB 极其宽裕(≤2.6%),唯一算得上"大头"的是排序工作区**:`sortTmp`/`sortMrgTmp` 各 `2*idxPad`、合计 2048 B,占总占用的 40%(bf16 路径 5120 B 口径;fp32 路径 4608 B 下为 44%)——值+索引成对排序的暂存宽度;
 - `idxPad > pad` 仅出现在 `numRoutedExperts < 128` 的补齐路径(64 专家时 512 vs 256);`numRoutedExperts >= 128` 时 `idxPad == pad`,布局回落到与历史版本逐字节一致;
-- 无 kernel 断言、无 host 容量校验(`csrc/op.cpp` 的 `XliteOpSoftmaxTopK` 只校验 dtype/BIT1),布局随 `numRoutedExperts` 线性缩放,现实专家数下远低于 192KB,容量风险不存在。
+- EPLB 增量:输出侧缓冲仅按 `padOut = ROUND_UP(numPhysicalExperts, 64)*4` 增长(256+16=272 → `padOut`=1280B vs `pad`=1024B),加 `tableRow` ≤1KB,占用仍 <3.1%;
+- 防线:kernel 侧查表后 `idx >= nOut` 跳过;host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数),布局随 `numRoutedExperts` 线性缩放,现实专家数下远低于 192KB,容量风险不存在。
