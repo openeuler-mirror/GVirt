@@ -6,7 +6,7 @@ ReduceScatter(SUM)集合通信算子:每个 rank 持有形状相同的完整输�
 
 ## 输入输出参数
 
-Python 侧调用:`reduce_scatter(rt, z, y, comm_type, copy_size=...)`(`tests/kernels/reduce_scatter.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpReduceScatter`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
+Python 侧调用:`reduce_scatter(rt, z, y, comm_type, copy_size=...)`(`tests/kernels/test_reduce_scatter.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpReduceScatter`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
 
 kernel 签名(`csrc/kernels/reduce_scatter.cpp` 的 `reduce_scatter_##dtype` 入口,由宏 `REDUCE_SCATTER_FUNC_DEFINE` 定义):
 
@@ -27,7 +27,7 @@ reduce_scatter_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t r
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/reduce_scatter.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
+测试 shape 约定(`tests/kernels/test_reduce_scatter.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 

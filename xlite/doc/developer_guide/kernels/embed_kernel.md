@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-带词表切分的 embedding 查表:对每个 token id,若其落在本 rank 的词表区间 `[emb_start_idx, emb_end_idx)` 内,则从权重矩阵中取出对应行写入输出;否则输出全零行。配合 TP 部署时,各 rank 只持有 `vocab_size / tp_size` 行切片,区间外置零后由上层 `all_reduce` 求和得到完整 embedding(见 `tests/kernels/embed.py` 的参考实现段,关键字 `F.embedding` 与 `all_reduce`;以及 `csrc/model.cpp` 的 `XModel::ForwardParallelEmbed`)。
+带词表切分的 embedding 查表:对每个 token id,若其落在本 rank 的词表区间 `[emb_start_idx, emb_end_idx)` 内,则从权重矩阵中取出对应行写入输出;否则输出全零行。配合 TP 部署时,各 rank 只持有 `vocab_size / tp_size` 行切片,区间外置零后由上层 `all_reduce` 求和得到完整 embedding(见 `tests/kernels/test_embed.py` 的参考实现段,关键字 `F.embedding` 与 `all_reduce`;以及 `csrc/model.cpp` 的 `XModel::ForwardParallelEmbed`)。
 
 ## 输入输出参数
 
@@ -57,11 +57,11 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 ### 测试参考
 
-[tests/kernels/embed.py](../../../tests/kernels/embed.py):BATCH=64/512、VOCAB=32000、DIM=4096/4112,fp16/bf16(64 行走小批量串行路径,512 行走 ping-pong 流水路径;DIM=4112 是 16 的倍数而非 128 的倍数,覆盖零模板尾部 `dim % 128` 车道)。多卡时与 `F.embedding` + 掩码置零 + `all_reduce` 的参考实现对比,并在 all_reduce 前断言区间外 token 行整行精确为零(测试注入确定性 id 三元组 `0`、`VOCAB_SIZE - 1` 与 `VOCAB_SIZE // world_size - 1`:前两个分别只落在 rank 0 与最后一个 rank 的分片内,保证每个 rank 都有整行写零行;第三个是 rank 0 分片末行,对 rank 0 为区间内行、对其余 rank 为区间外行,三者对任意 world size 均在 `[0, VOCAB_SIZE)` 内);单卡直接对比。msprof 逐 kernel 计时见 [tests/perf/embed.py](../../../tests/perf/embed.py)。
+[tests/kernels/test_embed.py](../../../tests/kernels/test_embed.py):BATCH=64/512、VOCAB=32000、DIM=4096/4112,fp16/bf16(64 行走小批量串行路径,512 行走 ping-pong 流水路径;DIM=4112 是 16 的倍数而非 128 的倍数,覆盖零模板尾部 `dim % 128` 车道)。多卡时与 `F.embedding` + 掩码置零 + `all_reduce` 的参考实现对比,并在 all_reduce 前断言区间外 token 行整行精确为零(测试注入确定性 id 三元组 `0`、`VOCAB_SIZE - 1` 与 `VOCAB_SIZE // world_size - 1`:前两个分别只落在 rank 0 与最后一个 rank 的分片内,保证每个 rank 都有整行写零行;第三个是 rank 0 分片末行,对 rank 0 为区间内行、对其余 rank 为区间外行,三者对任意 world size 均在 `[0, VOCAB_SIZE)` 内);单卡由 `test_embed_single_npu` 直接与 `F.embedding` 对比。msprof 逐 kernel 计时见 [tests/perf/embed.py](../../../tests/perf/embed.py)。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zero_ub` 在偏移 0、`stage_ub_addr[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stage_ub_addr[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/embed.py` 取 DIM=4096/4112、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
+`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zero_ub` 在偏移 0、`stage_ub_addr[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stage_ub_addr[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/test_embed.py` 取 DIM=4096/4112、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
 
 **AIV UB(预算 `UB_SIZE=192KB`)**
 
@@ -114,7 +114,7 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 ### 验证结果
 
-- 单卡 `tests/kernels/embed.py`(WORLD_SIZE=1):fp16/bf16 × BATCH=64/512,迁移前后均 4/4 PASS(`assert_close` 对比 `F.embedding`),行为一致;64 行走小批量串行路径,512 行走 ping-pong 流水路径。
-- 双卡 `torchrun --nproc-per-node=2` 同一测试:fp16/bf16 × BATCH=64/512 迁移后 4/4 PASS —— `tp_size=2` 下 `Duplicate` 零模板与区间外整行写零路径被真实覆盖(单卡模式永远走不到该路径),与 `F.embedding` + 掩码置零 + `all_reduce` 参考一致。
+- 单卡 `test_embed_single_npu`:fp16/bf16 × DIM=4096/4112 × BATCH=64/512 直接与 `F.embedding` 对比(8/8 PASS);64 行走小批量串行路径,512 行走 ping-pong 流水路径。
+- 双卡 `pytest tests/kernels/test_embed.py -m multi_npu` 同一测试:fp16/bf16 × BATCH=64/512 迁移后 4/4 PASS —— `tp_size=2` 下 `Duplicate` 零模板与区间外整行写零路径被真实覆盖(单卡模式永远走不到该路径),与 `F.embedding` + 掩码置零 + `all_reduce` 参考一致。
 - issue #41 修复复测(2026-12):双卡同测试加 DIM=4112(`%16==0`、`%128==16`)后,修复前 fp16 batch=64 在 all_reduce 前检出区间外行 19/23 行 × 尾部 16 元素 stale 非零(共 304/368 个);修复后 fp16/bf16 × BATCH=64/512 × DIM=4096/4112 全部 8/8 PASS,区间外行整行精确为零。
 - 测试环境:NPU 4(+双卡复测时加 NPU 5),Ascend910B3,CANN 9.1.0,DIM=4096/4112、VOCAB=32000。

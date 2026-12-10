@@ -67,7 +67,7 @@ filterwarnings = [
 markers = [
     "flaky: known false-negative rate; excluded from the default run",
     "broken: currently failing, tracked in an issue; excluded from the default run",
-    "multi_npu: needs multiple NPUs (torchrun); excluded from the default run",
+    "multi_npu: needs multiple NPUs; excluded from the default run",
     "slow: long-running coverage; excluded from the default run, opt in with -m slow",
 ]
 
