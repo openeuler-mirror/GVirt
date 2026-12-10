@@ -483,8 +483,8 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // weightsTopK /= sum; *= scale. Ends V->S so FillRoutingMap's S-pipe read of indicesTopK
-    // (V-written) is fenced — S-pipe scalar needs a V->S flag; pipe_barrier(PIPE_V) is V-only.
+    // weightsTopK /= sum; *= scale. The V->S release lives in FillRoutingMap, right after
+    // its zeroing Duplicates — SetFlag fences only prior V issues, so it must follow them.
     __aicore__ inline void NormalizeAndScale()
     {
         // Constant-position views over the raw UB members.
@@ -510,12 +510,10 @@ public:
         Muls<float, false>(weightsTopK, weightsTopK, scale, (uint64_t)-1, 1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-        SetFlag<HardEvent::V_S>(EVENT_ID0);
     }
 
-    // Build sparse weightsSparse[N] + bitmap routingMap. Zeroed per-token (K sparse writes only
-    // touch selected slots), then S-pipe fills from indicesTopK/weightsTopK. wait V->S before the
-    // S read; set S->V after so StageOut's V relay sees the S writes.
+    // Per-token bitmap zeroing must precede the V->S release: SetFlag fences only prior V
+    // issues, and bitmapSet is an S-pipe RMW that otherwise merges stale residue (issue #61).
     __aicore__ inline void FillRoutingMap()
     {
         // The count envelope (calcRepeat*64 lanes) covers the whole
@@ -526,6 +524,7 @@ public:
         Duplicate<uint32_t, false>(UbView(routingMapUb, fp32BufElems), uint32_t(0), fullMask, 1,
                                    (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         for (int i = 0; i < (int)topK; ++i) {
             // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
