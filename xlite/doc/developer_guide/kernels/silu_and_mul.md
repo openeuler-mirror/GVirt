@@ -80,17 +80,17 @@ ping-pong 双缓冲 + 2 个 event id（`csrc/kernels/silu_and_mul.h` 的 `silu_a
 
 - 最后一个 tile 的 token 数不足 tokens_per_tile 时就地缩小搬运规模：`out_copy_config.blockLen` 与 `token_copy_config.blockCount` 改写为实际 `to_copy`（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (copied + to_copy > tokens_to_copy)`）；
 - token 数小于本 block 分段起点时直接 return；
-- **行宽对齐契约（issue #38）**：fp16/fp32 模板的多 burst 搬运与块取整写回要求 `dim * sizeof(CalType)` 是 32B 整倍数——fp16 dim 必须是 16 的倍数、fp32 必须是 8 的倍数（真实模型天然满足；契约依据与实测证据见"数据流与 UB 布局"）。违反时（如 fp16/fp32 dim=2306/2311/1025）host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`，守卫紧随 issue #40 宽度守卫之后）在 launch 前抛 RuntimeError，报错文本钉死 32B 契约、每 dtype 元素模数、漂移后果（MTE 块搬运行距量化逐行漂移越过行边界）与 issue #38 指引，不提交任何设备工作；bf16 变体走 kernel 内拆段路径，不受此守卫（issue #40 豁免先例）。
+- **行宽对齐契约（issue #38）**：fp16/fp32 模板的多 burst 搬运与块取整写回要求 `dim * sizeof(CalType)` 是 32B 整倍数——fp16 dim 必须是 16 的倍数、fp32 必须是 8 的倍数（真实模型天然满足；契约依据与实测证据见"数据流与 UB 布局"）。违反时（如 fp16/fp32 dim=2306/2311/1025）host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`，守卫紧随 issue #40 宽度守卫之后）在 launch 前抛 RuntimeError，报错文本钉死 32B 契约、每 dtype 元素模数、漂移后果（MTE 块搬运行距量化逐行漂移越过行边界）与 issue #38 指引，不提交任何设备工作；bf16 变体走 kernel 内拆段路径，不受 fp16/fp32 宽度上限守卫（issue #40 豁免先例），但有自己的 16 元素对齐守卫（issue #55，见下）。
 - dim 上限：单个 hidden 半区（dim 个 CalType，即输出列宽）暂存需放入一个子缓冲，即 `dim * sizeof(CalType) <= SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`（`csrc/kernels/kernel_param.h`，38912 字节且为 32B 整倍数，模板内 `MAX_HIDDENSIZE_PER_PIECE` 别名同值）。超限时 `tokens_per_tile = 38912 / token_len` 整除为 0，tile 循环推进条件永不成立、kernel 挂起不返回（fp32 dim≥9729、fp16 dim≥19457 触发，issue #40）；因此 host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`）对 fp16/fp32 超限 hidden 宽直接抛异常 fail fast（bf16 变体在 kernel 内按行拆段，不受此限）。回归测试见 `tests/kernels/test_silu_and_mul.py`。
 
 ## 实现原理（bf16 变体，`csrc/kernels/silu_and_mul_bfloat16_t.cpp`）
 
 bf16 采用不同的切分与布局：
 
-- 任务切分：`index = GetBlockIdx(); index < n_tokens * split; index += GetBlockNum()` 跨 block stride 循环；若 dim 超过单段容量上限 `max_dim`（推导见下文"UB 容量契约"），将 dim 对半拆分成 `split` 段，行 × 段作为并行任务（`row = index / split, line = index % split`）；
+- 任务切分：`index = GetBlockIdx(); index < n_tokens * split; index += GetBlockNum()` 跨 block stride 循环；若 dim 超过单段容量上限 `max_dim`（见下文"UB 容量契约"），对半减半 `dim_split` 至上限内、再向下取整到 16 元素边界，并取 `split = DIV_ROUND_UP(dim, dim_split)` 覆盖整行（issue #55，见"段对齐与尾列覆盖契约"）：行 × 段并行（`row = index / split, line = index % split`），行内末段更短（`dim - (split-1) * dim_split`），补写尾列；
 - UB 布局：`x32_ub0/x32_ub1`（fp32 gate+up，双缓冲，每块 2*padded_dim 个 fp32）、`tmp`（fp32 中间量）、`output_ub`（bf16 输出）、`x32_ub0_bf16/x32_ub1_bf16`（bf16 原始输入，双缓冲）；
-- 计算流程与 fp16 模板相同（clamp → Muls(-1) → Exp → Adds(1) → Div → Mul，Level-2 count 形态、count 恒为 `vec_count = padded_dim`），但显式插入升/降精度转换：升精度 `Cast(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, 2 * padded_dim)`、降精度 `Cast(output_ub, tmp, RoundMode::CAST_RINT, padded_dim)`（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `RoundMode::CAST_NONE` 与 `RoundMode::CAST_RINT`）；
-- 尾部处理：`dim_split % 64 != 0` 时用 `Duplicate`（count 形态）把 fp32 缓冲尾部 padding 置零（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `Duplicate(x32_ub[dim_split]`），count 形态自管 mask、无需恢复；搬运用 32B 块取整的 `burst_copy`（`DataCopyParams burst_copy_config(1, burst_copy, 0, 0)`，按 dim_split 算固定长度，搬入/搬出共用）；
+- 计算流程与 fp16 模板相同（clamp → Muls(-1) → Exp → Adds(1) → Div → Mul，repeat 包络 `repeat_cal = DIV_ROUND_UP(seg_dim, 64)` 按段计算），但显式插入升/降精度转换：升精度 `Cast(x32_ub, x32_ub_bf16, RoundMode::CAST_NONE, 2 * padded_dim)`、降精度 `Cast(output_ub, tmp, RoundMode::CAST_RINT, padded_dim)`（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 的 `silu_and_mul_bfloat16_t` 函数体，关键字 `RoundMode::CAST_NONE` 与 `RoundMode::CAST_RINT`）；
+- 搬运（issue #55）：`burst_copy = DIV_ROUND_UP(seg_dim * 2, 32)` 与 repeat 包络 `repeat_cal = DIV_ROUND_UP(seg_dim, 64)` 按当前段宽 seg_dim（全宽段 = dim_split，行末短段 = 尾列宽）逐段计算（`DataCopyParams burst_copy_config(1, burst_copy, 0, 0)`，搬入/搬出共用）；seg_dim 恒为 16 元素倍数故 burst 精确，段读/写止于段尾与张量尾，无越段漂移与越尾 16B；包络 `[seg_dim, ROUND_UP(seg_dim,64))` 的 lane 读 UB 残留但不被搬出，原尾清零 `Duplicate` 已移除（其非对齐目的址是 507035 的根，见下文契约）；
 - 同步：与 fp16 模板同构的 `SetFlag`/`WaitFlag` 双缓冲流水：输入缓冲的占用/归还走 `WaitFlag<HardEvent::V_MTE2>(event_id)` / `SetFlag<HardEvent::V_MTE2>(event_id)`（EVENT_ID0/ID1 随 event_id 切换），`MTE2_V`/`V_MTE3`/`MTE3_V` 三个同步段固定用 EVENT_ID0。
 
 ### UB 容量契约（issue #39）
@@ -103,7 +103,18 @@ max_dim = ROUND_DOWN(UB_SIZE / 30, 64)          # C220: 6528（30×6528=195840 �
 
 旧实现取裸列预算 `DIV_ROUND_UP(UB_SIZE, 30) = 6554`，忽略了 `ROUND_UP(dim_split, 64)` 的垫片：`dim_split ∈ (6528, 6554]` 时 `padded_dim = 6592`，布局 `30×6592 = 197760B` 超出 UB 1152B（issue #39）。危险形状不只有单段 `dim ∈ (6528, 6554]`：对半拆分链若停在 `dim_split ∈ (6528, 6554]` 同样越界，即 `dim ∈ ∪k [6529·2^k, 6554·2^k + 2^k - 1]`（如 13058~13109、26116~26219……实测 507035 向量核异常挂死或静默越界）。收紧后这些形状多拆一段即回到 UB 内，bf16 仍无 host 侧宽度上限。PR#753 的 19520 用例能通过的原因：拆分链 19520→9760→4880，`dim_split = 4880`（64 对齐，30×4880=146400B）远在预算内，从未踩到越界区间。
 
-注意：原越界形状收紧后进入拆分路径，其段宽（如 6554→2×3277）非 32B 整倍数，GM 搬运会漂移过段/行边界，尾列与边界列的正确性受 bf16 变体自身的段对齐缺陷影响（issue #38 只修了 fp16/fp32 模板路径，bf16 待独立修复）；issue #39 只修 UB 容量越界，测试 `tests/kernels/test_silu_and_mul.py` 对这些形状只断言"正常完成、流健康"，不断言输出数值。其中 6544/13088/26176 收紧前是"GM 搬运精确、仅 UB 越界"的形状，收紧后段宽 3272 非 16 元素倍数，最后一行末段的 32B 块取整搬运越出张量尾 16B（写 y 与读 x 的 up 半区同越）——收紧后新引入可达的 GM 越界（根因同上），且实测连带破坏远超 16B 本身：同进程后续分配的张量整段行被清零（约半数运行、随布局变化）。测试中这三个宽度由子进程隔离运行、只断言完成，避免污染同进程的其它用例。
+注意：原越界形状收紧后进入拆分路径，其段宽（如 6554→2×3277）非 32B 整倍数的问题已由 issue #55 的段对齐契约处置（见下节）。
+
+### 段对齐与尾列覆盖契约（issue #55）
+
+GM 搬运以 32B 块计、段边界落在 `line * dim_split` 列，因此所有段宽（减半后向下取整到 16 元素边界的 `dim_split` 与行内更短的末段）都必须是 16 元素倍数，每段搬运才精确止于段尾：`split = DIV_ROUND_UP(dim, dim_split)` 保证末段覆盖 `[line * dim_split, dim)` 尾列、整行无未写列，且无块取整越段写与越张量尾 16B 写。基线缺陷族与处置：
+
+1. **尾列丢失**（dim 非整除，如 19521→4×4880 覆盖 19520，末列静默垃圾）——`split` 覆盖整行、行末短段补写，已修；
+2. **段边界 32B 漂移 / 越张量尾 16B**（段宽如 3272 非 16 元素倍数，6544/13088/26176 实测边界列竞争清零、末行末段越出张量尾）——段宽向下取整 + host 拒绝 `dim % 16 != 0`（末段宽 ≡ dim mod 16，非 16 倍数无精确搬运形态，与 #38 守卫同理），已修/已拦截；
+3. **`dim_split` 非 8 倍数挂死（507035）**——根因是尾清零 `Duplicate` 的 fp32 目的址 `x32_ub[dim_split]` 仅在 `dim_split % 8 == 0`（8 fp32 = 32B）时对齐，非对齐向量操作数触发向量核异常（实测 11/11：残数 1~6 全 507035、0 全正常；GM 错位不致挂——dim=19521 行基址错位仍完成）；该 `Duplicate` 为死代码已移除，叠加 host 守卫后此类形状转为 launch 前拒绝；
+4. **补充观察（dim=19520、M=4 不写输出）**——定位为**跨流调用契约问题**（issue #56）：算子跑在 XRuntime 私有 ACL 流、与 torch 当前流无排序，进程首个 launch 若张量 fill 后无 pre-call sync，torch 首用算子的 TBE 编译可令 fill 晚于 kernel 执行、fill 覆盖输出（全 dtype 同现；fresh 进程实测 M=4/19520 无 sync 整张量未写、补 sync 后整行精确）。调用方负责调用前 `torch.npu.synchronize()`（测试统一走 `_sync_before_call()`），不改内核。
+
+host 守卫（`csrc/op.cpp` 的 `XliteOpSiluAndMul`，紧随 fp16/fp32 行对齐守卫之后）：bf16 `dim % 16 != 0` 在 launch 前抛 RuntimeError，报错钉死 32B 契约、16 元素模数与漂移/越尾后果；bf16 仍无宽度上限（`SILU_AND_MUL_BF16_MAX_SPLIT_DIM` 静态断言族不变）。
 
 ### 片上缓冲分配与占用汇总
 
@@ -165,8 +176,8 @@ max_dim = ROUND_DOWN(UB_SIZE / 30, 64)          # C220: 6528（30×6528=195840 �
 
 - 模板(fp16/fp32):`token_len` 非 32B 整倍数时多 burst 行搬运逐行漂移越过行边界、块取整写回越过输出行尾——迁移前后行为一致的预存缺陷(基线实测见"数据流与 UB 布局");内核侧不存在该行宽的正确替代形态(实测契约证据同上),**已由 host 侧 `XliteOpSiluAndMul` 行宽对齐守卫在 launch 前拦截**(issue #38 修复,守卫写法参照 PR #779 hc_post 行对齐守卫)。
 - 模板:`tokens_per_tile` 因整除截断后,尾 tile 的向量包络会处理到上一轮残留的 UB 内容(包络计数保持该行为;对齐行宽下写回精确,该部分结果不写出有效行之外)。
-- bf16:split 对半整除只覆盖 `split × dim_split` 列,`dim % split != 0` 时(如 dim=19457 → 4×4864=19456)尾部 `dim % split` 列既不读也不写,输出为未初始化垃圾(2026-12 修 issue #40 时发现,静默错误结果、非挂起);测试用例因此取对齐安全宽度 19520(=4×4880,段边界 32B 对齐)。另注:`dim_split × 2B` 非 32B 整倍数时,段边界 DataCopy 块取整会越段写 16B,相邻段跨 block 并发存在竞争,同样要求 dim_split 为 16 的倍数;C220 实测 dim_split 非 8 的倍数时 MTE 直接报 507035 向量核异常(挂死当前进程的流),issue #39 的字面形状 6554(拆分后 3277)即属此类——UB 容量已修(见"UB 容量契约"),数值正确性为 bf16 变体自身的段对齐缺陷(issue #38 已在 host 拦截 fp16/fp32 非对齐行宽,bf16 待独立修复)。
+- bf16:拆段只覆盖 `split × dim_split` 列、`dim % split != 0` 时尾列静默不写;段宽非 16 元素倍数时块取整越段写 16B(跨段竞争、越张量尾);`dim_split` 非 8 倍数时尾清零 `Duplicate` 非对齐目的址触发 507035——该缺陷族**已由 issue #55 修复**(见"段对齐与尾列覆盖契约")。
 
 (原"`max_dim = DIV_ROUND_UP(UB_SIZE, 30) = 6554` 忽略 ROUND_UP(64) 垫片,`dim_split ∈ (6528, 6554]` 时布局越界 1152B"一项已由 issue #39 修复,不再列入。)
 
-**验证**:`tests/kernels/silu_and_mul.py` 18 场景(fp32/fp16/bf16 × dim 2304/6400 × 无 clamp/limit=2/limit=10)迁移前后均 PASS;另以固定 seed 做了 24 例基线 vs 迁移后输出 md5 对拍(上述 18 例 + 6 个小 token 数尾 tile 情形),全部**逐位一致**。 该 18 场景现已随脚本迁移进 `tests/kernels/test_silu_and_mul.py`(pytest 稳定集,另含 issue #40 行宽预算回归、issue #38 非对齐行宽 host 拒绝负例——逐字报错匹配 + 哨兵输出不动(无设备工作提交)+ 拒绝后 canary 正例,与对齐宽度 M=1/M=410 边界正例——M=410 多 tile 子进程隔离,规避同进程前缀 launch 触发的预存流水线竞争)。
+**验证**:`tests/kernels/silu_and_mul.py` 18 场景(fp32/fp16/bf16 × dim 2304/6400 × 无 clamp/limit=2/limit=10)迁移前后均 PASS;另以固定 seed 做了 24 例基线 vs 迁移后输出 md5 对拍(上述 18 例 + 6 个小 token 数尾 tile 情形),全部**逐位一致**。 该 18 场景现已随脚本迁移进 `tests/kernels/test_silu_and_mul.py`(pytest 稳定集,另含 issue #40 行宽预算回归、issue #38 非对齐行宽 host 拒绝负例——逐字报错匹配 + 哨兵输出不动(无设备工作提交)+ 拒绝后 canary 正例,与对齐宽度 M=1/M=410 边界正例——M=410 多 tile 子进程隔离,规避同进程前缀 launch 触发的预存流水线竞争;issue #55 起另含 bf16 段对齐契约用例:非 16 元素倍数行宽 host 拒绝负例(含 6554/78 等 507035 形状)、尾段形状族(6544/9776/13088/13104/26176/78176)整行数值对拍、M=1/4/41/410 边缘与 clamp 正例)。

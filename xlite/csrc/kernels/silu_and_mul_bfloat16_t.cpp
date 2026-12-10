@@ -18,6 +18,9 @@
 // the 196608B UB (C220; 3510 overflows the same way). The bound below is the
 // tightest dim_split whose padded layout still fits; wider rows just halve
 // into more segments, so bf16 keeps its no-host-bound wide-row support.
+//
+// Segment alignment contract (issue #55): all segment widths must be
+// 16-element multiples for the per-segment GM copies to be exact 32B blocks.
 constexpr int SILU_AND_MUL_BF16_BYTES_PER_COL = 5 * sizeof(float) + 5 * sizeof(bfloat16_t);
 constexpr int SILU_AND_MUL_BF16_CALC_PAD = VECTOR_MAX_BYTESIZE / sizeof(float);
 constexpr int SILU_AND_MUL_BF16_MAX_SPLIT_DIM =
@@ -48,11 +51,13 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     int step = dim * 2;
     int dim_split = dim;
     int max_dim = SILU_AND_MUL_BF16_MAX_SPLIT_DIM;
-    int split = 1;
     while (dim_split > max_dim) {
         dim_split = dim_split / 2;
-        split = split * 2;
     }
+    // Segment widths must be 16-element multiples for exact 32B block copies
+    // (issue #55); split covers the whole row, so the last segment is shorter.
+    dim_split = ROUND_DOWN(dim_split, 16);
+    int split = DIV_ROUND_UP(dim, dim_split);
     int padded_dim = ROUND_UP(dim_split, calc_pad);
 
     // UB layout (byte offsets, fp32 element units): x32 double buffer @0 /
@@ -72,13 +77,6 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     const uint32_t x32Elems = 2 * (uint32_t)padded_dim;
     const uint32_t tmpElems = (uint32_t)padded_dim;
 
-    int burst_copy = DIV_ROUND_UP(dim_split * sizeof(bfloat16_t), BLOCK_SIZE);
-    // Exact repeat envelope of padded_dim: every Level-0 vector call below
-    // covers padded_dim = repeat_cal * 64 fp32 lanes (full repeats only).
-    int repeat_cal = DIV_ROUND_UP(dim_split, calc_pad);
-
-    DataCopyParams burst_copy_config(1, burst_copy, 0, 0);
-
     int event_id = 0;
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
@@ -87,10 +85,19 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
          index += static_cast<int>(block_num)) {
         int row = index / split;
         int line = index % split;
+        // Segment width: dim_split, or the shorter row-tail segment covering
+        // the tail columns; 16-element multiples keep the 32B copies exact.
+        int seg_dim = line == split - 1 ? dim - line * dim_split : dim_split;
         int x_first_offset = row * step + line * dim_split;
         int y_offset = row * dim + line * dim_split;
         __ubuf__ float *x32_ub = event_id == 0 ? x32_ub0 : x32_ub1;
         __ubuf__ bfloat16_t *x32_ub_bf16 = event_id == 0 ? x32_ub0_bf16 : x32_ub1_bf16;
+
+        int burst_copy = DIV_ROUND_UP(seg_dim * sizeof(bfloat16_t), BLOCK_SIZE);
+        // Repeat envelope of the segment (full 64-lane repeats); lanes past
+        // seg_dim read stale staging but are never copied out (exact bursts).
+        int repeat_cal = DIV_ROUND_UP(seg_dim, calc_pad);
+        DataCopyParams burst_copy_config(1, burst_copy, 0, 0);
 
         WaitFlag<HardEvent::V_MTE2>(event_id);
         DataCopy(UbView(x32_ub_bf16, x32Elems), GmView((__gm__ bfloat16_t *)x + x_first_offset),
@@ -100,12 +107,8 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
 
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        // Level-0 isSetMask=false: the count form re-emits set_mask_count +
-        // dynamic set_vector_mask + full restore on every call; these read the
-        // entry-pinned full mask instead. repeat_cal is the exact repeat
-        // envelope of padded_dim (64 fp32 lanes per 256B repeat). The bf16->fp32
-        // upcast spans the gate/up halves as two Casts so each stays within
-        // VECTOR_MAX_REPEAT on the 248KB-UB archs (2*repeat_cal exceeds it there).
+        // Level-0 calls read the entry-pinned full mask; the two Casts split
+        // the gate/up halves so each stays within VECTOR_MAX_REPEAT on 248KB-UB archs.
         Cast<float, bfloat16_t, false>(UbView(x32_ub, x32Elems), UbView(x32_ub_bf16, x32Elems),
                                        RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal,
                                        UnaryRepeatParams(1, 1, 8, 4));
@@ -114,22 +117,6 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
             RoundMode::CAST_NONE, fullMask, (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 4));
         SetFlag<HardEvent::V_MTE2>(event_id);
         PipeBarrier<PIPE_V>();
-
-        if (dim_split % calc_pad != 0) {
-            // Zero the tail lanes [dim_split, padded_dim) so the block-rounded GM
-            // writeback does not carry stale data. Loop-invariant partial window
-            // (tail < 64 fp32 lanes): pin the bitmap window once for the pair,
-            // then restore the full ambient mask for the vector chain below.
-            const uint32_t tail = padded_dim - dim_split;
-            uint64_t tailMask[2] = {(1ULL << tail) - 1, 0x0};
-            SetMask((int32_t)tail);
-            Duplicate<float, false>(UbView(x32_ub, x32Elems)[dim_split], float(0), tailMask,
-                                    (uint8_t)1, (uint16_t)1, (uint8_t)8);
-            Duplicate<float, false>(UbView(x32_ub, x32Elems)[padded_dim + dim_split], float(0),
-                                    tailMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
-            PipeBarrier<PIPE_V>();
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
-        }
 
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         if (swiglu_limit > 0.0f) {

@@ -1015,6 +1015,18 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
             " elements; a misaligned row quantizes the MTE block copies' row pitch up to 32B and "
             "drifts them across row boundaries (issue #38)");
     }
+    // bf16 rows must be 32B multiples: each split-segment copy counts 32B
+    // blocks, and a misaligned tail segment drifts past row/tensor bounds (issue #55).
+    if (in.dtype == BF16 && out.shape[1] % (UB_BLOCK_SIZE / (XDtypeBit(in.dtype) / 8)) != 0) {
+        throw std::runtime_error(
+            std::string(__func__) + ": hidden size (out.shape[1]=" + std::to_string(out.shape[1]) +
+            ") * sizeof(" + XDtypeStr(in.dtype) +
+            ") must be a 32B multiple for the bf16 silu_and_mul "
+            "split-segment copies, i.e. dim must be a multiple of " +
+            std::to_string(UB_BLOCK_SIZE / (XDtypeBit(in.dtype) / 8)) +
+            " elements; a misaligned row leaves a tail segment whose block-rounded copies drift "
+            "across row boundaries and past the tensor tail (issue #55)");
+    }
     launchKernel(rt.aivNum, rt.stream, in.ptr, out.ptr, num.ptr, in.shape[0], out.shape[1],
                  swigluLimit);
 }
