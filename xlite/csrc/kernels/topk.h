@@ -117,20 +117,6 @@ public:
         assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
     }
 
-    __aicore__ inline void Merge4(const LocalTensor<float> &dst, const LocalTensor<float> &src,
-                                  uint64_t mrgRepeat, uint64_t blockSize)
-    {
-        uint32_t resultBlockSize = 2 * (uint32_t)blockSize;
-        MrgSortSrcList<float> srcList(src, src[resultBlockSize], src[2 * resultBlockSize],
-                                      src[3 * resultBlockSize]);
-        const uint16_t elementLengths[4] = {
-            static_cast<uint16_t>(blockSize), static_cast<uint16_t>(blockSize),
-            static_cast<uint16_t>(blockSize), static_cast<uint16_t>(blockSize)};
-        uint32_t sortedNum[4];
-        MrgSort(dst, srcList, elementLengths, sortedNum, 0xF, (int32_t)mrgRepeat);
-        PipeBarrier<PIPE_V>();
-    }
-
     __aicore__ inline void Merge2(const LocalTensor<float> &dst, const LocalTensor<float> &src0,
                                   const LocalTensor<float> &src1, uint64_t mrgRepeat,
                                   uint64_t blockSize)

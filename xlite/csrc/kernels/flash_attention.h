@@ -171,7 +171,7 @@ public:
                                lastKvOffset + lastKvLen, last);
                     aicHelper.RunAicSV(GmView(qk[last]), GmView(this->vCache), lastQueryTaskLen,
                                        lastkvHeadIdx, lastBlockTable, lastKvOffset, lastKvLen,
-                                       GmView(sv[last]), false, GmView(this->zeroGm));
+                                       GmView(sv[last]), false);
                     CrossCoreSetFlag<2, PIPE_FIX>(1);
                 }
 
@@ -200,7 +200,7 @@ public:
                        lastKvOffset + lastKvLen, last);
             aicHelper.RunAicSV(GmView(qk[last]), GmView(this->vCache), lastQueryTaskLen,
                                lastkvHeadIdx, lastBlockTable, lastKvOffset, lastKvLen,
-                               GmView(sv[last]), false, GmView(this->zeroGm));
+                               GmView(sv[last]), false);
             CrossCoreSetFlag<2, PIPE_FIX>(1);
         }
     }

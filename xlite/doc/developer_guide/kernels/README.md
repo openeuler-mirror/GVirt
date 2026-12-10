@@ -109,7 +109,6 @@
 | permutation | [permutation.md](permutation.md) | Token 按索引重排 |
 | unpermutation | [unpermutation.md](unpermutation.md) | Token 逆重排 |
 | reorder_moe | [reorder_moe.md](reorder_moe.md) | MoE Token 重排 |
-| repeat_interleave | [repeat_interleave.md](repeat_interleave.md) | 重复扩展 |
 | experts_counts_sum | [experts_counts_sum.md](experts_counts_sum.md) | 专家计数求和 |
 | remap_gate_outputs | [remap_gate_outputs.md](remap_gate_outputs.md) | EPLB 门控输出逻辑→物理专家列散列(权重 + 路由位) |
 

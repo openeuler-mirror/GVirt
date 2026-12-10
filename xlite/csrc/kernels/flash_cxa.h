@@ -255,7 +255,6 @@ public:
 
         int lastBatchIdx, lastQueryTaskLen, last, lastKvOffset, lastKvLen, lastQueryTaskOffset,
             lastWorkStart, lastWorkCurCore, lastActualCalcSoftmaxLen;
-        int lastKvIdx;
         int lastIsLastKvTile;
         uint32_t lastOutOffset;
 

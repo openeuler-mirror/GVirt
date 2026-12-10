@@ -70,7 +70,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 | `vector_dup`(偶/奇 lane 掩码) | `Duplicate` Level-0 `mask[]` 形态 | `mask[0]`/`mask[1]` 为低/高 64 位;impl 内 `set_vector_mask(mask[1], mask[0])` 后发同一条 `vector_dup`,repeat/stride 实参一致 |
 | `vconv_bf162f32`(`set_vector_1src_xt` 打包) | 共享 `ConvertInput`(Level-0 全掩码 repeat 形态) | 升精度仅支持 `CAST_NONE`;包络 = repeat×64 == 原 count 精确值(len 恒为 CHUNK_SIZE) |
 | `vbitsort` | `Sort32`(proposal API) | 2201 上经 `VbitsortCal` 落同一条 `vbitsort` 原语(AIV 路径) |
-| `vmrgsort4`(`Merge2`/`Merge4`) | `MrgSort`(proposal API 6 参公共形态:`MrgSortSrcList` + `elementCountList` + `validBit` + `repeatTime`) | config(`repeat[7:0]` \| `validBit[11:8]` \| `suspension[12]`)与 lengths(每 16bit 一路)打包与原手工位拼逐位一致;未用路绑 src 同址视图(validBit 硬件屏蔽,与原 nullptr 槽位等价)。注意 3 参 `MrgSort4(MrgSort4Info)` 形态在 2201 上是 unsupported 空转,勿用 |
+| `vmrgsort4`(`Merge2`;原 `Merge4` 为零引用死代码,已删除) | `MrgSort`(proposal API 6 参公共形态:`MrgSortSrcList` + `elementCountList` + `validBit` + `repeatTime`) | config(`repeat[7:0]` \| `validBit[11:8]` \| `suspension[12]`)与 lengths(每 16bit 一路)打包与原手工位拼逐位一致;未用路绑 src 同址视图(validBit 硬件屏蔽,与原 nullptr 槽位等价)。注意 3 参 `MrgSort4(MrgSort4Info)` 形态在 2201 上是 unsupported 空转,勿用 |
 | `set_flag`/`wait_flag`、`pipe_barrier`、`set_atomic_none`、`block_idx`/`block_num` | `SetFlag`/`WaitFlag<HardEvent::…>`、`PipeBarrier`、`SetAtomicNone`、`GetBlockIdx`/`GetBlockNum` | 逐条平移,事件编排不变 |
 | `__gm__`/`__ubuf__` 裸指针 | `GlobalTensor`(`SetGlobalBuffer`)+ `LocalTensor` 三参构造同址视图 | UB 布局偏移逐字节不变;全部槽位只绑 LocalTensor 视图,DumpBuffer 调试的裸指针触点经 `(__ubuf__ T *)view.GetPhyAddr()` 现场桥接,无 raw 成员地址簿 |
 
