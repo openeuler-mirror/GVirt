@@ -483,10 +483,8 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // weightsTopK /= sum; *= scale. The trailing V->S release lives at the head of
-    // FillRoutingMap (after its zeroing Duplicates): SetFlag only covers V-pipe
-    // instructions issued before it, so it must sit behind the per-token zeroing
-    // to fence both the topK results and the cleared buffers in one event.
+    // weightsTopK /= sum; *= scale. The V->S release lives in FillRoutingMap, right after
+    // its zeroing Duplicates — SetFlag fences only prior V issues, so it must follow them.
     __aicore__ inline void NormalizeAndScale()
     {
         // Constant-position views over the raw UB members.
@@ -514,13 +512,8 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // Build sparse weightsSparse[N] + bitmap routingMap. Zeroed per-token (K sparse writes only
-    // touch selected slots), then S-pipe fills from indicesTopK/weightsTopK. The V->S release is
-    // issued AFTER the zeroing Duplicates: SetFlag only covers V-pipe instructions issued
-    // before it, so an earlier release (e.g. NormalizeAndScale's tail) leaves the clears
-    // unfenced — the S-pipe RMW in bitmapSet (|-) can then read the previous token's bitmap
-    // residue before the clear lands and merge stale bits (issue #61, dav_c310). set S->V
-    // after the loop so StageOut's V relay sees the S writes.
+    // Per-token bitmap zeroing must precede the V->S release: SetFlag fences only prior V
+    // issues, and bitmapSet is an S-pipe RMW that otherwise merges stale residue (issue #61).
     __aicore__ inline void FillRoutingMap()
     {
         // The count envelope (calcRepeat*64 lanes) covers the whole
