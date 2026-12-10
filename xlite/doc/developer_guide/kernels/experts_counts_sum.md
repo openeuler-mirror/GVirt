@@ -59,7 +59,7 @@ Python 调用方式（`tests/kernels/test_experts_counts_sum.py` 中 `experts_co
 
 ### 约束
 
-形状包络（r2 检视后终版，与 kernel UB 布局解耦）：`n_routed_experts ≤ EXPERTS_COUNTS_SUM_MAX_EXPERTS(384)` 且 `ep_size ≤ EXPERTS_COUNTS_SUM_MAX_EP_SIZE(120)`（`csrc/kernels/kernel_param.h`，关键字 `EXPERTS_COUNTS_SUM_MAX_EXPERTS`）。正确性论证：隔离布局的 UB 需求 `need(n, e) = 2*ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en)`（B，256B 取整）对 n、e 分别单调，故包络内任意形状 ≤ corner(384, 120) = 187904 B ≤ UB_SIZE(192KB)——该推导只在 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 一处编译期验证（softmax_attn_aiv.h 同款模式）；host 侧 `XliteOpExpertsCountsSum` 只做分量界检查抛 RuntimeError（`csrc/op.cpp`，关键字 `exceeds the supported envelope`），不镜像算子布局。矩形包络对不平衡形状**保守拒绝**（如 512×16、256×128 实际都能放下 UB 但会被拒）——这是解耦的代价；超界形状在旧实现是静默 UB 越界。kernel 内 `assert(off <= UB_SIZE)` 作设备侧兜底（reorder_moe 先例）。pytest 用例 `tests/kernels/test_experts_counts_sum.py` 探针 `bench_empty(rt, "aiv")` 取块数 N，覆盖跨块（(160,8)/(256,16)/(384,16)，`CROSS_BLOCK_SHAPES`）、同块边界（ep_size=N）、同块（ep_size≥max(64, N+8)，即 issue #45 形状，另加贴包络 corner 的 (360,120) 高占用形状）与包络外 host 拒绝（n 超界/e 超界各一）四个 regime，并做 200 次高频循环压力跑。
+形状包络（r2 检视后终版，与 kernel UB 布局解耦）：`n_routed_experts ≤ EXPERTS_COUNTS_SUM_MAX_EXPERTS(384)` 且 `ep_size ≤ EXPERTS_COUNTS_SUM_MAX_EP_SIZE(120)`（`csrc/kernels/kernel_param.h`，关键字 `EXPERTS_COUNTS_SUM_MAX_EXPERTS`）。正确性论证：隔离布局的 UB 需求 `need(n, e) = 2*ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en)`（B，256B 取整）对 n、e 分别单调，故包络内任意形状 ≤ corner(384, 120) = 187904 B ≤ UB_SIZE(192KB)——该推导只在 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 一处编译期验证（softmax_attn_aiv.h 同款模式）；host 侧 `XliteOpExpertsCountsSum` 只做分量界检查抛 RuntimeError（`csrc/op.cpp`，关键字 `exceeds the supported envelope`），不镜像算子布局。矩形包络对不平衡形状**保守拒绝**（如 512×16、256×128 实际都能放下 UB 但会被拒）——这是解耦的代价；超界形状在旧实现是静默 UB 越界。kernel 内 `assert(off <= UB_SIZE)` 作设备侧兜底（reorder_moe 先例）。pytest 用例 `tests/kernels/test_experts_counts_sum.py` 探针 `bench_empty(rt, "aiv")` 取块数 N，覆盖跨块（(160,8)/(256,16)/(384,16)，`CROSS_BLOCK_SHAPES`）、同块边界（ep_size=N）、同块（ep_size≥max(64, N+8)，即 issue #45 形状，另加贴包络 corner 的 (360,120) 高占用形状）与包络外 host 拒绝（n 超界/e 超界各一）四个 regime，并做 200 次高频循环压力跑。按块数派生的形状一律钳入 384/120 包络（`_same_block_shapes`：n 的乘子退化为包络内最大因子、ep_hi 饱和到 120；块数是架构相关的——910B 48 块钳位是 no-op，950PR A5 的 72 块派生 (360,72)/(320,80)，裸派生 n=400 会触发 host fail-fast 即 issue #47；块数 > 120 时 same-block regime 在包络内不可达，用例显式 skip）。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -89,7 +89,7 @@ Phase 2 布局(单 block(phase2Block)独占执行,基址 phase1Bytes=1024):
 |---|---|---|---|
 | UB | 192 KB | 12032 B(Phase 1 + Phase 2) | 6.1% |
 
-其它形状的隔离峰值(n_routed_experts × ep_size,含 256B 取整):256×16=18688 B、384×16=27904 B(r1 检视者的 384 专家/ep16 场景)、256×64=67840 B(issue #45 同块形状)、360×120=176384 B(包络内最高受测占用,贴 corner(384,120)=187904 B)——均不超包络 corner 与 192KB。包络 corner 由 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 编译期把守,包络内形状经单调性论证恒 ≤ corner。
+其它形状的隔离峰值(n_routed_experts × ep_size,含 256B 取整):256×16=18688 B、384×16=27904 B(r1 检视者的 384 专家/ep16 场景)、256×64=67840 B(issue #45 同块形状)、360×72=107264 B / 320×80=105472 B(950PR A5 的 72 块钳位派生同块形状,issue #47)、360×120=176384 B(包络内最高受测占用,贴 corner(384,120)=187904 B)——均不超包络 corner 与 192KB。包络 corner 由 `csrc/kernels/experts_counts_sum.cpp` 的 static_assert 编译期把守,包络内形状经单调性论证恒 ≤ corner。
 
 要点:
 
