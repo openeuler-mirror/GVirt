@@ -7,7 +7,6 @@
 #include "kernel_operator.h"
 // #define XLITE_KERNEL_DEBUG
 #include "debug.h"
-#include "softmax_attn_aiv.h"
 #include "mla_aic_helper.h"
 #include "gather_sparse_kv_cache.h"
 
@@ -45,6 +44,519 @@ __aicore__ inline int32_t MlaTileWsRowBase(int32_t queryStart, uint32_t firstIdx
     uint32_t tileWsRows = XLITE_GATHER_MLA_ROW_TILE * block_num;
     return queryStart + (int32_t)firstIdx - (int32_t)block_idx - (int32_t)(wsPhase * tileWsRows);
 }
+
+// Private capped copy of softmax_attn_aiv.h's RunAivSoftmaxLong for the
+// fused pipeline's staged softmax. Do NOT fold back into the shared header:
+// softmax_attn_aiv.h is inlined into the mla_v2/attention/cxa hot-kernel TUs,
+// and any edit to its text (even a semantically neutral one -- added default
+// tail param, extracted plan helper) re-rolls those kernels' codegen and
+// regressed the shared paths 3-4% (daily 20261210). This TU is new (no
+// baseline to protect), so the cap, the plan, and this copy live here.
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+
+// RunAivSoftmaxLongCapped's UB layout, single-sourced: the function body allocates
+// through this plan; fused consumers (FusionGatherMLAV2::LayoutAivFusedUb)
+// take .total as their softmax-region watermark, not hand-kept constants.
+// total depends only on (maxSubCtx, sizeof(Dtype), totalSubBlockNum, hasSink);
+// calcDst halves the repeat budget in the V2 scatter form (two 32B outs/rep).
+// maxSubContextSize is clamped HERE (single point): both the runtime layout
+// and the fused-side watermark derive from the same clamped value, so the
+// reserved region always matches the actual occupancy.
+struct SoftmaxLongUbPlan {
+    uint32_t inOff;
+    uint32_t outOff;
+    uint32_t calcOff;
+    uint32_t calcDstOff;
+    uint32_t maxOff;
+    uint32_t sumOff;
+    uint32_t sinkOff;
+    uint32_t total;
+    uint32_t maxSubCtx;         // clamped per-row sub-context (the MAX_SUB_CONTEXT_SIZE input)
+    uint32_t totalSubBlockNum;  // sub-blocks for worstOutN under maxSubCtx
+};
+
+template <typename Dtype>
+inline __aicore__ SoftmaxLongUbPlan PlanSoftmaxLongUb(uint32_t maxSubContextSize,
+                                                      uint32_t worstOutN, bool hasSink)
+{
+    constexpr uint32_t calcPad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(float);
+    const uint32_t maxSubCtx = maxSubContextSize > 0
+                                   ? MIN(maxSubContextSize, (VECTOR_MAX_REPEAT - 1) * calcPad)
+                                   : (VECTOR_MAX_REPEAT - 1) * calcPad;
+    const uint32_t totalSubBlockNum = MAX(DIV_ROUND_UP(worstOutN, maxSubCtx), 1u);
+    SoftmaxLongUbPlan p{};
+    p.inOff = 0;
+    p.outOff = p.inOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcOff = p.outOff + maxSubCtx * (uint32_t)sizeof(Dtype);
+    p.calcDstOff = p.calcOff + maxSubCtx * (uint32_t)sizeof(float);
+    p.maxOff =
+        p.calcDstOff + (totalSubBlockNum <= 65
+                            ? (VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE
+                            : DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE);
+    p.sumOff = p.maxOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.sinkOff = p.sumOff + (totalSubBlockNum + 1) * VECTOR_MAX_BYTESIZE;
+    p.total = p.sinkOff + (hasSink ? VECTOR_MAX_BYTESIZE : 0);
+    p.maxSubCtx = maxSubCtx;
+    p.totalSubBlockNum = totalSubBlockNum;
+    return p;
+}
+
+template <typename Dtype>
+inline __aicore__ void RunAivSoftmaxLongCapped(
+    __gm__ Dtype *buf, __gm__ float *expBuf, int32_t m, uint32_t n, uint32_t calcLen,
+    uint32_t outN = 0, bool seqHead = true, uint32_t maskOff = 0, uint32_t maskStride = 1,
+    bool hasScale = false, float scale = 1.0f, uint32_t kvOffset = 0, uint32_t topK = 0,
+    __gm__ int32_t *topkIndices = nullptr, uint32_t winSize = 0, uint32_t winCalcLen = 0,
+    uint32_t compressRatio = 1, __gm__ float *attnSink = nullptr, uint32_t swaSegWidth = 0,
+    uint32_t maxSubContextSize = 0)
+{
+    SetAtomicNone();
+    // Conservative mask init kept (see RunAivSoftmaxPingPong note)
+    set_mask_norm();
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+
+    float min = -3.4028235e+38;
+    constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
+    constexpr int pad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
+
+    if (outN == 0 || outN > n) {
+        outN = n;
+    }
+
+    // VECTOR_MAX_REPEAT - 1 for Dtype size 2, float size 4
+    uint32_t maxRepeat = VECTOR_MAX_REPEAT - 1;
+    auto ub = PlanSoftmaxLongUb<Dtype>(maxSubContextSize, outN, attnSink != nullptr);
+    const uint32_t MAX_SUB_CONTEXT_SIZE = ub.maxSubCtx;
+    uint32_t totalSubBlockNum = ub.totalSubBlockNum;
+    // maxSubContextSize contract: a nonzero cap must keep every row single
+    // sub-block (maxSubContextSize >= the row's actualCalcLen after the
+    // clamp). The vector ops below read/write in/calc at the fixed
+    // curRepeat = maxRepeat granularity on non-final blocks (254*64
+    // elements), which would run past a region sized to the clamped
+    // MAX_SUB_CONTEXT_SIZE and silently corrupt the adjacent UB area. The
+    // only nonzero caller (the fused gather's staged softmax) is host-gated
+    // to single-sub-block rows (indexTopK <= MAX_TOPK_NUM); keep this assert
+    // so a future multi-sub-block caller fails loud instead.
+    assert(maxSubContextSize == 0 || totalSubBlockNum == 1);
+
+    auto *in = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.inOff);
+    auto *out = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)ub.outOff);
+    __ubuf__ float *calc = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcOff);
+    __ubuf__ float *calcDst = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.calcDstOff);
+    auto *max = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.maxOff);
+    auto *sum = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sumOff);
+    __ubuf__ float *sink = reinterpret_cast<__ubuf__ float *>((uintptr_t)ub.sinkOff);
+    int useV2 = totalSubBlockNum <= 65 ? 1 : 0;
+    // Capacity formula mirror (header comment above): with the sink slot the
+    // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
+    // past the UB limit.
+    assert(ub.total <= UB_SIZE);
+    // The stage1/stage2 merge flags below hold one slot per sub-block: rows
+    // beyond SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of
+    // bounds. On C220 this is subsumed by the UB assert above (the UB-fitting
+    // row cap is 127 sub-blocks); on C310 it also bounds the no-sink long
+    // path, whose UB-derived budget alone would admit 255.
+    assert(totalSubBlockNum <= SOFTMAX_LONG_MAX_SUB_BLOCK_NUM);
+
+    // Same-address tensor views over the UB plan above; per-block sub-windows
+    // are addressed as offsets of these views.
+    uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
+    LocalTensor<Dtype> inLt = UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE);
+    LocalTensor<Dtype> outLt = UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE);
+    LocalTensor<float> calcLt = UbView<float>(calc, MAX_SUB_CONTEXT_SIZE);
+    const uint32_t calcDstBytes =
+        useV2 ? (uint32_t)((VECTOR_MAX_REPEAT - 1) / 2 * VECTOR_MAX_BYTESIZE)
+              : (uint32_t)(DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad) * VECTOR_MAX_BYTESIZE);
+    LocalTensor<float> calcDstLt = UbView<float>(calcDst, calcDstBytes / sizeof(float));
+    LocalTensor<uint32_t> calcDstU32 = UbView<uint32_t>(
+        reinterpret_cast<__ubuf__ uint32_t *>(calcDst), calcDstBytes / sizeof(float));
+    LocalTensor<float> maxLt = UbView<float>(max, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sumLt = UbView<float>(sum, (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<float> sinkLt = UbView<float>(sink, VECTOR_MAX_NUM_OF_FP32);
+    LocalTensor<uint32_t> sumU32 =
+        UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(sum),
+                         (totalSubBlockNum + 1) * VECTOR_MAX_NUM_OF_FP32);
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);  // for MTE2 in
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);  // for MTE2 calc
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);  // for V calc
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);  // for V out
+    for (int idx = 0; idx < m; idx++) {
+        uint32_t seqIdx = seqHead ? (idx + maskOff) / maskStride : (idx + maskOff) % maskStride;
+        uint32_t headIdx = seqHead ? (idx + maskOff) % maskStride : (idx + maskOff) / maskStride;
+        int actualCalcLen = calcLen + seqIdx;
+        int causalLen =
+            actualCalcLen / (int)compressRatio;  // causal mask start position for this row
+        // fold to compress-token units; must run for non-SWA tiles too (flash kvIdx>0 tiles
+        // carry a compress segment whose causal len is in compressed, not absolute, tokens).
+        if (swaSegWidth > 0 || compressRatio > 1) {
+            actualCalcLen = swaSegWidth + causalLen;
+        }
+        if (actualCalcLen > outN) {
+            actualCalcLen = outN;
+        }
+        int actualCaclWinLen = winSize == 0 ? 0 : winCalcLen + seqIdx;
+        if (actualCaclWinLen > (int)swaSegWidth) {
+            actualCaclWinLen = swaSegWidth;
+        }
+        uint64_t calcOutLen = ROUND_UP(actualCalcLen, MAX_SUB_CONTEXT_SIZE);
+        if (calcOutLen > outN) {
+            calcOutLen = outN;
+        }
+        if (attnSink != nullptr) {
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            // Raw GM deref: GetValue's __inout_pipe__(S) implicit sync is
+            // redundant under the explicit V_S pair above.
+            sinkLt.SetValue(0, *(attnSink + headIdx));
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+        }
+
+        // stage1: max(x) & sum(exp(x - max(x)))
+        uint32_t subBlockNum = DIV_ROUND_UP(actualCalcLen, MAX_SUB_CONTEXT_SIZE);
+        // Sub-block merge slots, addressed as offsets of the init-scope views.
+        LocalTensor<float> totalMaxLt = maxLt[subBlockNum * calcPad];
+        LocalTensor<float> totalSumLt = sumLt[subBlockNum * calcPad];
+        LocalTensor<uint32_t> totalSumU32 = sumU32[subBlockNum * calcPad];
+        bool maxFlag[SOFTMAX_LONG_MAX_SUB_BLOCK_NUM] = {false};
+        int block;
+        for (block = 0; block < subBlockNum; block++) {
+            uint32_t offset = block * MAX_SUB_CONTEXT_SIZE;
+            uint32_t curLen = MAX_SUB_CONTEXT_SIZE;
+            uint32_t curRepeat = maxRepeat;
+            if (block == subBlockNum - 1) {
+                curLen = actualCalcLen - offset;
+                curRepeat = DIV_ROUND_UP(curLen, calcPad);
+            }
+            float curMaxVal, totalMaxVal;
+
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            CopyGmToUbufAligned(UbView<Dtype>(in, MAX_SUB_CONTEXT_SIZE),
+                                GmView(buf + (uint64_t)idx * n + offset), curLen * sizeof(Dtype));
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            ConvertInput(calcLt, inLt, (uint16_t)curRepeat);
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+
+            // winSize == 0 (compress-only attention) has no SWA segment: swaSegWidth == 0
+            // and actualCaclWinLen == 0, so both masks below are no-ops.
+            if (block == 0 && winSize > 0) {
+                // Right causal mask: pad columns [actualCaclWinLen, swaSegWidth) with -inf.
+                // Same Level-0 bit-mask form as RunAivSoftmaxPingPong's window
+                // masks: dst stays at the repeat-aligned base; lanes are
+                // selected through mask[2]; the explicit full-mask restore
+                // after each dup is likewise required (the Level-0 false
+                // consumers and CCE reduce helpers read the mask register).
+                if (actualCaclWinLen < (int)swaSegWidth) {
+                    int wstart = actualCaclWinLen / calcPad;
+                    int wend = DIV_ROUND_UP(swaSegWidth, calcPad);
+                    int wtail = swaSegWidth % calcPad;
+                    if (wstart == wend - 1) {
+                        int lo = actualCaclWinLen % calcPad;
+                        int hi = wtail != 0 ? wtail : calcPad;
+                        // SetMaskRange(lo, hi)
+                        uint64_t hiMask = hi == 64 ? ~(uint64_t)0 : (((uint64_t)1 << hi) - 1);
+                        uint64_t rangeMaskArr[2] = {hiMask ^ (((uint64_t)1 << lo) - 1), 0};
+                        Duplicate(calcLt[wstart * calcPad], min, rangeMaskArr, (uint8_t)1,
+                                  (uint16_t)1, (uint8_t)8);
+                        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        for (int w = wstart; w < wend; w++) {
+                            if (w == wstart) {
+                                // SetMaskFromHighBit(calcPad, calcPad - actualCaclWinLen % calcPad)
+                                int fillLen = calcPad - actualCaclWinLen % calcPad;
+                                uint64_t fillMaskArr[2] = {
+                                    ~(((uint64_t)1 << (64 - fillLen % 64)) - 1), 0};
+                                Duplicate(calcLt[w * calcPad], min, fillMaskArr, (uint8_t)1,
+                                          (uint16_t)1, (uint8_t)8);
+                                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                            } else if (wtail != 0 && w == wend - 1) {
+                                // SetMask(wtail)
+                                uint64_t tailMaskArr[2] = {((uint64_t)1 << wtail) - 1, 0};
+                                Duplicate(calcLt[w * calcPad], min, tailMaskArr, (uint8_t)1,
+                                          (uint16_t)1, (uint8_t)8);
+                                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                            } else {
+                                // full middle window: count == one 64-lane repeat
+                                Duplicate<float, false>(calcLt[w * calcPad], min, (uint64_t)-1,
+                                                        (uint8_t)1, (uint16_t)1, (uint8_t)8);
+                            }
+                        }
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+
+                // Left causal mask: pad columns [0, lEnd) with -inf.
+                int lEnd = actualCaclWinLen > (int)winSize ? actualCaclWinLen - (int)winSize : 0;
+                int lFull = lEnd / calcPad;
+                if (lFull > 0) {
+                    Duplicate<float, false>(calcLt, min, (uint64_t)-1, (uint8_t)lFull, (uint16_t)1,
+                                            (uint8_t)8);
+                }
+                int lRem = lEnd % calcPad;
+                if (lRem > 0) {
+                    // SetMask(lRem)
+                    uint64_t lRemMaskArr[2] = {((uint64_t)1 << lRem) - 1, 0};
+                    Duplicate(calcLt[lFull * calcPad], min, lRemMaskArr, (uint8_t)1, (uint16_t)1,
+                              (uint8_t)8);
+                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                }
+                if (lEnd > 0) {
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+
+            if (hasScale) {
+                Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
+                PipeBarrier<PIPE_V>();
+            }
+
+            if (useV2) {
+                ReduceMaxV2(calcDstLt, calcLt, curLen);
+                PipeBarrier<PIPE_V>();
+            } else {
+                ReduceMax(calcDstLt, calcLt, curLen);
+            }
+
+            Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+
+            if (block == 0) {
+                // init max[]/sum[] slots for sub-block merge and the trailing
+                // totalMax/totalSum scalars; single-block (subBlockNum==1) still needs
+                // totalMax saved so attnSink can be folded once after the loop using the
+                // global max.
+                Duplicate<float, false>(maxLt, min, (uint64_t)-1, (uint8_t)(subBlockNum + 1),
+                                        (uint16_t)1, (uint8_t)8);
+                Duplicate<float, false>(sumLt, float(0), (uint64_t)-1, (uint8_t)(subBlockNum + 1),
+                                        (uint16_t)1, (uint8_t)8);
+            }
+            PipeBarrier<PIPE_V>();
+
+            if (subBlockNum == 1) {
+                // single-block: totalMax = this block's max (== global max)
+                DataCopy(totalMaxLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+                PipeBarrier<PIPE_V>();
+            }
+
+            if (subBlockNum > 1) {
+                SetFlag<HardEvent::V_S>(EVENT_ID2);
+                WaitFlag<HardEvent::V_S>(EVENT_ID2);
+                // GetPhyAddr derefs (GetValue's __inout_pipe__(S) implicit sync is
+                // redundant under the explicit V_S pair above).
+                curMaxVal = *(__ubuf__ float *)calcDstLt.GetPhyAddr();
+                totalMaxVal = *(__ubuf__ float *)totalMaxLt.GetPhyAddr();
+                LocalTensor<float> curMaxLt = maxLt[block * calcPad];
+                if (curMaxVal > totalMaxVal) {
+                    for (int i = 0; i < block; i++) {
+                        maxFlag[i] = 1;
+                    }
+                    DataCopy(curMaxLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+                    DataCopy(totalMaxLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+                } else {
+                    DataCopy(curMaxLt, totalMaxLt, DataCopyParams(1, 8, 1, 1));
+                    DataCopy(calcDstLt, totalMaxLt, DataCopyParams(1, 8, 1, 1));
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+
+            Sub<float, false>(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            PipeBarrier<PIPE_V>();
+            Exp<float, false>(calcLt, calcLt, (uint64_t)-1, (uint8_t)curRepeat,
+                              UnaryRepeatParams(1, 1, 8, 8));
+            PipeBarrier<PIPE_V>();
+            if (subBlockNum > 1) {
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+            }
+
+            if (useV2) {
+                ReduceSumV2(calcDstLt, calcLt, curLen);
+                PipeBarrier<PIPE_V>();
+            } else {
+                ReduceSum(calcDstLt, calcLt, curLen);
+            }
+
+            Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            PipeBarrier<PIPE_V>();
+
+            if (subBlockNum > 1) {
+                if (block > 0) {
+                    LocalTensor<float> lastMaxLt = maxLt[(block - 1) * calcPad];
+                    LocalTensor<float> lastSumLt = sumLt[(block - 1) * calcPad];
+                    if (curMaxVal > totalMaxVal) {
+                        LocalTensor<float> calcTempLt = calcDstLt[calcPad];
+                        Sub<float, false>(calcTempLt, lastMaxLt, totalMaxLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                          UnaryRepeatParams(1, 1, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Mul<float, false>(calcTempLt, lastSumLt, calcTempLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Add<float, false>(calcDstLt, calcDstLt, calcTempLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        Add<float, false>(calcDstLt, calcDstLt, lastSumLt, (uint64_t)-1, (uint8_t)1,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+                DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
+
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
+                CopyUbufToGmAligned(GmView(expBuf + offset),
+                                    UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
+                                    curLen * sizeof(float));
+            }
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            DataCopy(totalSumLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+            PipeBarrier<PIPE_V>();
+        }
+
+        // Fold attnSink into the global sum ONCE using the global max. Folding
+        // per sub-block with each block's local max would pollute the sink
+        // scalar across iterations and inflate the denominator, corrupting
+        // rows where subBlockNum > 1.
+        if (attnSink != nullptr) {
+            Sub<float, false>(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            PipeBarrier<PIPE_V>();
+            Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
+                              UnaryRepeatParams(1, 1, 8, 8));
+            PipeBarrier<PIPE_V>();
+            Add<float, false>(totalSumLt, totalSumLt, sinkLt, maskFull, (uint8_t)1,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            PipeBarrier<PIPE_V>();
+            Brcb(totalSumU32, totalSumU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            PipeBarrier<PIPE_V>();
+        }
+
+        if (subBlockNum > 1) {
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+        }
+
+        // stage2: exp(x - max(x)) / sum(exp(x - max(x)))
+        for (block = 0; block < subBlockNum; block++) {
+            uint32_t offset = block * MAX_SUB_CONTEXT_SIZE;
+            uint32_t curLen = MAX_SUB_CONTEXT_SIZE;
+            uint32_t curRepeat = maxRepeat;
+            if (block == subBlockNum - 1) {
+                curLen = actualCalcLen - offset;
+                curRepeat = DIV_ROUND_UP(curLen, calcPad);
+            }
+
+            if (subBlockNum > 1) {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                CopyGmToUbufAligned(UbView<float>(calc, MAX_SUB_CONTEXT_SIZE),
+                                    GmView(expBuf + offset), curLen * sizeof(float));
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+
+                if (maxFlag[block]) {
+                    LocalTensor<float> calcTempLt = calcDstLt[calcPad];
+                    Sub<float, false>(calcTempLt, maxLt[block * calcPad], totalMaxLt, (uint64_t)-1,
+                                      (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                    Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                      UnaryRepeatParams(1, 1, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                    Mul<float, false>(calcLt, calcLt, calcTempLt, maskFull, (uint8_t)curRepeat,
+                                      BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+
+#if __NPU_ARCH__ == 3510
+            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp
+            // exonerated by A/B); 1/sum once via GetValue — its
+            // __inout_pipe__(S) fences the S read against the V writes, and
+            // the following V-pipe Muls reuses that ordering.
+            const float invTotalSum = 1.0f / totalSumLt.GetValue(0);
+            Muls<float, false>(calcLt, calcLt, invTotalSum, maskFull, (uint8_t)curRepeat,
+                               UnaryRepeatParams(1, 1, 8, 8));
+#else
+            // dav_c220: vdiv is accurate here; keep the broadcast Div and
+            // skip the S-pipe scalar read (its implicit pipe dependency has a
+            // known 2201 perf cost).
+            Div<float, false>(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+#endif
+            PipeBarrier<PIPE_V>();
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);
+            if (subBlockNum > 1) {
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            }
+            PipeBarrier<PIPE_V>();
+
+            if (block == subBlockNum - 1 && calcOutLen > actualCalcLen) {
+                if (curLen % pad != 0) {
+                    // SetMaskFromHighBit(pad, pad - curLen % pad) inlined; the
+                    // full-mask restore re-pins the window for the Level-0
+                    // false consumers below.
+                    int fillLen = pad - curLen % pad;
+                    uint64_t fillMask = ~(((uint64_t)1 << (64 - fillLen % 64)) - 1);
+                    uint64_t fillMaskArr[2] = {fillLen > 64 ? fillMask : 0,
+                                               fillLen > 64 ? (uint64_t)-1 : fillMask};
+                    Duplicate(outLt[ROUND_DOWN(curLen, pad)], Dtype(0), fillMaskArr, (uint8_t)1,
+                              (uint16_t)1, (uint8_t)8);
+                    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                }
+                int last = ROUND_UP(curLen, pad);
+                if (calcOutLen - offset > last) {
+                    Duplicate<Dtype, false>(outLt[last], Dtype(0), (uint64_t)-1,
+                                            (uint8_t)DIV_ROUND_UP(calcOutLen - offset - last, pad),
+                                            (uint16_t)1, (uint8_t)8);
+                }
+                PipeBarrier<PIPE_V>();
+                curLen = calcOutLen - offset;
+            }
+
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
+                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        }
+
+        if (block < totalSubBlockNum) {
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            Duplicate<Dtype, false>(outLt, Dtype(0), (uint64_t)-1,
+                                    (uint8_t)DIV_ROUND_UP(MAX_SUB_CONTEXT_SIZE, pad), (uint16_t)1,
+                                    (uint8_t)8);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
+        }
+
+        for (; block < totalSubBlockNum; block++) {
+            uint32_t offset = block * MAX_SUB_CONTEXT_SIZE;
+            uint32_t curLen = MAX_SUB_CONTEXT_SIZE;
+            if (block == totalSubBlockNum - 1) {
+                curLen = outN - offset;
+            }
+            CopyUbufToGmAligned(GmView(buf + (uint64_t)idx * n + offset),
+                                UbView<Dtype>(out, MAX_SUB_CONTEXT_SIZE), curLen * sizeof(Dtype));
+            if (block == totalSubBlockNum - 1) {
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            }
+        }
+    }
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+}
+
+#endif
 
 // ============================================================================
 // FusionGatherMLAV2: the fused gather_mla_v2 operator
@@ -413,13 +925,14 @@ private:
     // AIV-half fused UB layout: softmax region + gather pingpong slots (the
     // consumers are concurrent -- gather MTE overlaps the softmax V pipe).
     // Sizes are DERIVED, not hand-kept: the softmax region is the worst-case
-    // PlanSoftmaxLongUb total (single source in softmax_attn_aiv.h), slot
-    // sizes come from the subOp's static helpers.
+    // PlanSoftmaxLongUb total (single source alongside RunAivSoftmaxLongCapped
+    // above), slot sizes come from the subOp's static helpers.
     __aicore__ inline void LayoutAivFusedUb()
     {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
         // The clamp lives inside PlanSoftmaxLongUb (single point): the
-        // watermark below and RunAivSoftmaxLong's runtime layout derive from
+        // watermark below and RunAivSoftmaxLongCapped's runtime layout derive
+        // from
         // the same clamped maxSubCtx, so the reserved region always covers
         // the actual occupancy. AivBuildSoftmaxCtx's ctx.softmaxMaxCtx passes
         // the same unclamped ROUND_UP(maxSeqLen, dtypePad).
@@ -460,12 +973,12 @@ private:
         uint32_t calcSoftmaxLen = 0;
         uint32_t outN = 0;
         uint32_t nWorkStart = 0;
-        // RunAivSoftmax maxSubContextSize tail arg (single sub-block,
+        // RunAivSoftmaxLongCapped maxSubContextSize arg (single sub-block,
         // expBuf never written).
         uint32_t softmaxMaxCtx = 0;
         // Multi-row addressing (dormant, ROW_TILE=1): row r's causal len is
         // calcSoftmaxLen + r*rowStride and its QK block sits r*nHeads rows
-        // into the slot; a single batched RunAivSoftmax cannot express
+        // into the slot; a single batched RunAivSoftmaxLongCapped cannot express
         // rowStride > 1 (its per-row len assumes consecutive tokens) -- rows
         // r>=1 would skip softmax and feed raw QK logits to SV (observed
         // qlen>=24 output diff ~1e9). curRows<=1 keeps the single-call path
@@ -558,18 +1071,19 @@ private:
         uint32_t subIdx = GetSubBlockIdx();
         dbg_printf("block%d sub%u: batch softmax m %u, outN %u\n", block_idx, subIdx, ctx.m,
                    ctx.outN);
-        // RunAivSoftmax takes raw __gm__ pointers: pass the staged buffers
-        // directly (null stays null, matching the nullptr defaults).
+        // RunAivSoftmaxLongCapped takes raw __gm__ pointers: pass the staged
+        // buffers directly (null stays null, matching the nullptr defaults).
         if (ctx.curRows <= 1) {
-            RunAivSoftmax<Dtype>(ctx.qkBuf, ctx.expBuf, ctx.m, maxSeqLen, ctx.calcSoftmaxLen,
-                                 ctx.outN, true, ctx.nWorkStart, nHeads, true, scale, 0, 0, nullptr,
-                                 0, 0, compressRatio, nullptr, 0, ctx.softmaxMaxCtx);
+            RunAivSoftmaxLongCapped<Dtype>(ctx.qkBuf, ctx.expBuf, ctx.m, maxSeqLen,
+                                           ctx.calcSoftmaxLen, ctx.outN, true, ctx.nWorkStart,
+                                           nHeads, true, scale, 0, 0, nullptr, 0, 0, compressRatio,
+                                           nullptr, 0, ctx.softmaxMaxCtx);
         } else {
             for (uint32_t r = 0; r < ctx.curRows; r++) {
-                RunAivSoftmax<Dtype>(ctx.qkBuf + (uint64_t)r * nHeads * maxSeqLen, ctx.expBuf,
-                                     ctx.m, maxSeqLen, ctx.calcSoftmaxLen + r * ctx.rowStride,
-                                     ctx.outN, true, ctx.nWorkStart, nHeads, true, scale, 0, 0,
-                                     nullptr, 0, 0, compressRatio, nullptr, 0, ctx.softmaxMaxCtx);
+                RunAivSoftmaxLongCapped<Dtype>(
+                    ctx.qkBuf + (uint64_t)r * nHeads * maxSeqLen, ctx.expBuf, ctx.m, maxSeqLen,
+                    ctx.calcSoftmaxLen + r * ctx.rowStride, ctx.outN, true, ctx.nWorkStart, nHeads,
+                    true, scale, 0, 0, nullptr, 0, 0, compressRatio, nullptr, 0, ctx.softmaxMaxCtx);
             }
         }
 
@@ -606,7 +1120,7 @@ private:
     uint32_t kCacheStride;
     uint32_t peCacheStride;
     int svk0;
-    // consumed by the AIV softmax half (RunAivSoftmax divides by it
+    // consumed by the AIV softmax half (RunAivSoftmaxLongCapped divides by it
     // unguarded; host-side op.cpp enforces 1 on the fused path)
     uint32_t compressRatio = 1;
 
