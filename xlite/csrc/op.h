@@ -51,6 +51,8 @@ void XliteOpRmsNorm(XRuntime &rt, XTensor &in, const XTensor &norm, XTensor &out
                     uint32_t normDim, bool useNorm = true, const XTensor &normBias = XTensor(),
                     uint32_t cntPerToken = 1, uint32_t inStartOffset = 0,
                     uint32_t outStartOffset = 0, const XTensor &variance = XTensor());
+void XliteOpRmsNormSigmoidGate(XRuntime &rt, XTensor &in, XTensor &gate, const XTensor &norm,
+                               XTensor &out, uint32_t headDim, float normEps);
 void XliteOpLayerNorm(XRuntime &rt, XTensor &in, XTensor &norm, XTensor &normBias, XTensor &out,
                       float normEps, uint32_t normDim, uint32_t cntPerToken = 1,
                       uint32_t inStartOffset = 0, uint32_t outStartOffset = 0);

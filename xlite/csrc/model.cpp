@@ -1485,17 +1485,11 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
     rt.PutTensor(b);
     rt.PutTensor(g1);
 
-    // Step 4: o_norm(core) * sigmoid(g2).
+    // Step 4: keep o_norm(core) and sigmoid(g2) in one FP32 pass on chip.
     XTensor &gated = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
-    {
-        XTensor &normed = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
-        XliteOpRmsNorm(rt, core, linearNorm[layer], normed, _c.normEps, headDim, true, XTensor(),
-                       nLocalHeads);
-        XliteOpSigmoidGateMul(rt, normed, g2, gated);
-        rt.PutTensor(normed);
-        rt.PutTensor(g2);
-        rt.PutTensor(core);
-    }
+    XliteOpRmsNormSigmoidGate(rt, core, g2, linearNorm[layer], gated, headDim, _c.normEps);
+    rt.PutTensor(g2);
+    rt.PutTensor(core);
 
     // Step 5: output projection + TP reduction. ReduceScatter only comes from the
     // MHC SP loop; the naive MHC path uses all-reduce.

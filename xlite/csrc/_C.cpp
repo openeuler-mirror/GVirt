@@ -2467,6 +2467,30 @@ void SigmoidGateMul(XRuntime &rt, at::Tensor &attn, at::Tensor &gate, at::Tensor
     rt.Synchronize();
 }
 
+void RmsNormSigmoidGate(XRuntime &rt, at::Tensor &input, at::Tensor &gate, at::Tensor &weight,
+                        at::Tensor &out, uint32_t headDim, float normEps)
+{
+    rt.SetCurrentContext();
+    int32_t device;
+    CHECK_ACL(aclrtGetDevice(&device));
+    for (const at::Tensor *tensor : {&input, &gate, &weight, &out}) {
+        if (tensor->device().type() != c10::DeviceType::PrivateUse1 ||
+            tensor->device().index() != device) {
+            throw std::runtime_error("rms norm sigmoid gate tensors must be on the runtime NPU");
+        }
+        if (!tensor->is_contiguous()) {
+            throw std::runtime_error("rms norm sigmoid gate tensors must be contiguous");
+        }
+    }
+    XTensor x, g, w, y;
+    InitXTensor(x, input, DBG_LOC);
+    InitXTensor(g, gate, DBG_LOC);
+    InitXTensor(w, weight, DBG_LOC);
+    InitXTensor(y, out, DBG_LOC);
+    XliteOpRmsNormSigmoidGate(rt, x, g, w, y, headDim, normEps);
+    rt.Synchronize();
+}
+
 void RopeAndCache(XRuntime &rt, at::Tensor &inout, at::Tensor &kCache, at::Tensor &vCache,
                   at::Tensor &position, at::Tensor &cossin, at::Tensor &slotMapping,
                   uint32_t nHeads, uint32_t nKvHeads, uint32_t headDim, uint32_t rotDim,
@@ -5532,6 +5556,9 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("sigmoid_gate_mul", op<&SigmoidGateMul>,
              {torch::arg("rt"), torch::arg("attn"), torch::arg("gate"), torch::arg("out"),
               torch::arg("add") = torch::arg::none()})
+        .def("rms_norm_sigmoid_gate", op<&RmsNormSigmoidGate>,
+             {torch::arg("rt"), torch::arg("in_"), torch::arg("gate"), torch::arg("weight"),
+              torch::arg("out"), torch::arg("head_dim"), torch::arg("norm_eps") = 1e-6})
         .def("rope_and_cache", op<&RopeAndCache>,
              {torch::arg("rt"), torch::arg("inout"), torch::arg("k_cache"), torch::arg("v_cache"),
               torch::arg("position"), torch::arg("cosin"), torch::arg("slot_mapping"),

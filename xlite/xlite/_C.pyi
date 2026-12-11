@@ -2421,6 +2421,24 @@ def sigmoid_gate_mul(
     """
     ...
 
+def rms_norm_sigmoid_gate(
+    rt: Runtime,
+    in_: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    head_dim: int,
+    norm_eps: float = 1e-6,
+) -> None:
+    """Compute per-head RMSNorm(in_, weight) * sigmoid(gate) in one kernel.
+
+    Input, gate and output are contiguous [T, H*D] tensors; weight is [D].
+    All tensors share BF16 or FP16 dtype. D is 64, 128 or 256. Output may
+    alias the input exactly. Computation stays in FP32 until the final store.
+    """
+    ...
+
+
 def rope_and_cache(
     rt: Runtime,
     inout: torch.Tensor,

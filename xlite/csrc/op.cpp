@@ -3741,6 +3741,49 @@ void XliteOpBetaDecay(XRuntime &rt, XTensor &b, XTensor &a, XTensor &A_log, XTen
                  seqlen, num_v_heads);
 }
 
+void XliteOpRmsNormSigmoidGate(XRuntime &rt, XTensor &in, XTensor &gate, const XTensor &norm,
+                               XTensor &out, uint32_t headDim, float normEps)
+{
+    if (IsDummyRuntime(rt)) {
+        return;
+    }
+    if ((headDim != 64 && headDim != 128 && headDim != 256) ||
+        headDim > RMS_NORM_SIGMOID_GATE_MAX_HEAD_DIM) {
+        throw std::runtime_error("rms norm sigmoid gate: head_dim must be 64, 128 or 256");
+    }
+    if (in.shape.size() != 2 || in.shape[1] == 0 || in.shape[1] % headDim != 0 ||
+        gate.shape != in.shape || out.shape != in.shape ||
+        norm.shape != std::vector<size_t>{headDim}) {
+        throw std::runtime_error(
+            "rms norm sigmoid gate: expected matching [T, H*D] tensors and [D] weight");
+    }
+    if (!std::isfinite(normEps) || normEps <= 0.0f) {
+        throw std::runtime_error("rms norm sigmoid gate: norm_eps must be finite and positive");
+    }
+    RequireContiguous(in, "rms norm sigmoid gate input");
+    RequireContiguous(gate, "rms norm sigmoid gate gate");
+    RequireContiguous(norm, "rms norm sigmoid gate weight");
+    RequireContiguous(out, "rms norm sigmoid gate output");
+    KERNEL_PTR_TYPE(rms_norm_sigmoid_gate) * launchKernel;
+    if (EachXDtype(BF16, in, gate, norm, out)) {
+        launchKernel = aclrtlaunch_rms_norm_sigmoid_gate_bfloat16_t;
+    } else if (EachXDtype(FP16, in, gate, norm, out)) {
+        launchKernel = aclrtlaunch_rms_norm_sigmoid_gate_float16_t;
+    } else {
+        throw std::runtime_error(
+            "rms norm sigmoid gate: input/gate/weight/output must share BF16 or FP16 dtype");
+    }
+    const uint64_t rows = static_cast<uint64_t>(in.shape[0]) * (in.shape[1] / headDim);
+    if (rows == 0) {
+        return;
+    }
+    const uint32_t tileRows = std::min<uint32_t>(RMS_NORM_SIGMOID_GATE_TILE_ROWS, 4096 / headDim);
+    const uint32_t rowsPerTile = rows <= 256 ? 1 : (rows <= 768 ? 8 : tileRows);
+    const uint32_t blocks =
+        static_cast<uint32_t>(std::min<uint64_t>(rt.aivNum, DIV_ROUND_UP(rows, rowsPerTile)));
+    launchKernel(blocks, rt.stream, in.ptr, gate.ptr, norm.ptr, out.ptr, rows, headDim, normEps);
+}
+
 void XliteOpSigmoidGateMul(XRuntime &rt, XTensor &attn, XTensor &gate, XTensor &out, XTensor *add)
 {
     if (IsDummyRuntime(rt)) {
