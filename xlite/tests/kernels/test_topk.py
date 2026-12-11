@@ -90,7 +90,19 @@ def check_topk(runtime, cached_lens, query_lens, dtype):
     xlite_topk(runtime, scores, indices, xlite_indices, query_lens_t, cached_lens_t, K)
     torch.npu.synchronize()
 
-    torch.testing.assert_close(standard_indices, xlite_indices)
+    assert_topk_indices(scores, standard_indices, xlite_indices)
+
+
+def assert_topk_indices(scores, ref_indices, got_indices):
+    """Tie-tolerant per-rank score comparison: both sides emit descending
+    selections, so equal gathered scores at every rank pin the value cut
+    (tie order is undefined on either side, issue #47)."""
+    assert ref_indices.shape == got_indices.shape, "top-K output shape mismatch"
+    ref_vals = torch.gather(scores, 1, ref_indices.long())
+    got_vals = torch.gather(scores, 1, got_indices.long())
+    assert torch.equal(ref_vals, got_vals), (
+        f"top-K selection differs from torch.topk:\nref scores: {ref_vals[:2]}\ngot scores: {got_vals[:2]}"
+    )
 
 
 @pytest.mark.parametrize("work", WORK_CONFIGS, ids=WORK_IDS)

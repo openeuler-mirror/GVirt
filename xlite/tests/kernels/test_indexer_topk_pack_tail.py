@@ -43,8 +43,11 @@ def local_ref_pack_tail(query, cache, weights, block_table, positions, lens, poo
     scores = scores.masked_fill(pools.unsqueeze(0) >= visible.unsqueeze(1), torch.finfo(torch.float32).min)
 
     selected = min(topk_pool, max_pool)
-    _, pool_ids = torch.topk(scores, selected, dim=1)
-    pool_ids = pool_ids.to(torch.int32)
+    # Tie order by ascending pool index (the kernel's vmrgsort4 contract;
+    # torch.topk ties are platform-dependent, issue #47) so the causal-tail
+    # patch lands on the kernel's pools.
+    order = torch.sort(scores.cpu().neg(), dim=1, stable=True).indices[:, :selected]
+    pool_ids = order.to(device=scores.device, dtype=torch.int32)
     width = topk_pool * kpool + kpool - 1
     out = torch.full((T, width), -1, dtype=torch.int32, device=query.device)
     slot = torch.arange(kpool, device=query.device, dtype=torch.int32)
