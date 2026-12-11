@@ -15,7 +15,7 @@ GLM-5.1 Lightning Indexer(LI)的 **C8(INT8 量化)** K/Q 预处理算子。Host 
 1. K:`ln = LayerNorm(kw[:, :128], kNorm, kNormBias, eps)`;`ln[:, :64] = InterleavedRoPE(ln[:, :64], freqs[position])`;`h = BF16(ln @ H)`;动态量化 `q8, scale = dyn_quant(h, 127)`,按 slot 写 cache。
 2. Q(每 head):前 64 维做交错 RoPE、后 64 维保持原值,随后 `h = BF16(q_rope @ H)`;量化得 `q8`、`q_scale`;`scaled_weights = FP16(原始头权重 × FP16(q_scale))`(不使用传入的 `scale`)。
 
-动态量化(以变换后每行 128 元素 `x` 为单位,见 `csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Quantize`):`amax = max(|x|)`;`amax != 0` 时 `factor = 127 / amax`,对 `x*factor` 取整转 INT8,scale 存 `FP16(amax × 1/127)`;`amax == 0` 时量化值与 scale 均写零。
+动态量化(以变换后每行 128 元素 `x` 为单位,见 `csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Quantize`):`amax = max(|x|)`,scale 存 `FP16(amax × 1/127)`。取整转 INT8 的商公式按架构分叉:非 dav_c310 沿用发布版参考 `factor = 127 / amax`、对 `x*factor` 取整;dav_c310 的 950 参考是 arch35 公式,对 `rint(x / scale)` 用真除法(与 `npu_dynamic_quant` 逐位一致),两式在恰为 `.5` 的商上舍向相反。`amax == 0` 时量化值与 scale 均写零。
 
 ## 输入输出参数
 
@@ -126,7 +126,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 1. **RoPE**(前 64 维相邻对,尾部不变):`IndexerC8Buffers::RoPE` 用 `Gather`(Level-0 全位掩码形态,repeat=行数、dstRepStride=8)按 `cos_indices`/`sin_indices`/`swap_indices` 取出 cos/sin/配对元素,`Mul`×2(Level-0,行距/广播步长原值)+ `Mul`(符号) + `Add` 得旋转结果,转 BF16 后由 `indexer_c8_prepare_tile` 写入 GM。同一 token 的 Q head 共享同一行 trig。
 2. **Hadamard**:AIC 用 `Matmul` 对当前 tile 与 BF16 归一化矩阵做乘法,FP32 累加、BF16 输出。分块和 L1/L0 搬运复用现有 BF16 Matmul。
-3. **动态量化**:`indexer_c8_store_tile` 从 GM 读取 BF16 结果、转为 FP32,调用 `IndexerC8Buffers::Quantize`:`Abs` → `ReduceMax`(每行 amax,kernel_macro.h 树归约 helper) →(非零时)`Div(127, amax)` 得 factor(非零行由 `Compares`(CMPMODE::NE)的位图选出,Level-0 运行期位掩码) → `Muls`(x*factor) → `Cast(CAST_RINT)` 直接 FP32→INT32 取整(避免 FP16→INT8 二次舍入) → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` 得 INT8;scale 存为 FP16(`Cast(CAST_NONE)`),`amax==0` 时 factor 为零。转换指令使用 Level-2 count(repeat 包络)批量处理各行。
+3. **动态量化**:`indexer_c8_store_tile` 从 GM 读取 BF16 结果、转为 FP32,调用 `IndexerC8Buffers::Quantize`:`Abs` → `ReduceMax`(每行 amax,kernel_macro.h 树归约 helper) → scale = `Muls(amax, 1/127)` → 取整前归一,非 dav_c310 为 `Div(127, amax)` 得 factor(非零行由 `Compares`(CMPMODE::NE)的位图选出,Level-0 运行期位掩码)后 `Muls(x*factor)`,dav_c310 为逐行 `Duplicate` 把 scale 广播到整行(零行广播 1.0,x 全零故商为 0)后一条 `Div(x, x, scale行)` 真除法 → `Cast(CAST_RINT)` 直接 FP32→INT32 取整(避免 FP16→INT8 二次舍入) → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` 得 INT8;scale 存为 FP16(`Cast(CAST_NONE)`),`amax==0` 时商为零。转换指令使用 Level-2 count(repeat 包络)批量处理各行。
 
 `indexer_c8_prepare_tile` 成组搬入 BF16 行与元数据(`DataCopy`/`DataCopyPad`),K 的 trig 按 position 逐行搬运,每个 Q tile 中,每个 AIV 只读一行 trig;freqs 为 fp32 时先舍入 BF16。`indexer_c8_store_tile` 对 K 按 slot 散列写 INT8 行与精确 2 字节 FP16 scale——平坦槽位分解 `block = dest/block_size`、`offset = dest%block_size`,INT8 写 `k_cache + block*k_cache_stride + offset*dim`(`DataCopyPad`,b8 等价原语),scale 写 `k_scale_cache + block*k_scale_cache_stride + offset`(`Brcb` 散射后 2 字节 `DataCopyPad`);对 Q,每个 AIV 连续写出 16 个 head 的 Q8、scale 和 scaled weights。
 
