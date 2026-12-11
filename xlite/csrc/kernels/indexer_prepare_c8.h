@@ -390,12 +390,15 @@ public:
         Gather(statsU32, tmpU32, rowIndicesUb, 0, count);
         uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
         SetMask((int32_t)count);
+#if __NPU_ARCH__ != 3510
         Duplicate<float, false>(factorUb, 0.0f, countMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         Duplicate<float, false>(numeratorUb, static_cast<float>(quant_max), countMask, (uint8_t)1,
                                 (uint16_t)1, (uint8_t)8);
+#endif
         PipeBarrier<PIPE_V>();
         Muls<float, false>(scaleUb, statsUb, 1.0f / quant_max, countMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
+#if __NPU_ARCH__ != 3510
         // No ResetMask here: the interim consumers (CompareScalar below is
         // mask-agnostic, then scalar reads) never read the register, and the
         // next window programmer overwrites it.
@@ -403,8 +406,12 @@ public:
         // (mask-agnostic bitmap), repeat/strides unchanged.
         CompareScalar(roundedU8Ub, statsUb, 0.0f, CMPMODE::NE, (uint64_t)-1, 1,
                       UnaryRepeatParams(0, 1, 0, 8));
+#endif
+        // The V_S drain orders both the CompareScalar bitmap (220) and the scale
+        // Muls for the scaleHalf cast and the raw scalar reads below.
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+#if __NPU_ARCH__ != 3510
         // Raw UB deref: the V_S pair above orders the CompareScalar bitmap.
         uint64_t nonzero = *(reinterpret_cast<__ubuf__ uint64_t *>(this->rounded));
         nonzero &= (1ull << count) - 1;
@@ -415,15 +422,29 @@ public:
             Div(factorUb, numeratorUb, statsUb, nonzeroMask, 1,
                 BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         }
+#endif
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
         // Cast under the [0, count) window: pin it once (count <= 64) for the
-        // f32->f16 conversion, then restore the full window for the Muls loop.
+        // f32->f16 conversion, then restore the full window for the loop below.
         SetMask((int32_t)count);
         Cast<half, float, false>(scaleHalfUb, scaleUb, RoundMode::CAST_NONE, countMask, (uint8_t)1,
                                  UnaryRepeatParams(1, 1, 4, 8));
         ResetMask();
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+        // dav_c310: arch35 npu_dynamic_quant = rint(x/scale) true division; the release
+        // multiply rounds .5 quotients the other way. Zero rows broadcast 1.0 (avoids 0/0).
+        __ubuf__ float *scalePtr = this->scale;
+        for (uint32_t r = 0; r < count; ++r) {
+            float scale = scalePtr[r];
+            Duplicate<float, false>(tmpUb[r * dim], scale != 0.0f ? scale : 1.0f, fullMask,
+                                    (uint8_t)calc_repeat, (uint16_t)1, (uint8_t)8);
+        }
+        PipeBarrier<PIPE_V>();
+        Div<float, false>(xUb, xUb, tmpUb, fullMask, (uint8_t)(count * calc_repeat),
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+#else
         // Raw UB deref: the V_S pair above orders the runtime-mask Div result.
         __ubuf__ float *factorPtr = this->factor;
         for (uint32_t r = 0; r < count; ++r) {
@@ -431,6 +452,7 @@ public:
             Muls<float, false>(xUb[r * dim], xUb[r * dim], factor, fullMask, (uint8_t)calc_repeat,
                                UnaryRepeatParams(1, 1, 8, 8));
         }
+#endif
         PipeBarrier<PIPE_V>();
         // Preserve direct FP32 -> nearest INT32 rounding before INT8 packing.
         Cast<int32_t, float, false>(roundedUb, xUb, RoundMode::CAST_RINT, fullMask,
