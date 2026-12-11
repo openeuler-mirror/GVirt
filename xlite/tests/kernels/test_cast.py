@@ -70,6 +70,7 @@ def test_matmul_after_cast_up_tailburst(runtime):
     z2 = torch.empty(1024, n, dtype=torch.bfloat16)
     torch.npu.synchronize()
     matmul(runtime, xm, wm, zm)
+    torch.npu.synchronize()
     base = zm.clone()
     bad = 0
     for _ in range(40):

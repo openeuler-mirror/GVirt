@@ -91,6 +91,17 @@ pytest tests/kernels -m broken       # 选择性运行被标记的用例（显�
 for i in $(seq 5); do pytest tests/kernels || break; done   # 迁移入集前的浸泡验证
 ```
 
+安装开发依赖后，可通过 pytest-xdist 将单卡用例并行分发到多张卡。每个 worker 独占一张可见 NPU，并将该卡映射为进程内的逻辑 `npu:0`，因此现有用例及其启动的子进程无需修改设备编号：
+
+```bash
+pytest tests/kernels -n auto                  # 每张可见 NPU 启动一个 worker，按用例动态分发
+ASCEND_RT_VISIBLE_DEVICES=0,1 pytest tests/kernels -n 2   # 也可显式指定卡和 worker 数
+```
+
+`-n auto` 按可见 NPU 数而不是 CPU 数确定并行度；显式 `-n N` 时 `N` 不能超过可见 NPU 数，避免多个 worker 争用同一张卡。多卡并行只改变单卡用例的调度方式，不替代标记为 `multi_npu` 的 torchrun 用例。不传 `-n` 时仍保持原来的单进程、单卡运行方式。
+
+xdist 默认会重启崩溃的 worker，而重生 worker 的编号会超出初始设备列表；调试此类故障时可附加 `--max-worker-restart 0`，避免重生级联。`XLITE_SAVE_CASE` 在并行运行时会自动在输出路径后追加 `.<worker-id>`（例如 `.gw0`），避免多个 worker 交错写入同一个 dump 文件。
+
 单文件迁移清单（`op.py` -> `test_op.py`）：
 
 1. `git mv tests/kernels/op.py tests/kernels/test_op.py`；
