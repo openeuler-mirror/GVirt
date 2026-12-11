@@ -986,9 +986,10 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
                                                 _c.ropeHeadDim, _c.blockSizes[0]);
     // Fused-route economics for large prefill (auto_tuner): the cost model and
     // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
-    // (GatherMlaLargePrefillFusedPays).
-    const bool fusedPays =
-        GatherMlaLargePrefillFusedPays(rt._maxQueryLen, rt._maxCachedLen, topkWidth, nLocalHeads);
+    // (GatherMlaLargePrefillFusedPays; the per-part ratio is selected by
+    // rt.socName, read once in XRuntime::Init).
+    const bool fusedPays = GatherMlaLargePrefillFusedPays(rt.socName, rt._maxQueryLen,
+                                                          rt._maxCachedLen, topkWidth, nLocalHeads);
     // Route DSA to the dense (sparse gather) path only when it pays off. Below ~280
     // tokens/seq the gather overhead dominates and the dense path regresses by up to 9%
     // on short-prompt + large-batch cases (see paged vs dense perf sweep).

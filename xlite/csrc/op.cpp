@@ -2062,8 +2062,8 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
 // MLA attention without gather (see op.h): paged when the whole cached KV
 // fits one tile, flash otherwise. Large-DSA chunked prefill reaches the flash
 // route when the fused gather kernel is ineligible or the cost-model walk
-// (maxCachedLen + maxQueryLen/2) stays below the fused break-even (see
-// XLITE_GATHER_MLA_FUSED_WALK_EQUIV) -- flash's QK/SV walk the
+// (maxCachedLen + maxQueryLen/2) stays below the fused break-even (see the
+// part-specific WALK_EQUIV macros in auto_tuner.h) -- flash's QK/SV walk the
 // whole paged KV with a post-hoc topk mask, so device time grows linearly
 // with the cached length.
 void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,

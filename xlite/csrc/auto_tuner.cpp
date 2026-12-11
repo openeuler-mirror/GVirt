@@ -353,14 +353,31 @@ bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k)
     return m >= 4096 && k >= 1024 && n >= 2048;
 }
 
-bool GatherMlaLargePrefillFusedPays(uint32_t maxQueryLen, uint32_t maxCachedLen, uint32_t topkWidth,
-                                    uint32_t nLocalHeads)
+uint32_t GatherMlaFusedWalkEquiv(const std::string &socName)
+{
+    // Classifier input is XRuntime's socName member (aclrtGetSocName() read
+    // once in XRuntime::Init -- no per-op query). A single reduced-bandwidth
+    // part, not a generation: 910B4 reports "Ascend910B4" (~0.8T HBM; the
+    // measured daily-regression host). Everything else -- the full-bandwidth
+    // 93xx generation, 910B3 (same 20 cores but 1.6T), 1.8T 910Bx-class
+    // parts, an empty or unknown name -- keeps the default ratio.
+    if (socName == "Ascend910B4") {
+        return XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4;
+    }
+    return XLITE_GATHER_MLA_FUSED_WALK_EQUIV;
+}
+
+bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQueryLen,
+                                    uint32_t maxCachedLen, uint32_t topkWidth, uint32_t nLocalHeads)
 {
     // Fused pays iff the effective walk c+q/2 clears L* = WALK_EQUIV*topk/nHeads
     // (the walk length whose flash cost equals one topk materialization). See
-    // the cost-model derivation at XLITE_GATHER_MLA_FUSED_WALK_EQUIV in
-    // auto_tuner.h. At the GLM calibration point (T=2048/H=8, L*=10240): 8k/16k
-    // single-step stays flash, 32k+ single-step and chunk-2+ go fused.
+    // the cost-model derivation at the WALK_EQUIV macros in auto_tuner.h.
+    // Part-specific ratio (default/910B4 calibration anchors in
+    // auto_tuner.h). At the GLM calibration point (T=2048/H=8): the default
+    // L*=10240 -- 8k/16k single-step stays flash, 32k+ single-step and
+    // chunk-2+ go fused; 910B4 L*=19968 -- 8k/16k/32k single-step stays
+    // flash, 49k+ single-step and chunk-3+ go fused.
     // nLocalHeads == 0 (nHeads == 0 with defTpSize > 0) would SIGFPE the host
     // below; fail safe to the flash baseline instead. ForwardAttnMLAV2DsaCp
     // rejects the config, but ForwardAttnMLACommonV2's divisibility check
@@ -368,6 +385,7 @@ bool GatherMlaLargePrefillFusedPays(uint32_t maxQueryLen, uint32_t maxCachedLen,
     if (nLocalHeads == 0) {
         return false;
     }
+    uint32_t walkEquiv = GatherMlaFusedWalkEquiv(socName);
     return static_cast<uint64_t>(maxCachedLen) + static_cast<uint64_t>(maxQueryLen) / 2 >
-           static_cast<uint64_t>(XLITE_GATHER_MLA_FUSED_WALK_EQUIV) * topkWidth / nLocalHeads;
+           static_cast<uint64_t>(walkEquiv) * topkWidth / nLocalHeads;
 }
