@@ -127,7 +127,11 @@ def run_case(runtime, b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL
 
     # ---- compare ----
     tag = f"b={b} s={s} iters={sinkhorn_iters} eps={eps} hidden={merge_hidden}"
-    tol = {"post": (1e-5, 1e-3), "comb": (1e-5, 1e-3), "y": (1e-5, 1e-3)}
+    # y is bf16 out: kernel and torch NPU are two independent fp32 chains (each
+    # within ~2 ulp of fp64), so 1-ulp wobble flips the final bf16 rounding and
+    # cancellation at near-zero y amplifies it; (1e-2, 1e-2) covers any such
+    # flip (ulp/|y| <= 2^-8 < 1e-2). Cf. test_hc_pre.py's y rationale.
+    tol = {"post": (1e-5, 1e-3), "comb": (1e-5, 1e-3), "y": (1e-2, 1e-2)}
     for name, got, want in [("post", post, ref_post), ("comb", comb, ref_comb), ("y", y_out, y_ref)]:
         atol, rtol = tol[name]
         torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_act {tag} {name}")
@@ -188,7 +192,9 @@ def run_head_case(runtime, b, s, eps, merge_hidden=MERGE_HIDDEN_SMALL):
 
     # ---- compare ----
     tag = f"[head] b={b} s={s} eps={eps} hidden={merge_hidden}"
-    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-5, rtol=1e-3, msg=f"hc_act {tag} y")
+    # y bf16 tolerance: see the run_case note (independent fp32 chains, 1-ulp
+    # bf16 rounding flips; cancellation amplification at near-zero y).
+    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-2, rtol=1e-2, msg=f"hc_act {tag} y")
 
 
 @pytest.mark.parametrize("b,s,eps", HEAD_CASES, ids=[f"b{b}-s{s}" for b, s, eps in HEAD_CASES])
