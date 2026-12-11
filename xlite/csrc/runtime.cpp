@@ -10,6 +10,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <tuple>
 #include <unistd.h>
@@ -242,6 +243,38 @@ void XRuntime::ParseRuntimeEnv(void)
     }
 }
 
+XTensor &XRuntime::GetIndexerSeqPositions(size_t minEntries)
+{
+    if (_indexerSeqPositions.ptr && _indexerSeqPositions.shape[0] >= minEntries) {
+        return _indexerSeqPositions;
+    }
+    if (minEntries == 0 || minEntries > UINT32_MAX) {
+        throw std::invalid_argument("indexer identity table length must fit uint32");
+    }
+    // Runtime operations are serialized. Drain prior users before growing the cache.
+    if (_indexerSeqPositions.ptr) {
+        Synchronize();
+    }
+    std::vector<uint32_t> host(minEntries);
+    std::iota(host.begin(), host.end(), 0u);
+    size_t bytes = minEntries * sizeof(uint32_t);
+    void *ptr = nullptr;
+    CHECK_ACL(aclrtMalloc(&ptr, bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
+    XTensor replacement;
+    try {
+        CHECK_ACL(aclrtMemcpy(ptr, bytes, host.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        replacement.Init({minEntries}, INT32, ptr);
+    } catch (...) {
+        (void)aclrtFree(ptr);
+        throw;
+    }
+    std::swap(_indexerSeqPositions, replacement);
+    if (replacement.ptr) {
+        (void)aclrtFree(replacement.ptr);
+    }
+    return _indexerSeqPositions;
+}
+
 XRuntime::~XRuntime(void)
 {
     StopForwardThread();
@@ -305,6 +338,9 @@ XRuntime::~XRuntime(void)
     }
     if (_indexerHadamard.ptr) {
         (void)aclrtFree(_indexerHadamard.ptr);
+    }
+    if (_indexerSeqPositions.ptr) {
+        (void)aclrtFree(_indexerSeqPositions.ptr);
     }
     if (hcclEndEv) {
         (void)aclrtDestroyEvent(hcclEndEv);
@@ -1113,6 +1149,21 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     // Decode only when every request has cache and this step is a single token.
     _linearDecodeStep = allCached && !anyMultiToken && batch > 0;
     _cachedLensHost = cachedLens;
+
+    _indexerQueryRowBounds.clear();
+    static const bool shardIndexer =
+        isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
+    if (shardIndexer && !IsDummyRuntime() && !_linearDecodeStep && defDpSize == 1 &&
+        _tpSize > 1 && _tpSize <= 8 && indexKpoolCompress && indexKpool > 1) {
+        aclmdlRICaptureStatus status;
+        aclmdlRI capture = nullptr;
+        // A captured prefill would freeze the host cost split while KV lengths
+        // change on replay. Leave captured graphs on the replicated route.
+        if (aclmdlRICaptureGetInfo(stream, &status, &capture) == ACL_SUCCESS &&
+            status == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
+        }
+    }
 
     if (batchedTokens == 0 || batchedTokens > maxBatchedTokens) {
         throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +

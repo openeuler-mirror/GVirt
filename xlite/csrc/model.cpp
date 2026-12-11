@@ -1573,27 +1573,96 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     XTensor &indexKCache = layerCache[2];
     XTensor *tailCache = hasTail ? &layerCache[3] : nullptr;
     uint32_t m = hiddenState.shape[0];
+    if (rt._hostLens.size() != rt._batch || rt._cachedLensHost.size() != rt._batch) {
+        throw std::runtime_error(
+            "ForwardAttnIndexerKpool: host lens not populated; PrepareAttn must run first");
+    }
+    uint64_t maxKvLen = 0;
+    for (uint32_t i = 0; i < rt._batch; ++i) {
+        maxKvLen = std::max(maxKvLen,
+                           uint64_t(rt._hostLens[i]) + rt._cachedLensHost[i]);
+    }
+    const bool selectTopk = hasTail && maxKvLen > _c.indexTopK;
+    static const bool shardIndexer =
+        isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
+    const bool pureTp = _c.defDpSize == 1 && !_c.enableDsaCp &&
+                        _c.defTpSize > 1 && _c.defTpSize <= 8 &&
+                        _c.indexKpool == 4 && _c.indexTopK == 2048;
+    // Account for a future long-context exchange in the allocator dry run,
+    // even when this planning step has no cached history yet. Query scratch is
+    // released before the real exchange, so the two peaks do not overlap.
+    if (shardIndexer && pureTp && rt.IsDummyRuntime() && m >= 1024 * _c.defTpSize) {
+        uint32_t cap = std::min(m, 2 * ((m + _c.defTpSize - 1) / _c.defTpSize));
+        auto &send = rt.GetTensor({cap, 512}, INT32, DBG_LOC);
+        auto &gathered = rt.GetTensor({cap * _c.defTpSize, 512}, INT32, DBG_LOC);
+        rt.PutTensor(gathered);
+        rt.PutTensor(send);
+    }
+    const auto &bounds = rt._indexerQueryRowBounds;
+    const bool shardQueries = selectTopk && pureTp && !rt._linearDecodeStep &&
+                              bounds.size() == _c.defTpSize + 1 && bounds.back() == m;
+    const uint32_t rank = _rankId % _c.defTpSize;
+    const uint32_t queryBegin = shardQueries ? bounds[rank] : 0;
+    const uint32_t queryEnd = shardQueries ? bounds[rank + 1] : m;
+    const uint32_t queryRows = queryEnd - queryBegin;
     // Indexer q = wq_b(qr); wq_b is replicated (full nHeads), so no TP shard on heads.
-    XTensor &q = rt.GetTensor({m, _c.indexNHeads * _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
-    ForwardLinear(rt, layer, attnNormQc, indexQB, q);
-    // k path: wk(x) -> k_norm -> k. Indexer weights are bound fp32, so the matmul takes
-    // the bf16-in/fp32-weight path with fp32 accumulation; k_norm is bf16-in/fp32-out.
+    XTensor *q = nullptr;
+    if (selectTopk) {
+        q = &rt.GetTensor({queryRows, _c.indexNHeads * _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
+        auto queryInput = DsaCpTensorRows(attnNormQc, queryBegin, queryEnd);
+        ForwardLinear(rt, layer, queryInput, indexQB, *q);
+    }
+    // All three FP32 projections consume the same BF16 hidden rows. Keep the
+    // conversion alive across them instead of materializing it in each Matmul.
+    XTensor *projectionInput = &hiddenState;
+    XTensor empty;
+    if (m != 0 && hiddenState.dtype == BF16 &&
+        indexWK[layer].dtype == FP32 && indexKpoolGate[layer].dtype == FP32 &&
+        (!selectTopk || indexWeightsProj[layer].dtype == FP32) &&
+        !indexWK[layer].nz && !indexKpoolGate[layer].nz &&
+        (!selectTopk || !indexWeightsProj[layer].nz)) {
+        projectionInput = &rt.GetTensor(hiddenState.shape, FP32, DBG_LOC);
+        XliteOpCastUp(rt, hiddenState, empty, *projectionInput);
+    }
+    auto project = [&](XTensor &weight, XTensor &out, bool queryOnly = false) {
+        auto input = DsaCpTensorRows(*projectionInput, queryOnly ? queryBegin : 0,
+                                   queryOnly ? queryEnd : m);
+        if (projectionInput == &hiddenState || out.dtype == FP32) {
+            XliteOpMatmul(rt, input, weight, out);
+        } else {
+            // Preserve the WK/weights BF16 rounding before LayerNorm/scaling.
+            XTensor &fp32Out = rt.GetTensor(out.shape, FP32, DBG_LOC);
+            XliteOpMatmul(rt, input, weight, fp32Out);
+            XliteOpCastDown(rt, fp32Out, out, empty);
+            rt.PutTensor(fp32Out);
+        }
+    };
+    // k path: wk(x) -> k_norm -> k. Indexer weights are bound fp32 (native
+    // process_weights_after_loading casts wk/weights_proj/gate to fp32), so the
+    // three projections retain FP32 accumulation and share the input cast;
+    // k_norm is a bf16-in/fp32-out LayerNorm (native computes k in fp32).
     XTensor &wkOut = rt.GetTensor({m, _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
     // Indexer weights are bound fp32/ND (native casts wk/gate/weights_proj to fp32);
     // do NOT forward global weightNZ — it faults on ND fp32 (see ForwardAttnCXACommon).
-    XliteOpMatmul(rt, hiddenState, indexWK[layer], wkOut);
+    project(indexWK[layer], wkOut);
     XTensor &k = rt.GetTensor({m, _c.indexHeadDim}, FP32, DBG_LOC);
     XliteOpLayerNorm(rt, wkOut, indexKNorm[layer], indexKNormBias[layer], k, _c.normEps,
                      _c.indexHeadDim);
     rt.PutTensor(wkOut);
     // gate path: kpool_compress_gate(x) in fp32 (native: x.float() @ W_f32).
     XTensor &gate = rt.GetTensor({m, _c.indexHeadDim}, FP32, DBG_LOC);
-    XliteOpMatmul(rt, hiddenState, indexKpoolGate[layer], gate);
+    project(indexKpoolGate[layer], gate);
     // weights = weights_proj(x) cast to the query dtype (native semantics), then
     // scaled by (n_heads ** -0.5).
-    XTensor &weights = rt.GetTensor({m, _c.indexNHeads}, hiddenState.dtype, DBG_LOC);
-    XliteOpMatmul(rt, hiddenState, indexWeightsProj[layer], weights);
-    XliteOpMuls(rt, weights, 1.0f / std::sqrt(static_cast<float>(_c.indexNHeads)), weights);
+    XTensor *weights = nullptr;
+    if (selectTopk) {
+        weights = &rt.GetTensor({queryRows, _c.indexNHeads}, hiddenState.dtype, DBG_LOC);
+        project(indexWeightsProj[layer], *weights, true);
+        XliteOpMuls(rt, *weights, 1.0f / std::sqrt(static_cast<float>(_c.indexNHeads)), *weights);
+    }
+    if (projectionInput != &hiddenState) {
+        rt.PutTensor(*projectionInput);
+    }
 
     // 4-token sliding-window softmax compress into the paged pool cache + tail ring spill.
     // The kernels derive all bookkeeping from standard metadata: pooled write slot =
@@ -1607,41 +1676,65 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     rt.PutTensor(k);
     rt.PutTensor(gate);
 
-    // Shared IndexerTopK in pool space: kCache rows are pooled entries, topK is in pool
-    // units, packTail expands pools to tokens + PKI tail. Gate on actual KV length
-    // (cachedLens + lens), not block-table capacity.
-    uint32_t maxKvLen = 0;
-    if (rt._hostLens.size() != rt._batch || rt._cachedLensHost.size() != rt._batch) {
-        throw std::runtime_error(
-            "ForwardAttnIndexerKpool: host lens not populated; PrepareAttn must run first");
-    }
-    for (uint32_t i = 0; i < rt._batch; ++i) {
-        maxKvLen = std::max(maxKvLen, rt._hostLens[i] + rt._cachedLensHost[i]);
-    }
-    bool isLong = maxKvLen > _c.indexTopK;
-    if (!isLong || !_c.indexKpoolCompress || _c.indexKpool <= 1) {
+    // Sparse selection via the shared IndexerTopK in compressed-block (pool) space:
+    // kCache rows are kpool-token pooled entries, topK is in pool units, packTail
+    // expands each selected pool to its kpool tokens + the PKI causal tail
+    // (width = topK + kpool - 1, native glm5_next_lightning_indexer contract).
+    // Gate on the actual KV length (cachedLens + lens), not the block table
+    // capacity; short sequences take the full-attention path.
+    if (!selectTopk) {
         rt.dsaPerLayerTopk = nullptr;
-        rt.PutTensor(q);
-        rt.PutTensor(weights);
         return;
     }
     // Pack-tail pitch is allocated and pre-filled (-1) in InitAttn.
     uint32_t poolTopK = _c.indexTopK / _c.indexKpool;
     rt._dsaTopkBuffer.View({m, rt._dsaTopkStride});
     rt.dsaPerLayerTopk = &rt._dsaTopkBuffer;
-    q.View({m, _c.indexNHeads, _c.indexHeadDim});
+    q->View({queryRows, _c.indexNHeads, _c.indexHeadDim});
+    XTensor *starts = &rt._attnQueryStartLoc;
+    XTensor *lens = &rt._attnLens;
+    XTensor *cached = &rt._attnCachedLens;
+    XTensor *mapping = nullptr;
+    XTensor *output = &rt._dsaTopkBuffer;
+    uint32_t cap = queryRows;
+    if (shardQueries) {
+        starts = &rt.GetTensor({rt._batch + 1}, INT32, DBG_LOC);
+        lens = &rt.GetTensor({rt._batch}, INT32, DBG_LOC);
+        cached = &rt.GetTensor({rt._batch}, INT32, DBG_LOC);
+        mapping = &rt.GetTensor({1}, INT32, DBG_LOC);
+        XliteOpDsaCpMetadata(rt, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens,
+                             *starts, *lens, *cached, *mapping, rt._batch, queryBegin, queryEnd);
+        for (uint32_t r = 0; r < _c.defTpSize; ++r) {
+            cap = std::max(cap, bounds[r + 1] - bounds[r]);
+        }
+        output = &rt.GetTensor({cap, poolTopK}, INT32, DBG_LOC);
+        CHECK_ACL(aclrtMemsetAsync(output->ptr, output->bytes, 0xff, output->bytes, rt.stream));
+    }
     auto &scores = rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
                                 hiddenState.dtype, DBG_LOC);
-    auto &lastTopk = rt.GetTensor({m, 2 * poolTopK}, INT32, DBG_LOC);
-    XliteOpIndexerTopK(rt, q, indexKCache, weights, scores, lastTopk, _dsaSeqPositions,
-                       rt._dsaTopkBuffer, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens,
+    auto &lastTopk = rt.GetTensor({queryRows, 2 * poolTopK}, INT32, DBG_LOC);
+    XliteOpIndexerTopK(rt, *q, indexKCache, *weights, scores, lastTopk, _dsaSeqPositions,
+                       *output, *starts, *lens, *cached,
                        rt._attnBlockTables[0], _sync, _c.indexNHeads, _c.indexHeadDim,
                        _c.blockSizes[1], rt._batch, poolTopK, 0, XTensor(), _c.indexKpool,
-                       rt._indexerKvSplit, rt._indexerQTile, /*packTail=*/1, /*reluQk=*/0);
+                       rt._indexerKvSplit, rt._indexerQTile,
+                       /*packTail=*/shardQueries ? 0 : 1, /*reluQk=*/0);
     rt.PutTensor(lastTopk);
     rt.PutTensor(scores);
-    rt.PutTensor(q);
-    rt.PutTensor(weights);
+    rt.PutTensor(*q);
+    rt.PutTensor(*weights);
+    if (shardQueries) {
+        rt.PutTensor(*mapping);
+        rt.PutTensor(*cached);
+        rt.PutTensor(*lens);
+        rt.PutTensor(*starts);
+        auto &gathered = rt.GetTensor({cap * _c.defTpSize, poolTopK}, INT32, DBG_LOC);
+        XliteOpAllGather(rt, *output, gathered, TP, true, DBG_LOC);
+        XliteOpIndexerExpandPoolTopk(rt, gathered, rt._attnPosition, _dsaSeqPositions,
+                                     rt._dsaTopkBuffer, bounds, cap);
+        rt.PutTensor(gathered);
+        rt.PutTensor(*output);
+    }
 }
 
 // V4.1 role predicates: empty v41Roles ⇒ V4 ratio-driven path (byte-identical). When

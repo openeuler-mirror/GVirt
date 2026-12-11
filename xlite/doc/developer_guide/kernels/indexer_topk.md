@@ -1,5 +1,61 @@
 # indexer_topk
 
+## GLM short contexts and TP query rows
+
+`ForwardAttnIndexerKpool` checks the maximum actual request KV length before
+projecting queries. When every request fits `indexTopK`, it skips Q_B and
+head-weight projection/scaling. WK, key norm, gate and pooled KV/tail writes
+still process all input rows, preserving the history needed by later steps.
+This optimization is automatic and does not change the query dtype.
+
+`XLITE_INDEXER_TP_SHARD=1` enables the experimental long-prefill route for pure
+TP2–TP8, DP1, GLM pool4/top2048, with DSA-CP disabled. `PrepareAttn` computes a
+contiguous cost-balanced row split once per step from host lengths/history.
+It requires at least 1024 rows per rank on average and 16M pooled candidates
+in total. Decode, captured graphs and small steps retain the replicated route.
+
+Each rank projects/scans only its query rows; full WK/gate/cache writes remain
+replicated. AllGather exchanges 512 INT32 pool ids per padded row, rather than
+the expanded 2176 columns. `indexer_expand_pool_topk` removes rank padding,
+expands each pool to four token ids, and restores the original causal tail and
+`-1` padding locally. The attention-facing output remains `[T,2176]`.
+
+The maximum exchange row capacity is capped at twice an equal-row split;
+highly skewed histories use uniform row boundaries if the cost split exceeds
+this cap. Dummy memory planning reserves send/receive storage separately from
+projection/scoring scratch, which is released before the exchange. This route
+is opt-in until TP8 full-model timing is checked; two-card gains are not an
+end-to-end TTFT prediction.
+
+## GLM indexer query projection dtype
+
+Native GLM `wq_b` projects BF16 `[T,1536]` through BF16 `[4096,1536]` to BF16
+queries. Older adapters promote this weight to FP32 along with the three
+key/gate/head-weight projections. During GLM model initialization on 910B /
+910_93, an FP32 ND query weight is restored to BF16 only if it roundtrips
+through BF16 exactly and `XLITE_INDEXER_QB_BF16=1` is set before model loading.
+This precision-changing candidate is disabled by default pending real-model
+activation/generation acceptance. The model binding owns the replacement; the original
+caller tensor is unchanged. Non-lossless FP32 and quantized weights keep their
+existing path. No new kernel or per-forward conversion is introduced.
+
+This removes the query input/output FP32 casts and selects the existing BF16
+MatMul, which accumulates in FP32. Reduction order may change, so query outputs
+and downstream top-k must be checked rather than assuming bitwise equality.
+The WK, kpool gate and head-weight FP32 contracts remain unchanged.
+
+## GLM kpool 的投影输入复用
+
+模型的 `ForwardAttnIndexerKpool` 在 BF16 hidden 输入、WK/gate/weights 三组权重均为
+FP32 ND 时，只转换一次 hidden，并由三个原有 FP32 MatMul 共享该输入。
+WK 输出仍先舍入到 BF16，再执行 LayerNorm；weights 输出仍先舍入到 BF16，再进行
+head scaling；gate 保留 FP32。query 投影、cache 压缩和 top-k 的计算语义保持不变。
+其他输入和权重配置继续使用原有投影路径，无需新增环境变量或 kernel。
+
+共享输入在三个投影完成后归还运行时 tensor pool。T=8192、hidden=4096 时，这个
+FP32 buffer 为 128 MiB；它延长了单次转换结果的生命周期，内存规划必须按完整
+Indexer 准备链测量，不能仅凭转换次数减少就推断峰值内存下降。
+
 ## 功能概述
 
 DSA indexer 的核心融合算子:在单个 kernel 内完成"indexer 得分计算 + topk 选取"(AIC 算分数、AIV 做 topk)。分核采用**混合策略,由 host 在算子下发前决策**(`csrc/auto_tuner.cpp` 的 `PickIndexerKvSplit`,模型路径在 `XRuntime::PrepareAttn` 每个 forward 执行一次,结果存 `rt._indexerKvSplit`,经 `uint8_t kvSplit` launch 参数传入 kernel):稀疏 query tile 数达到 block 数一半时(`kvSplit=0`),一个 (batch, query tile) 任务整体归属一个 block,该 block 串行走完该 tile 的所有 KV tile,AIC 每算完一个 KV tile 的 scores 通知本 block 的 AIV,各 block 之间完全解耦;tile 数不足 block 数一半时(`kvSplit=1`,典型如少 batch 长 cache 的 decode),退回 (tile, chunk) 粒度平铺分核 + 跨核接力,让空闲 block 也参与并把 chunk 间的 AIC/AIV 流水摊到多核。数学语义(见 `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init` 注释块 `scores = k * q` 与测试 `tests/kernels/test_indexer_topk.py` 的 `run_case` 参考实现,关键字 `torch.einsum("chd,td->cht"` / `scores.clamp(min=0)`):
@@ -20,6 +76,18 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 **packTail 契约**(`packTail=1`,GLM-5.3 HYBRID_KDA kpool 压缩路径,复刻 native `glm5_next_lightning_indexer` 行布局):此时 `topK` 参数以**池数**传入(`DIV_ROUND_UP(indexTopK, indexKpool)`),kernel 把每个选中压缩块索引展开为 `kpool` 个连续 token 槽索引,并追加当前池未满部分的 PKI 因果尾部(`kpool-1` 列),行宽 = `topK*kpool + kpool-1`;每行按 `outStride`(行宽向上对齐到 `TOPK_RUN_ALIGN=128` 个 uint32 槽,即 512B)定距写入 `topkIndices`,`topkIndices.shape[1]` 必须等于 `outStride`(host 校验,`csrc/op.cpp` 的 `XliteOpIndexerTopK`)。逻辑行宽之后的 padding 列由 kernel 写 `0xFFFFFFFF`(读作 -1),被下游 attention softmax 的 range mask 过滤;GLM-5.3 典型为 `outWidth=2051`、`outStride=2176`。稠密默认行不再是纯模板 `0...topK-1`:每行尾部 `kpool-1` 列需 patch 当前池 tail token 位置(单模板 UB 整行复制 + `RestorePrevTail`/`BuildTail` 恢复被覆写的模板 lane,见 `csrc/kernels/indexer_topk.h` 的 `StoreDefaultTopkRows`/`BuildTail`)。`reluQk=0` 跳过 per-head ReLU——GLM-5.3 indexer scores 是线性 qbar 聚合,无 DSA 的 ReLU 截断。用例 `tests/kernels/test_indexer_topk_pack_tail.py`。
 
 ## 输入输出参数
+
+### GLM prefill score 批量搬出
+
+BF16、32 heads、head_dim=128、compress_ratio=4、packTail开启、candidateMode=0且当前query task多于1行时，score使用4行一组的批量NZ→ND搬出。每个query仍按原来的顺序完成QK、BF16转换和head加权GEMM；每行的有效score保存在一个独立的物理`16×128` FP32 L0C槽位中，只有首行有效。凑满4行或到达query task尾部后，一次Fixpipe按原GM行距写出这些独立矩阵，不合并不同请求或task。
+
+两组score bank交替使用，占64 KiB L0C；QK双缓冲占32 KiB，合计96 KiB。`FIX_M`事件4/5保护score bank从搬出到复用，既有QK/score事件0..3继续用于原路径。最后一个不足4行的组仅搬出有效矩阵；批量搬出后恢复单矩阵NZ2ND配置，所有score完成后才发出原有AIC→AIV通知。GM score布局、workspace和公开参数保持不变。
+
+单query task（包括decode）、其他dtype/head维度以及candidate路径使用原逐行搬出。没有新增服务环境变量。默认索引模板输出不经过score计算，因此短上下文高并发的这部分开销不会由本优化解决。
+
+blueMc 910B4-1上，使用预分配工作区、相同Q/K/weights/页表、q_tile=24和三轮交错设备kernel计时：B1/Q8192/prefix57344由10.446 ms降到9.293 ms，约降时11.0%；同条件原生PoolKeyIndexer为11.733 ms。该数字只覆盖indexer kernel，不是模型TTFT；XLite GLM的`relu_qk=0`与原生固定ReLU存在计分语义差异，对照数据应注明此区别。独立接口的seqPositions缓存收益也应单列，不计入本内核收益。
+
+正确性回归见`test_indexer_topk_score_batch.py`：覆盖分组尾部、KV分块、混合请求及kv_split，利用单query原路径逐位验证多query结果，并以CPU参考检查选中池质量、因果尾部和padding。
 
 Python 侧调用(`tests/kernels/test_indexer_topk.py`,两种 `kv_split` 全用例覆盖;模型路径由 PrepareAttn 自动决策,standalone 由调用方显式选择):
 

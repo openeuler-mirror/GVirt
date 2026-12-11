@@ -244,6 +244,8 @@ public:
     int InitTensorPool(size_t sizeMB);  // legacy: fixed default buffer size
     int InitTensorPool(size_t sizeMB, const CommMsgBytes &msgBytes);
     XTensor &GetTensor(std::vector<size_t> shape, enum XDtype dtype, DebugSrcLoc loc);
+    // Standalone indexer binding cache; model forwards already own their identity table.
+    XTensor &GetIndexerSeqPositions(size_t minEntries);
     void InitIndexerHadamard();
     void PutTensor(XTensor &t);
     bool TensorInPool(XTensor &t);
@@ -358,6 +360,9 @@ public:
     // Host-side: true when this step is decode (seqlen==1 and all cached_lens>0).
     // Avoids D2H sync via GetFirstAttnPosition in every linear layer.
     bool _linearDecodeStep = false;
+    // Optional cost-balanced GLM indexer query slices; shared by all layers of
+    // this step. Cache writes still use full-batch attention metadata.
+    std::vector<uint32_t> _indexerQueryRowBounds;
     // Per-layer GDN kernel operands, derived zero-copy in XRuntime::PrepareAttn from the
     // family metadata (blockTables[1..] state pages, queryStartLoc, cachedLens); full-attention
     // layer entries stay default-constructed. Indexed by model layer.
@@ -473,6 +478,9 @@ protected:
     bool _fwdAccepting = true;
     bool _fwdEnabled = false;
     bool _fwdSubscribed = false;
+
+private:
+    XTensor _indexerSeqPositions;
 };
 
 class XDummyRuntime : public XRuntime

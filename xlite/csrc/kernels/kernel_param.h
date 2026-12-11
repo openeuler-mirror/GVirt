@@ -89,6 +89,12 @@ enum class NormKind {
 // prefill / mixed) are host-side overrides, still <= this macro.
 #define MAX_INDEXER_Q_TILE_LEN 24
 #define MAX_INDEXER_KV_TILE_LEN 4096
+// Rows of index-KV aggregated into one QK mmad / one score write. The score
+// write (L0C->GM fixpipe) drains PIPE_FIX on every call, so its cost scales
+// with the number of calls, not bytes; 128 rows amortise 4 index pages per
+// flush. Must be a multiple of the index page size at the call sites (the
+// cube loop uses floor(INDEXER_QK_ROWS / blockSize) pages per chunk).
+#define INDEXER_QK_ROWS 128
 #define INDEXER_C8_TILE_ROWS 32
 #define QUANT_CACHE_C8_MAX_DIM 4096
 #define QUANT_Q_C8_MAX_DIM 4096

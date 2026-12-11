@@ -933,6 +933,23 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                     // k_norm; kpool gate+ape.
                     InitMatmulWeight("indexQB", indexQB, noQuant, noQuant, noQuant, noQuant,
                                      _model->indexQB, i, false, tpRank);
+                    // Native wq_b is BF16. Older adapters promote every indexer
+                    // weight to FP32, including this ordinary BF16 projection.
+                    // Undo only exact upcasts once, before graph capture/forward.
+                    // Opt-in: default off, so the FP32 binding path is unchanged.
+                    at::Tensor &qb = indexQB[i];
+                    if (isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_QB_BF16")) &&
+                        qb.scalar_type() == at::kFloat && qb.is_contiguous() &&
+                        !_model->indexQB[i].weight.nz && qb.dim() == 2 &&
+                        qb.size(0) == static_cast<int64_t>(c.indexNHeads) * c.indexHeadDim &&
+                        qb.size(1) == c.qLoraRank) {
+                        at::Tensor cpu = qb.to(at::kCPU);
+                        at::Tensor bf16 = cpu.to(at::kBFloat16);
+                        if (at::equal(cpu, bf16.to(at::kFloat))) {
+                            qb = bf16.to(qb.device());
+                            InitXTensor(_model->indexQB[i].weight, qb, DBG_LOC);
+                        }
+                    }
                     InitXTensor(_model->indexWK[i], indexWK[i], DBG_LOC);
                     InitXTensor(_model->indexWeightsProj[i], indexWeightsProj[i], DBG_LOC);
                     InitXTensor(_model->indexKNorm[i], indexKNorm[i], DBG_LOC);
@@ -3663,20 +3680,10 @@ void IndexerTopK(XRuntime &rt, at::Tensor &q, at::Tensor &kCache, at::Tensor &we
     uint32_t maxNumBlock =
         SliceBlockTableToLens(_blockTables, _lens, _cachedLens, blockSize, compressRatio);
     // generate the identity index table (0..max(maxSeqLen,topK)-1)
-    XTensor seqPositions;
-    std::vector<uint32_t> host;
     size_t maxSeqLen = static_cast<size_t>(blockSize) * maxNumBlock;
     maxSeqLen = INIT_MIN_SEQ_POS > maxSeqLen ? INIT_MIN_SEQ_POS : maxSeqLen;
     size_t len = maxSeqLen > topK ? maxSeqLen : topK;
-    size_t size = len * sizeof(uint32_t);
-    host.resize(len);
-    for (uint32_t i = 0; i < len; i++) {
-        host[i] = i;
-    }
-    void *ptr;
-    CHECK_ACL(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
-    CHECK_ACL(aclrtMemcpy(ptr, size, host.data(), size, ACL_MEMCPY_HOST_TO_DEVICE));
-    seqPositions.Init({len}, INT32, ptr);
+    XTensor &seqPositions = rt.GetIndexerSeqPositions(len);
 
     XTensor &scores =
         rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
@@ -3694,7 +3701,6 @@ void IndexerTopK(XRuntime &rt, at::Tensor &q, at::Tensor &kCache, at::Tensor &we
     rt.PutTensor(sync);
     rt.PutTensor(lastTopk);
     rt.PutTensor(scores);
-    (void)aclrtFree(seqPositions.ptr);
 }
 
 void Muls(XRuntime &rt, at::Tensor &input, float scale, at::Tensor &output, uint32_t calcOffset = 0,
