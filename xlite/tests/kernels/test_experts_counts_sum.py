@@ -41,6 +41,13 @@ from xlite._C import bench_empty, experts_counts_sum
 # reviewer's 384-expert ep16 scenario.
 CROSS_BLOCK_SHAPES = [(160, 8), (160, 16), (256, 8), (256, 16), (384, 16)]
 
+# The shape envelope XliteOpExpertsCountsSum enforces at the host (issue
+# #45): component bounds from csrc/kernels/kernel_param.h, mirrored here
+# because the constants live in C++ (the envelope_reject cases pin them
+# too).
+ENVELOPE_MAX_EXPERTS = 384
+ENVELOPE_MAX_EP_SIZE = 120
+
 STRESS_ITERS = 200
 
 
@@ -54,17 +61,35 @@ def _same_block_shapes(blocks):
 
     ep_size == blocks is the exact boundary (ep_size < GetBlockNum() is
     false at equality, so phase2Block picks block 0); ep_size above it is
-    the issue #45 regime, sized to at least 64 as in the issue report
-    (64 >= the 910B count of 48). The 120-rank shape hugs the shape
-    envelope corner (n_routed_experts <= 384, ep_size <= 120, issue #45):
-    three-row blocks (two consecutive loop-carried handoffs per block) and
-    the highest tested occupancy of the isolated layout (~176KB of the
-    192KB budget, 120 >= the 910B count of 48). n_routed_experts follows
-    the kernel's divisibility contract (n_routed_experts % ep_size == 0).
+    the issue #45 regime, sized to at least 64 as in the issue report.
+    Every n_routed_experts keeps the kernel's divisibility contract
+    (n_routed_experts % ep_size == 0). The launch block count is
+    per-architecture (48 on 910B, 72 on the 950PR A5), so each derived
+    component is clamped into the host envelope n_routed_experts <=
+    ENVELOPE_MAX_EXPERTS and ep_size <= ENVELOPE_MAX_EP_SIZE (issue #47:
+    the raw multiplier of 5 derived 400 experts from the A5's 72 blocks
+    and tripped the host fail-fast instead of the kernel): a multiplier
+    degrades to the largest factor that keeps the shape inside the
+    envelope, and ep_hi saturates at the bound. The clamps are no-ops
+    wherever the raw derivation already fits — 910B's 48 blocks keep
+    (240, 48) and (256, 64) — while the fixed 120-rank shape keeps
+    carrying the envelope-corner coverage regardless of the block count:
+    three-row blocks (two consecutive loop-carried handoffs per block)
+    and the highest tested occupancy of the isolated layout (~176KB of
+    the 192KB budget). With more than ENVELOPE_MAX_EP_SIZE blocks the
+    same-block regime is unreachable inside the envelope at all (its
+    ep_size >= blocks would exceed the bound), so this skips instead of
+    deriving an out-of-envelope shape.
     """
-    ep_hi = max(64, blocks + 8)
-    n_hi = 256 if 256 % ep_hi == 0 else ep_hi * 5
-    return [(blocks * 5, blocks), (n_hi, ep_hi), (360, 120)]
+    if blocks > ENVELOPE_MAX_EP_SIZE:
+        pytest.skip(
+            f"same-block regime unreachable inside the envelope: its "
+            f"ep_size >= blocks={blocks} would exceed ep_size <= {ENVELOPE_MAX_EP_SIZE}"
+        )
+    ep_hi = min(max(64, blocks + 8), ENVELOPE_MAX_EP_SIZE)
+    n_hi = 256 if 256 % ep_hi == 0 else ep_hi * min(5, ENVELOPE_MAX_EXPERTS // ep_hi)
+    n_edge = blocks * min(5, ENVELOPE_MAX_EXPERTS // blocks)
+    return [(n_edge, blocks), (n_hi, ep_hi), (360, ENVELOPE_MAX_EP_SIZE)]
 
 
 def _run_once(runtime, n_routed_experts, ep_size):
