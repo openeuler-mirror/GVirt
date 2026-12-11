@@ -132,6 +132,7 @@ class ModelArgs:
     index_full_mask: list[bool] | None = None
     # Per-runtime-layer Indexer C8 mask.
     index_c8_mask: list[bool] | None = None
+    sfa_c8_mask: list[bool] | None = None
     # the raw model config path
     config_path: Path | None = None
 
@@ -157,6 +158,8 @@ class ModelArgs:
         assert len(self.index_full_mask) == self.n_layers, "indexer mask length mismatch"
         self.index_c8_mask = self.index_c8_mask or [False] * self.n_layers
         assert len(self.index_c8_mask) == self.n_layers, "index_c8_mask length mismatch"
+        self.sfa_c8_mask = self.sfa_c8_mask or [False] * self.n_layers
+        assert len(self.sfa_c8_mask) == self.n_layers, "sfa_c8_mask length mismatch"
 
 
 class ParallelEmbedding(nn.Module):
@@ -1535,6 +1538,8 @@ class DeepSeek_V3(nn.Module):
         )
         if any(args.index_c8_mask) and (args.model_type != "glm5" or forward_backend != "xlite"):
             raise ValueError("LI-C8 currently requires the XLite GLM-5.1 path")
+        if any(args.sfa_c8_mask) and (args.model_type != "glm5" or forward_backend != "xlite"):
+            raise ValueError("SFA-C8 requires the XLite GLM-5.1 path")
 
         static_quant_weights = ("q_a_proj", "kv_a_proj_with_mqa", "wq_b", "wo")
 
@@ -1950,6 +1955,7 @@ class DeepSeek_V3(nn.Module):
             config.index_rope_interleaved = args.indexer_rope_interleave
             config.index_full_mask = args.index_full_mask
             config.index_c8_mask = args.index_c8_mask
+            config.sfa_c8_mask = args.sfa_c8_mask
             config.attn_type = AttnDSA
 
         global xlite_model
@@ -2180,14 +2186,14 @@ class DeepSeek_V3(nn.Module):
             )
             self.xlite_kv_cache = []
             kv_size = 0
-            for mask, c8 in zip(index_mask, args.index_c8_mask):
+            for mask, c8, sfa_c8 in zip(index_mask, args.index_c8_mask, args.sfa_c8_mask):
                 cache = [
                     torch.zeros(
                         block_num,
                         block_size,
                         head_num,
                         args.kv_lora_rank,
-                        dtype=torch.get_default_dtype(),
+                        dtype=torch.int8 if sfa_c8 else torch.get_default_dtype(),
                         device="npu",
                     ),
                     torch.zeros(
@@ -2211,6 +2217,14 @@ class DeepSeek_V3(nn.Module):
                 ]
                 if c8:
                     cache.append(torch.zeros(block_num, block_size, 1, 1, dtype=torch.float16, device="npu"))
+                if sfa_c8:
+                    if not c8:
+                        cache.append(torch.empty(0, dtype=torch.float16, device="npu"))
+                    cache.append(
+                        torch.zeros(
+                            block_num, block_size, 1, args.kv_lora_rank // 128, dtype=torch.float32, device="npu"
+                        )
+                    )
                 kv_size += sum(t.numel() * t.element_size() for t in cache if t is not _dummy)
                 self.xlite_kv_cache.append(tuple(cache))
         return kv_size
