@@ -19,6 +19,22 @@ GLM-5 系列（`model_type=glm_moe_dsa`，HF 架构 `GlmMoeDsaForCausalLM`）在
 
 源码入口：[`csrc/model.cpp`](../../../csrc/model.cpp) `XModel::Forward` → `ForwardEmbedAndLayers`。
 
+## SFA-C8 模型接入
+
+`ModelConfig.sfa_c8_mask` 按运行时层选择主 KV 缓存精度，空列表关闭；与
+`index_c8_mask`（LI-C8）独立。开启层的缓存为
+`(INT8 K, BF16 PE, Indexer K, Indexer scale, FP32 K scale)`，未开启 LI-C8 时
+Indexer scale 使用空张量占位。K 每 token、每 128 维一组量化，PE 不量化。
+
+写入复用融合 `XliteOpMlaPrepare`。读取暂不依赖 C8 Gather-MLA 融合核：短 query
+满足原 Gather 路由时先按 Top-K 收集并反量化，再调用 MLA Dense；其他情况先为每个
+请求展开 BF16 K/PE，再调用普通 MLA 或 Flash MLA，保留 Top-K 掩码。非 C8 路由不变。
+展开缓冲会增加临时显存，DummyRun 同时覆盖短 query Gather 和多请求 Prefill 展开。
+
+当前仅接入 DSA 的常规 TP 路径，暂不支持 `enable_dsa_cp` 与 SFA-C8 同时开启。
+`tests/models/deepseek_v3.py` 的 `ModelArgs.sfa_c8_mask` 可用于 XLite GLM-5.1 模型测试；
+此配置不自动接通 vLLM-Ascend Runner 的缓存适配。
+
 ## 图例与记号
 
 图例（节点形状与配色、箭头语义）统一见 [图示规范](../../conventions/diagram_conventions.md) §4，本文各节 mermaid 图内的 classDef 与规范一致。

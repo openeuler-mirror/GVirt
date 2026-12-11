@@ -183,6 +183,15 @@ void XModel::Init(void)
         }
     }
 
+    if (!_c.sfaC8Mask.empty()) {
+        if (_c.attnType != XMODEL_ATTN_DSA || _c.sfaC8Mask.size() < _c.nLayers) {
+            throw std::invalid_argument("sfaC8Mask must cover every DSA runtime layer");
+        }
+        if (_c.enableDsaCp && std::any_of(_c.sfaC8Mask.begin(), _c.sfaC8Mask.begin() + _c.nLayers,
+                                          [](bool v) { return v; })) {
+            throw std::invalid_argument("SFA-C8 does not yet support DSA context parallelism");
+        }
+    }
     if (_c.attnType == XMODEL_ATTN_DSA || _c.attnType == XMODEL_ATTN_CXA) {
         if (!_c.indexC8Mask.empty()) {
             // Like compress_ratios, a trailing MTP-draft entry is tolerated; the
@@ -900,6 +909,8 @@ std::tuple<XTensor &, XTensor &, XTensor &> XModel::ForwardAttnMLACommonV2(
 
     XTensor &kCache = kvCache[layer][0];
     XTensor &peCache = kvCache[layer][1];
+    const XTensor &kScaleCache =
+        !_c.sfaC8Mask.empty() && _c.sfaC8Mask[layer] ? kvCache[layer][4] : XTensor();
     XTensor &attnQkvc =
         rt.GetTensor({hiddenState.shape[0], _c.qLoraRank + _c.kvLoraRank + _c.ropeHeadDim},
                      hiddenState.dtype, DBG_LOC);
@@ -914,7 +925,7 @@ std::tuple<XTensor &, XTensor &, XTensor &> XModel::ForwardAttnMLACommonV2(
     XliteOpMlaPrepare(rt, attnQkvc, mlaQNorm[layer], mlaQNormBias[layer], attnNormQc,
                       mlaKVNorm[layer], mlaKVNormBias[layer], freqsCis, rt._attnPosition,
                       _c.qLoraRank, _c.kvLoraRank, _c.ropeHeadDim, _c.blockSizes[0], kCache,
-                      peCache, rt._attnSlotMapping[0], _c.normEps);
+                      peCache, rt._attnSlotMapping[0], _c.normEps, XTensor(), kScaleCache);
     rt.PutTensor(attnQkvc);
 
     ForwardLinear(rt, layer, attnNormQc, _c.enableDsaCp ? mlaQBDecodeTp : mlaQB, attnQWithQr);
@@ -938,6 +949,8 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     }
     XTensor &kCache = kvCache[layer][0];
     XTensor &peCache = kvCache[layer][1];
+    const bool c8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[layer];
+    const XTensor &kScaleCache = c8 ? kvCache[layer][4] : XTensor();
     uint32_t nLocalHeads = _c.nHeads / _c.defTpSize;
     const uint32_t maxNumBlocks = rt._attnBlockTables[0].shape[1];
 
@@ -947,8 +960,9 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     if (_c.attnType == XMODEL_ATTN_DSA &&
         (layer >= _c.indexFullMask.size() || _c.indexFullMask[layer])) {
         // For shared indexer, only update the current topk for a full indexer layer
-        ForwardAttnIndexer(rt, layer, hiddenState, attnNormQc, kvCache[layer][2], freqsCis,
-                           kvCache[layer].size() == 4 ? kvCache[layer][3] : XTensor());
+        ForwardAttnIndexer(
+            rt, layer, hiddenState, attnNormQc, kvCache[layer][2], freqsCis,
+            !_c.indexC8Mask.empty() && _c.indexC8Mask[layer] ? kvCache[layer][3] : XTensor());
     } else if (_c.attnType == XMODEL_ATTN_HYBRID_KDA) {
         // GLM5: unconditional per-layer indexer (kpool-compressed, no RoPE; the DSA
         // indexFullMask gate does not apply -every sparse-MLA layer runs its own indexer).
@@ -970,6 +984,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     XTensor &oAbsorb = rt.GetTensor({hiddenState.shape[0], nLocalHeads * _c.kvLoraRank},
                                     hiddenState.dtype, DBG_LOC);
 
+    const uint32_t kvCapacity = maxNumBlocks * _c.blockSizes[0];
     // Fused-eligibility fold for the branch below: small prefill (decode/MTP)
     // enters the gather family unconditionally (XliteOpGatherMLA degrades to
     // its serial two-op route internally); large prefill enters when the
@@ -982,8 +997,8 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // (incl. blockSize % 32 and the 32B channel alignment) lives in
     // GatherMlaV2FusedEligible and mirrors the op's throw set, so a violating
     // config degrades to the flash route instead of throwing inside the op.
-    bool fusedTopkOk = GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
-                                                _c.ropeHeadDim, _c.blockSizes[0]);
+    bool fusedTopkOk = !c8 && GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
+                                                       _c.ropeHeadDim, _c.blockSizes[0]);
     // Fused-route economics for large prefill (auto_tuner): the cost model and
     // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
     // (GatherMlaLargePrefillFusedPays).
@@ -1012,10 +1027,10 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // flash MLAV2 path, where topkIndices feeds the softmax mask and -1 is
     // filtered natively.
     if (_c.attnType == XMODEL_ATTN_DSA && topkIndices != nullptr &&
-        ((maxNumBlocks * _c.blockSizes[0] > rt._tileSizeOfCachedKV &&
+        ((kvCapacity > rt._tileSizeOfCachedKV &&
           (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD || (fusedTopkOk && fusedPays))) ||
          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD &&
-          maxNumBlocks * _c.blockSizes[0] > XLITE_MLA_DENSE_THRESHOLD * rt._batch))) {
+          kvCapacity > XLITE_MLA_DENSE_THRESHOLD * rt._batch))) {
         // The gather family: DSA sparse-gather attention in one call. Large
         // chunked prefill (flash's QK/SV walk the whole paged KV, device time
         // linear in the cached length -- measured 19->55 ms chunk1->5 on
@@ -1028,7 +1043,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
                          rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, oAbsorb,
                          hiddenState.shape[0], rt._batch, topkWidth, nLocalHeads, _c.ropeHeadDim,
                          _c.kvLoraRank, _c.nKvHeads, _c.blockSizes[0], rt._maxQueryLen,
-                         _c.softmaxScale);
+                         _c.softmaxScale, kScaleCache);
     } else {
         // The mla family: paged when the whole cached KV fits one tile, flash
         // (online softmax) otherwise -- XliteOpMLA picks by the tile fit.
@@ -1039,8 +1054,8 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
         XliteOpMLA(rt, qAbsorb, qPe, kCache, peCache, oAbsorb, _sync, rt._attnQueryStartLoc,
                    rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], topkWidth,
                    topkIndices == nullptr ? XTensor() : *topkIndices, nLocalHeads, _c.ropeHeadDim,
-                   _c.kvLoraRank, _c.blockSizes[0], rt._batch, maxNumBlocks * _c.blockSizes[0],
-                   hiddenState.shape[0], rt._tileSizeOfCachedKV, _c.softmaxScale);
+                   _c.kvLoraRank, _c.blockSizes[0], rt._batch, kvCapacity, hiddenState.shape[0],
+                   rt._tileSizeOfCachedKV, _c.softmaxScale, kScaleCache);
     }
     rt.PutTensor(qPe);
     rt.PutTensor(qAbsorb);
@@ -3807,10 +3822,18 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
         }
         if (_c.attnType == XMODEL_ATTN_DSA) {
             for (uint32_t i = 0; i < _c.nLayers; ++i) {
+                const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
+                if (sfaC8) {
+                    const XTensor &k = kvCache[i][0];
+                    if (kvCache[i].size() != 5 || k.dtype != INT8 || k.shape.size() != 4 ||
+                        k.shape[1] != _c.blockSizes[0] || k.shape[2] != 1) {
+                        throw std::invalid_argument("SFA-C8 cache shape/dtype mismatch");
+                    }
+                }
                 if (_c.indexC8Mask.empty() || !_c.indexC8Mask[i]) {
                     continue;
                 }
-                if (kvCache[i].size() != 4) {
+                if (kvCache[i].size() != (sfaC8 ? 5u : 4u)) {
                     throw std::invalid_argument("DSA cache tuple must match indexC8Mask");
                 }
                 if (i < _c.indexFullMask.size() && !_c.indexFullMask[i]) {
@@ -4121,6 +4144,9 @@ size_t XModel::DummyRun()
 {
     XDummyRuntime rt(0, 0, _rankId, _c.defTpSize, _c.defDpSize, _c.moeTPSize, _c.moeEpSize);
     rt.InitDummyRuntime(1ull << 40);
+    const bool hasSfaC8 = !_c.sfaC8Mask.empty() &&
+                          std::any_of(_c.sfaC8Mask.begin(), _c.sfaC8Mask.begin() + _c.nLayers,
+                                      [](bool v) { return v; });
 
     _c.maxBatchedTokens = ROUND_UP(_c.maxBatchedTokens, _c.defTpSize);
 
@@ -4219,9 +4245,10 @@ size_t XModel::DummyRun()
                     embed.dtype, nullptr);
                 kvCache[i] = {kCache, vCache};
             } else if (_c.attnType == XMODEL_ATTN_DSA) {
+                const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
                 XTensor kCache(
                     {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads, _c.kvLoraRank},
-                    embed.dtype, nullptr);
+                    sfaC8 ? INT8 : embed.dtype, nullptr);
                 XTensor vCache(
                     {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads, _c.ropeHeadDim},
                     embed.dtype, nullptr);
@@ -4233,6 +4260,13 @@ size_t XModel::DummyRun()
                     kvCache[i].emplace_back(  // Cache for scale
                         std::vector<size_t>{_c.maxBatch * maxNumBlocks, _c.blockSizes[0], 1, 1},
                         FP16, nullptr);
+                }
+                if (sfaC8) {
+                    kvCache[i].resize(4);  // Keep the LI scale slot at index 3.
+                    kvCache[i].emplace_back(
+                        std::vector<size_t>{_c.maxBatch * maxNumBlocks, _c.blockSizes[0], 1,
+                                            _c.kvLoraRank / 128},
+                        FP32, nullptr);
                 }
             } else if (_c.attnType == XMODEL_ATTN_CXA) {
                 uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[i];
@@ -4315,7 +4349,7 @@ size_t XModel::DummyRun()
     // Query lens fill the token budget as the scheduler would: queryLen per seq with a
     // clamped tail; zero-length seqs are dropped, so the batch may shrink.
     auto buildV2AttnMeta = [&](uint32_t batchSize, uint32_t queryLen, uint32_t cachedLen,
-                               uint64_t tokenBudget = 0) {
+                               uint64_t tokenBudget = 0, uint32_t minFirstQueryLen = 0) {
         tokenBudget = tokenBudget == 0 ? _c.maxBatchedTokens : tokenBudget;
         XModelAttnMeta attnMeta;
         attnMeta.version = 2;
@@ -4325,14 +4359,24 @@ size_t XModel::DummyRun()
         for (uint32_t i = 0; i < batchSize; i++) {
             uint32_t len = 0;
             if (batchedTokens < tokenBudget) {
-                len = static_cast<uint32_t>(
-                    std::min<uint64_t>(queryLen, tokenBudget - batchedTokens));
+                uint64_t requested = queryLen;
+                if (minFirstQueryLen != 0) {
+                    requested = DIV_ROUND_UP(tokenBudget - batchedTokens, batchSize - i);
+                    if (i == 0) {
+                        requested = std::max<uint64_t>(requested, minFirstQueryLen);
+                    }
+                }
+                len = static_cast<uint32_t>(std::min(requested, tokenBudget - batchedTokens));
             }
             if (len == 0) {
                 break;
             }
             attnMeta.lensCpu.push_back(len);
-            attnMeta.cachedLensCpu.push_back(cachedLen);
+            uint32_t history = cachedLen;
+            if (minFirstQueryLen != 0) {
+                history = totalLens > len ? totalLens - len : 0;
+            }
+            attnMeta.cachedLensCpu.push_back(history);
             batchedTokens += len;
         }
         uint32_t batch = static_cast<uint32_t>(attnMeta.lensCpu.size());
@@ -4396,9 +4440,10 @@ size_t XModel::DummyRun()
     // depends on both patterns: (1) one MNT-sized single-seq prompt and
     // (2) maxBatch concurrent short prompts (ceil(MNT/maxBatch) each,
     // per-seq tensors coexisting). Measure both and take the max.
-    auto runPrefillAs = [&](uint32_t batchSize, uint32_t queryLen) -> size_t {
+    auto runPrefillAs = [&](uint32_t batchSize, uint32_t queryLen,
+                            uint32_t minFirstQueryLen = 0) -> size_t {
         uint32_t cachedLen = _c.maxSeqLen > queryLen ? _c.maxSeqLen - queryLen : 0;
-        auto attnMeta = buildV2AttnMeta(batchSize, queryLen, cachedLen);
+        auto attnMeta = buildV2AttnMeta(batchSize, queryLen, cachedLen, 0, minFirstQueryLen);
         uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
         // kvCache is sized off blockSizes[0] (matches _attnBlockTables[0].shape[1]).
         uint32_t maxNumBlocks = DIV_ROUND_UP(queryLen + cachedLen, _c.blockSizes[0]);
@@ -4504,7 +4549,7 @@ size_t XModel::DummyRun()
         if (_c.maxBatch == 0 || _c.attnType != XMODEL_ATTN_DSA) {
             return 0;
         }
-        if (!_c.enableDsaCp && _c.numSpecTokens >= XLITE_SMALL_PREFILL_THRESHOLD) {
+        if (!_c.enableDsaCp && !hasSfaC8 && _c.numSpecTokens >= XLITE_SMALL_PREFILL_THRESHOLD) {
             return 0;
         }
         bool hasFullIndexer =
@@ -4515,7 +4560,7 @@ size_t XModel::DummyRun()
         }
         uint32_t batch0 = static_cast<uint32_t>(
             std::min<uint64_t>(_c.maxBatch, DIV_ROUND_UP(spanMax, XLITE_MLA_DENSE_THRESHOLD) - 1));
-        if (_c.enableDsaCp) {
+        if (_c.enableDsaCp || hasSfaC8) {
             // Probe each dense query width at its largest eligible TP batch.
             // MTP may exceed the small-batch threshold; other queries may not.
             size_t size = 0;
@@ -4529,7 +4574,7 @@ size_t XModel::DummyRun()
                     break;
                 }
                 uint64_t tokenBudget = _c.maxBatchedTokens;
-                if (queryLen > verifyQueryLen) {
+                if (_c.enableDsaCp && queryLen > verifyQueryLen) {
                     tokenBudget = std::min<uint64_t>(tokenBudget, XLITE_DSA_CP_TP_TOKEN_THRESHOLD);
                 }
                 uint32_t batch = std::min<uint64_t>(batch0, DIV_ROUND_UP(tokenBudget, queryLen));
@@ -4549,6 +4594,21 @@ size_t XModel::DummyRun()
     };
 
     size_t maxSize = std::max<size_t>({runPrefill(), runDecode(), runDecodeDense()});
+    if (hasSfaC8 && _c.maxBatch > 0) {
+        if (_c.numSpecTokens > 0 ||
+            (_c.numSpecTokens < 0 && _c.maxBatchedTokens / _c.maxBatch > 1)) {
+            maxSize = std::max(maxSize, runDecodeAs(static_cast<uint32_t>(_c.maxBatch), 1));
+        }
+        if (_c.maxBatchedTokens > XLITE_SMALL_PREFILL_THRESHOLD &&
+            _c.maxSeqLen > XLITE_SMALL_PREFILL_THRESHOLD) {
+            // One long query selects full BF16 expansion for every request in the batch.
+            uint32_t batch = static_cast<uint32_t>(
+                std::min(_c.maxBatch, _c.maxBatchedTokens - XLITE_SMALL_PREFILL_THRESHOLD));
+            uint32_t queryLen = DIV_ROUND_UP(_c.maxBatchedTokens, batch);
+            maxSize =
+                std::max(maxSize, runPrefillAs(batch, queryLen, XLITE_SMALL_PREFILL_THRESHOLD + 1));
+        }
+    }
     if (_c.enableDsaCp && _c.maxBatch > 0) {
         // The largest prefill probe may take CP. Also cover head TP at the
         // small-batch boundary, with long history for paged/flash workspaces.
