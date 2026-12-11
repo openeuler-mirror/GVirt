@@ -46,6 +46,8 @@ factor = FP32(1/amax) * 127
 q = round(x * factor)
 ```
 
+以上为 dav_c220 形态（与发布版 `npu_dynamic_block_quant` 参考逐位一致）。dav_c310 走 arch35 主线公式（`mla_cache_c8_quant` 内 `#if __NPU_ARCH__ == 3510` 分支）：`scale = amax / 127`、`q = round(x / scale)`，两步均用向量 `Div` 真除法——A5 参考侧已改用该公式，乘倒数形态与其存在 1 ULP 级分歧，会被逐字节断言抓住。
+
 除法、乘法和舍入保持分步执行；全零组写 `q=0, scale=0`。各组缩放完成后，整行采用 FP32→FP16(ODD)→INT8(RINT) 两段转换，避免 FP16 中间舍入改变量化值。量化值饱和到 INT8 范围。
 
 UB 使用两套缓冲，`512/64` 配置下在 Ascend A3 上每核共 12 KiB，每套保存一个 token 的输入、连续排列的 K/PE/scale 输出暂存区、整行 FP32 数据和 FP16 转换缓冲，以及单组计算临时区。每个有效 token 切换一次 `eid`，在同一套缓冲内完成搬入、量化和写回；无效 slot 直接跳过。MTE3→MTE2→V 保证旧输出写回后才搬入并计算新输入，V→S 读取归约结果；scale 经 S→V 同步后，与量化结果一起由 V→MTE3 保证写回就绪。

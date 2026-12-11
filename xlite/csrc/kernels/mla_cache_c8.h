@@ -28,9 +28,8 @@ static_assert(
             UB_BANKGROUP_ROW_SIZE) <=
         UB_SIZE,
     "MLA_CACHE_C8_MAX_LATENT_DIM / MLA_C8_MAX_ROPE_DIM must fit the mla_cache_c8 UB layout");
-// Per-group quantization: abs -> ReduceMax -> scale factor -> multiply. The
-// row-level BF16->FP32 and FP32->INT8 casts are hoisted to the caller so they
-// run once per row instead of per group.
+// Per-group quant; dav_c310: arch35 formula (scale = amax/dstMax, q = x/scale), dav_c220: release
+// reciprocal-mul. Row-level BF16->FP32/FP32->INT8 casts are hoisted to the caller (per row).
 __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
                                           const LocalTensor<float> &tmp,
                                           const LocalTensor<float> &amax,
@@ -51,6 +50,41 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     // Raw UB deref: the V_S pair above orders the ReduceMax result this reads.
     float amaxVal = *(reinterpret_cast<__ubuf__ float *>(amax.GetPhyAddr()));
+#if __NPU_ARCH__ == 3510
+    // arch35 reference: scale = amax/127, q = x/scale; the reciprocal-mul form differs by 1
+    // ULP on ~1/16 of blocks; amax == 0 keeps scale 0 / q 0.
+    if (amaxVal != 0.0f) {
+        // Scalar lane-0 chain: pin the lane-0 window once (SetMask(1)) and
+        // compute scale with the same vector Div the reference uses.
+        SetMask(1);
+        Duplicate<float, false>(factor, 127.0f, laneMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
+        PipeBarrier<PIPE_V>();
+        Div<float, false>(factor, amax, factor, laneMask, (uint8_t)1,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        ResetMask();
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // Raw UB deref: the V_S pair above orders the Div result this reads.
+        float scaleVal = *(reinterpret_cast<__ubuf__ float *>(factor.GetPhyAddr()));
+        scale.SetValue(0, scaleVal);
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+        // Broadcast the stored scale and divide by it (tmp is scratch again:
+        // the abs/reduce pass above consumed it).
+        Duplicate<float, false>(tmp, scaleVal, fullMask, (uint8_t)vecRepeat, (uint16_t)1,
+                                (uint8_t)8);
+        PipeBarrier<PIPE_V>();
+        Div<float, false>(x, x, tmp, fullMask, (uint8_t)vecRepeat,
+                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        PipeBarrier<PIPE_V>();
+    } else {
+        scale.SetValue(0, 0.0f);
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+        Muls<float, false>(x, x, 0.0f, fullMask, (uint8_t)vecRepeat, UnaryRepeatParams(1, 1, 8, 8));
+        PipeBarrier<PIPE_V>();
+    }
+#else
     scale.SetValue(0, amaxVal * (1.0f / 127.0f));
     float factorVal = 0.0f;
     if (amaxVal != 0.0f) {
@@ -77,6 +111,7 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     Muls<float, false>(x, x, factorVal, fullMask, (uint8_t)vecRepeat,
                        UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
+#endif
 }
 
 template <typename Dtype>
