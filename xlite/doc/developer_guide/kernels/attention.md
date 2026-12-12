@@ -70,11 +70,11 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 ## 实现原理
 
-混合 AIC/AIV kernel(`KERNEL_TYPE_MIX_AIC_1_2` 由 Init 隐含——本文件无显式 `KERNEL_TASK_TYPE_DEFAULT`,CANN 构建自动按 `attention_<dtype>_0_mix_{aic,aiv}` 双 flavor 编译并合并;flash 变体显式声明;attention 与 flash_attention 共用同一模式),`Run()` 按 `__DAV_C220_CUBE__`/`__DAV_C220_VEC__` 分派到 `RunAic`/`RunAiv`(`csrc/kernels/attention.h` 的 `Attention::Run`,关键字 `__DAV_C220_CUBE__`)。整体是三级软件流水:**AIC 算 QK → AIV 算 softmax → AIC 算 SV**,相邻任务的 QK 与 SV 在 Cube 上重叠,softmax 在 Vector 上与 Cube 并行。
+混合 AIC/AIV kernel(`KERNEL_TYPE_MIX_AIC_1_2` 由 Init 隐含——本文件无显式 `KERNEL_TASK_TYPE_DEFAULT`,CANN 构建自动按 `attention_<dtype>_0_mix_{aic,aiv}` 双 flavor 编译并合并;flash 变体显式声明;attention 与 flash_attention 共用同一模式),`Run()` 按双架构宏分派:`#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)` 走 `RunAic`、`#elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` 走 `RunAiv`(`csrc/kernels/attention.h` 的 `Attention::Run`,关键字 `__DAV_C220_CUBE__`)。整体是三级软件流水:**AIC 算 QK → AIV 算 softmax → AIC 算 SV**,相邻任务的 QK 与 SV 在 Cube 上重叠,softmax 在 Vector 上与 Cube 并行。
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/test_attention.py` 156 场景零误差、`tests/kernels/test_attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/test_attention.py` 170 参数化场景(10 模型 × 17 工作负载)零误差、`tests/kernels/test_attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|
@@ -83,8 +83,8 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 **有意保留的 CCE 表面**(与 cxa/flash_attention 同轮同款处置):
 
-- `block_idx`/`block_num`(Init 的 qk 双缓冲基址 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务轮转):**MIX 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);RunAic 的 `dbg_printf` 中既有 `GetBlockIdx()` 为迁移前调试代码(AIC 上与裸值等价),保持原样;
-- `ffts_cross_core_sync` ×2(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×3(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `block_idx`/`block_num`(Init 的 qk 双缓冲基址 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务轮转):**MIX 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);RunAic 的 `dbg_printf` 现已换用裸 `block_idx`;
+- `ffts_cross_core_sync` ×2(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×3(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(与 cxa/flash 系同款保留面);
 - `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——softmax_attn_aiv.h 的树归约 helper(ReduceMaxV2/ReduceSumV2;LocalTensor 签名,内部自 R15 起 AscendC 化、仍不自管掩码)与 Level-0 掩码调用读取掩码寄存器状态,入口全掩码 norm 初态与迁移前保持一致。
 
@@ -99,7 +99,7 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 `AicHelper`(`csrc/kernels/attention_aic_helper.h`)是 attention/flash_attention 共用的 Cube 侧矩阵乘助手,在 `Init()` 中静态布局 L1(A1/B1)与 L0(A2/B2/CO1)的 ping-pong 缓冲:
 
-- `cubeKvTile` 从 blockSize 起逐次减半,直到 2 份 KV tile(含 L0B 的 `tile×headSize` 与 L0A 的 `M0×tile`)同时放进 64KB L0,避免 headDim=256、blockSize=128 时 L0 溢出(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`,关键字 `cubeKvTile`)。`Init` 末尾(仅 `__DAV_C220_CUBE__`)用 `CopyGmToL1Nd2Nz` 把两份 L1B ping-pong 缓冲从 host 提供的 `zeroGm` 预填零,防止上一 tile 残留的 K 数据在 mmad 累加时混入产生 NaN(nan bug 修复)。
+- `cubeKvTile` 从 blockSize 起逐次减半,直到 2 份 KV tile(含 L0B 的 `tile×headSize` 与 L0A 的 `M0×tile`)同时放进 64KB L0,避免 headDim=256、blockSize=128 时 L0 溢出(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`,关键字 `cubeKvTile`)。`Init` 末尾(仅 CUBE 双架构 `#if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)`)用 `CopyGmToL1Nd2Nz` 把两份 L1B ping-pong 缓冲从 host 提供的 `zeroGm` 预填零,防止上一 tile 残留的 K 数据在 mmad 累加时混入产生 NaN(nan bug 修复)。
 - **RunAicQK**(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::RunAicQK`):`Q(m0×headSize) × K^T(headSize×kvLen)`。Q 经 `DataCopy` Nd2Nz 进 L1A 再 `CopyToL0ACol`;K 沿 KV 维按 `cubeKvTile` 分块,通过 blockTable 查物理块、按 `block * kCacheStride + rowInBlock * kvMemSize` 寻址(kvMemSize = nKVHeads*headSize),`CopyGmToL1Nd2Nz` + `CopyToL0BCol` 双缓冲进 L0B;`CalMmad` 累加后 `CopyToGm` 写回 qk workspace(行距 qkStride=maxSeqLen)。M/N 维按 MBLOCKSIZE/NBLOCKSIZE=16 对齐,分块边界随 blockSize 截断。
 - **RunAicSV**(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::RunAicSV`):`softmax(QK)(m0×kvLen) × V(kvLen×headSize)`。此时 A 矩阵是 GM 里的 softmax 结果,V 与 K 同样按 `block * vCacheStride + rowInBlock * kvMemSize` 寻址,L1A/L1B 双 ping-pong,`CalMmad` 以 `first` 标志控制首块清零(K 维分块累加);输出按 GQA scatter 写回:`headNumInGroup==1` 时按 `nHeads*headSize` 行距直写,否则逐 token 搬 `headNumInGroup` 行(`gqaScatter=true` 分支,见 `AicHelper::RunAicSV`,关键字 `gqaScatter`)。
 
@@ -107,11 +107,11 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 AIV 等 QK 完成后调用 `RunAivSoftmax`(`csrc/kernels/attention.h` 的 `RunAiv`,关键字 `RunAivSoftmax`),实际转发到 `RunAivSoftmax` → `RunAivSoftmaxLong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmax`,转发至 `RunAivSoftmaxLong`)。要点:
 
-- **causal mask**:第 `idx` 行(`seqIdx = (idx+maskOff)/maskStride` 由 GQA 行号反解 token 序号)的有效长度 `actualCalcLen = calcLen + seqIdx`,即 `cachedLen + queryTaskStart + tokenIdx + 1`(master 上该函数为 cxa 算子新增 winSize/winCalcLen/compressRatio/attnSink/swaSegWidth 等 SWA/compress/attn_sink 扩展参数,attention 系调用时均取默认值 0/0/1/空张量(NullGmTensor)/0,行为不变);超出部分填 0(先按 VECTOR_MAX_BYTESIZE 对齐,用 Level-0 位掩码 `Duplicate`(位形内联自原 `SetMaskFromHighBit`)置零尾部,再整段补零,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `SetMaskFromHighBit`)。整行无效时直接写全 0(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `actualCalcLen <= 0`)。
-- **长行分块**:一行最多一次处理 `(VECTOR_MAX_REPEAT-1) * calcPad` 个元素(约 255×64 fp32),更长时按 subBlock 分段:第一遍求各段局部 max 并在线归并(段间 max 变化时对已存 exp 乘以 `exp(lastMax-totalMax)` 校正,中间 exp 值写入 GM 的 `expBuf` —— 即 qk workspace 尾部 `(m0 + subIdx*2)*maxSeqLen` 处,见 `csrc/kernels/attention.h` 的 `RunAiv`(关键字 `(m0 + subIdx * 2) * maxSeqLen`),只有 m0 ≤ XLITE_MAX_M0-4 时可用);第二遍从 expBuf 读回、除以 totalSum 写回(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`,关键字 `CopyUbufToGmAligned`)。
+- **causal mask**:第 `idx` 行(`seqIdx = (idx+maskOff)/maskStride` 由 GQA 行号反解 token 序号)的有效长度 `actualCalcLen = calcLen + seqIdx`,即 `cachedLen + queryTaskStart + tokenIdx + 1`(函数签名含为 cxa 算子引入的 winSize/winCalcLen/compressRatio/attnSink/swaSegWidth 等 SWA/compress/attn_sink 扩展参数,attention 系调用时均取默认值 0/0/1/nullptr/0,行为不变);超出部分填 0(先按 VECTOR_MAX_BYTESIZE 对齐,用 Level-0 位掩码 `Duplicate`(位形内联自原 `SetMaskFromHighBit`,关键字 `fillMaskArr`)置零尾部,再整段补零,`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`,关键字 `fillMaskArr`)。整行无效时直接写全 0(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `actualCalcLen <= 0`)。
+- **长行分块**:一行最多一次处理 `(VECTOR_MAX_REPEAT-1) * calcPad` 个元素(254×64 = 16256 个 fp32),更长时按 subBlock 分段:第一遍求各段局部 max 并在线归并(段间 max 变化时对已存 exp 乘以 `exp(lastMax-totalMax)` 校正,中间 exp 值写入 GM 的 `expBuf` —— 即 qk workspace 尾部 `(m0 + subIdx*2)*maxSeqLen` 处,见 `csrc/kernels/attention.h` 的 `RunAiv`(关键字 `(m0 + subIdx * 2) * maxSeqLen`),只有 m0 ≤ XLITE_MAX_M0-4 时可用);第二遍从 expBuf 读回、除以 totalSum 写回(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`,关键字 `CopyUbufToGmAligned`)。
 - **expBuf 约束**:这就是 `GetOptimalM0` 长序列档位让 m0 ≤ 124 的原因——qk workspace 尾部 4 行被借作 fp32 exp 缓冲。
-- **数值精度**:bf16/fp16 先经 `ConvertInput`(原 `vconv_*2f32`)转 fp32,`Muls`(原 `vmuls`,可选 scale)、`ReduceMaxV2`/`Brcb`(原 `vbrcb`,标量广播成块,避免标量核参与)、`Sub`(原 `vsub`)、`Exp`(原 `vexp`)、`ReduceSumV2`、`Div`(原 `vdiv`)后 `ConvertOutput`(原 `vconv_f322*`)舍入回原 dtype(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`,关键字 `ConvertInput(calLt`)。
-- MTE2(载入)/V(计算)/MTE3(写出)三流水线用 `SetFlag`/`WaitFlag`(原 `set_flag`/`wait_flag`)事件同步,行间 ping-pong 双缓冲(`in/out` 各两份,EVETN_ID2/3 交替)。
+- **数值精度**:bf16/fp16 先经 `ConvertInput`(原 `vconv_*2f32`)转 fp32,`Muls`(原 `vmuls`,可选 scale)、`ReduceMaxV2`/`Brcb`(原 `vbrcb`,标量广播成块,避免标量核参与)、`Sub`(原 `vsub`)、`Exp`(原 `vexp`)、`ReduceSumV2` 后归一化(`Div`,dav_c310/`__NPU_ARCH__ == 3510` 上改 `Muls` 标量倒数乘,见 softmax.md 的 issue #57 说明)再 `ConvertOutput`(原 `vconv_f322*`)舍入回原 dtype(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`,关键字 `ConvertInput(calcLt`)。
+- MTE2(载入)/V(计算)/MTE3(写出)三流水线用 `SetFlag`/`WaitFlag`(原 `set_flag`/`wait_flag`)事件同步;本算子走 `RunAivSoftmaxLong` 长行路径,`in`/`out` 为单份缓冲,stage1/stage2 内部各用 EVENT_ID0/1/3/4/5 做块间 MTE2/MTE3/V 握手(两份乒乓 `in/out` + EVENT_ID2/3 交替是常规 `RunAivSoftmaxPingPong` 入口的编排,由 flash_attention/cxa/mla_v2/flash_cxa/flash_mla_v2 等复用方使用,本算子不经由该入口)。
 
 ### AIC/AIV 跨核同步
 
@@ -127,7 +127,7 @@ AIC 在 QK 写完后 `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_c
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-AIC 侧由 `AicHelper::Init`(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`)静态排布:L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓;L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排,唯 `l0aBuf[1]` 置于 `l0aSvBytes` 偏移处——QK 的 Q 固定占用 buf0,SV 阶段 buf0/buf1 乒乓,两阶段顺序执行故可复用同一 64KB。AIV 侧无 Init 静态布局:`RunAivSoftmaxLong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`)在每次调用入口按运行期参数从偏移 0 排布 UB,函数退出即释放;超长行的中间 exp 走 GM 的 `expBuf`(qk workspace 尾部 4 行),不占 UB。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB。
+AIC 侧由 `AicHelper::Init`(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`)静态排布:L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓;L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排,唯 `l0aBuf[1]` 置于 `l0aSvBytes` 偏移处——QK 的 Q 固定占用 buf0,SV 阶段 buf0/buf1 乒乓,两阶段顺序执行故可复用同一 64KB。AIV 侧无 Init 静态布局:`RunAivSoftmaxLong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`)在每次调用入口按运行期参数从偏移 0 排布 UB,函数退出即释放;超长行的中间 exp 走 GM 的 `expBuf`(qk workspace 尾部 4 行),不占 UB。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB。
 
 dtype 记法:`Dtype` 为 qkv/KV cache/qk 的元素类型,fp16 与 bf16 实例化(见上文)均为 2B,故 AIC 与 UB 占用均与 dtype 无关,下表只给单占用列。典型配置取 llama_7B_TP1 的 MHA:nHeads=nKVHeads=32、headSize=128、blockSize=128(`tests/kernels/test_attention.py` 的 `MODELS` 列表);`AicHelper` 的 L1/L0 布局只依赖 headSize/blockSize/`XLITE_MAX_M0`/dtype,与 nHeads/nKVHeads 无关,该配置下 `cubeKvTile` 维持 blockSize=128 不收缩。AIV 侧 UB 仅 `max`/`sum` 两槽随行宽变化,下表按最长工作负载(`WORK` 列表的 `(2, [131071]*2, [1]*2)` decode,qk 行宽 `maxSeqLen=131072`、`outN=131072`)计。
 
@@ -172,8 +172,8 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk 的元素类型,fp16 与 bf16 实例化
 | `calcDst` | 127×256B(useV2 归约工作区) | float | 1 | `(VECTOR_MAX_REPEAT-1)/2*VECTOR_MAX_BYTESIZE` | 32512 |
 | `max` | (totalSubBlockNum+1)×256B(段 max 槽 + `totalMax` 尾槽) | float | 1 | `(totalSubBlockNum+1)*VECTOR_MAX_BYTESIZE` | 2560 |
 | `sum` | (totalSubBlockNum+1)×256B | float | 1 | `(totalSubBlockNum+1)*VECTOR_MAX_BYTESIZE` | 2560 |
-| `sink` | 256B(attnSink 标量槽,attention 系调用恒传空张量(NullGmTensor),槽位仍保留) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 |
-| **合计** | | | | | **167936** |
+| `sink` | 256B(attnSink 标量槽,仅 attnSink 非空时条件分配;attention 系调用恒传 nullptr,本配置不占位) | float | 1 | `VECTOR_MAX_BYTESIZE` | 0 |
+| **合计** | | | | | **167680** |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
 
@@ -183,11 +183,11 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk 的元素类型,fp16 与 bf16 实例化
 | L0A | 64 KB | 65536 B | 100% |
 | L0B | 64 KB | 65536 B | 100% |
 | L0C(CO1) | 128 KB | 65536 B | 50.0% |
-| UB(每 AIV subblock) | 192 KB | 167936 B | 85.4% |
+| UB(每 AIV subblock) | 192 KB | 167680 B | 85.3% |
 
 要点:
 
 - **L0A 与 L0B 在 headSize=128、blockSize=128 时双双占满 64KB,是本算子最紧的两级**:`AicHelper::Init` 的 `cubeKvTile` 收缩循环(`2*cubeKvTile*headSize*sizeof(Dtype) ≤ ASCEND_L0_BYTES=64KB` 且 `2*XLITE_MAX_M0*cubeKvTile*sizeof(Dtype) ≤ 64KB`,关键字 `cubeKvTile`)是 L0 不溢出的唯一保证——headDim=256、blockSize=128 时 tile 减半到 64,两份 KV tile 才放得下 L0;
-- AIV UB 最紧(85.4%),大头是 `in`/`out`/`calc`/`calcDst` 四个 `MAX_SUB_CONTEXT_SIZE` 级别的常量槽(合计 162560B,占 96.8%);UB 占用仅 `max`/`sum` 的 `(totalSubBlockNum+1)*256B` 随行宽缓增,超长行经 GM `expBuf` 分段中转,不依赖编译期断言——`MAX_SUB_CONTEXT_SIZE` 分块本身即上限控制;
+- AIV UB 最紧(85.3%),大头是 `in`/`out`/`calc`/`calcDst` 四个 `MAX_SUB_CONTEXT_SIZE` 级别的常量槽(合计 162560B,占 96.9%);UB 占用仅 `max`/`sum` 的 `(totalSubBlockNum+1)*256B` 随行宽缓增,超长行经 GM `expBuf` 分段中转,不依赖编译期断言——`MAX_SUB_CONTEXT_SIZE` 分块本身即上限控制;
 - L1 仅占 25%(两份 `l1aBuf` + 两份 `l1bBuf` 各 32KB);`l0cBuf` 单份 64KB,QK 与 SV 串行复用同一 CO1 区;host 侧 `nHeads/nKvHeads ≤ XLITE_MAX_M0` 校验(`csrc/op.cpp` 的 `XliteOpAttention`)源自 `XliteFitM0ToHeads` 的 M0 tile 约束而非存储容量;
 - `GetOptimalM0` 分档与 `m0` 自适应只影响任务划分与 qk workspace 的 GM 占用,`AicHelper` 一律按 `XLITE_MAX_M0=128` 上限分配,片上占用不随 m0 档位变化。

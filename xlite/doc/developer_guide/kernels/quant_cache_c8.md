@@ -47,9 +47,9 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 
 ### 分块策略
 
-- **行间多 Block 轮转 + ping-pong 流水**:`for (row = GetBlockIdx(); row < rows; row += GetBlockNum())`,槽号 `curr` 每行翻转(`curr = 1 - curr`),GM→UB 载入位于循环顶部且仅此一处(见下文"流水线同步"):当前行的 MTE3 写出与下一行的 MTE2 载入重叠。dim 小(V4 为 128),每行 V 工作仅数条向量指令,故不做 quant_dyn 式的行组批化(如后续 profiling 需要,可按其 fast path 的 rows-group 模式扩展)。
+- **行间多 Block 轮转 + ping-pong 流水**:`for (row = block_idx; row < rows; row += block_num)`,槽号 `curr` 每行翻转(`curr = 1 - curr`),GM→UB 载入位于循环顶部且仅此一处(见下文"流水线同步"):当前行的 MTE3 写出与下一行的 MTE2 载入重叠。dim 小(V4 为 128),每行 V 工作仅数条向量指令,故不做 quant_dyn 式的行组批化(如后续 profiling 需要,可按其 fast path 的 rows-group 模式扩展)。
 - **slot 读取**:slot 随行数据同乘循环顶部的 MTE2 载入,S 管线经 `MTE2→S` 同 ID set/wait 对从 UB 标量读——避免每行一次的 GM 标量读(发射器独占停顿,任何其它管线都盖不住);标量读完 slot 才发 `MTE2→V` 对放行 convert,覆写指令更晚发射,复用安全。越界(负或 ≥ capacity)行走纯 flag 中继:不计算、不写出,但仍归还两个缓冲槽,使每个槽无论行有效性都恰好一 set/wait 对;行数据无条件载入,slot 无效时丢弃。
-- **对齐**:UB 各段按 `ROUND_UP(bytes, VECTOR_MAX_BYTESIZE)`(256B)排布,偏移与迁移前的 `__ubuf__` 裸指针算术逐字节一致,各段经 `LocalTensor(TPosition::VECCALC, 偏移, 段容量)` 三参构造绑定;int8 行写出用字节粒度 `DataCopyPad`(int8 绑定编译期直落 `align_b8` 原语,容忍非 32B 对齐的 cache view,与 indexer_prepare_c8 的 store 搬同样字节),2B scale 走 half 绑定的 b16 原语(源 scaleF16 256B 对齐)。
+- **对齐**:UB 各段按 `ROUND_UP(bytes, VECTOR_MAX_BYTESIZE)`(256B)排布,偏移与迁移前的 `__ubuf__` 裸指针算术逐字节一致;乒乓槽(xRow/slotBuf/quant/scaleF16)为 `__ubuf__` 裸指针数组,使用点经 `UbView`(kernel_macro.h)重绑——运行期下标的 LocalTensor 数组会把 tensor position 洗成运行期值(e0609dfd auto-sync 修复);V 内部单份缓冲(xRowF32/absValues/rounded/halfValues/scaleF32)仍以 `LocalTensor(TPosition::VECCALC, 偏移, 段容量)` 三参构造绑定(常量 position)。int8 行写出用字节粒度 `DataCopyPad`(int8 绑定编译期直落 `align_b8` 原语,容忍非 32B 对齐的 cache view,与 indexer_prepare_c8 的 store 搬同样字节),2B scale 走 half 绑定的 b16 原语(源 scaleF16 256B 对齐)。
 
 ### UB 内存布局(`csrc/kernels/quant_cache_c8.h` 的 `quant_cache_c8`)
 
@@ -60,7 +60,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 | xRow[2] | bfloat16 | 行输入(ping-pong) |
 | slotBuf[2] | int32(64) | slot 载入(ping-pong,lane 0 有效) |
 | xRowF32 | float | BF16→FP32(`ConvertInput` 共享 helper);复用为 round-trip 的 fp32 中转 |
-| absValues | float | `Abs` 中转,`ReduceMax`(kernel_macro.h 树归约 helper,`LocalTensor` 签名)结果落点(absmax 在 absValues[0]) |
+| absValues | float | `Abs` 中转,`ReduceMax`(kernel_macro.h 树归约 helper,调用点以 `absValues.GetPhyAddr()` 走裸指针重载)结果落点(absmax 在 absValues[0]) |
 | rounded | int32 | `Cast(CAST_RINT)` 最近整数中转 |
 | halfValues | half | FP32→FP16(`ConvertOutput` 共享 helper)中转 |
 | quant[2] | int8 | `Cast(CAST_NONE)` f16→s8 结果(ping-pong) |
@@ -71,15 +71,15 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 
 [muls](muls.md) 式 ping-pong:**per-slot 事件 ID**(`EVENT_ID0 + curr`)保证归还等待与对应缓冲槽的归还配对——相邻两行用不同槽,两行后才复用,单 ID 会让下一行的等待错配两行前的归还。循环前预置四个归还 flag(`V→MTE2` × 2、`MTE3→V` × 2),`curr` 每行翻转,末尾 drain 四路 + `PipeBarrier<PIPE_ALL>()`——空 launch 时循环不执行,四个预置 flag 恰好被 drain 配平,无需特判:
 
-- **载入链**(循环顶部,GM→UB 仅此一处):等 `V→MTE2[curr]`(该槽上一位使用者两行前归还;首两行由预置 flag 满足)后把行数据 + slot 经 `CopyGmToUbufAligned`(共享 helper 直调)载入槽 curr;`MTE2→S` 同 ID set/wait 对让标量(`slotBuf[curr].GetValue(0)`)读 slot 判有效性,`MTE2→V` 同 ID set/wait 对放行升精度 `ConvertInput`,`V→MTE2[curr]` 归还 xRow[curr](供两行后的载入复用);
-- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线读 `absValues.GetValue(0)` 得 absmax,标量算 `factor = 127/absmax`(零行为 0)作为后续 `Muls` 的立即数——参照 indexer_prepare_c8 的 `rowFactor` 模式,标量只进指令操作数,不经 UB 回流 V;scale 本体在 V 管线算(`Muls` + `ConvertOutput` f32→f16);
+- **载入链**(循环顶部,GM→UB 仅此一处):等 `V→MTE2[curr]`(该槽上一位使用者两行前归还;首两行由预置 flag 满足)后把行数据 + slot 经 `CopyGmToUbufAligned`(共享 helper 直调,乒乓槽实参经 `UbView` 重绑)载入槽 curr;`MTE2→S` 同 ID set/wait 对让标量(`slotBuf[curr][0]` 裸指针下标读)读 slot 判有效性,`MTE2→V` 同 ID set/wait 对放行升精度 `ConvertInput`,`V→MTE2[curr]` 归还 xRow[curr](供两行后的载入复用);
+- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线以 `GetPhyAddr` 裸解引用读 `absValues` 段首(次序由前置 `V_S` 事件对保证)得 absmax,标量算 `factor = 127/absmax`(零行为 0)作为后续 `Muls` 的立即数——参照 indexer_prepare_c8 的 `rowFactor` 模式,标量只进指令操作数,不经 UB 回流 V;scale 本体在 V 管线算(`Muls` + `ConvertOutput` f32→f16);
 - **写出链**:写 scaleF16[curr]/quant[curr] 前等 `MTE3→V[curr]`(两行前的写出已归还);量化链完成后 `V→MTE3` 同 ID set/wait 对,两笔写出(int8 行 + 2B scale)后 `MTE3→V[curr]` 归还——当前行的 MTE3 写出与下一行的 MTE2 载入重叠;
 - **无效行中继**:slot 越界的行不计算不写出;load-done 已被循环顶部的 `MTE2→V` 对消费,中继只需归还 `V→MTE2[curr]`、消费并重置 `MTE3→V[curr]`,保持每槽每行恰好一 set/wait 对(漏归还会让两行后的等待错配更早的 flag,产生覆写竞态)。
 
 ### 关键计算步骤(`csrc/kernels/quant_cache_c8.h` 的 `quant_cache_c8`)
 
 1. 行 BF16 经 `CopyGmToUbufAligned`(kernel_macro.h 共享 helper 直调,内置 32B 对齐/字节粒度分派)搬入,`ConvertInput`(fullRepeat = `dim/64`,共享 helper 直调)转 FP32;
-2. `Abs` + `ReduceMax(absValues, absValues, dim)` 归约整行 absmax 到 absValues[0](`ReduceMax` 为 kernel_macro.h 树归约 helper,`LocalTensor` 签名;关键字 `Abs(absValues`);
+2. `Abs` + `ReduceMax(absValues, absValues, dim)` 归约整行 absmax 到 absValues[0](`ReduceMax` 为 kernel_macro.h 树归约 helper,调用点以 `absValues.GetPhyAddr()` 走裸指针重载;关键字 `Abs(absValues`);
 3. S 管线读 absmax 算 factor(零行 → 0);V 管线 `Muls(scaleF32, absValues, 1/127)` + `ConvertOutput`(f32→f16,fullRepeat=1)产出 fp16 scale(关键字 `float factor`);
 4. `Muls(xRowF32, xRowF32, factor)` 原地缩放,`Cast(CAST_RINT) → Cast(CAST_NONE) → ConvertOutput → Cast(CAST_NONE)` 四连转 INT8(关键字 `RoundMode::CAST_RINT`,与 indexer_prepare_c8 的 K 量化链语义逐条一致);
 5. int8 行写经字节粒度 `DataCopyPad`(b8 原语,容忍 paged cache 的非对齐视图)到 `kCache + block*kCacheStride + offset*dim`,2B scale 经 `CopyUbufToGmAligned`(half 绑定 b16 原语)写 `kScaleCache + block*kScaleCacheStride + offset`(关键字 `DataCopyPad`)。
@@ -93,7 +93,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`csrc/kernels/quant_cache_c8.h` 的 `quant_cache_c8` 在函数入口手工排布:偏移 0 起按 `xRow[0] → xRow[1] → slotBuf[0] → slotBuf[1] → xRowF32 → absValues → rounded → halfValues → quant[0] → quant[1] → scaleF32 → scaleF16[0] → scaleF16[1]` 顺序累进,各段按 `ROUND_UP(段字节, VECTOR_MAX_BYTESIZE=256B)` 对齐;跨管线缓冲双缓冲(MTE2 写的 xRow/slotBuf、MTE3 读的 quant/scaleF16 各两份),V 内部缓冲单份。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_macro.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B),中转 float 4B、int32 4B、half 2B、int8 1B,单条 dtype 路径无需分列。
+本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`csrc/kernels/quant_cache_c8.h` 的 `quant_cache_c8` 在函数入口手工排布:偏移 0 起按 `xRow[0] → xRow[1] → slotBuf[0] → slotBuf[1] → xRowF32 → absValues → rounded → halfValues → quant[0] → quant[1] → scaleF32 → scaleF16[0] → scaleF16[1]` 顺序累进,各段按 `ROUND_UP(段字节, VECTOR_MAX_BYTESIZE=256B)` 对齐;跨管线缓冲双缓冲(MTE2 写的 xRow/slotBuf、MTE3 读的 quant/scaleF16 各两份),V 内部缓冲单份。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_param.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B),中转 float 4B、int32 4B、half 2B、int8 1B,单条 dtype 路径无需分列。
 
 容量核算取上界配置 dim=4096(`QUANT_CACHE_C8_MAX_DIM`,host 允许的最大行宽;V4 实配 dim=128——compressor 输出行宽——时合计仅 4096 B,见下表合计行注)。占用 = 各段 ROUND_UP 后槽位字节数之和。
 
@@ -129,19 +129,19 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 
 ## AscendC 迁移说明(路线 A)
 
-内核已从 CCE 内联 API 迁移到 AscendC 官方 API(路线 A:保结构换 API)。函数骨架、ping-pong UB 字节布局、per-slot 事件编排、`__DAV_C220_VEC__` 守卫、`QUANT_CACHE_C8_FUNC_DEFINE` 入口宏(launch stub 签名不变,`#else` 空桩保留)全部不动,只逐条替换 CCE 调用。本算子特有的处理:
+内核已从 CCE 内联 API 迁移到 AscendC 官方 API(路线 A:保结构换 API)。函数骨架、ping-pong UB 字节布局、per-slot 事件编排、`__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构守卫(CANN dual-arch 形态)、`QUANT_CACHE_C8_FUNC_DEFINE` 入口宏(launch stub 签名不变,`#else` 空桩保留)全部不动,只逐条替换 CCE 调用。本算子特有的处理:
 
 | 迁移点 | AscendC 处理 | 说明 |
 |---|---|---|
-| `__ubuf__` 裸指针 + `reinterpret_cast` | `LocalTensor(TPosition::VECCALC, addr, numel)` 三参构造,addr 即原裸指针的整型窗口偏移,布局逐字节一致 | ping-pong 数组(xRow/slotBuf/quant/scaleF16)聚合初始化 |
-| `ReduceMax` helper(kernel_macro.h) | 保留原样,`LocalTensor` 签名直调 | 共享头 helper(内部自 R15 起 AscendC 化);helper 入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为不变);kernel 全局 mask 初始化已恢复 |
+| `__ubuf__` 裸指针 + `reinterpret_cast` | 乒乓槽(xRow/slotBuf/quant/scaleF16)保持 `__ubuf__` 裸指针数组,使用点经 `UbView(ptr, numel)` 重绑常量 position 视图;V 内部单份缓冲以 `LocalTensor(TPosition::VECCALC, addr, numel)` 三参构造绑定 | 布局逐字节一致;运行期下标的 LocalTensor 数组会把 position 洗成运行期值、激活 auto-sync,故乒乓槽必须走裸指针 + `UbView`(e0609dfd) |
+| `ReduceMax` helper(kernel_macro.h) | 双签名:裸指针重载 + `LocalTensor` 视图重载;本算子调用点以 `absValues.GetPhyAddr()` 走裸指针重载 | 共享头 helper(内部张量化:逐层 `WholeReduceMax` + 尾段 min 垫 `Duplicate`);helper 入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为不变);kernel 全局 mask 初始化已恢复 |
 | `convert_input<dtype>` | `ConvertInput(dst, src, calcRepeat)` 共享 helper 直调 | f16/bf16 分支内置于 helper;fullRepeat 取原 repeat 包络 |
-| `vabs` / `vmuls` | `Abs` / `Muls`(Level-2,count 取原 repeat 包络;scale 路径 repeat=1 → 64 lane 包络) | 原地 `Muls(xRowF32, xRowF32, factor)` 合法 |
-| `vconv_f322s32r / s322f32 / f322f16 / f162s8` | `Cast(CAST_RINT)` + `Cast(CAST_NONE)` + `ConvertOutput`(f322f16) + `Cast(CAST_NONE)` | 后缀 `r`=RINT、无后缀=NONE,与原指令一一对应(逐条核对 dav_c220 impl);f322f16 经 ConvertOutput 走共享 helper(fp16 分支 CAST_NONE 同值),int32 对与 f162s8 保留内联;count/fullRepeat 均取原 repeat 包络 |
+| `vabs` / `vmuls` | Level-0 `Abs` / `Muls<..., false>`(`fullMask` 实参、repeat 取原包络;scale 路径 repeat=1 → 64 lane 包络;读入口 pin 的全窗) | 原地 `Muls(xRowF32, xRowF32, factor)` 合法 |
+| `vconv_f322s32r / s322f32 / f322f16 / f162s8` | Level-0 `Cast<..., false>(CAST_RINT)` + `Cast<..., false>(CAST_NONE)` + `ConvertOutput`(f322f16) + `Cast<..., false>(CAST_NONE)` | 后缀 `r`=RINT、无后缀=NONE,与原指令一一对应(逐条核对 dav_c220 impl);f322f16 经 ConvertOutput 走共享 helper(fp16 分支 CAST_NONE 同值),int32 对与 f162s8 保留内联;`isSetMask=false` 读入口 pin 的全窗,repeat/fullRepeat 均取原 repeat 包络 |
 | `CopyGmToUbufAligned`(行/slot 载入) | 恢复共享 helper 直调(分派内置于 helper:32B 整倍数 → 计数 `DataCopy`,否则 `DataCopyPad`) | host 校验 dim%64==0,行载入恒走对齐分支;4B slot 载入走 pad 分支(int32 绑定选 b32 原语) |
 | `copy_ubuf_to_gm_align_b8` / `CopyUbufToGmAligned`(2B scale) | int8 行:字节粒度 `DataCopyPad` 保留内联(paged cache 视图可能非对齐,b8 原语容忍,对齐 Copy* helper 表达不了);2B scale:`CopyUbufToGmAligned` 共享 helper 直调 | int8 绑定直落同一条 `align_b8` 原语;half 绑定落 b16,与 helper 偶数字节路径同原语 |
 | `set_flag/wait_flag`(含 `PIPE_S` 参与) | `SetFlag/WaitFlag<HardEvent::V_MTE2 / MTE3_V / MTE2_S / MTE2_V / V_S / V_MTE3>` | `MTE2→S` slot 标量读、`V→S` absmax 标量读的编排逐对平移,事件 ID 含 `+ curr` 动态量 |
-| `set_atomic_none` + `set_mask_norm` + `set_vector_mask` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复** | ConvertInput/ConvertOutput 为 isSetMask=false 的裸 vconv,依赖入口全 1 mask;Level-2 count API 自管掩码 |
-| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | 行间 grid-stride 轮转不变 |
+| `set_atomic_none` + `set_mask_norm` + `set_vector_mask` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复** | `ConvertInput`/`ConvertOutput` 为 isSetMask=false 的裸 vconv,其余 Level-0 `isSetMask=false` 向量调用(Abs/Muls/Cast)读同一入口 pin 的全窗寄存器 |
+| `GetBlockIdx()` / `GetBlockNum()` | CANN 内建 `block_idx` / `block_num`(int64_t) | 行间 grid-stride 轮转不变;CANN 重命名,语义不变 |
 
 验证:`tests/kernels/test_quant_cache_c8.py` 迁移前后全部场景(15 组 random + edge-rows + slot-out-of-range + offset-cache-views + packed-vllm-pool)日志逐行一致;`tests/kernels/test_compressor.py`(`c8_quant` 端到端)前后均 exit 0、0 FAIL,全量日志逐行一致。GM 可见行为(每行 quant dim 字节 + scale 2 字节)逐位不变。

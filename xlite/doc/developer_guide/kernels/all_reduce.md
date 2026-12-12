@@ -6,7 +6,7 @@ AllReduce(SUM)集合通信算子:所有 rank 各持有一份同形状输入,通�
 
 ## 输入输出参数
 
-Python 侧调用:`all_reduce(rt, z, x, comm_type)`(`tests/kernels/all_reduce.py` 中 `all_reduce(rt, z, x, comm_type)` 调用),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllReduceSum`。
+Python 侧调用:`all_reduce(rt, z, x, comm_type, copy_size=...)`(`tests/kernels/all_reduce.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllReduceSum`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
 
 kernel 签名(`csrc/kernels/all_reduce.cpp` 的 `allreduce_##dtype` 入口,由宏 `ALLREDUCE_FUNC_DEFINE` 定义):
 
@@ -24,10 +24,10 @@ allreduce_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId
 | rankId / rankSize | 标量 | - | uint32 | 通信域内编号与总 rank 数(TP 取 `rankId % tpSize`,DP 取 `rankId / tpSize`,`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 TP/DP 分支) |
 | generation | 标量 | - | uint64 | 通信代数,host 侧每次调用递增(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `launchKernel` 调用,关键字 `xcclComm->generation++`),用于 IPC flag 单调比较 |
 | param | 输入 | - | `XcclParam` | 所有 rank 的 `ipcMems` / `ipcXTensorMems` 基址(`csrc/kernels/kernel_param.h` 的 `struct XcclParam`) |
-| copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768),host 侧按核数调整(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `copySize` 调整段) |
+| copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。
+测试 shape 约定(`tests/kernels/all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 
@@ -59,7 +59,7 @@ host 侧 dispatch FP16/BF16/INT8/INT32/FP32(`csrc/op.cpp` 的 `XliteOpAllReduceS
 
 - host 侧 `XcclComm::Init`(`csrc/ccl.cpp` 的 `XcclComm::Init`)通过 socket 交换 IPC 导出 key,`aclrtIpcMemImportByKey` 互相导入权重/激活大块内存(`ipcXTensorMems`)与 2MB 同步小块(`ipcMems`),打包成 `XcclParam` 传给 kernel。
 - `Init`(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Init`)中,`fetchOffset` 为 true 时 block 0 把本 rank input/output 相对 `ipcXTensorMems[myRankId]` 的偏移写入 `ipcMems[myRankId]` 头部的 `XcclIpcMemData{inputOffset, outputOffset}`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`)并置起始 flag 0;否则按各 rank 布局对称的假设直接用本地偏移换算远端地址(`AllReduce::Init` 中 `else` 分支换算远端地址段)。
-- rank 间握手:各核用 `WorkSplit` 均分"等待其余 rank 的 flag 0"(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Init` 中 `WorkSplit` 等待 flag 0 段),`WaitIpcFlag` 以 `flagValue >= generation` 为完成条件,generation 单调递增保证跨调用正确(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::WaitIpcFlag`)。
+- rank 间握手:各核用 `WorkSplit` 均分"等待其余 rank 的 flag 0"(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Init` 中 `WorkSplit` 等待 flag 0 段),`WaitIpcFlag` 以 `flagValue >= generation` 为完成条件,generation 单调递增保证跨调用正确(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::WaitIpcFlag`);自旋读为 `flagBuf.GetPhyAddr()` 裸解引用——每轮 `DataCopyPad` 回 UB 后以环内 `SetFlag/WaitFlag<HardEvent::MTE2_S>(EVENT_ID3)` 配对定序再读,不走 `GetValue`(其隐式 S 管线处理在环内事件配对下冗余,裸读经双 rank A/B 实测持平或更快)。
 
 ### 阶段 1:自身块预写 + 原子累加
 
@@ -75,7 +75,11 @@ host 侧核数选择与 all_gather 相同:launch 核数上限 `rank`(每 rank �
 
 ### 阶段 2:all-gather 中继
 
-每核从对端 `outputBuf[processRankIdx]`(对端 output 的第 processRankIdx 块,注意最后一 rank 块长用 `countLastRank`)读入 UB,普通写覆盖到本地 output 的对应块(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run` 中 all-gather 中继段)。与 all_gather 的搬运结构相同,只是源换成对端的 output。全部核收尾 `WaitFlag` 排空 ping-pong 缓冲后 `PipeBarrier<PIPE_ALL>()` 结束(`AllReduce::Run` 末尾 ping-pong 排空与 `PipeBarrier<PIPE_ALL>()` 段)。
+每核从对端 `outputBuf[processRankIdx]`(对端 output 的第 processRankIdx 块,注意最后一 rank 块长用 `countLastRank`)读入 UB,普通写覆盖到本地 output 的对应块(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run` 中 all-gather 中继段)。与 all_gather 的搬运结构相同,只是源换成对端的 output。
+
+### 尾部 consumers-done barrier(flag 2)
+
+全部核先 `WaitFlag` 排空 ping-pong 缓冲,随后进入**尾部 consumers-done barrier**:全核 `CrossCoreSetFlag/CrossCoreWaitFlag` 汇合,block 0 置 flag 2 = generation,各核再经 `WorkSplit` 分摊(`rankIdxMapping`)等待所有对端 rank 的 flag 2(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run` 末尾 trailing consumers-done barrier 段,关键字 `SetIpcFlag(2, generation)`),最后 `PipeBarrier<PIPE_ALL>()` 结束。这一步镜像 all_gather 的退出握手:张量池在本 kernel 退役后立即回收 input/output 地址(下一次调用的 staging 拷贝或后续算子可能覆写),任何 rank 都必须等所有对端读完自己的 input(它们的 reduce-scatter)与 output(它们的 all-gather)后才能退出——没有该 barrier 时,快 rank 退役→地址复用→慢 rank 仍在对端地址上搬运,即出现跨调用数据串扰(stress 用例复现的正是这一竞争)。flag 0/1/2 的槽语义集中注释于 `csrc/kernels/kernel_param.h` 的 per-rank IPC flag 段(flag 1 专用于阶段间全局同步,flag 2 专用于退出握手)。
 
 ### 回退路径
 
@@ -83,7 +87,7 @@ host 侧核数选择与 all_gather 相同:launch 核数上限 `rank`(每 rank �
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
+`Init`(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(定义于 `csrc/kernels/kernel_param.h` 的 `UB_SIZE`:非 3510 架构 192KB,`__NPU_ARCH__ == 3510`(C310)为 248KB 可用(256KB bank 总量中保留 8KB);C220 下 4KB×48 bank 见 `csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE`/`UB_BANK_NUM`),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参 `Dtype`,见 `ALLREDUCE_FUNC_DEFINE` 实例化列表):`int8_t`/`int16_t`/`int32_t`/`float16_t`/`bfloat16_t`/`float`。UB 槽位大小是字节常量(`COPY_SIZE`、`UB_BUF_ALIGN_SIZE`),与 `Dtype` 无关,故单占用列;运行期入参 `copySize` 只决定每块搬运元素数 `copyCount = ROUND_DOWN(copySize, 32)/sizeof(Dtype)`,不改变槽位——host 侧默认即上限 `COPY_SIZE`,仅在 `corePerRank > 1` 且 `copySize*corePerRank > MAX_TOTAL_COPY_SIZE` 时向下钳到 `MAX_TOTAL_COPY_SIZE/corePerRank`(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `copySize` 调整段)。下表占用按典型配置代入:TP=8(rankSize=8)、BF16、每次通信张量 `[8192, 4096]`(count=33554432,DeepSeek-V4 TP 域 hidden 全量求和规模)——占用与 rankSize/count/copySize 均无关,数值恒定。
 

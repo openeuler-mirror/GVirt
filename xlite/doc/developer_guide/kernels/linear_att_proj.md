@@ -2,10 +2,10 @@
 
 ## 功能概述
 
-线性注意力(Linear Attention / GDN)的 QKV 投影 host 融合入口,把四段权重沿列拼接、一次转置 matmul、再切分四段输出,合并为单次下发:
+线性注意力(Linear Attention / GDN)的 QKV 投影 host 融合入口,把四段权重沿列拼接、一次转置 matmul、再切分四段输出,合并为单次下发(权重以 `[k, 输出维]` 的转置布局传入,与 `transpose=true` 配对):
 
 ```text
-W = concat_col(W_qkv[n,k], W_z[v,k], W_b[h,k], W_a[h,k])   # [n+v+h+h, k]
+W = concat_col(W_qkv[k,n], W_z[k,v], W_b[k,h], W_a[k,h])   # [k, n+v+h+h](沿末维/列拼接)
 out = matmul(x[m,k], W, transpose=true)                     # [m, n+v+h+h]
 (mix_qkv, z, b, a) = split_col(out)                         # [m,n] / [m,v] / [m,h] / [m,h]
 ```
@@ -19,10 +19,10 @@ Python 入口 `linear_att_proj(rt, x, W_qkv, W_z, W_b, W_a, mix_qkv, z, b, a, m,
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |---|---|---|---|---|
 | x | 输入 | `[m, k]` | float16 / bfloat16 | 输入激活(batch*seqlen 展平) |
-| W_qkv | 输入 | `[n, k]` | 同 x | QKV 权重 |
-| W_z | 输入 | `[v, k]` | 同 x | Z(gating)权重 |
-| W_b | 输入 | `[h, k]` | 同 x | B(beta)权重 |
-| W_a | 输入 | `[h, k]` | 同 x | A(decay)权重 |
+| W_qkv | 输入 | `[k, n]` | 同 x | QKV 权重(转置布局,列 = 输出维) |
+| W_z | 输入 | `[k, v]` | 同 x | Z(gating)权重(转置布局) |
+| W_b | 输入 | `[k, h]` | 同 x | B(beta)权重(转置布局) |
+| W_a | 输入 | `[k, h]` | 同 x | A(decay)权重(转置布局) |
 | mix_qkv | 输出 | `[m, n]` | 同 x | 混合 QKV 投影结果 |
 | z | 输出 | `[m, v]` | 同 x | gating 参数 |
 | b | 输出 | `[m, h]` | 同 x | beta 输入 |
@@ -41,7 +41,7 @@ Python 入口 `linear_att_proj(rt, x, W_qkv, W_z, W_b, W_a, mix_qkv, z, b, a, m,
 
 纯 host 侧组合,无独立 kernel 计算:
 
-1. **权重拼接**:从 Runtime 内存池取临时张量 `W = rt.GetTensor({k, n+v+h+h})`,调用 `XliteOpConcatCol` 把 `{W_qkv, W_z, W_b, W_a}` 沿列拼成 `[n+v+h+h, k]`([csrc/_C.cpp](../../../csrc/_C.cpp) 的 `LinearAttProj`,关键字 `XliteOpConcatCol`)。
+1. **权重拼接**:从 Runtime 内存池取临时张量 `W = rt.GetTensor({k, n+v+h+h})`,调用 `XliteOpConcatCol` 把 `{W_qkv, W_z, W_b, W_a}` 沿末维(列)拼成 `[k, n+v+h+h]`——`XliteOpConcatCol` 要求各输入前导维一致,即四段权重行数同为 `k`(host 校验,不一致 throw;[csrc/_C.cpp](../../../csrc/_C.cpp) 的 `LinearAttProj`,关键字 `XliteOpConcatCol`)。
 2. **matmul**:取临时输出 `out = rt.GetTensor({m, n+v+h+h})`,调用 `XliteOpMatmul(rt, x, W, out, ..., transpose=true)`,权重以转置布局参与计算([csrc/_C.cpp](../../../csrc/_C.cpp) 的 `LinearAttProj`,关键字 `XliteOpMatmul`);随后 `rt.PutTensor(W)` 归还拼接权重。
 3. **输出切分**:调用 `XliteOpSplitCol` 把 `out` 沿列切回 `{mix_qkv, z, b, a}`(各列宽 `n/v/h/h`,总和须等于 `n+v+h+h`),再 `rt.PutTensor(out)` 归还。
 4. `rt.Synchronize()` 等待整条链路完成。
@@ -50,7 +50,7 @@ Python 入口 `linear_att_proj(rt, x, W_qkv, W_z, W_b, W_a, mix_qkv, z, b, a, m,
 
 ### 片上缓冲分配与占用汇总(子算子 AIV UB / AIC L1/L0A/L0B/L0C)
 
-本算子无独立 kernel,片上缓冲按实际调用的三个子算子 kernel 计:`concat_col` 与 `split`(`csrc/kernels/concat.cpp`、`csrc/kernels/split.cpp`,AIV,UB 两半乒乓平分)、`matmul_<dtype>`(`csrc/kernels/matmul.h` 的 `Matmul::Init`,AIC,L1/L0A/L0B/L0C 累进 `bufferAddr`)。三次 launch 在同一 stream 上顺序执行,占用并列呈现、不叠加。硬件容量基准(910B/dav C220,CANN 平台配置):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`)、L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。dtype 记法:`Dtype` 为 x/权重元素类型(FP16/BF16,均 2B)、`MatDtype` 为 mmad 累加器类型(float,4B)——两条 dtype 路径元素同为 2B,占用一致,单占用列。典型模型配置(取 kernel 测试 `tests/kernels/test_linear_att_proj.py`):m=4096、k=1024、n+v+h+h=8224(N=6144、V=2048、H=16+16),matmul 经 `PickMatmulTiling`(`csrc/auto_tuner.cpp` 的 `PickMatmulTiling`)选定 m0=128、n0=256、k0=64,无 bias/deqScale。
+本算子无独立 kernel,片上缓冲按实际调用的三个子算子 kernel 计:`concat_col` 与 `split`(`csrc/kernels/concat.cpp`、`csrc/kernels/split.cpp`,AIV,UB 两半乒乓平分)、`matmul_<dtype>`(`csrc/kernels/matmul.h` 的 `Matmul::Init`,AIC,L1/L0A/L0B/L0C 累进 `bufferAddr`)。三次 launch 在同一 stream 上顺序执行,占用并列呈现、不叠加。硬件容量基准(910B/dav C220,CANN 平台配置):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)、L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。dtype 记法:`Dtype` 为 x/权重元素类型(FP16/BF16,均 2B)、`MatDtype` 为 mmad 累加器类型(float,4B)——两条 dtype 路径元素同为 2B,占用一致,单占用列。典型模型配置(取 kernel 测试 `tests/kernels/test_linear_att_proj.py`):m=4096、k=1024、n+v+h+h=8224(N=6144、V=2048、H=16+16),matmul 经 `PickMatmulTiling`(`csrc/auto_tuner.cpp` 的 `PickMatmulTiling`)选定 m0=128、n0=256、k0=64,无 bias/deqScale。
 
 **concat_col / split(AIV UB,容量 192KB,每 block 一份;两 kernel 布局相同)**
 

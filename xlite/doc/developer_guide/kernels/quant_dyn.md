@@ -37,7 +37,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_dynamic_bfloat16_
 
 实现位于 [csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h),类模板 `QuantDyn<dtype>`(BF16 实例化见 [quant_dyn_bfloat16_t.cpp](../../../csrc/kernels/quant_dyn_bfloat16_t.cpp),由 `QUANT_DYN_FUNC_DEFINE` 宏展开为入口符号 `quant_dynamic_bfloat16_t`,入口依次调用 `Init()` + `Run()`)。继承 `Quant` 的接口风格,可独立启动也可作为融合算子的子算子:
 
-- `Init()`:原子模式设置(`SetAtomicNone()`);legacy 的全局 `set_mask_norm`/`set_vector_mask(-1,-1)` 初始化**恢复**(紧跟原子设置)——ConvertInput 为 isSetMask=false 的裸 vconv,依赖入口全 1 mask;其余向量计算为 Level-2 count API(自管 mask),保留的 `ReduceMax` 树归约 helper(内部自 R15 起 AscendC 化,签名壳保留)入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为与原 set_mask_norm/set_vector_mask(-1,-1) 一致,已逐 helper 核实);
+- `Init()`:原子模式设置(`SetAtomicNone()`);legacy 的全局 `set_mask_norm`/`set_vector_mask(-1,-1)` 初始化**恢复**(紧跟原子设置)——`ConvertInput` 与全部 Level-0 `isSetMask=false` 向量调用(逐行 `Abs`/`Muls` 与 ODD/RINT cast 链)都读该全窗,须防同核前序内核残留 count 模式;1-lane `Max` 标量合并自带 `SetMask(1)`/`ResetMask()` 窗口 pin/恢复;保留的 `ReduceMax` 树归约 helper(内部张量化:逐层 `WholeReduceMax` + 尾段 min 垫 `Duplicate`)入口自调 `SetMaskNorm()`、出口恢复 `ResetMask()`(公开 API,掩码状态行为与原 set_mask_norm/set_vector_mask(-1,-1) 一致,已逐 helper 核实);
 - `TaskTilesInit(x, scales, z, pnumTokens, m, k, taskRatio=1)`:绑定 GM 地址,`pnumTokens` 非空时 `m = min(*pnumTokens, m)` 收缩,推导 `tileRows` 并据 `tileRows == 1` 选单行/多行路径,返回 tile 数;
 - `SetFlags()`/`WaitFlags()`:单行/多行各一套 flag;
 - `RunTileByIdx(idx)`:据 `isSingleRow` 走 `RunTileByIdxSingleRow` 或 `RunTileByIdxMultiRow`;
@@ -46,7 +46,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_dynamic_bfloat16_
 ### 分块策略
 
 - **k 维切块**:`maxOneRowKTile = ROUND_DOWN((UB_SIZE-32)/16, VECTOR_REPEAT_BYTESIZE/sizeof(dtype))`([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::TaskTilesInit`,关键字 `maxOneRowKTile`),`kLoop = ceil(k / maxOneRowKTile)`,`kPad = ROUND_UP(ceil(k/kLoop), align)`。整行 absmax 必须先于缩放完成,故每行分 phase1(absmax)/phase2(缩放)两阶段执行;`kLoop == 1` 时 phase1 的 `xf32` 常驻 UB,phase2 直接复用、不重读 x,`kLoop > 1` 时 phase2 逐段重载。
-- **m 维多 Block 并行**:`Run` 中 `for (idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum())`([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::Run`);多行路径 tile 内再按 `rows` 分组。
+- **m 维多 Block 并行**:`Run` 中 `for (idx = block_idx; idx < tiles; idx += block_num)`([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::Run`);多行路径 tile 内再按 `rows` 分组。
 - **rows 适配(多行路径)**:`rowMax = MAX(1, (UB_SIZE - 4*kPad) / (12*kPad + 40))`(40*R 为 rowAbs + scaleStage),`repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / kPad`,`rows = MIN(MIN(rowMax, repeatMax), tileRows)`([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::TaskTilesInitMultiRow`,关键字 `rowMax`/`repeatMax`)。
 
 ### UB 内存布局
@@ -73,24 +73,24 @@ UB 总占用 `12*rows*kPad + 4*kPad + 40*rows`,`rowMax` 保证 ≤ `UB_SIZE`(`as
 
 **多行路径**(`RunTileByIdxMultiRow`,[csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::RunTileByIdxMultiRow`)按 `[base, base+r)` 分组:
 
-1. **phase1(逐 k 段搬入 → absmax 合并)**:`DataCopy` 2D burst(`DataCopyParams`,带 gap 的 2D burst 保留内联)搬 `r` 行 x → `ConvertInput`(fullRepeat = `r*kPad/64`,kernel_macro.h 共享 helper 直调)升 FP32 → 逐行 `Abs`(包络 `kPad`)→ `ReduceMax(xAbsRaw, kSize)` → `Max(rowAbs[i*8], ..., xAbs, count=1)` 把标量结果合并到 `rowAbs[i]` 的 32B 槽(首段 copy、后续段 merge;仅 lane 0 参与的 count-1 Level-2 调用);跨 k 段累加得整行 absmax。
-2. **V→S**:`SetFlag<HardEvent::V_S>(EVENT_ID0)` 让 `rowAbs` 表对 S 可见;S 逐行 `rowAbs.GetValue(i*8)` 读 absmax,算 `scale = absmax/127`、`scaleRec = 127/absmax`,`scaleStage.SetValue` 写入 `[0..r)` 与 `[rows..rows+r)`。
+1. **phase1(逐 k 段搬入 → absmax 合并)**:`DataCopy` 2D burst(`DataCopyParams`,带 gap 的 2D burst 保留内联)搬 `r` 行 x → `ConvertInput`(fullRepeat = `r*kPad/64`,kernel_macro.h 共享 helper 直调)升 FP32 → 逐行 Level-0 `Abs<..., false>`(读 Init pin 的全窗,repeat 包络 `kPad`)→ `ReduceMax(xAbs, xAbs, kSize)` → `Max(rowAbs[i*8], ..., xAbs, ...)` 把标量结果合并到 `rowAbs[i]` 的 32B 槽(首段 copy、后续段 merge;`SetMask(1)` pin 1-lane 位窗 + Level-0 `isSetMask=false` `Max` + `ResetMask()` 恢复全窗);跨 k 段累加得整行 absmax。
+2. **V→S**:`SetFlag<HardEvent::V_S>(EVENT_ID0)` 让 `rowAbs` 表对 S 可见;S 逐行以 `__ubuf__` 裸指针解引用(`*(rowAbs + i*8)`)读 absmax(成员现为裸指针,免 `GetValue` 的隐式 `__inout_pipe__` 处理),算 `scale = absmax/127`、`scaleRec = 127/absmax`,标量直写 `scaleStage` 的 `[0..r)` 与 `[rows..rows+r)`。
 3. **写 scale**:`SetFlag<HardEvent::S_MTE3>` → `DataCopyPad(scalesGm[base], scaleStage, DataCopyExtParams(1, r*4, 0,0,0))`(float 走 b32 原语,与 legacy `copy_ubuf_to_gm_align_b32` 同指令)→ `SetFlag/WaitFlag<HardEvent::MTE3_S>`(同时 gate V:scaleStage 已消费)。
-4. **phase2(缩放 + 写回)**:`kLoop==1` 复用 phase1 的 `xf32`;`kLoop>1` 重载 x 段并 `ConvertInput` 升 FP32;逐行 `Muls(xf32[i*kPad], ..., scaleRec, kPad)`(原地视图)→ `Cast(xf16, xf32, CAST_ODD)` → `WaitFlag<HardEvent::MTE3_V>(EVENT_ID0+eId)` → `Cast(zBufs[eId], xf16, CAST_RINT)` → `SetFlag<HardEvent::V_MTE3>` → `DataCopy` 2D burst 写回(`DataCopyParams` 同值),`eId = 1-eId`。
+4. **phase2(缩放 + 写回)**:`kLoop==1` 复用 phase1 的 `xf32`;`kLoop>1` 重载 x 段并 `ConvertInput` 升 FP32;逐行以 `__ubuf__` 裸指针解引用从 `scaleStage` 取 `scaleRec`(写入方为同 S pipe 的标量直写、且 `MTE3_S` 等待已过,同 pipe 程序序保证次序)后 Level-0 `Muls<..., false>(xf32[i*kPad], ..., scaleRec, fullMask, kRepeats)`(原地视图)→ Level-0 `Cast<..., false>(xf16, xf32, CAST_ODD)` → `WaitFlag<HardEvent::MTE3_V>(EVENT_ID0+eId)` → Level-0 `Cast<..., false>(zBufs[eId], xf16, CAST_RINT)` → `SetFlag<HardEvent::V_MTE3>` → `DataCopy` 2D burst 写回(`DataCopyParams` 同值),`eId = 1-eId`。
 
-**单行路径**(`RunTileByIdxSingleRow`):结构同上但单缓冲、无乒乓、无逐行循环——phase1 把整行 absmax 合并到 `s_scaleUbuf[0]`,V→S 后 S 算 `scale`/`s_scaleRec`(`GetValue`/`SetValue` 标量访问),`DataCopyPad`(b32,1 个 float)写单 scale;phase2 `Muls`(用标量 `s_scaleRec`,经 `SetFlag/WaitFlag<HardEvent::S_V>` 事件可见)→ cast 链 → 写回。
+**单行路径**(`RunTileByIdxSingleRow`):结构同上但单缓冲、无乒乓、无逐行循环——phase1 把整行 absmax 合并到 `s_scaleUbuf[0]`,V→S 后 S 以 `__ubuf__` 裸指针解引用读 absmax、标量直写回 `s_scaleUbuf[0]`,算出 `scale`/`s_scaleRec`,`DataCopyPad`(b32,1 个 float)写单 scale;phase2 Level-0 `Muls<..., false>`(用标量 `s_scaleRec`,经 `SetFlag/WaitFlag<HardEvent::S_V>` 事件可见)→ cast 链 → 写回。
 
 ### 关键计算步骤
 
 两路径共享 phase1(absmax)/phase2(缩放)框架,差异在归约范围与 x 是否常驻 UB([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::RunTileByIdxMultiRow`/`RunTileByIdxSingleRow`):
 
 1. **升精度**:`ConvertInput`(BF16→FP32,kernel_macro.h 共享 helper 直调,fullRepeat = 段包络);
-2. **absmax 归约**:`Abs`(Level-2)→ `ReduceMax`(kernel_macro.h 树归约,`LocalTensor` 签名)或 `Max(count=1)` 跨段合并到 `rowAbs`/`s_scaleUbuf`;
+2. **absmax 归约**:Level-0 `Abs<..., false>`(读入口 pin 的全窗)→ `ReduceMax`(kernel_macro.h 树归约,裸指针重载,内部经 `UbView` 重建入口视图)或 `SetMask(1)` 1-lane 位窗下的 Level-0 `Max` 跨段合并到 `rowAbs`/`s_scaleUbuf`(合并后 `ResetMask()` 恢复全窗);
 3. **scale 计算(S 管线)**:`scale = absmax/127`(写 GM)、`scaleRec = 127/absmax`(留作 `Muls` 标量);
-4. **rescale**:`Muls(xf32, xf32, scaleRec)`(原地,Level-2);
+4. **rescale**:Level-0 `Muls<..., false>(xf32, xf32, scaleRec, fullMask, kRepeats)`(原地);
 5. **cast 链**:`Cast(FP32→FP16, CAST_ODD)` → `Cast(FP16→INT8, CAST_RINT)`(RINT 舍入 + 饱和)。
 
-cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RINT(ODD(x)) == RINT(x)`,数值等价于旧的三步链但少一次 cast([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::RunTileByIdxMultiRow`,关键字 `ODD rounding` 注释)。通用归约实现见 [kernel_macro.h](../../../csrc/kernels/kernel_macro.h) 的 `ReduceMax`(二分折叠;单条层自 R15 起 `ReduceRepeat`,签名壳保留)。
+cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RINT(ODD(x)) == RINT(x)`,数值等价于旧的三步链但少一次 cast([csrc/kernels/quant_dyn.h](../../../csrc/kernels/quant_dyn.h) 的 `QuantDyn::RunTileByIdxMultiRow`,关键字 `ODD rounding` 注释)。通用归约实现见 [kernel_macro.h](../../../csrc/kernels/kernel_macro.h) 的 `ReduceMax`(二分折叠;单条层 `WholeReduceMax`、逐层 Level-0 `Max`)。
 
 ### 边界处理
 
@@ -102,7 +102,7 @@ cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RIN
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`TaskTilesInit` 按运行期 `kPad`(`ROUND_UP(ceil(k/kLoop), 128)`)推导布局:多行路径(`csrc/kernels/quant_dyn.h` 的 `QuantDyn::TaskTilesInitMultiRow`)在 UB 偏移 0 处按 `x1 → x2 → xf32 → z1 → z2 → xAbs → xf16 → rowAbs → scaleStage` 顺序累进字节偏移排布,每段用 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造绑定(段起址与 legacy `__ubuf__` 指针计划逐字节一致,无 TPipe);`xAbs` 直供 `ReduceMax`(LocalTensor 签名)调用;`rowAbs` 每 8 个 float(32B)一个标量槽供 `Max(count=1)` 合并、`scaleStage` 紧随其后。单行路径(`QuantDyn::TaskTilesInitSingleRow`)按 `s_x → s_xf32 → s_z → s_xf16 → s_xAbs → s_scaleUbuf` 单份排布,`s_scaleUbuf` 起点对齐 32B,`s_xAbs` 亦为 `LocalTensor` 直调。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_macro.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B,见 [quant_dyn_bfloat16_t.cpp](../../../csrc/kernels/quant_dyn_bfloat16_t.cpp)),cast 链中转 half 2B、float 4B、int8 1B,单条 dtype 路径无需分列。
+本算子为纯向量(AIV)算子,只使用 UB 一级片上缓冲,无 L1/L0A/L0B/L0C 占用。`TaskTilesInit` 按运行期 `kPad`(`ROUND_UP(ceil(k/kLoop), 128)`)推导布局:多行路径(`csrc/kernels/quant_dyn.h` 的 `QuantDyn::TaskTilesInitMultiRow`)在 UB 偏移 0 处按 `x1 → x2 → xf32 → z1 → z2 → xAbs → xf16 → rowAbs → scaleStage` 顺序累进字节偏移把各段绑定为 `__ubuf__` 裸指针成员,使用点经 `UbView`(kernel_macro.h:常量 position + 运行期地址的 `LocalTensor` 视图)重绑,无 TPipe——成员 tensor 对象会把 position 变成运行期加载、激活 DataCopy/转换包装的 auto-sync 路径,故保持裸指针;`xAbs` 裸指针直供 `ReduceMax`(裸指针重载)调用;`rowAbs` 每 8 个 float(32B)一个标量槽供 `Max(count=1)` 合并、`scaleStage` 紧随其后。单行路径(`QuantDyn::TaskTilesInitSingleRow`)按 `s_x → s_xf32 → s_z → s_xf16 → s_xAbs → s_scaleUbuf` 单份排布,`s_scaleUbuf` 起点对齐 32B,`s_xAbs` 亦为裸指针直调。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `kernel_param.h` 的 `UB_SIZE=192KB`(4KB×48 bank),每个 AIV subblock 各持一份独立 UB。dtype 记法:模板实参 `dtype` 唯一实例化为 `bfloat16_t`(2B,见 [quant_dyn_bfloat16_t.cpp](../../../csrc/kernels/quant_dyn_bfloat16_t.cpp)),cast 链中转 half 2B、float 4B、int8 1B,单条 dtype 路径无需分列。
 
 典型配置取 k=4096(即测试注释的 `engine boundary k=4096, rows=3` 档):`kLoop=1`、`kPad=4096`;多行路径 `rowMax = (UB_SIZE - 4*kPad)/(12*kPad + 40) = 3`、`repeatMax = 255*64/kPad = 3`,行数足够时 `rows=3`;单行路径(tileRows == 1)同取 `kPad=4096`。两条路径互斥,占用差异仅来自乒乓份数与行组标量槽。
 
@@ -146,24 +146,24 @@ cast 链用 ODD→RINT:量化值已按 scale 压缩到 [-127,127] 范围内,`RIN
 
 ### CCE → AscendC 迁移(R7,路线 A)
 
-本内核已从 CCE 内联 API 迁移到 AscendC 官方 API(路线 A:保结构换 API,函数骨架、事件编排、`__DAV_C220_VEC__` 守卫、`QUANT_DYN_FUNC_DEFINE` 入口宏与类公开方法签名均保持不变,下游 `fused_quant_matmul_dequant.h` 的调用面不受影响)。本内核用到的映射:
+本内核已从 CCE 内联 API 迁移到 AscendC 官方 API(路线 A:保结构换 API,函数骨架、事件编排、`__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构守卫(CANN dual-arch 形态)、`QUANT_DYN_FUNC_DEFINE` 入口宏与类公开方法签名均保持不变,下游 `fused_quant_matmul_dequant.h` 的调用面不受影响)。本内核用到的映射:
 
 | CCE(迁移前) | AscendC(迁移后) | 说明 |
 |---|---|---|
-| `set_atomic_none` + 全局 `set_mask_norm`/`set_vector_mask` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复** | ConvertInput 为 isSetMask=false 的裸 vconv,依赖入口全 1 mask;Level-2 count API 自管 mask;保留的 `ReduceMax` helper 入口/出口掩码状态已核实 |
+| `set_atomic_none` + 全局 `set_mask_norm`/`set_vector_mask` | `SetAtomicNone()` + legacy 内建 mask 两行**恢复** | `ConvertInput` 与 Level-0 `isSetMask=false` 向量调用(Abs/Muls/cast 链)均读入口 pin 的全窗;1-lane `Max` 合并自带 `SetMask(1)`/`ResetMask()` pin/恢复;保留的 `ReduceMax` helper 入口/出口掩码状态已核实 |
 | `copy_gm_to_ubuf`(2D,r burst × kSize) | `DataCopy` + `DataCopyParams(r, kSize*sizeof/32, ...)` | 块参数与 legacy 同值(sid 固化 0) |
 | `copy_gm_to_ubuf`(1D 单 burst) | `DataCopy(local, gm[off], kSize)` | kSize 32B 整倍数(host 拒绝 ragged k),count 形态等价 |
 | `copy_ubuf_to_gm`(2D int8) | `DataCopy` + `DataCopyParams` | 同上 |
 | `copy_ubuf_to_gm_align_b32(scalesGm+base, scaleStage, ..., r*4, ...)` | `DataCopyPad(gm, local, DataCopyExtParams(1, r*4, 0, 0, 0))` | float(4B)编译期直落同一条 b32 原语;Ext 形态保住 uint32 字节长度 |
 | `convert_input<dtype>`(bf16/f16→f32) | `ConvertInput(dst, src, fullRepeat)` 共享 helper 直调 | 升精度只支持 NONE,dtype 由模板推导;fullRepeat 取原 repeat 包络(r*kPad/64 等) |
-| `vabs` | `Abs(dst, src, kPad)` | 包络计数:repeat × 64 lane |
-| `SetMask(1)` + `vmax(..., 1, ...)` + `set_vector_mask(-1,-1)` | `Max(rowAbs[i*8], ..., xAbs, 1)` | 单 lane 标量链折叠为 count-1 Level-2,掩码恢复行删除 |
-| `vmuls(xf32+i*kPad, ..., scaleRec, kRepeats, ...)` | `Muls(xf32[i*kPad], xf32[i*kPad], scaleRec, kPad)` | 原地视图合法;包络计数 |
-| `vconv_f322f16o` / `vconv_f162s8r` | `Cast(..., CAST_ODD, r*kPad)` / `Cast(..., CAST_RINT, r*kPad)` | 舍入模式保真(CAST_ODD=截尾,CAST_RINT=round-to-nearest-even);包络计数 |
-| `ReduceMax(LocalTensor, LocalTensor, dim)` | **保留原样**(kernel_macro.h 树归约) | 共享 helper 为 `LocalTensor` 签名;调用侧直接传 `xAbs`/`s_xAbs` 张量 |
+| `vabs` | Level-0 `Abs<..., false>(dst, src, fullMask, kRepeats)` | repeat × 64 lane 包络;`isSetMask=false` 读入口全窗 |
+| `SetMask(1)` + `vmax(..., 1, ...)` + `set_vector_mask(-1,-1)` | `SetMask(1)` pin 1-lane 位窗 + Level-0 `Max<..., false>(rowAbs[i*8], ..., xAbs, fullMask, 1)` + `ResetMask()` | 单 lane 标量链折叠;`ResetMask()` 恢复全窗供相邻 `isSetMask=false` 调用读取 |
+| `vmuls(xf32+i*kPad, ..., scaleRec, kRepeats, ...)` | Level-0 `Muls<..., false>(xf32[i*kPad], xf32[i*kPad], scaleRec, fullMask, kRepeats)` | 原地视图合法;repeat × 64 lane 包络 |
+| `vconv_f322f16o` / `vconv_f162s8r` | Level-0 `Cast<..., false>(..., CAST_ODD, rRepeats)` / `Cast<..., false>(..., CAST_RINT, r*kPad/128)` | 舍入模式保真(CAST_ODD=截尾,CAST_RINT=round-to-nearest-even);repeat × lane 包络 |
+| `ReduceMax(LocalTensor, LocalTensor, dim)` | 共享 helper 双签名:裸指针重载 + `LocalTensor` 视图重载(softmax 热循环专用,见 kernel_macro.h 注释) | 树归约内部张量化为逐层 `WholeReduceMax`(+尾段 min 垫 `Duplicate`);quant_dyn 调用侧传裸指针 `xAbs`/`s_xAbs`,helper 内部经 `UbView` 重建入口视图 |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::A_B>`/`PipeBarrier<PIPE_V>` | 逐条平移,V_S/S_V/S_MTE3/MTE3_S 方向与 CCE 参数序一致 |
-| `(__gm__ T*)` 裸指针 + 标量解引用 | `GlobalTensor<T>` + `GetValue` | pnumTokens 单次 GM 标量读 |
-| `__ubuf__` 标量读写(`*(rowAbs+i*8)` 等) | `LocalTensor<T>::GetValue/SetValue` | S 管线同一条解引用/store |
-| `__ubuf__` 指针计划 | `LocalTensor(TPosition::VECCALC, off, size)` 三参构造 | 段字节偏移与 legacy 逐字节一致,UB 包络不变 |
+| `(__gm__ T*)` 裸指针 + 标量解引用 | 保持 `__gm__` 裸指针 + 直接解引用(`*((__gm__ uint32_t*)pnumTokens)`) | pnumTokens 单次 GM 标量读;曾改道 `GlobalTensor<T>::GetValue`,现为免 `__inout_pipe__` 处理的裸读 |
+| `__ubuf__` 标量读写(`*(rowAbs+i*8)` 等) | 保持 `__ubuf__` 裸指针解引用读写(rowAbs/scaleStage/s_scaleUbuf 的 S 管线消费点) | 成员现为裸指针,免 `GetPhyAddr`/`GetValue`/`SetValue` 的隐式 pipe 处理;次序分别由 `V_S` 事件对(rowAbs/s_scaleUbuf)、同 S pipe 程序序 + `MTE3_S` 等待(scaleStage 的 phase-2 读取)保证 |
+| `__ubuf__` 指针计划 | `__ubuf__` 裸指针成员 + 使用点 `UbView(ptr, size)` 重绑 | 段字节偏移与 legacy 逐字节一致,UB 包络不变;tensor position 保持编译期常量(68288de7 auto-sync 修复) |
 
 数值与行为验证(910B3、CANN 9.1.0):`tests/kernels/test_quant_dyn.py` 23 shape + 3 全零边界共 49 项 check 全部通过,输出与迁移前基线逐行一致;下游 `tests/kernels/test_fused_quant_matmul_dequant.py`(含 `dyn_quant=True` 动态路径场景)32 场景全部执行且与基线输出一致。UB 布局与占用不变(见上表);迁移中未发现需要新增到映射表的新映射。

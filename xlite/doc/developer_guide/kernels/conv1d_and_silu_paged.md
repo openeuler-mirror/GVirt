@@ -53,7 +53,7 @@ state 基指针后传给 kernel。
 layout 1 与 layout 2 的所有历史读写、移位写回逻辑完全共用，无需分支。
 
 **任务分配**。64 通道为一个 channel tile。Decode 以 tile 为任务粒度，各 Vector core
-按 `GetBlockIdx()` 起始、`GetBlockNum()` 跨步认领，tile 内串行处理整个 batch；
+按 `block_idx` 起始、`block_num` 跨步认领，tile 内串行处理整个 batch；
 Prefill 的任务是 (请求, tile) 二维展平后同样跨步分配，每个任务独占其页面行直到该段
 token 全部算完，避免终态写回与 initial 历史读竞争。
 
@@ -74,8 +74,8 @@ MTE3→MTE2 释放标志后才复用缓冲。窗口 = `[row0..row(K-2), input]`�
 `Add` 逐参平移，src1 repeat stride=0 不可折叠 Level-2），K 个 tap 逐次乘加。
 尾部 `K-1` 行经 `Adds` 平移为下一 block 的历史；全部 block 处理完后一次性写回页面历史。
 
-**数值路径**。历史与输入统一升 FP32（`Cast` Level-2，`CAST_NONE`；升精度仅支持该模式，
-原 f162f32/bf162f32 的 dtype 分支收敛为单条张量类型化调用；单次分块上限 4096 lane 保留）。
+**数值路径**。历史与输入统一升 FP32（`Cast` Level-0 `isSetMask=false`、`CAST_NONE`；升精度仅支持该模式，
+原 f162f32/bf162f32 的 dtype 分支收敛为单条张量类型化调用。`ConvUbToFloat` 的 4096-lane 分块循环已删，改为单次 repeat 受限调用：repeat = nElem / 64 ≤ `VECTOR_MAX_REPEAT`，`repeatTimes` 为 uint8_t 字段，断言在 nElem 非 64 倍数或 repeat 超限时即刻失败而非静默截断；调用点全部满足 64 倍数且 ≤ 4096 lane）。
 Decode 保留 fused 的 FP32 SiLU 后舍入；Prefill 先将卷积结果
 round-trip 到 activation dtype 再做 SiLU，与 native conv1d 后接 SiLU 的顺序一致
 （降精度 `Cast` 的舍入按 dtype 分叉保留：f16 无后缀截尾=CAST_NONE、bf16 round-to-
@@ -93,7 +93,7 @@ errata）。MTE2→V 标志数据就绪，MTE3→MTE2/V
 
 ### 片上缓冲分配与占用汇总
 
-`XliteCausalConv1dSiLUDecode::Init`(`csrc/kernels/conv1d_and_silu_paged.h` 的 `XliteCausalConv1dSiLUDecode::Init`)为 decode 与 prefill 两个入口一次性静态排布全部 UB 槽位:偏移按段间 32B 对齐累进(本布局各段尺寸天然 32B 对齐、无垫片),段大小全部由编译期常量决定(`kMaxWin=256`、`kRawLen=320`、`kBlock=64`、`kPrefillWin=4288`、`kPrefillTile=4096`),与 channels/kernelDim 的运行期取值无关。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE=196608`);本算子为纯 AIV 向量算子,不使用 L1/L0A/L0B/L0C。dtype 记法:模板实参 `Dtype` 为 state/input/weight/output 元素类型,fp16/bf16 实例均 2B 同列、float 实例 4B 单列。典型配置同取 GLM-5.2 短卷积(channels=8192、W=4,即 `tests/models/glm5_next.py` 的 `la_num_heads×la_head_dim=64×128`;Qwen3.5-MoE GDN 同为 2×16×128+32×128=8192),占用差异仅来自 sizeof(Dtype)。
+`XliteCausalConv1dSiLUDecode::Init`(`csrc/kernels/conv1d_and_silu_paged.h` 的 `XliteCausalConv1dSiLUDecode::Init`)为 decode 与 prefill 两个入口一次性静态排布全部 UB 槽位:偏移按段间 32B 对齐累进(本布局各段尺寸天然 32B 对齐、无垫片),段大小全部由编译期常量决定(`kMaxWin=256`、`kRawLen=320`、`kBlock=64`、`kPrefillWin=4288`、`kPrefillTile=4096`),与 channels/kernelDim 的运行期取值无关。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE=196608`);本算子为纯 AIV 向量算子,不使用 L1/L0A/L0B/L0C。dtype 记法:模板实参 `Dtype` 为 state/input/weight/output 元素类型,fp16/bf16 实例均 2B 同列、float 实例 4B 单列。典型配置同取 GLM-5.2 短卷积(channels=8192、W=4,即 `tests/models/glm5_next.py` 的 `la_num_heads×la_head_dim=64×128`;Qwen3.5-MoE GDN 同为 2×16×128+32×128=8192),占用差异仅来自 sizeof(Dtype)。
 
 **UB(静态布局,decode/prefill 共用,预算 `UB_SIZE=192KB`)**
 
@@ -148,9 +148,9 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 
 | 迁移前(CCE) | 迁移后(AscendC) |
 |---|---|
-| `(__ubuf__ T *)off` 裸指针成员（Init 累计偏移） | `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造拷贝赋值，UB 偏移逐字节不变 |
-| `__gm__ Dtype *state/input/weight/output` 指针算术 | `GlobalTensor<Dtype>` 入口 `SetGlobalBuffer` 一次，`gm[elemOff]` 视图寻址（页基址改存 `pageBase` 元素偏移） |
-| `__gm__ int32_t *stateIndices/cachedLens` | `GdnStatePage` 共享 helper 的 table 入参已张量化为 `GlobalTensor<int32_t>`，直接喂 `stateIndicesGm` 视图（标量读同走该视图）；legacy/narrow decode 经 `GdnStatePage`，完整 widened decode 从同一视图直读 `C-3/C-2`；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
+| `(__ubuf__ T *)off` 裸指针成员（Init 累计偏移） | 迁移期曾为 `LocalTensor<T>(TPosition::VECCALC, off, 容量)` 三参构造拷贝赋值；auto-sync 修复后回归裸 `__ubuf__` 指针成员（UB 偏移逐字节不变），使用处以 `UbView(指针, 元素包络)` 绑定常量位置视图（成员张量的 position 是运行期加载，`--cce-auto-sync` 会为每条搬运插入同步/控制字） |
+| `__gm__ Dtype *state/input/weight/output` 指针算术 | 迁移期曾为 `GlobalTensor<Dtype>` 入口 `SetGlobalBuffer` 一次；auto-sync 修复后回归裸 `__gm__` 指针成员，搬运源/宿在使用处以 `GmView` 包装（页基址改存 `pageBase` 元素偏移） |
+| `__gm__ int32_t *stateIndices/cachedLens` | `stateIndicesGm` 为裸 `__gm__` 指针成员，喂 `GdnStatePage` 时以 `GmView(stateIndicesGm)` 包装（helper 的 table 形参为 `GlobalTensor<int32_t>`），完整 widened decode 的 `C-3/C-2` 列读为裸 `__gm__` 下标直读；`cachedLens` 仍为裸 `__gm__` 指针（无张量孪生，仅喂 `GdnStatePage`） |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h helper） | 调用点直调共享 helper（张量签名）；迁移期临时内联的类内 `DmaGmIn`/`DmaUbOut` 分发已删除 |
 | `ConvUbToFloat` 的 `SetMask(take)`/`set_vector_mask` + `vconv_f162f32`/`bf162f32` 分块 | `Cast(dstF[done], src[done], CAST_NONE, take)`（Level-2，升精度 dtype 分支收敛）；本核全部 nElem 为 64 的倍数，全掩码 repeat 包络与精确 count 覆盖同一 lane 集；循环内逐点掩码管理与尾部恢复删除 |
 | `convert_output`/`convert_input`（共享 helper，raw vconv） | prefill 往返/写回与 `SiLU64(roundConv)` 路径直调共享 `ConvertOutput`/`ConvertInput`（repeat 包络，逐参同迁移前）；迁移前即内联 `vconv` 分叉的四处（SiLU 尾转换、updateState、null-page、终态 history）保留逐 dtype `Cast` + `kRound` 分派：两拼写语义同为就近偶（CANN RoundMode 文档），dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写，f32→bf16 须用 CAST_RINT |
@@ -159,17 +159,26 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 | SiLU 链 `vmuls`/`vexp`/`vadds`/`vdiv`（decode repeat=1 / prefill repeat=T 全掩码） | `Muls`/`Exp`/`Adds`/`Div` Level-2，count 取 64 或 T*kChanTile 包络（与原 repeat×lane 集合逐位相同） |
 | `vector_dup(out_f/y_f, 0.0f, rep, …)` | `Duplicate(…, (int32_t)(rep*64))`（包络计数） |
 | `vgather(dst, off_k, w_f 基址+j*4B, 8, 1)`（全掩码 repeat=1） | `Gather(dst[j*64], w_f, off_k, j*4, 64)`（Level-2 全 repeat 路径落同一条 vgather，dstRepStride=DEFAULT_REPEAT_STRIDE=8；绝对地址=src 基址+srcBaseOffset） |
-| `off_win[p]`/`off_k[c]` UB 标量写 | `SetValue`（S 管道同一 `__ubuf__` 解引用；`bounds[b]`/`hasInitial[b]`/`stateIndices[b]` GM 标量读 → `GetValue`） |
+| `off_win[p]`/`off_k[c]` UB 标量写 | 裸 `__ubuf__` 下标写（`off_win[p] = ...`；SetValue on a tensor view 会为每个元素重排隐式的逐写管线处理），写毕 `SetFlag/WaitFlag<HardEvent::S_V>(EVENT_ID1)` 交给 V 管线；`bounds[b]`/`hasInitial[b]` GM 标量读为入口局部 `GlobalTensor` + `GetValue`，`stateIndices` 页/行列读为裸 `__gm__` 下标直读 |
 | `set_flag`/`wait_flag`（MTE2_V/V_MTE3/MTE3_MTE2/MTE3_V/V_MTE2/S_V/V_S） | `SetFlag`/`WaitFlag<HardEvent::…>` 逐条平移，事件 ID 与编排不变（`XLITE_V_FENCE` 宏体同步 AscendC 化） |
 | `pipe_barrier(PIPE_V/PIPE_MTE2)` | `PipeBarrier<PIPE_V/PIPE_MTE2>()` |
 | `set_atomic_none()` | `SetAtomicNone()` |
 
-**掩码初始化保守保留**：入口 `set_mask_norm(); set_vector_mask(-1,-1);` 按判据保留（本核含 Level-0 位掩码调用——prefill K 循环的行广播 Mul/Add——
-与 `Gather`，它们只写掩码值、不设掩码模式，入口把 mode 钉在 norm 防同核上一 kernel
-残留 count 模式）；循环内逐点掩码管理全部删除，其余调用均自设自恢复。
+**迁移后的后续变更**（不影响"保结构换 API"的迁移结论）：DAV 编译守卫已从单一
+`__DAV_C220_VEC__` 扩展为 `__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构形态；掩码
+发射随后按上文"数值路径"与"掩码初始化"两节所述完成 Level-0 化（含 `ConvUbToFloat`
+4096-lane 分块循环删除、改为单次 repeat 受限调用 + 断言）。
+
+**掩码初始化保守保留 → Level-0 满窗钉死**：入口 `set_mask_norm(); set_vector_mask(-1,-1);`
+把掩码模式与寄存器窗口一次性钉死（防同核上一 kernel 残留 count 模式/部分掩码——掩码
+状态不会自行恢复）。迁移期曾短暂保留的"其余调用均自设自恢复"已不复存在：迁移后的
+掩码发射清理把全部向量调用（SiLU 链、tap 乘加、null-page/零历史 `Duplicate`、升降精度
+`Cast`、prefill 行广播 `Mul`/`Add`）统一改为 Level-0 `isSetMask=false` 形态，直接读入口
+钉住的满窗、无任何调用再改写掩码寄存器；`Gather` 仍为 Level-2 全 repeat 路径。
 
 **包络计数**：原全掩码 repeat 型指令（SiLU 链、`vector_dup`、`vconv`、prefill K 循环
-外的批量段）迁移后 count 统一取 repeat × 64 lane 包络；本核所有调用点的包络与精确
+外的批量段）迁移后曾统一取 repeat × 64 lane 包络的 count 形态，现回到 Level-0 repeat
+形态、覆盖同一 lane 集合；本核所有调用点的包络与精确
 元素数重合（nElem 均为 64 的倍数），尾部 lane 行为与迁移前一致，GM 写回只写精确元素。
 
 **验证结果（NPU 910B3，2026-11-26，迁移前后基线逐场景一致）**：

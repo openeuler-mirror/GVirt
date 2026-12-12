@@ -26,7 +26,7 @@ Python 调用方式（`tests/kernels/test_concat.py` 的 `concat(rt, inputs, out
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（byte-wise 拷贝） | `csrc/kernels/concat.cpp` | `concat`（flat）、`concat_col`（按行/列） |
 
-host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/test_concat.py` 的 `run_test` / `run_test_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__`。
+host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/test_concat.py` 的 `run_test` / `run_test_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__` / `__DAV_C310_VEC__`（双架构守卫，C220 与 C310/A5 向量核均有实现）。
 
 ## 实现原理
 
@@ -52,7 +52,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 
 ### 流水线同步
 
-初始各 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 一次预置两个半区可用（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段（wait MTE2→MTE3 + CopyUbufToGmAligned + set MTE3→MTE2）/ 读当前段（wait MTE3→MTE2 + CopyGmToUbufAligned + set MTE2→MTE3）"用对应 EVENT_ID 握手；末尾 `wait_flag` ID0/1 + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。搬运原语按字节数 32B/2B/1B 对齐自适应（kernel_macro.h 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned` 分派逻辑，张量签名直调，见下节），因此任意奇数字节尾段（如 bf16 奇数宽度、int8 尾巴）都能正确搬运。
+初始各 `set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0/1)` 一次预置两个半区可用（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `Seed both MTE3->MTE2 flags` 段）；每轮"写上一段（wait MTE2→MTE3 + CopyUbufToGmAligned + set MTE3→MTE2）/ 读当前段（wait MTE3→MTE2 + CopyGmToUbufAligned + set MTE2→MTE3）"用对应 EVENT_ID 握手；末尾 `wait_flag` ID0/1 + `pipe_barrier(PIPE_ALL)` 收尾（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `pipe_barrier(PIPE_ALL)` 收尾段）。搬运原语为 kernel_macro.h 的 `CopyGmToUbufAligned` / `CopyUbufToGmAligned`（张量签名，调用点在裸 `__ubuf__`/`__gm__` 指针上经 `UbView`/`GmView` 构造视图直调，见下节），按字节数 32B 整倍数与否二分派：整倍数走块计数 `DataCopy`，其余按 dtype 宽度落 b8/b16/b32 的 `DataCopyPad`（本 kernel 为 uint8，即 1B 粒度 b8），因此任意奇数字节尾段（如 bf16 奇数宽度、int8 尾巴）都能正确搬运。
 
 ### 边界处理与 host 侧校验
 
@@ -62,7 +62,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`concat_kernel`（`csrc/kernels/concat.cpp` 的 `concat_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个子段固定从所在半区偏移 0 起排（MTE2 写 UB 目的、MTE3 读 UB 源均要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `__ubuf__ uint8_t` 字节搬运，任意 dtype 只影响字节总数、不影响缓冲布局，占用单列。典型配置：MoE packedSend 打包（bf16、hidden=7168，最大输入为 token 批，14336 B/token；hoist 量化时 int8 行 7168 B/token，fp16/bf16 同取）——子段按输入/包边界切分，单段上限 `segBufSize = halfBuf`，占用不随配置变化。
+`concat_kernel`（`csrc/kernels/concat.cpp` 的 `concat_kernel`）把 UB 静态均分为两半作乒乓 staging：`dataBuf[0]` 在偏移 0、`dataBuf[1]` 在偏移 `halfBuf = UB_SIZE / PINGPONG`；每个子段固定从所在半区偏移 0 起排（MTE2 写 UB 目的、MTE3 读 UB 源均要求 32B block 对齐）。硬件容量基准（910B/dav C220，NpuArch 2201）：AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`，4KB×48 bank），各 AIV block 各持一份独立 UB、布局相同。dtype 记法：kernel 按 `__ubuf__ uint8_t` 字节搬运，任意 dtype 只影响字节总数、不影响缓冲布局，占用单列。典型配置：MoE packedSend 打包（bf16、hidden=7168，最大输入为 token 批，14336 B/token；hoist 量化时 int8 行 7168 B/token，fp16/bf16 同取）——子段按输入/包边界切分，单段上限 `segBufSize = halfBuf`，占用不随配置变化。
 
 **AIV UB（预算 `UB_SIZE=192KB`）**
 
@@ -86,16 +86,16 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 
 ## AscendC 迁移说明（CCE → AscendC，路线 A）
 
-`concat_kernel` 已按路线 A（保结构换 API）从 CCE 内联迁移到 AscendC：函数骨架、乒乓 UB 半区布局（字节偏移 0 与 `UB_SIZE/2`）、MTE3↔MTE2 事件种子与逐子段握手编排、`concat`/`concat_col` 入口签名与 `__DAV_C220_VEC__` 守卫全部原样保留，仅把每条 CCE 调用替换为 AscendC 等价 API，搬运字节语义逐位一致。逐项映射：
+`concat_kernel` 已按路线 A（保结构换 API）从 CCE 内联迁移到 AscendC：函数骨架、乒乓 UB 半区布局（字节偏移 0 与 `UB_SIZE/2`）、MTE3↔MTE2 事件种子与逐子段握手编排、`concat`/`concat_col` 入口签名与 `__DAV_C220_VEC__`/`__DAV_C310_VEC__` 双架构守卫（迁移后由 DAV 双架构化改为 C220/C310 两通道，结构不变）保留，仅把每条 CCE 调用替换为 AscendC 等价 API，搬运字节语义逐位一致。迁移初版曾把 GM 基址绑成 `GlobalTensor` 数组、乒乓半区存成运行时下标选择的 `LocalTensor` 数组；后随 auto-sync 修复（`ceae6b93`）恢复 a6d49217 的裸指针存储形态——GM 基址（含逐输入数组）与 UB 半区均回到裸 `__gm__ uint8_t *` / `__ubuf__ uint8_t *`，每次搬运在调用点经 `kernel_macro.h` 的 `GmView`/`UbView` 构造局部张量视图，使张量 position 保持编译期常量（运行时下标选 tensor 会让 `GetPosition()` 退化为运行期加载，`--cce-auto-sync` 因此给每个搬运点武装 `set_flag/wait_flag` 对，见 `ceae6b93`：concat TU 同步字 24 → 0）。逐项映射（"AscendC"列为现行形态）：
 
-| 原 CCE | AscendC | 备注 |
+| 原 CCE | AscendC（现行形态） | 备注 |
 |---|---|---|
-| `(__ubuf__ uint8_t *)dataBuf[2]`（裸整数定址 0 / halfBuf） | `LocalTensor<uint8_t>(TPosition::VECCALC, addr, segBufSize)` 数组 | 三参构造绑定同一 UB 窗口，字节包络（两半 × 96KB）不变 |
-| `(__gm__ uint8_t *)inputs[idx] + off` / `(__gm__ uint8_t *)out + off` | `GlobalTensor<uint8_t>` 入口逐输入绑定一次，`gm[byteOff]` 视图寻址 | `operator[](uint64_t)` 为字节偏移，与原裸指针算术等价 |
-| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`（kernel_macro.h helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），`concat_kernel` 调用点传 `LocalTensor` / `GlobalTensor` 子视图 | 32B 整倍数 → `DataCopy` count 形态（内部即 `copy_gm_to_ubuf/copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余 → `DataCopyPad`（uint8_t 落 `copy_*_align_b8`，与原 helper 偶数尺寸所选 b16 搬运字节一致，R3 unpack_activation 实证） |
+| `(__ubuf__ uint8_t *)dataBuf[2]`（裸整数定址 0 / halfBuf） | 同款裸 `__ubuf__ uint8_t *dataBuf[2]`，每次搬运在调用点 `UbView(dataBuf[i], segBufSize)` 构造视图 | 字节包络（两半 × 96KB）不变；view 就地绑定，position 编译期固定 |
+| `(__gm__ uint8_t *)inputs[idx] + off` / `(__gm__ uint8_t *)out + off` | 裸 `__gm__ uint8_t *inGms[8]` / `outGm`，搬运点 `GmView(outGm + off)` / `GmView(inGms[idx] + off)` | 与原裸指针算术同一形态 |
+| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`（kernel_macro.h helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），`concat_kernel` 调用点传 `UbView`/`GmView` 视图 | 32B 整倍数 → `DataCopy` count 形态（内部即 `copy_gm_to_ubuf/copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余 → `DataCopyPad`（uint8_t 落 `copy_*_align_b8`，与原 helper 偶数尺寸所选 b16 搬运字节一致，R3 unpack_activation 实证） |
 | `set_flag` / `wait_flag(PIPE_MTE3, PIPE_MTE2 / PIPE_MTE2, PIPE_MTE3, EVENT_ID0+buf)` | `SetFlag` / `WaitFlag<HardEvent::MTE3_MTE2 / MTE2_MTE3>` | 事件编排逐条平移，动态 EVENT_ID 为运行时实参 |
 | `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` | |
-| `block_idx` / `block_num` | `GetBlockIdx()` / `GetBlockNum()` | |
+| `block_idx` / `block_num` | 裸内建 `block_idx` / `block_num`（迁移初版曾换 `GetBlockIdx()`/`GetBlockNum()`，后随全仓 `6e342119` 恢复：AscendC 包装每次求值重派生，裸内建步进均匀标量更省） | |
 | `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` 后原样保留（legacy 内建形式） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态 |
 
 共享 helper（`kernel_macro.h`）对齐分派的两点说明：

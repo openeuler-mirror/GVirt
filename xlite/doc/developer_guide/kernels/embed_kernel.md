@@ -27,18 +27,18 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 ## 实现原理
 
-实现位于 [csrc/kernels/embed_kernel.h](../../../csrc/kernels/embed_kernel.h),C220 向量核上的极简行搬运 kernel,不做任何数值计算。
+实现位于 [csrc/kernels/embed_kernel.h](../../../csrc/kernels/embed_kernel.h),dav C220/C310 向量核(`#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` 双架构守卫,非向量核平台为空桩)上的极简行搬运 kernel,不做任何数值计算。
 
 ### 多 Block 并行
 
-`for (index = GetBlockIdx(); index < batch_size; index += GetBlockNum())`:token 级条带化分配,每个 AIV core 处理一批不相交的 token(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `index += GetBlockNum()`)。
+`for (index = block_idx; index < batch_size; index += block_num)`:token 级条带化分配,每个 AIV core 处理一批不相交的 token(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `index += block_num`)。
 
 ### UB 内存布局
 
-占 UB 头部三块、各 `dim` 个元素(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `zeroUb`/`stageUb`):
+占 UB 头部三块、各 `dim` 个元素,以裸 `__ubuf__ Dtype *` 指针定址(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `zero_ub`/`stage_ub_addr`;搬运/清零调用点经 `kernel_macro.h` 的 `UbView`/`GmView` 构造张量视图,使 tensor position 保持编译期常量):
 
-- `zeroUb`(偏移 0):`Duplicate` 预填充的全零行,仅 `tp_size > 1` 时初始化(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `Duplicate(zeroUb`);
-- `stageUb[2]`(偏移 `dim * 2` / `dim * 4` 字节):ping-pong 双暂存,让第 `i+1` 行的 MTE2 读入与第 `i` 行的 MTE3 写出重叠。
+- `zero_ub`(偏移 0):`Duplicate` 预填充的全零行,仅 `tp_size > 1` 时初始化(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `Duplicate(UbView(zero_ub`);
+- `stage_ub_addr[2]`(偏移 `dim * 2` / `dim * 4` 字节):ping-pong 双暂存,让第 `i+1` 行的 MTE2 读入与第 `i` 行的 MTE3 写出重叠。
 
 三块共 `3 * dim` 个元素,`dim % 16 == 0` 且容量约束由 host 侧 `XliteOpEmbed` 强制(`EMBED_UB_BUDGET` 定义于 `csrc/kernels/kernel_param.h`,host 检查与 kernel 内的 assert 共用同一常量、不会漂移;kernel 内的 assert 在 NDEBUG 下会被编译掉,host 检查是唯一守卫)。
 
@@ -46,14 +46,14 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 每 token 三步(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `DataCopy` 的 token 循环):
 
-1. 标量单元直接从 GM 读 `row = yGm.GetValue(index)`(逐元素 GM 标量读,无预取);
-2. **区间判断**:若 `row >= emb_end_idx || row < emb_start_idx`,把 UB 中的全零行 `DataCopy` 到 `zGm[index * dim]`;
+1. 标量单元直接从 GM 读 `row = y_gm_addr[index]`(裸 `__gm__` 解引用,逐元素 GM 标量读,无预取);
+2. **区间判断**:若 `row >= emb_end_idx || row < emb_start_idx`,把 UB 中的全零行 `DataCopy` 到 `z_gm_addr[index * dim]`;
 3. **正常路径**:`DataCopy` 把权重第 `row - emb_start_idx` 行(长度 `dim` 个元素,单 burst 无 gap 的 count 形态搬运)搬入暂存,再 `DataCopy` 写到输出第 `index` 行。
 
 行按 token id 离散聚集,单行搬运无法合并;搬运为 GM→UB→GM 中继(而非 GM 到 GM 直搬)。kernel 按每核行数二选一(见 `csrc/kernels/embed_kernel.h` 的 `embed_kernel` 模板函数,关键字 `PIPE_MIN_ROWS_PER_CORE`):
 
 - **小批量(每核 < 4 行,典型 decode batch)**:沿用逐行 `PipeBarrier<PIPE_ALL>()` 串行循环 —— 每核行数不足以让下一行的读与当前行的写重叠,事件标志只增加每行固定开销;
-- **大批量(prefill / 大 decode batch)**:MTE2/MTE3 ping-pong 事件流水(与 `concat_kernel` 相同的模式):第 `i` 行读入 `stageUb[curr]` 的同时,把上一行从 `stageUb[1-curr]` 写出;`SetFlag`/`WaitFlag` 的 EVENT_ID0/1 链保证一个暂存半区只在两行之前的 MTE3 写完成后才被复用。910B2 实测 bf16 大批量场景 kernel 时长 −24% ~ −53%,小批量持平。
+- **大批量(prefill / 大 decode batch)**:MTE2/MTE3 ping-pong 事件流水(与 `concat_kernel` 相同的模式):第 `i` 行读入 `stage_ub_addr[curr]` 的同时,把上一行从 `stage_ub_addr[1-curr]` 写出;`SetFlag`/`WaitFlag` 的 EVENT_ID0/1 链保证一个暂存半区只在两行之前的 MTE3 写完成后才被复用。910B2 实测 bf16 大批量场景 kernel 时长 −24% ~ −53%,小批量持平。
 
 ### 测试参考
 
@@ -61,14 +61,14 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zeroUb` 在偏移 0、`stageUb[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stageUb[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/embed.py` 取 DIM=4096/4112、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
+`embed_kernel` 模板(`csrc/kernels/embed_kernel.h` 的 `embed_kernel`)占 UB 头部三块、各 `dim` 个元素:`zero_ub` 在偏移 0、`stage_ub_addr[2]` 在偏移 `dim * 2` / `dim * 4` 字节(ping-pong 双暂存;小批量路径只复用 `stage_ub_addr[0]`)。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 为 fp16/bf16(均 2B),两条路径布局完全相同,占用单列。典型配置:dim=4096(embedding 维度即 hiddenSize,测试 `tests/kernels/embed.py` 取 DIM=4096、BATCH=64/512、VOCAB=32000,fp16/bf16 同取),占用 = `6*dim` B。
 
 **AIV UB(预算 `UB_SIZE=192KB`)**
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `zeroUb` | `dim` | Dtype(fp16/bf16,2B) | 1 | `dim*2`(即 `dim*sizeof(Dtype)`) | 8192 |
-| `stageUb[2]` | `dim` | Dtype(fp16/bf16,2B) | 2(事件0/1,大批量 ping-pong 流水) | `dim*2` | 16384 |
+| `zero_ub` | `dim` | Dtype(fp16/bf16,2B) | 1 | `dim*2`(即 `dim*sizeof(Dtype)`) | 8192 |
+| `stage_ub_addr[2]` | `dim` | Dtype(fp16/bf16,2B) | 2(事件0/1,大批量 ping-pong 流水) | `dim*2` | 16384 |
 | **合计** | | | | | **24576** |
 
 **占用汇总**(占用 vs 硬件容量;字节数):
@@ -80,25 +80,25 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 要点:
 
 - **占用极小且线性于 dim**:3×dim 个 2B 元素(dim=4096 时 24576 B、12.5%),远低于 192KB 预算;容量约束为 3×dim 元素 ≤ `EMBED_UB_BUDGET`(`csrc/kernels/kernel_param.h`,当前架构下 = `UB_SIZE` 192KB),host 侧(`csrc/op.cpp` 的 `XliteOpEmbed`)与 kernel 内 assert 共用同一常量、不会漂移(assert 在 NDEBUG 下被编译掉,host 检查是唯一守卫),并与 `dim % 16 == 0` 一并强制;
-- `zeroUb` 全零行仅 `tp_size > 1` 时由 `Duplicate` 预填充一次,之后区间外 token 直接整行写出(见上文「UB 内存布局」);
+- `zero_ub` 全零行仅 `tp_size > 1` 时由 `Duplicate` 预填充一次,之后区间外 token 直接整行写出(见上文「UB 内存布局」);
 - 按每核行数二选一(`PIPE_MIN_ROWS_PER_CORE=4`):小批量(每核 < 4 行,典型 decode batch)沿用逐行 `PipeBarrier<PIPE_ALL>()` 串行、只用单个暂存;大批量(prefill / 大 decode batch)走 MTE2/MTE3 ping-pong 事件流水(EVENT_ID0/1),第 `i` 行的读入与第 `i-1` 行的写出重叠(见上文「数据流」)。
 
 ## AscendC 迁移说明(2026-11)
 
 ### 迁移路线
 
-路线 A(保结构换 API,参照 `add.h` 样板):保留原函数骨架、裸 UB 偏移布局(`zeroUb` @0、`stageUb[2]` @`dim*2`/`dim*4` 字节)、双路径结构(小批量逐行 barrier / 大批量 MTE2-MTE3 ping-pong 事件流水)、`__DAV_C220_VEC__` 守卫与 `EMBED_FUNC_DEFINE` 入口宏,仅把 CCE 内联调用替换为 AscendC 官方 API:
+路线 A(保结构换 API,参照 `add.h` 样板):保留原函数骨架、裸 UB 偏移布局(`zero_ub` @0、`stage_ub_addr[2]` @`dim*2`/`dim*4` 字节)、双路径结构(小批量逐行 barrier / 大批量 MTE2-MTE3 ping-pong 事件流水)、向量核守卫与 `EMBED_FUNC_DEFINE` 入口宏(迁移时守卫为 `__DAV_C220_VEC__` 单架构,其后随全仓统一翻转为 `__DAV_C220_VEC__ || __DAV_C310_VEC__` CANN 双架构形式),仅把 CCE 内联调用替换为 AscendC 官方 API。迁移初版曾把暂存半区存成运行时下标选择的 `LocalTensor` 数组、GM 基址绑成 `GlobalTensor` 对象;后随 auto-sync 修复(`d8a5832f`)恢复 a6d49217 的裸指针存储形态——`zero_ub`/`stage_ub_addr` 与 `x_gm_addr`/`y_gm_addr`/`z_gm_addr` 均为裸 `__ubuf__`/`__gm__` 指针,每次搬运在调用点经 `kernel_macro.h` 的 `UbView`/`GmView` 构造局部张量视图,使 tensor position 保持编译期常量(运行时下标选 tensor 会让 `GetPosition()` 退化为运行期加载,`--cce-auto-sync` 因此给每个搬运点武装 `set_flag/wait_flag` 对,见 `d8a5832f`:TU 同步字 17 → 0)。逐项映射("AscendC"列为现行形态):
 
-| CCE(迁移前) | AscendC(迁移后) |
+| CCE(迁移前) | AscendC(现行形态) |
 |---|---|
-| `(__gm__ Dtype *)x` + 指针算术 | `GlobalTensor` 入口 `SetGlobalBuffer` 一次,行寻址 `gm[elemOff]` 视图 |
-| `(__ubuf__ Dtype *)0 / (dim*2) / (dim*4)` 裸 UB 指针 | `LocalTensor(TPosition::VECCALC, addr, dim)` 三参构造绑同一地址 |
-| `*(y_gm_addr + index)` GM 标量读 | `yGm.GetValue(index)`(实现即同一条 GM 标量解引用) |
-| `vector_dup(zero, 0, dim/128, 1, 1, 8, 0)` | `Duplicate(zeroUb, (Dtype)0, dim)`(count 形态精确覆盖整行,见下) |
-| `copy_gm_to_ubuf/copy_ubuf_to_gm(..., nBurst=1, lenBurst=dim/16, gap=0)` | `DataCopy(dst, src, dim)` count 形态(单 burst 无 gap,`dim*2` 字节 32B 对齐,字节等价) |
+| `(__gm__ Dtype *)x` + 指针算术 | 同款裸 `__gm__` 基址(`x_gm_addr`/`y_gm_addr`/`z_gm_addr`),搬运点 `GmView(x_gm_addr + elemOff)` 构造视图 |
+| `(__ubuf__ Dtype *)0 / (dim*2) / (dim*4)` 裸 UB 指针 | 同款裸 `__ubuf__` 指针(`zero_ub`/`stage_ub_addr[2]`),搬运点 `UbView(stage_ub_addr[i], dim)` 构造视图 |
+| `*(y_gm_addr + index)` GM 标量读 | `y_gm_addr[index]` 裸解引用(同一形态回退) |
+| `vector_dup(zero, 0, dim/128, 1, 1, 8, 0)` | `Duplicate(UbView(zero_ub, dim), (Dtype)0, dim)`(count 形态精确覆盖整行,见下) |
+| `copy_gm_to_ubuf/copy_ubuf_to_gm(..., nBurst=1, lenBurst=dim/16, gap=0)` | `DataCopy(dst, src, dim)` count 形态(单 burst 无 gap,`dim*2` 字节 32B 对齐,字节等价;dst/src 为 `GmView`/`UbView` 视图) |
 | `set_flag/wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_IDx)` | `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_IDx)`(MTE2_MTE3 同理,含 `EVENT_ID0 + curr` 运行时 ID) |
 | `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_ALL>()` |
-| `block_idx / block_num` | `GetBlockIdx() / GetBlockNum()` |
+| `block_idx / block_num` | 裸内建 `block_idx / block_num`(迁移初版曾换 `GetBlockIdx()/GetBlockNum()`,后随全仓 `6e342119` 恢复) |
 | `set_atomic_none(); set_mask_norm(); set_vector_mask(-1,-1);` | `SetAtomicNone(); set_mask_norm(); set_vector_mask((uint64_t)-1,(uint64_t)-1);`(原样保留) |
 
 ### 行为与 UB 包络

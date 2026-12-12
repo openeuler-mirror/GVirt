@@ -14,7 +14,7 @@ oAbsorb = softmax_causal(QK) · kCache
 - **sparse(dense=0,分页)**:经典 mla_v2 路径,KV 走 blockTables 分页寻址,可选 DSA top-k token 选择(topkIndices);
 - **dense(dense=1,连续)**:行布局由内核参数 `densePerQuery` 选择——每 query 一行(`[numQueryTokens, maxSeqLen, ...]`,行起点 = 查询行序号 × dim-0 跨度,由 gather_sparse_kv_cache 按查询行收集)或每请求一行(占据 `[b*maxSeqLen, (b+1)*maxSeqLen)`,由 gather_sparse_kv_cache 收集或 SFA-C8 完整展开恢复),blockTable 不使用。Top-K 选择独立于缓存布局;已收集所选 token 的 Decode 路径传 `topK=0`。
 
-该算子是"短序列"路径:总 KV 长 `ceil(maxTotalLens/blockSize) * blockSize ≤ tileSizeOfCachedKV`(即 `blockTables.shape[1] * blockSize`,运行期行宽,不取 block table 的分配跨度)时模型层选用(`csrc/model.cpp` 的 `ForwardAttnMLAV2`,短序列分支关键字 `<= rt._tileSizeOfCachedKV`),更长则走 flash_mla_v2;decode+DSA 长序列另行路由到 dense 路径(见"关键代码位置")。
+该算子是"短序列"路径:总 KV 长 `ceil(maxTotalLens/blockSize) * blockSize ≤ tileSizeOfCachedKV`(即 `blockTables.shape[1] * blockSize`,运行期行宽,不取 block table 的分配跨度)时模型层选用(`csrc/model.cpp` 的 `ForwardAttnMLAV2`,短序列分支关键字 `<= rt._tileSizeOfCachedKV`),更长则走 flash_mla_v2;decode+DSA 长序列另行路由到 dense 路径(见"关键代码位置"),其中大 prefill DSA 由融合 gather_mla_v2 以 cost-model 路由接管(细节见 [gather_mla_v2.md](gather_mla_v2.md),host 入口按家族拆分于 `csrc/op.cpp` 的 `XliteOpGatherMLA`/`XliteOpMLA`)。
 
 ## 输入输出参数
 
@@ -107,7 +107,7 @@ SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank
 ### 任务划分
 
 - `m0 = densePerQuery ? nHeads : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads)` 自适应(同 attention,`csrc/kernels/kernel_macro.h` 的 `GetOptimalM0` + `XliteFitM0ToHeads`;每 query 一行的 dense 模式直接取 nHeads,一个 tile 一 token),`queryTileSize = m0 / nHeads`——MLA 每 batch 一次算**全部 nHeads 个头**(无 KV 头分组),`mSize = queryTaskLen * nHeads` 行拼成 Cube 的 M 维。
-- 任务空间为 `queryNum`(每 batch),核间用 `firstCore = (GetBlockIdx()+GetBlockNum()-coreOffset) % GetBlockNum()` 的循环 stride 分配,`coreOffset` 跨 batch 累计保证相邻 batch 起始核轮转、负载均衡(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `firstCore`/`coreOffset`)。
+- 任务空间为 `queryNum`(每 batch),核间用 `firstCore = (block_idx+block_num-coreOffset) % block_num` 的循环 stride 分配,`coreOffset` 跨 batch 累计保证相邻 batch 起始核轮转、负载均衡(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `firstCore`/`coreOffset`)。
 - dense 模式 `calcLen` clip 到 maxSeqLen(连续 cache 的每请求容量,见 `csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `dense && calcLen > maxSeqLen`);per-batch/per-query KV 视图 dense 时按 dim-0 跨度取 `kCache[cacheRow * kCacheStride]` 子视图(`cacheRow = densePerQuery ? queryTaskOffset : batchIdx`),sparse 时走 blockTable(`csrc/kernels/mla_v2.h` 的 `RunAic`,关键字 `batchKCache =`)。
 
 ### dense 编排:SubOp 协议 + 单阶段助手(融合 gather_mla_v2)
@@ -156,7 +156,7 @@ per-query dense(densePerQuery=1)的 QK→softmax→SV 流水线在**融合算子
 
 有意保留的 CCE 表面（与 attention/cxa/indexer_topk 同款保留面）：
 
-- **`block_idx`/`block_num`**（`Init` 的 qk workspace 寻址与 `RunAiv` 的任务切分）：本算子为 `KERNEL_TYPE_MIX_AIC_1_2`，dav_c220 的 `GetBlockIdxImpl()` 在 AIV 返回 subblock 展平索引（`get_block_idx()*get_subblockdim()+get_subblockid()`）、AIC 返回裸 block id（indexer_prepare_c8 实证死锁）。qk ping-pong workspace 的地址必须 AIC 写者与 AIV 读者一致、任务切分公式两侧同值，故保留裸内建；`RunAic` 既有的 `GetBlockIdx()/GetBlockNum()` 在 AIC 上即返回裸值，与 AIV 裸 `block_idx` 同值（预存在状态，保持不动）。
+- **`block_idx`/`block_num`**（`Init` 的 qk workspace 寻址与 `RunAiv` 的任务切分）：本算子为 `KERNEL_TYPE_MIX_AIC_1_2`，dav_c220 的 `GetBlockIdxImpl()` 在 AIV 返回 subblock 展平索引（`get_block_idx()*get_subblockdim()+get_subblockid()`）、AIC 返回裸 block id（indexer_prepare_c8 实证死锁）。qk ping-pong workspace 的地址必须 AIC 写者与 AIV 读者一致、任务切分公式两侧同值，故保留裸内建；`RunAic` 原先混用的 `GetBlockIdx()/GetBlockNum()` 已统一换回裸 `block_idx`/`block_num`，AIC/AIV 两侧任务切分公式同值。
 - **跨核阶段同步原语 `wait_flag_dev` / `ffts_cross_core_sync`**：R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正),AIC↔AIV 三级流水握手（QK→softmax→SV）的 flag 编排不变。
 - **`set_padding(0)` / `set_nd_para(1)`**：CUBE 侧 matmul 配置原语，CANN 9.1.0 无 AscendC 等价。
 - **`RunAiv` 入口 `set_mask_norm()+set_vector_mask(-1,-1)`**：保守保留（判据）——被调 softmax 函数混用 Level-0 掩码调用与树归约 helper（`ReduceMaxV2`/`ReduceSumV2`），后者按当前掩码寄存器值运行。
@@ -173,7 +173,7 @@ per-query dense(densePerQuery=1)的 QK→softmax→SV 流水线在**融合算子
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`)手动排布:QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上从偏移 0 累进 `bufferAddr`,L0 三级物理独立、各自从偏移 0 重新起排;**QK 组与 SV 组复用同一物理空间**——`RunAicQK` 收尾等待 `FIX_M`/`M_MTE1`/`MTE1_MTE2` 全部排空后才切换 `RunAicSV`,两相位在核内严格串行,各存储级物理占用按两相位取 max;`Init` 还用 host 提供的 `zeroGm` 把两份 `aktl1bBuf` 预填零(见上文 nan bug 修复)。AIV 侧 UB 由 softmax 函数在每次调用入口自偏移 0 现场排布,topK=0(全量 `RunAivSoftmaxLong`)与 topK>0(`RunAivSoftmaxPingPong`)两条路径互斥,占用亦取 max。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
+AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`(`csrc/kernels/mla_aic_helper.h` 的 `MlaAicHelper::Init`)手动排布:QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上从偏移 0 累进 `bufferAddr`,L0 三级物理独立、各自从偏移 0 重新起排;**QK 组与 SV 组复用同一物理空间**——`RunAicQK` 收尾等待 `FIX_M`/`M_MTE1`/`MTE1_MTE2` 全部排空后才切换 `RunAicSV`,两相位在核内严格串行,各存储级物理占用按两相位取 max;`Init` 还用 host 提供的 `zeroGm` 把两份 `aktl1bBuf` 预填零(见上文 nan bug 修复)。AIV 侧 UB 由 softmax 函数在每次调用入口自偏移 0 现场排布,topK=0(全量 `RunAivSoftmaxLong`)与 topK>0(`RunAivSoftmaxPingPong`)两条路径互斥,占用亦取 max。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。
 
 dtype 记法:mla_v2 仅 BF16 单路径(`csrc/kernels/mla_v2_bfloat16_t.cpp`),`Dtype=bfloat16_t`(2B);几何常量(`MlaAicHelper::Init`)为 `qkk0=256/sizeof(Dtype)=128`、`qkn0=dense?MAX_N0:blockSize`、`svn0=256`、`svk0=64`。典型配置取 DeepSeek-V3 档(`tests/kernels/test_mla.py` 的 `MODELS` 表):nHeads=16、kvLoraRank=512、ropeHeadDim=64、blockSize=128——AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim,与 nHeads 无关(dense 时 qkn0=MAX_N0=128,与 blockSize=128 同值);AIV 侧按短序列路径上限 maxSeqLen=8192(`tile_size_of_cached_kv` 默认值,超过即路由 flash_mla_v2)与 DSA topK=2048 代入(kpool 行宽补齐到 2176,见末尾要点),下表 shape 为逻辑形状(L1/L0 内实际按 Nd2Nz/NZ 分形排布)。
 

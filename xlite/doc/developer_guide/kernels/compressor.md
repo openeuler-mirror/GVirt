@@ -25,7 +25,7 @@ weightedSum[block] = sum_k softmax(score[k] + ape[k]) * kv[k]      # k ∈ [0, m
 Python 侧调用(`xlite/_C.pyi`,测试 `tests/kernels/test_compressor.py` 的 `compressor(...)` 调用(关键字 `compressor(rt, kv, score`)):
 
 ```python
-compressor(rt, kv, score, ape=None, norm=None, freqs=None, weighted_sum, query_start_loc,
+compressor(rt, kv, score, *, ape=None, norm=None, freqs=None, weighted_sum, query_start_loc,
            query_lens, cached_lens=None, batch, n_total_blocks, ratio, overlap, head_dim,
            rope_head_dim, norm_eps, compress_kv=None, compress_positions, compress_slot_mapping,
            compress_block_size, state=None, state_slot_mapping=None, state_block_table=None,
@@ -81,7 +81,7 @@ host 校验见 `csrc/op.cpp` 的 `XliteOpCompressor` 的 `compCheck` 校验 lamb
 | `compressor_bfloat16_t` | `csrc/kernels/compressor_bfloat16_t.cpp` | compressKv/weightedSum 为 bf16 |
 | `compressor_float` | `csrc/kernels/compressor_float.cpp` | compressKv/weightedSum 为 fp32(kv/score 仍 fp32);写回按 `head_dim*sizeof(float)` 字节/行落在 fp32 行内,转换段以 2D `DataCopy` 替代对 float 不发射的 Cast(issue #42) |
 
-dtype 分派见 `csrc/op.cpp` 的 `XliteOpCompressor`(关键字 `compressKv.dtype`,按 `compressKv.dtype` 选;`compressKv.ptr == nullptr` 的 C8 模式改按 `weightedSum.dtype` 选)。kernel 为 `__DAV_C220_VEC__`、任务类型 `KERNEL_TYPE_MIX_AIV_1_0`(`csrc/kernels/compressor.h` 的 `compressor`(关键字 `KERNEL_TYPE_MIX_AIV_1_0`),纯 AIV)。
+dtype 分派见 `csrc/op.cpp` 的 `XliteOpCompressor`(关键字 `compressKv.dtype`,按 `compressKv.dtype` 选;`compressKv.ptr == nullptr` 的 C8 模式改按 `weightedSum.dtype` 选)。kernel 为 `__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构守卫、任务类型 `KERNEL_TYPE_MIX_AIV_1_0`(`csrc/kernels/compressor.h` 的 `compressor`(关键字 `KERNEL_TYPE_MIX_AIV_1_0`),纯 AIV)。
 
 > **fp32 compressKv 修复(issue #42)**:原缺陷链条是"host 校验钉死 `weightedSum.dtype ∈ {BF16, FP16}`(2B 行)却仍按 `compressKv.dtype == FP32` 分派 `compressor_float`"——实例的写出侧按 4B 元素寻址 weightedSum(`head_dim*sizeof(float)` 字节/行、行距 `i*head_dim*4`),越出 2B 行边界,总写足迹达分配的 2 倍;且转换段(`ConvertOutput`/`ConvertInput` 与 `rope_complex_and_cache`/`norm` 内联 Cast)的 `if constexpr(fp16/bf16)` 分支对 float 全部不发射,加权求和/norm/rope 结果从未落盘,写出的是 UB 陈旧数据。修复分两层:host 改为配对契约(compressKv 非空时 `weightedSum.dtype == compressKv.dtype`,同时堵住原校验放过的 fp16/bf16 混搭静默错位);kernel 的 float 路径全部补上 2D `DataCopy` 搬运(compressor.h 两处 kvOut 暂存、norm.h 输入/输出暂存、rope_complex_and_cache.h 上变换/三处写回/rotate 原地 Muls),fp32 compress_kv + fp32 weighted_sum 全链路数值对拍 torch 参考。下游语义:`XliteOpCXA`/`XliteOpFlashCXA` 仍只读 bf16 cache,模型内 `weightedSum` 恒为 bf16——fp32 路径面向 op 直调方(python `compressor()`),C++ 模型路径配 fp32 cache 会在配对校验处明确报错。
 
@@ -89,7 +89,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpCompressor`(关键字 `compressKv.dtyp
 
 ### AscendC 实现说明
 
-本内核已按**路线 A**(保结构换 API)完成 CCE→AscendC 迁移:函数骨架、UB 布局、事件编排与迁移前逐字节一致;每个 UB 段经 `(TPosition, addr, size)` 三参构造绑 `LocalTensor`,GM 侧 `SetGlobalBuffer` 一次 + `gm[elemOffset]` 视图寻址(state 行地址来自 paged 块表查找,逐 burst 重绑),GM 标量读走 `GlobalTensor::GetValue`(同一 `__gm__` 解引用);全掩码 repeat 型指令换成携带 repeat 包络计数的 Level-2 count 调用,分块路径的 `SetMask(dCur)` 窗口折叠为逐调用 Level-0 `mask[]` 实参(写入同一掩码寄存器值,fp32 掩码取低 64 位、逐 repeat 生效)。dtype 转换与 32B 对齐字节写出直调共享 helper `ConvertOutput`/`CopyUbufToGmAligned`(`kernel_macro.h`):非分块路径整行转换(前驱 softmax 留全掩码,helper 内 `isSetMask=false` 的 Cast 直接读寄存器);分块路径在调用点显式 `SetMask(dCur)` 编程低 `dCur` lane 窗口再调 helper(32 元素 slice 单 repeat 覆盖,等价迁移前的掩码窗口形态)。内核入口保守保留 `set_mask_norm()+set_vector_mask(-1,-1)` 掩码模式钉死(防同核上一内核残留 count 模式,保留判据)。
+本内核已按**路线 A**(保结构换 API)完成 CCE→AscendC 迁移:函数骨架、UB 布局、事件编排与迁移前逐字节一致;UB 乒乓槽现为**裸 `__ubuf__` 指针**(四段 pass 共 15 组乒乓数组,数组元素按运行期 `curr` 取半会让张量 position 变成运行期值、令 DataCopy 位置分派无法折叠并给每条搬运武装 `--cce-auto-sync`,故恢复 a6d 的裸指针形态),每个使用点经 `kernel_macro.h` 的 `UbView(ptr, elems)` 重绑编译期 position 视图;GM 侧仍 `GlobalTensor` + `SetGlobalBuffer` 一次 + `gm[elemOffset]` 视图寻址(GM position 是类型级,不触发上述问题;state 行地址来自 paged 块表查找,逐 burst 重绑);GM 标量读主要走 `GlobalTensor::GetValue`,唯一例外是 decode 请求循环的位置读 `pos = (uint32_t)cachedLens[b]`(裸 `__gm__` 解引用——GetValue 的 S 管道注解会让编译器为其后的 MTE3 state 行写地址发射 0x40000005 同步字,每个 decode 请求一次 S→MTE3 停顿;裸解引用同值零同步字);向量调用已收敛为 **Level-0 `isSetMask=false` 形态**——各调用携带 repeat 包络(repeat 实参)与 `mask[]` 文档值,读掩码寄存器里已 pin 的窗口,不再逐调用发射 `set_mask_count`/动态 `set_vector_mask`/`set_mask_norm`/全窗恢复序列。掩码窗口的 pin 策略:内核入口 `set_mask_norm()+set_vector_mask(-1,-1)` 钉死模式与全窗(防同核上一内核残留 count 模式,保留判据);非分块路径的 noPredecessor 填充 `Duplicate` 与 ape 后缀 `Add` 读该环境全窗(dCur==0 的 `softmax_weighted_sum` 调用读同一窗口且不改写,其后的 `ConvertOutput` 也读它);分块路径逐 slice 把 `dcurMask`(低 `dCur` lane 窗口)`set_vector_mask` pin 一次,片内 ape 后缀 `Add` 与 `softmax_weighted_sum` 内部调用均读该 pin;分块 `ConvertOutput` 调用点仍显式 `SetMask(dCur)` 编程低 `dCur` lane 窗口(32 元素 slice 单 repeat 覆盖,helper 内 `isSetMask=false` 的 Cast 读寄存器;全掩码会越出 slice 张量);spill/decode 子函数入口各自重新 pin 全窗(分块 compress pass 可能在寄存器里留下部分 slice 窗口)。dtype 转换与 32B 对齐字节写出直调共享 helper `ConvertOutput`/`CopyUbufToGmAligned`(`kernel_macro.h`)。
 
 ### 总体流程
 
@@ -110,11 +110,11 @@ state 按 paged 块表寻址(`csrc/kernels/compressor.h` 的 `state_block_id` / 
 
 ### decode token 写 state
 
-`compressor_decode_token_state`(`csrc/kernels/compressor.h` 的 `compressor_decode_token_state`)把每个 decode 请求(`qLen==1`)的单 token 按**绝对位置** `cachedLens[b]` 写入 state(kv 原值、score+ape),与 host 的 per-token 约定一致;prefill 请求跳过。每步(无论是否压缩)都执行,保证下一步窗口读取能命中。
+`compressor_decode_token_state`(`csrc/kernels/compressor.h` 的 `compressor_decode_token_state`)把每个 decode 请求(`qLen==1`)的单 token 按**绝对位置** `cachedLens[b]`(裸 `__gm__` 解引用读取,理由见上文「AscendC 实现说明」)写入 state(kv 原值、score+ape),与 host 的 per-token 约定一致;prefill 请求跳过。每步(无论是否压缩)都执行,保证下一步窗口读取能命中。
 
 ### 加权求和 softmax_weighted_sum
 
-`softmax_weighted_sum`(`csrc/kernels/compressor.h` 的 `softmax_weighted_sum`)计算 `out = sum_k softmax(score[k]+ape[k]) * kv[k]`,8 步:`score += ape` → `max` → `sub` → `exp` → `sum` → `div` → `mul(kv)` → `sum`。`dCur > 0`(分块路径)时每条指令经 Level-0 `mask[]` 实参仅计算低 `dCur` lane(等价旧 `SetMask(dCur)` 写入的同一掩码寄存器值,fp32 掩码取低 64 位、逐 repeat 生效),UB 步长不变;`dCur == 0` 时 mask 为全 1。每次调用自带掩码,不再依赖恢复全 mask 的收尾行。`kv` 与 `out` 可别名(Mul 先消费 kv 再写 out)。
+`softmax_weighted_sum`(`csrc/kernels/compressor.h` 的 `softmax_weighted_sum`)计算 `out = sum_k softmax(score[k]+ape[k]) * kv[k]`,8 步:`score += ape` → `max` → `sub` → `exp` → `sum` → `div` → `mul(kv)` → `sum`。`dCur > 0`(分块路径)时仅计算低 `dCur` lane:helper 内全部调用均为 Level-0 `isSetMask=false`,读**调用方预编程**的掩码寄存器窗口——分块 caller 逐 slice pin `dcurMask`(等价旧 `SetMask(dCur)` 写入的同一掩码寄存器值,fp32 掩码取低 64 位、逐 repeat 生效),`dCur == 0` 的 caller 在环境全窗下调用(`mask[]` 实参仅记录期望窗口值);UB 步长不变。入口约定:caller pin 窗口、helper 自身不编程寄存器,也无尾部恢复(退出时保留 caller 窗口,后续调用继续读)。`kv` 与 `out` 可别名(Mul 先消费 kv 再写 out)。
 
 ### 窗口加载 load_window
 
@@ -129,7 +129,7 @@ state 按 paged 块表寻址(`csrc/kernels/compressor.h` 的 `state_block_id` / 
 
 ### 分块路径(ratio=128, overlap=0)
 
-`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `} else {` 分块列切片分支,`const uint32_t slice = calcPad / 2`)。head_dim 按列切成 `slice = 32` float 的 `nSlice` 片,逐片完成全部块的 compress(降低 UB 占用:head_dim=512/ratio=128 时约 128KB ≤ 192KB)。每片内以 Level-0 `mask[]`(等价旧 `SetMask(dCur)` 的掩码寄存器值)屏蔽到当前列宽,ape 预加同样按连续后缀 `Add`。片间复用同一套乒乓缓冲。该路径无 overlap、无 noPredecessor 填充。
+`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`(关键字 `} else {` 分块列切片分支,`const uint32_t slice = calcPad / 2`)。head_dim 按列切成 `slice = 32` float 的 `nSlice` 片,逐片完成全部块的 compress(降低 UB 占用:head_dim=512/ratio=128 时约 128KB ≤ 192KB)。每片入口把 `dcurMask`(低 `dCur` lane 窗口)`set_vector_mask` pin 进寄存器一次,片内 ape 后缀 `Add` 与 `softmax_weighted_sum` 内部调用均以 `isSetMask=false` 读该 pin(等价旧 `SetMask(dCur)` 的掩码寄存器值),ape 预加同样按连续后缀 `Add`。片间复用同一套乒乓缓冲。该路径无 overlap、无 noPredecessor 填充。
 
 ### 流水线同步
 
@@ -143,7 +143,7 @@ compress pass 与两个 spill 子函数均用 MTE2(载入)↔ V(计算)↔ MTE3(
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-compressor 的全部片上缓冲都在 UB(纯 AIV,`KERNEL_TYPE_MIX_AIV_1_0`,无 L1/L0A/L0B/L0C 占用),分散在四段串行执行的代码里、各自从偏移 0 累加 `off` 排布并复用同一块 UB:compress pass 的非分块/分块两分支(`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`)按 `useTiled` 二选一,其后 spill 溢写(`compressor_spill_prefill_to_state`)与 decode token 写 state(`compressor_decode_token_state`)依次执行,每段布局各自以 `assert(off <= UB_SIZE)` 把守,峰值取四段最大者而非求和(与上文「关键内存布局要点」的 assert 描述一致)。硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`)。dtype 记法:Dtype 为 weightedSum/compressKv 元素类型(bf16/fp16 2B、float 4B;kv/score/state 恒 fp32),布局中仅 `kvOutUb` 两份槽位随 Dtype 变化,下表给两列。典型配置:head_dim=512、ratio=128、overlap=0(DSV4 compress 层),mergeSize=(1+overlap)*ratio=128、coff=1、分块列切片 slice=calcPad/2=32 float(head_dim=512 切 16 片);非分块代表配置取 ratio=4、overlap=1(mergeSize=8,测试矩阵中最重的非分块组合)。
+compressor 的全部片上缓冲都在 UB(纯 AIV,`KERNEL_TYPE_MIX_AIV_1_0`,无 L1/L0A/L0B/L0C 占用),分散在四段串行执行的代码里、各自从偏移 0 累加 `off` 排布并复用同一块 UB:compress pass 的非分块/分块两分支(`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`)按 `useTiled` 二选一,其后 spill 溢写(`compressor_spill_prefill_to_state`)与 decode token 写 state(`compressor_decode_token_state`)依次执行,每段布局各自以 `assert(off <= UB_SIZE)` 把守,峰值取四段最大者而非求和(与上文「关键内存布局要点」的 assert 描述一致)。硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 侧 196608B)。dtype 记法:Dtype 为 weightedSum/compressKv 元素类型(bf16/fp16 2B、float 4B;kv/score/state 恒 fp32),布局中仅 `kvOutUb` 两份槽位随 Dtype 变化,下表给两列。典型配置:head_dim=512、ratio=128、overlap=0(DSV4 compress 层),mergeSize=(1+overlap)*ratio=128、coff=1、分块列切片 slice=calcPad/2=32 float(head_dim=512 切 16 片);非分块代表配置取 ratio=4、overlap=1(mergeSize=8,测试矩阵中最重的非分块组合)。
 
 **compress pass,分块路径(ratio=128 时 useTiled 必为真;下表为典型 head_dim=512、ratio=128、overlap=0)**
 
@@ -213,3 +213,11 @@ compressor 的全部片上缓冲都在 UB(纯 AIV,`KERNEL_TYPE_MIX_AIV_1_0`,无 
 - 8 个 `(mergeSize, slice)` 大缓冲(kv/score 乒乓 + kvCalc + scoreCalc + tmp + ape,共 131072 B)占分块布局的 99% 以上,是绝对大头;Dtype 仅影响 `kvOutUb` 两份槽位(bf16/fp16 共 128 B,float 共 256 B);
 - `useTiled` 判据 `(8*mergeSize + 4)*paddedHeadDim*sizeof(float) > UB_SIZE` 把 `kvOutUb` 按 float 上界估算(即上文「8×(mergeSize×paddedHeadDim) + 4×paddedHeadDim 个 float」),对 2B Dtype 偏保守;ratio=128 时 mergeSize=128,判据必然为真,必走分块;
 - 四段串行复用同一 UB,峰值取最大段——ratio=4/overlap=1 时 spill 反超 compress(rowStride=1024,合计 147456 B = 75%),是该配置下的峰值段;norm/RoPE 尾部(`norm.h`/`rope_complex_and_cache.h`)另有独立 UB 布局,容量见对应文档。
+
+## 关键代码位置
+
+- 模板入口/统一路径分派:`csrc/kernels/compressor.h` 的 `compressor` 模板函数
+- compress pass(加权求和 + spill/decode 触发):`csrc/kernels/compressor.h` 的 `compressor_blocks_weighted_sum`
+- prefill 尾段溢写:`csrc/kernels/compressor.h` 的 `compressor_spill_prefill_to_state`
+- decode token 写 state:`csrc/kernels/compressor.h` 的 `compressor_decode_token_state`
+- softmax 加权求和:`csrc/kernels/compressor.h` 的 `softmax_weighted_sum`

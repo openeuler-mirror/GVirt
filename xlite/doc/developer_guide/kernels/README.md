@@ -49,6 +49,7 @@
 | matmul | [matmul.md](matmul.md) | 矩阵乘(含 int8/int4 量化变体) |
 | fusion_operator_matmul_dequant_pipeline | [fusion_operator_matmul_dequant_pipeline.md](fusion_operator_matmul_dequant_pipeline.md) | W8A8 matmul+dequant 跨核流水融合(AIC 算 / AIV 反量化,单 MIX kernel) |
 | fused_quant_matmul_dequant | [fused_quant_matmul_dequant.md](fused_quant_matmul_dequant.md) | W8A8 三段融合(quant→matmul→dequant 单 launch,吸收上游量化) |
+| fused_group_matmul_dequant | [fused_group_matmul_dequant.md](fused_group_matmul_dequant.md) | W8A8 MoE 两段融合(group_matmul→dequant 单 launch,AIC per-expert matmul + AIV 锁步反量化,收益函数门控) |
 | group_matmul | [group_matmul.md](group_matmul.md) | 分组矩阵乘(MoE) |
 | conv1d_and_silu_paged | [conv1d_and_silu_paged.md](conv1d_and_silu_paged.md) | 原生分页 Conv decode/prefill |
 
@@ -60,6 +61,7 @@
 | flash_attention | [flash_attention.md](flash_attention.md) | Flash Attention(Prefill) |
 | mla_v2 | [mla_v2.md](mla_v2.md) | MLA V2 |
 | flash_mla_v2 | [flash_mla_v2.md](flash_mla_v2.md) | Flash MLA V2 |
+| gather_mla_v2 | [gather_mla_v2.md](gather_mla_v2.md) | DSA 大 prefill/大 batch 稀疏 gather 融合注意力(cost-model 路由) |
 | mla_prepare | [mla_prepare.md](mla_prepare.md) | MLA 前处理 |
 | mla_cache_c8 | [mla_cache_c8.md](mla_cache_c8.md) | SFA-C8 分组量化与缓存写入 |
 | mla_prepare_c8 | [mla_prepare_c8.md](mla_prepare_c8.md) | SFA-C8 MLA 前处理 |
@@ -124,6 +126,7 @@
 
 | 算子 | 文档 | 说明 |
 |---|---|---|
+| engram_gate | [engram_gate.md](engram_gate.md) | DeepSeek-V4.1 engram post-wkv 融合 gate + 残差 inject |
 | hc_act | [hc_act.md](hc_act.md) | HC 模型激活融合(preSum=1 pre sum操作 / preSum=0 写 pre) |
 | hc_split_sinkhorn | [hc_act.md](hc_act.md) | HC 拆分路径(hc_act preSum=0:写 pre,pre sum 由 hc_pre 完成) |
 | hc_post | [hc_post.md](hc_post.md) | HC 模型后处理融合 |

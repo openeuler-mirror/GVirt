@@ -15,7 +15,7 @@ GLM-5.1 Lightning Indexer(LI)的 **C8(INT8 量化)** K/Q 预处理算子。Host 
 1. K:`ln = LayerNorm(kw[:, :128], kNorm, kNormBias, eps)`;`ln[:, :64] = InterleavedRoPE(ln[:, :64], freqs[position])`;`h = BF16(ln @ H)`;动态量化 `q8, scale = dyn_quant(h, 127)`,按 slot 写 cache。
 2. Q(每 head):前 64 维做交错 RoPE、后 64 维保持原值,随后 `h = BF16(q_rope @ H)`;量化得 `q8`、`q_scale`;`scaled_weights = FP16(原始头权重 × FP16(q_scale))`(不使用传入的 `scale`)。
 
-动态量化(以变换后每行 128 元素 `x` 为单位,见 `csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Quantize`):`amax = max(|x|)`,scale 存 `FP16(amax × 1/127)`。取整转 INT8 的商公式按架构分叉:非 dav_c310 沿用发布版参考 `factor = 127 / amax`、对 `x*factor` 取整;dav_c310 的 950 参考是 arch35 公式,对 `rint(x / scale)` 用真除法(与 `npu_dynamic_quant` 逐位一致),两式在恰为 `.5` 的商上舍向相反。`amax == 0` 时量化值与 scale 均写零。
+动态量化(以变换后每行 128 元素 `x` 为单位,见 `csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Quantize`):`amax = max(|x|)`;`amax != 0` 时 `factor = 127 / amax`,对 `x*factor` 取整转 INT8,scale 存 `FP16(amax × 1/127)`;`amax == 0` 时量化值与 scale 均写零。
 
 ## 输入输出参数
 
@@ -113,7 +113,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 ### IndexerC8Buffers 与 Init
 
-`IndexerC8Buffers`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers`)持有全部 UB 缓冲(weight/bias/x/tmp/other/trig/cos/sin/bf/trig_bf/rounded/half_values/quant/scale/scale_half/position/slot 及 RoPE 的 gather 索引表),K、Q 阶段复用。每个 AIV 占 69,568 字节;position、slot、head weight 随 GM 双缓冲保留两份。
+`IndexerC8Buffers`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers`)持有全部 UB 缓冲(`ub_weight`/`ub_bias`/`x`/`tmp`/`other`/`trig`/`cos`/`sin`/`bf`/`trig_bf`/`rounded`/`half_values`/`quant`/`stats`/`scale`/`factor`/`numerator`/`scale_half`/`scale_scatter`/`scaled_weights`/`position`/`slot`/`head_weight` 及 RoPE 的 gather 索引表),K、Q 阶段复用。全部槽位持有**裸 `__ubuf__` 指针成员**,各使用点经 `UbView` 就地重绑常量位置视图(`tmp` 直通 norm.h `reduce_sum` 的裸指针签名);u32/u8/u64/u16 等 dtype 孪生视图(浮点窗的 u32 位型 `Gather` 面、`rounded` 的 u8 位图 + u64 读回、`scale_half`/`scale_scatter` 的 u16 `Brcb` 面)也在调用点现场派生(auto-sync 修复:LocalTensor 成员会把位置洗成运行期 load)。每个 AIV 占 69,568 字节;position、slot、head weight 随 GM 双缓冲保留两份。
 
 `Init`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`)在进入循环前**预计算全部 gather 索引与符号表**,使逐行变换用 `Gather` 替代标量寻址:
 
@@ -126,13 +126,13 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 1. **RoPE**(前 64 维相邻对,尾部不变):`IndexerC8Buffers::RoPE` 用 `Gather`(Level-0 全位掩码形态,repeat=行数、dstRepStride=8)按 `cos_indices`/`sin_indices`/`swap_indices` 取出 cos/sin/配对元素,`Mul`×2(Level-0,行距/广播步长原值)+ `Mul`(符号) + `Add` 得旋转结果,转 BF16 后由 `indexer_c8_prepare_tile` 写入 GM。同一 token 的 Q head 共享同一行 trig。
 2. **Hadamard**:AIC 用 `Matmul` 对当前 tile 与 BF16 归一化矩阵做乘法,FP32 累加、BF16 输出。分块和 L1/L0 搬运复用现有 BF16 Matmul。
-3. **动态量化**:`indexer_c8_store_tile` 从 GM 读取 BF16 结果、转为 FP32,调用 `IndexerC8Buffers::Quantize`:`Abs` → `ReduceMax`(每行 amax,kernel_macro.h 树归约 helper) → scale = `Muls(amax, 1/127)` → 取整前归一,非 dav_c310 为 `Div(127, amax)` 得 factor(非零行由 `Compares`(CMPMODE::NE)的位图选出,Level-0 运行期位掩码)后 `Muls(x*factor)`,dav_c310 为逐行 `Duplicate` 把 scale 广播到整行(零行广播 1.0,x 全零故商为 0)后一条 `Div(x, x, scale行)` 真除法 → `Cast(CAST_RINT)` 直接 FP32→INT32 取整(避免 FP16→INT8 二次舍入) → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` 得 INT8;scale 存为 FP16(`Cast(CAST_NONE)`),`amax==0` 时商为零。转换指令使用 Level-2 count(repeat 包络)批量处理各行。
+3. **动态量化**:`indexer_c8_store_tile` 从 GM 读取 BF16 结果、转为 FP32,调用 `IndexerC8Buffers::Quantize`(`#if __NPU_ARCH__` 分叉):`Abs` → `ReduceMax`(每行 amax,kernel_macro.h 树归约 helper) → `Muls`(scale = amax/127)→ FP16 scale 转换;商公式按架构二选一(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Quantize`,关键字 `arch35 npu_dynamic_quant`):非 dav_c310(发布版参考)`Duplicate` factor=0/numerator=127 → `CompareScalar`(CMPMODE::NE)选出非零行位图(Level-0 运行期位掩码)→ 非零行 `Div(127, amax)` 得 factor → `Muls`(x*factor),`amax==0` 的行 factor 为零;dav_c310(arch35 公式,与 `npu_dynamic_quant` 逐位一致)把每行 scale 广播为除数(`amax==0` 的行广播 1.0,避免 0/0)后对整块 `Div` 真除 `rint(x/scale)`——两式在恰为 `.5` 的商上舍向相反。取整链公共:`Cast(CAST_RINT)` 直接 FP32→INT32 取整(避免 FP16→INT8 二次舍入) → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` → `Cast(CAST_NONE)` 得 INT8。转换指令使用 Level-0 调用(`isSetMask=false`,读入口钉住的全位掩码,repeat 包络)批量处理各行,`[0, count)` 窗口段钉位窗处理。
 
-`indexer_c8_prepare_tile` 成组搬入 BF16 行与元数据(`DataCopy`/`DataCopyPad`),K 的 trig 按 position 逐行搬运,每个 Q tile 中,每个 AIV 只读一行 trig;freqs 为 fp32 时先舍入 BF16。`indexer_c8_store_tile` 对 K 按 slot 散列写 INT8 行与精确 2 字节 FP16 scale——平坦槽位分解 `block = dest/block_size`、`offset = dest%block_size`,INT8 写 `k_cache + block*k_cache_stride + offset*dim`(`DataCopyPad`,b8 等价原语),scale 写 `k_scale_cache + block*k_scale_cache_stride + offset`(`Brcb` 散射后 2 字节 `DataCopyPad`);对 Q,每个 AIV 连续写出 16 个 head 的 Q8、scale 和 scaled weights。
+`indexer_c8_prepare_tile` 成组搬入 BF16 行与元数据(`DataCopy`/`DataCopyPad`),K 的 trig 按 position 逐行搬运,每个 Q tile 中,每个 AIV 只读一行 trig;freqs 为 fp32 时先舍入 BF16。`indexer_c8_store_tile` 对 K 按 slot 散列写 INT8 行与精确 2 字节 FP16 scale——平坦槽位分解 `block = dest/block_size`、`offset = dest%block_size`,INT8 写 `k_cache + block*MAX(k_cache_stride, block_size*dim) + offset*dim`(`DataCopyPad`,b8 等价原语),scale 写 `k_scale_cache + block*MAX(k_scale_cache_stride, block_size) + offset`(`Brcb` 散射后 2 字节 `DataCopyPad`);对 Q,每个 AIV 连续写出 16 个 head 的 Q8、scale 和 scaled weights。
 
 ### K 前处理
 
-每个 AIV 在 `Init` 中将 weight/bias 搬入 UB(`DataCopyPad`,b32 等价原语)。K tile 搬入后调用 `IndexerC8Buffers::LayerNorm`:FP32 `Muls`(x/n) → `reduce_sum`(均值) → `Gather` 汇集 → `Adds`(减均值) → `Mul` → `Muls`(除以 dim) → `reduce_sum`(方差) → `Gather` 汇集 → `Adds`(eps) → `Sqrt` → `Div`(求倒数,均按 count 折叠原 SetMask 窗口) → `Muls`(归一化) → weight/bias 仿射(Level-0,src1 行广播),再 `ConvertOutput/Input` 经 BF16 舍入。归约沿用 `norm.h` 的 128 维路径,随后做 RoPE 并写入当前 prepared tile。
+每个 AIV 在 `Init` 中将 weight/bias 搬入 UB(`DataCopyPad`,b32 等价原语)。K tile 搬入后调用 `IndexerC8Buffers::LayerNorm`:FP32 `Muls`(x/n) → `reduce_sum`(均值) → `Gather` 汇集 → `Adds`(减均值) → `Mul` → `Muls`(除以 dim) → `reduce_sum`(方差) → `Gather` 汇集 → `Adds`(eps) → `Sqrt` → `Div`(求倒数,`[0, count)` 窗口段由 `SetMask(count)` 钉位窗、其余读全位掩码) → `Muls`(归一化) → weight/bias 仿射(Level-0,src1 行广播),再 `ConvertOutput/Input` 经 BF16 舍入。归约沿用 `norm.h` 的 128 维路径,随后做 RoPE 并写入当前 prepared tile。
 
 ### Q 前处理与权重
 
@@ -144,16 +144,16 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 ### 片上缓冲分配与占用汇总(AIV UB + AIC L1/L0A/L0B/L0C)
 
-本算子为混合核(`KERNEL_TYPE_MIX_AIC_1_2`,1 AIC : 2 AIV)。AIV 侧 `IndexerC8Buffers::Init`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`)自偏移 0 顺序排布全部 UB 槽位,`assert(off <= UB_SIZE)` 收尾,每 AIV(向量 subblock)一份,K、Q 两阶段复用同一布局;AIC 侧复用 `Matmul<bfloat16_t, float, bfloat16_t>`(`csrc/kernels/matmul.h` 的 `Matmul::Init`,调用见 `csrc/kernels/indexer_prepare_c8.h` 的 `indexer_prepare_c8` cube 分支,固定 tile `(m0,n0,k0)=(INDEXER_C8_TILE_ROWS,128,128/4)=(32,128,32)`（k0 为单次 Mmad 的 K 量程，K=128 的 Hadamard 规约分 4 次 Mmad）,`hasBias=hasDeqScale=false`):L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓,L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)三级物理独立、各自从偏移 0 重新起排。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank)。dtype 记法:仅 BF16 一种实例化;UB 槽位横跨 float/bfloat16_t/half/int32_t/int8_t/int64_t/uint32_t 多种类型,尺寸全部由 `dim=128`、`rope_dim=64`、`rows=INDEXER_C8_TILE_ROWS/2=16`(`csrc/kernels/kernel_param.h` 的 `INDEXER_C8_TILE_ROWS`)三个编译期常量决定,与 token 数、head 数、is_long、freqs 路径、block_size 均无关,单占用列即对全部配置成立。典型配置取 GLM-5.1 LI:heads=32、is_long=1(heads 只改变任务数与 `head_weight` 双缓冲的内容宽度,不改变任何槽位尺寸)。
+本算子为混合核(`KERNEL_TYPE_MIX_AIC_1_2`,1 AIC : 2 AIV)。AIV 侧 `IndexerC8Buffers::Init`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`)自偏移 0 顺序排布全部 UB 槽位,`assert(off <= UB_SIZE)` 收尾,每 AIV(向量 subblock)一份,K、Q 两阶段复用同一布局;AIC 侧复用 `Matmul<bfloat16_t, float, bfloat16_t>`(`csrc/kernels/matmul.h` 的 `Matmul::Init`,调用见 `csrc/kernels/indexer_prepare_c8.h` 的 `indexer_prepare_c8` cube 分支,固定 tile `(m0,n0,k0)=(INDEXER_C8_TILE_ROWS,128,128/4)=(32,128,32)`（k0 为单次 Mmad 的 K 量程，K=128 的 Hadamard 规约分 4 次 Mmad）,`hasBias=hasDeqScale=false`):L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各持两份乒乓,L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)三级物理独立、各自从偏移 0 重新起排。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 为 192KB/4KB×48 bank,C310/3510 为 248KB——256KB bank 总量保留 8KB 后的可用额度;下表按约束侧 C220 的 192KB 计)。dtype 记法:仅 BF16 一种实例化;UB 槽位横跨 float/bfloat16_t/half/int32_t/int8_t/int64_t/uint32_t 多种类型,尺寸全部由 `dim=128`、`rope_dim=64`、`rows=INDEXER_C8_TILE_ROWS/2=16`(`csrc/kernels/kernel_param.h` 的 `INDEXER_C8_TILE_ROWS`)三个编译期常量决定,与 token 数、head 数、is_long、freqs 路径、block_size 均无关,单占用列即对全部配置成立。典型配置取 GLM-5.1 LI:heads=32、is_long=1(heads 只改变任务数与 `head_weight` 双缓冲的内容宽度,不改变任何槽位尺寸)。
 
 **AIV UB(IndexerC8Buffers,每 AIV 一份,预算 192KB)**
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `weightUb` | (dim=128) | float | 1(常驻,LN 仿射) | `dim*sizeof(float)` | 512 |
-| `biasUb` | (128) | float | 1(常驻,LN 仿射) | 同上 | 512 |
+| `ub_weight` | (dim=128) | float | 1(常驻,LN 仿射) | `dim*sizeof(float)` | 512 |
+| `ub_bias` | (128) | float | 1(常驻,LN 仿射) | 同上 | 512 |
 | `x` | (rows=16, 128) | float | 1 | `rows*dim*sizeof(float)` | 8192 |
-| `tmp` | (16, 128) | float | 1(LN/RoPE/量化复用) | 同上 | 8192 |
+| `tmp` | (16, 128) | float | 1(LN/RoPE/量化复用;norm.h `reduce_sum` 直吃裸指针) | 同上 | 8192 |
 | `other` | (16, rope_dim=64) | float | 1(RoPE swap 载体) | `rows*rope_dim*sizeof(float)` | 4096 |
 | `trig` | (16, 64) | float | 1(freqs,fp32 路径) | 同上 | 4096 |
 | `cos` | (16, 64) | float | 1(RoPE) | 同上 | 4096 |
@@ -165,8 +165,8 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 | `quant` | (16, 128) | int8_t | 1(量化输出) | `rows*dim*sizeof(int8_t)` | 2048 |
 | `stats` | 64 float(256B 槽) | float | 1(每行均值/方差/amax) | `VECTOR_MAX_BYTESIZE` | 256 |
 | `scale` | 64 float(256B 槽) | float | 1 | 同上 | 256 |
-| `factor` | 64 float(256B 槽) | float | 1 | 同上 | 256 |
-| `numerator` | 64 float(256B 槽) | float | 1 | 同上 | 256 |
+| `factor` | 64 float(256B 槽) | float | 1(非 3510 路径) | 同上 | 256 |
+| `numerator` | 64 float(256B 槽) | float | 1(非 3510 路径) | 同上 | 256 |
 | `scale_half` | 128 half(256B 槽) | half | 1(scale FP16 中转) | 同上 | 256 |
 | `scale_scatter` | 16 个 32B 对齐散射槽 | half | 1(`Brcb` 逐行 2B scale 散射) | `rows*UB_BUF_ALIGN_SIZE` | 512 |
 | `scaled_weights` | 128 half(256B 槽) | half | 1(Q 阶段) | `VECTOR_MAX_BYTESIZE` | 256 |
@@ -223,44 +223,44 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 - **UB 布局是编译期定值**:`dim=128`、`rope_dim=64`、`rows=16` 三个常量决定全部 28 个槽位共 69568 B,与 token 数、head 数、is_long、freqs 的 fp32/bf16 路径、block_size 均无关——K、Q 阶段与两条 freqs 路径(`trig`/`trig_bf` 槽都已预留)复用同一布局;
 - AIC 侧 Hadamard 片形固定 `(m0,n0,K)=(32,128,128)`(单次 Mmad 的 K 量程 k0=32):L1 98304 B(18.8%)、L0C 16384 B(12.5%)均宽裕,片高上限来自 `INDEXER_C8_TILE_ROWS=32`;heads>32 由 chunked q-task 按 32 个 head 一块分解任务(见上文「多 head 支持」),不放大任何片上缓冲;
-- UB 大头是三个 `rows*dim*4=8192B` 的 fp32 槽(`x`/`tmp`/`rounded`)与九个 4096B 槽(`other`/`trig`/`cos`/`sin`/`bf`/`half_values` 及三个 gather 索引表),合计 61440 B(88%);常驻的 weight/bias 行(`weightUb`/`biasUb`)与 8 个 256B 标量槽共约 3KB;
+- UB 大头是三个 `rows*dim*4=8192B` 的 fp32 槽(`x`/`tmp`/`rounded`)与九个 4096B 槽(`other`/`trig`/`cos`/`sin`/`bf`/`half_values` 及三个 gather 索引表),合计 61440 B(88%);常驻的 weight/bias 行(`ub_weight`/`ub_bias`)与 8 个 256B 标量槽共约 3KB;
 - `position`/`slot`/`head_weight` 三个元数据槽随 GM 双缓冲保留两份(共 448B),是仅有的乒乓槽位;跨核交接(事件 2/3 由 AIV、0/1 由 AIC)与 `[4,cores,32,128]` GM 工作区不占 UB。
 
 ## AscendC 迁移说明(路线 A:保结构换 API)
 
-`csrc/kernels/indexer_prepare_c8.h` 的 AIV 侧已由 CCE 内联 API 迁移到 AscendC 官方 API:保留 `IndexerC8Buffers` 类骨架与 UB 字节偏移布局(占用表不变)、`set_flag`/`wait_flag` 手工流水编排、`__DAV_C220_VEC__` 守卫、`INDEXER_PREPARE_C8_FUNC_DEFINE` 入口宏(launch stub `aclrtlaunch_indexer_prepare_c8_<dtype>` 签名不变)与 Cube 分支整体,只逐条替换 AIV 侧 CCE 调用。本算子特有的处理:
+`csrc/kernels/indexer_prepare_c8.h` 的 AIV 侧已由 CCE 内联 API 迁移到 AscendC 官方 API:保留 `IndexerC8Buffers` 类骨架与 UB 字节偏移布局(占用表不变)、`set_flag`/`wait_flag` 手工流水编排、`INDEXER_PREPARE_C8_FUNC_DEFINE` 入口宏(launch stub `aclrtlaunch_indexer_prepare_c8_<dtype>` 签名不变)与 Cube 分支整体,只逐条替换 AIV 侧 CCE 调用;迁移时守卫为 `__DAV_C220_VEC__`,现已扩展为 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` 双架构形式(CUBE 分支的 `__DAV_C220_CUBE__` 守卫同步扩展为 `|| __DAV_C310_CUBE__`)。本算子特有的处理:
 
 | 迁移点 | AscendC 处理 |
 |---|---|
 | **`block_idx`/`block_num`(MIX 内核例外)** | **保留裸 CCE 内建(同 `get_imm` 保留面,勿换 `GetBlockIdx()`)**:本算子是 `KERNEL_TYPE_MIX_AIC_1_2`,dav_c220 的 `GetBlockIdxImpl()` 在 AIV 侧返回 `get_block_idx()*get_subblockdim()+get_subblockid()`(subblock 展平索引),AIC 侧返回裸 `get_block_idx()`——两侧不一致会让 task 分解/工作区寻址/跨核握手(当时为 `ffts_cross_core_sync`,R15-2 起为等价的 `CrossCoreSetFlag`)失配死锁(设备实证:507014 aicore timeout,AIC 卡在 `wait_flag_dev`)。二者仅在 `subblockdim==1`(纯 AIV launch)时等价——先前轮次迁移的内核均属此类,坑从未暴露。`get_subblockid()` → `GetSubBlockIdx()` 核实 1:1(impl 直落 `get_subblockid`) |
-| Init 的 `sign_masks` 位掩码 `vadds`(0xAAAA…逐位分解生成 gather 偏移表)与 0x5555 掩码 `vector_dup`(rope_sign 符号翻转) | Level-0 `Adds`/`Duplicate` 各自带 `uint64_t mask[2]` 位掩码(非连续窗口不可折叠 count);mask 数组 = 原 `set_vector_mask(0, mask)` 的 (lo, hi) |
+| Init 的 `sign_masks` 位掩码 `vadds`(0xAAAA…逐位分解生成 gather 偏移表)与 0x5555 掩码 `vector_dup`(rope_sign 符号翻转) | Level-0 `Adds`/`Duplicate` 各自带 `uint64_t mask[2]` 位掩码(非连续窗口不可折叠 count);mask 数组 = 原 `set_vector_mask(0, mask)` 的 (lo, hi);全宽段间的 `ResetMask` 恢复全位掩码供后续 `isSetMask=false` 调用读取 |
 | `SetMask(count)` + `vgather`(stats 行均值/方差/amax 汇集) | `Gather` Level-2 count 形态:count 掩码窗口折叠进元素计数 mask,尾段路径 repeat=1、dstRepStride=8 与原调用一致;src 绑 `tmp` 原址 u32 视图 |
 | RoPE 的全掩码多 repeat `vgather`×3(cos/sin/swap) | `Gather` Level-0 `mask[]` 形态传全位掩码 {-1,-1}(精确复刻原 `set_vector_mask(-1,-1)` 寄存器状态,避免单掩码形态 hi=0 对 repeat>1 的窗口截断) |
 | RoPE/LayerNorm 仿射的行距/广播步长 `vmul`/`vadd`(dstRep 8 vs 16、src1RepStride=0) | Level-0 `Mul`/`Add` 逐参平移(广播与 gap 步长不可折叠 count) |
-| `SetMask(count)` 窗口内的 repeat-1 标量链(`vadds`/`vsqrt`/`vdiv`/`vector_dup`/`vmuls`/`vconv`) | Level-2 `Adds`/`Sqrt`/`Div`/`Duplicate`/`Muls`/`Cast` 各传 count(掩码窗口折叠) |
+| `SetMask(count)` 窗口内的 repeat-1 标量链(`vadds`/`vsqrt`/`vdiv`/`vector_dup`/`vmuls`/`vconv`) | `SetMask(count)` 钉一次 `[0, count)` 位窗(count ≤ 64,单低位寄存器),`Adds`/`Sqrt`/`Div`/`Duplicate`/`Muls`/`Cast` 以 Level-0 `isSetMask=false` 读窗口,组尾 `ResetMask` 恢复全位掩码 |
 | `set_vector_mask(0, nonzero)` + `vdiv`(非零行求 factor) | Level-0 `Div` 位掩码形态(运行期位图不可折叠) |
-| `vcmpvs_ne`(非零行位图) | `Compares(dst_u8, src, scalar, CMPMODE::NE, …)`(本仓首次使用):dav_c220 impl 直落同一条 `vcmpvs_ne`(mask 形参被 impl 丢弃,与原指令掩码无关性一致);位图读回用 `rounded` 的 u64 视图 `GetValue(0)` |
-| Quantize 转换链 `vconv_f322s32r`/`vconv_s322f32`/`vconv_f322f16`/`vconv_f162s8` | `Cast(CAST_RINT)`/`Cast(CAST_NONE)`×3,count 取原 repeat 包络(repeat×64/×128,quant_q_c8 同款实证) |
-| `vabs` / `vector_dup(ub.trig, 0, trigRows)` | Level-2 `Abs`/`Duplicate` 包络 count |
+| `vcmpvs_ne`(非零行位图,非 3510 路径) | `CompareScalar(dst_u8, src, scalar, CMPMODE::NE, …)`(本仓首次使用):dav_c220 impl 直落同一条 `vcmpvs_ne`(mask 形参被 impl 丢弃,与原指令掩码无关性一致);位图读回用 `rounded` 的 u64 面裸 `__ubuf__` 解引用(Raw UB deref) |
+| Quantize 转换链 `vconv_f322s32r`/`vconv_s322f32`/`vconv_f322f16`/`vconv_f162s8` | `Cast(CAST_RINT)`/`Cast(CAST_NONE)`×3,Level-0 `isSetMask=false`(读钉住的全位掩码),repeat 包络保持原值(repeat×64/×128,quant_q_c8 同款实证) |
+| `vabs` / `vector_dup(ub.trig, 0, trigRows)` | Level-0 `Abs`/`Duplicate`(`isSetMask=false`,读钉住的全位掩码),repeat 包络 |
 | `copy_gm_to_ubuf_align_b32`(weight/bias 常驻加载) | `DataCopyPad` + `DataCopyExtParams(1, bytes, 0,0,0)` + `DataCopyPadExtParams<T>()`(字段 1:1,b32 直调形态) |
 | `copy_gm_to_ubuf_align_b16`(K 行多 burst gather、Q head weight 字节粒度) | `DataCopyPad` + `DataCopyExtParams`(nBurst/lenBurst 字节/srcGap 逐字段平移;blockLen=字节) |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(position/slot/trig/prepared/rotated/q8/scale) | 运行时分支复刻 helper 分派:32B 整倍数走 `DataCopy`(params/count 形态),否则 `DataCopyPad`(GM→UB 显式第 4 参,UB→GM 无第 4 参;R10 同款) |
 | `copy_ubuf_to_gm_align_b8`(K 行 INT8 scatter)/ 2 字节 scale scatter | `DataCopyPad`(`DataCopyExtParams(1, dim, 0,0,0)` b8 1:1 / `DataCopyParams(1, 2, 0, 0)` b16 1:1) |
 | `vbrcb`(scale 散射) | `Brcb`(u16 视图,repeat=ceil(count/8)、`BrcbRepeatParams{1,8}`) |
-| UB/GM 标量读(`position[curr][r]`/`slot[curr][r]`/`stats[r]`/`factor[r]`/位图 u64) | `LocalTensor::GetValue`(S 管线同一解引用) |
+| UB/GM 标量读(`position[curr][r]`/`slot[curr][r]`/`stats[r]`/`factor[r]`/位图 u64) | 裸 `__ubuf__` 成员指针解引用(Raw UB deref:`GetValue` 的 `__inout_pipe__(S)` 附加每次读取的隐式管线处理,prepare_tile 的 MTE2_S 配对已定序),每处先取 `__ubuf__` 指针再按行下标直读 |
 | `set_flag`/`wait_flag`(V↔MTE2/MTE3、MTE2↔S/V、V↔S、MTE3↔MTE2、MTE3→V EVENT_ID1)/`pipe_barrier`/`set_atomic_none` | `SetFlag`/`WaitFlag<HardEvent::…>`/`PipeBarrier`/`SetAtomicNone`(事件对逐条平移,含 AIC/AIV 两侧 EVENT_ID1 计数) |
-| 掩码寄存器状态管理 | 入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 保留为裸调用;只服务于已迁移算子的循环内恢复行随窗口折叠删除,保留面(`ConvertInput`/`ConvertOutput`、kernel_macro.h `SetMask`+`ConvertInput` 组合、norm.h `reduce_sum`)前置的 Level-2/Level-0 调用各自恢复全掩码,与迁移前状态一致 |
+| 掩码寄存器状态管理 | 入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 保留为裸调用并升级为 Level-0 `isSetMask=false` 调用的**入口钉住全位掩码**;窗口类调用以 `SetMask(count)` 钉位窗、组尾 `ResetMask` 复位(count-form Gather 留下的窗口也由其后的 `ResetMask` 清除);保留面(`ConvertInput`/`ConvertOutput`、kernel_macro.h `SetMask`+`ConvertInput` 组合、norm.h `reduce_sum`)仍按寄存器状态取掩码 |
 | 保留面 | `ConvertInput`/`ConvertOutput`(kernel_macro.h 共享张量签名;内部 Level-0 Cast,环境掩码行为不变)、norm.h `reduce_sum`、kernel_macro.h `SetMask`(同)、Cube 分支(`Matmul` 等)整体、`block_idx`/`block_num`(上文 MIX 例外)。跨核同步 `wait_flag_dev`/`ffts_cross_core_sync` 已于 R15-2 换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3>`/`CrossCoreWaitFlag`(dav_c220 impl 即同两条原语,config 位段 `1\|mode<<4\|flag<<8` 由模板实参内部编码,flag 0/1=AIC→AIV、2/3=AIV→AIC,编排不变),不再属保留面 |
-| UB 槽位与 AscendC 视图 | 仅 `tmp` 保留裸指针(norm.h `reduce_sum` 的 raw 签名保留面),其余槽位只保留 `LocalTensor` 视图;x/tmp/other/trig/cos/sin/stats 另绑 u32 视图供 `Gather`;`roundedUb` 另绑 u8/u64 视图(Compares 位图 + 读回);scale_half/scale_scatter 另绑 u16 视图供 `Brcb` |
+| UB 槽位与 AscendC 视图 | 全部槽位改持裸 `__ubuf__` 指针成员(auto-sync 修复:LocalTensor 成员会把位置洗成运行期 load、武装 `--cce-auto-sync`),各使用点经 `UbView` 就地重绑常量位置视图;norm.h `reduce_sum` 的 raw 签名直接吃 `tmp` 裸指针;`x`/`tmp`/`other`/`trig`/`cos`/`sin`/`stats` 的 u32 视图(`xU32` 等)在调用点现场派生供 `Gather`;`rounded` 的 u8/u64 视图(CompareScalar 位图 + 读回)、`scale_half`/`scale_scatter` 的 u16 视图(`Brcb`)同为此法;GM 地址簿(kw/q/freqs/positions/slots/prepared/rotated/kCache/kScaleCache 等)亦为裸 `__gm__` 指针,`GmView` 使用点重绑 |
 
-计数语义:向量化 count 全部取原 repeat 包络(包络≥精确值,尾部 lane 的 UB 残留行为与迁移前一致,GM 写回恒为字节精确);`SetMask(count)` 窗口折叠为精确 count;RoPE/LayerNorm 的行距/广播步长指令保持 Level-0 原步长。迁移前后 GM 字节逐位一致。
+计数语义:向量化调用现为 Level-0 `isSetMask=false`(全宽段读入口钉住的全位掩码,repeat 包络保持原值——包络≥精确值,尾部 lane 的 UB 残留行为与迁移前一致,GM 写回恒为字节精确);`SetMask(count)` 钉位窗供 `[0, count)` 窗口段读取(count-form `Gather` 仍为精确 count);RoPE/LayerNorm 的行距/广播步长指令保持 Level-0 原步长。迁移前后 GM 字节逐位一致。
 
-验证:`tests/kernels/test_indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/test_indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness;日志 `agent_log_scripts/ascendc_migration/indexer_prepare_c8/`,含单场景 probe 复现死锁与修复的完整过程)。
+验证:`tests/kernels/indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness;日志 `agent_log_scripts/ascendc_migration/indexer_prepare_c8/`,含单场景 probe 复现死锁与修复的完整过程)。
 
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 
-- `rounded` 同窗三用(int32 取整槽 + `Compares` u8 位图(仅 8 字节)+ u64 读回):位图先写、随后被取整链覆盖,与迁移前的 `vcmpvs_ne` 复用一致;
-- `vcmpvs_ne`/`Compares` 均不读向量掩码寄存器(dav_c220 impl 丢弃 mask 形参),legacy 在任意掩码状态下调用,行为一致;
+- `rounded` 同窗三用(int32 取整槽 + `CompareScalar` u8 位图(仅 8 字节)+ u64 读回):位图先写、随后被取整链覆盖,与迁移前的 `vcmpvs_ne` 复用一致;
+- `vcmpvs_ne`/`CompareScalar` 均不读向量掩码寄存器(dav_c220 impl 丢弃 mask 形参),legacy 在任意掩码状态下调用,行为一致;
 - Level-2 `Gather` 的 count 掩码在 count==64(u32 的 typeLen)时取全位掩码(陷阱):本核 count ≤ 16(rows=16),不可达;
 - `Init` 无条件加载 weight/bias(host 保证 C8 路径两张量必填),与原 `copy_gm_to_ubuf_align_b32` 一致;
 - store_tile Q 路径 `SetMask(count)`+`ConvertInput` 依赖掩码寄存器跨调用传递(`ConvertInput` 的 Level-0 Cast 读掩码寄存器),保留为裸调用组合。

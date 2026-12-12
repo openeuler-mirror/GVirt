@@ -6,7 +6,7 @@ ReduceScatter(SUM)集合通信算子:每个 rank 持有形状相同的完整输�
 
 ## 输入输出参数
 
-Python 侧调用:`reduce_scatter(rt, z, y, comm_type)`(`tests/kernels/reduce_scatter.py` 中 `reduce_scatter(rt, z, y, comm_type)` 调用),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpReduceScatter`。
+Python 侧调用:`reduce_scatter(rt, z, y, comm_type, copy_size=...)`(`tests/kernels/reduce_scatter.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpReduceScatter`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
 
 kernel 签名(`csrc/kernels/reduce_scatter.cpp` 的 `reduce_scatter_##dtype` 入口,由宏 `REDUCE_SCATTER_FUNC_DEFINE` 定义):
 
@@ -24,10 +24,10 @@ reduce_scatter_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t r
 | rankId / rankSize | 标量 | - | uint32 | 通信域内编号与总 rank 数(TP 取 `rankId % tpSize`,DP 取 `rankId / tpSize`,`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 TP/DP 分支) |
 | generation | 标量 | - | uint64 | 通信代数,每次调用递增(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `launchKernel` 调用,关键字 `xcclComm->generation++`),用于 IPC flag 单调比较 |
 | param | 输入 | - | `XcclParam` | 所有 rank 的 `ipcMems` / `ipcXTensorMems` 基址(`csrc/kernels/kernel_param.h` 的 `struct XcclParam`) |
-| copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768),host 侧按核数调整(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `copySize` 调整段) |
+| copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/reduce_scatter.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。
+测试 shape 约定(`tests/kernels/reduce_scatter.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 
@@ -53,7 +53,7 @@ host 侧 dispatch FP16/BF16/INT8/INT32/FP32(`csrc/op.cpp` 的 `XliteOpReduceScat
 - host 侧 `XcclComm::Init`(`csrc/ccl.cpp` 的 `XcclComm::Init`)通过 socket 交换 IPC key 并互相导入两组内存:大块张量池 `ipcXTensorMems` 与 2MB 同步/偏移区 `ipcMems`,基址打包进 `XcclParam` 传给 kernel。
 - `Init`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init`)中 block 0 在 `fetchOffset` 时把本 rank input/output 相对 `ipcXTensorMems[myRankId]` 的偏移写入 `ipcMems[myRankId]` 头部 `XcclIpcMemData`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`)并刷 cache,随后置起始 flag 0;各核 `WorkSplit` 均摊等待其余 rank 的 flag 0(`ReduceScatter::Init` 中 `WorkSplit` 等待 flag 0 段)。
 - 就绪后每核为每个远端 rank 构造 GlobalTensor:远端地址 = `ipcXTensorMems[r] + {inputOffset 或 outputOffset}`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中重建远端 GlobalTensor 的循环)。`skipMyRank`(`input + myRankId*countPerRank*sizeof(Dtype) == output`,即输出正好是输入中间一段,in-place 切分)时跳过自身块的预写(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init`,关键字 `this->skipMyRank = (input + offsetCurrRank * sizeof(Dtype)) == output`)。
-- `SetIpcFlag` / `WaitIpcFlag`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::SetIpcFlag` / `ReduceScatter::WaitIpcFlag`)用 `DataCopyPad` 搬 4 字节 flag 做 GM 信号量,`flagValue >= generation` 判完成;generation 单调递增防止跨调用误判。
+- `SetIpcFlag` / `WaitIpcFlag`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::SetIpcFlag` / `ReduceScatter::WaitIpcFlag`)用 `DataCopyPad` 搬 4 字节 flag 做 GM 信号量,`flagValue >= generation` 判完成;generation 单调递增防止跨调用误判。自旋读为 `flagBuf.GetPhyAddr()` 裸解引用——每轮 `DataCopyPad` 回 UB 后以环内 `SetFlag/WaitFlag<HardEvent::MTE2_S>(EVENT_ID3)` 配对定序再读,不走 `GetValue`(其隐式 S 管线处理在环内事件配对下冗余,裸读经双 rank A/B 实测持平或更快)。
 
 ### 数据搬运:自身块预写 + 原子累加
 
@@ -62,7 +62,7 @@ host 侧 dispatch FP16/BF16/INT8/INT32/FP32(`csrc/op.cpp` 的 `XliteOpReduceScat
 1. **自身块预写**(非 skipMyRank):本 rank 输出的第 `myRankId` 块对应本地 input 的 `[offsetCurrRank, offsetCurrRank + countCurrRank)`,每核取 `countCurrRank / coreNum` 的一片,经 UB ping-pong(`CopyGMtoUbuf` → `CopyUbufToGM`,非 32B 对齐尾巴走 `DataCopyPad` 分支,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::CopyGMtoUbuf` / `ReduceScatter::CopyUbufToGM`)从本地 input 搬到本地 output,完成后 `CrossCoreSetFlag/CrossCoreWaitFlag` 全核汇合(`ReduceScatter::Run` 中 `if (!skipMyRank)` 自身块预写段)。
 2. **原子累加**:`SetAtomicAdd<Dtype>()` 开启 GM 原子加(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Run` 中 `SetAtomicAdd<Dtype>()` 段),各核按 `(processRankIdx, taskIdx)` 分工——rankSize > coreNum 时一核串多个 rank,否则 `corePerRank = coreNum / rankSize` 个核分摊一个对端 rank(`ReduceScatter::Run` 中 `rankPerCore` / `corePerRank` 分工段)。对每个对端,从其 `inputBuf[processRankIdx]` 的第 `myRankId*countCurrRank + taskOffset` 起、按 `copyCount`(= `ROUND_DOWN(copySize,32)/sizeof(Dtype)`)一块读入 UB,原子加写到本地 output 的 `[taskOffset, ...)`(`ReduceScatter::Run` 中对端 rank 原子加搬运循环)。所有 rank 对同一块的原子加在本 rank output 上汇总出全量和。
 
-与 all_reduce 不同,reduce_scatter 没有第二阶段:结束前只做 `SetAtomicNone()` + `PipeBarrier<PIPE_ALL>()`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Run` 末尾 `SetAtomicNone()` 段),不含置/等完成 flag 1 的跨 rank 收尾握手。
+与 all_reduce 不同,reduce_scatter 没有第二阶段,也不使用 flag 1;但 kernel 末尾同样有**尾部 consumers-done barrier**(flag 2):先 `WaitFlag` 排空 ping-pong 缓冲、`SetAtomicNone()` 关闭原子,再全核 `CrossCoreSetFlag/CrossCoreWaitFlag` 汇合,block 0 置 flag 2 = generation,各核经 `WorkSplit` 分摊(`rankIdxMapping`)等待所有对端 rank 的 flag 2(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Run` 末尾 trailing consumers-done barrier 段,关键字 `SetIpcFlag(2, generation)`),最后 `PipeBarrier<PIPE_ALL>()` 结束。这一步镜像 all_gather 的退出握手:张量池在本 kernel 退役后立即回收 input 地址,下一个算子可能覆写,故任何 rank 都必须等所有对端读完自己的 input 后才能退出——没有该 barrier 时,快 rank 退役→地址复用→慢 rank 仍在本 rank 的 input 上搬运,即出现跨调用数据串扰(stress 用例复现的正是这一竞争)。flag 0/1/2 的槽语义集中注释于 `csrc/kernels/kernel_param.h` 的 per-rank IPC flag 段(flag 1 专用于 all_reduce 的阶段间同步,本算子不使用)。
 
 host 侧核数选择:launch 核数上限 `rank`(每 rank 数据 ≥ `DOUBLE_AIVNUM_SIZE_BOUND` 327680 字节时翻倍为 `2*rank`),并 `ROUND_DOWN(coreNum, rank)` 对齐(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中核数选择段);与 kernel 内 `corePerRank = coreNum / rankSize` 的整除假设匹配。
 
@@ -72,7 +72,7 @@ host 侧核数选择:launch 核数上限 `rank`(每 rank 数据 ≥ `DOUBLE_AIVN
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
+`Init`(`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(定义于 `csrc/kernels/kernel_param.h` 的 `UB_SIZE`:非 3510 架构 192KB,`__NPU_ARCH__ == 3510`(C310)为 248KB 可用(256KB bank 总量中保留 8KB);C220 下 4KB×48 bank 见 `csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE`/`UB_BANK_NUM`),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参 `Dtype`,见 `REDUCE_SCATTER_FUNC_DEFINE` 实例化列表):`int8_t`/`int16_t`/`int32_t`/`float16_t`/`bfloat16_t`/`float`。UB 槽位大小是字节常量(`COPY_SIZE`、`UB_BUF_ALIGN_SIZE`),与 `Dtype` 无关,故单占用列;运行期入参 `copySize` 只决定每块搬运元素数 `copyCount = ROUND_DOWN(copySize, 32)/sizeof(Dtype)`,不改变槽位——host 侧默认即上限 `COPY_SIZE`,仅在 `corePerRank > 1` 且 `copySize*corePerRank > MAX_TOTAL_COPY_SIZE` 时向下钳到 `MAX_TOTAL_COPY_SIZE/corePerRank`(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `copySize` 调整段)。下表占用按典型配置代入:TP=8(rankSize=8)、BF16、本 rank 输入 `[65536, 4096]`(count=268435456,输出块 `[8192, 4096]`,DeepSeek-V4 TP 域 hidden 求和散射规模)——占用与 rankSize/count/copySize 均无关,数值恒定。
 

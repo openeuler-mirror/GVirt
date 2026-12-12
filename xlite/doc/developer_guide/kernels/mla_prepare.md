@@ -6,7 +6,7 @@ MLA 注意力的前置准备算子(单 AIV 融合 kernel):浮点路径对 `mlaQK
 
 ## 输入输出参数
 
-Python 侧调用(见 `tests/kernels/test_mla_prepare.py`,关键字 `mla_prepare(rt,`):
+Python 侧调用(见 `tests/kernels/test_mla_prepare.py`,关键字 `mla_prepare(runtime,`):
 
 ```python
 mla_prepare(
@@ -62,7 +62,7 @@ mla_prepare_<dtype>(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNormBias, 
 
 ## 支持的数据类型
 
-SFA-C8 由 `kCache.dtype == INT8` 选择：INT8 `kCache`、BF16 `peCache`、FP32 `kScaleCache` 分别为 `[numBlocks, blockSize, 1, kvLoraRank]`、`[numBlocks, blockSize, 1, ropeHeadDim]`、`[numBlocks, blockSize, 1, kvLoraRank/128]`。此时 host 启动 `mla_prepare_c8_bfloat16_t`，融合 Q/KV RMSNorm、RoPE 和 [mla_cache_c8](mla_cache_c8.md) 的分组量化，输入、norm 参数和量化前结果使用 BF16。RMSNorm 使用传入的 `normEps`。C8 Prepare 的 `ropeHeadDim` 须为正的 16 倍数，并受 UB 容量限制；非 C8 路径不变。
+SFA-C8 由 `kCache.dtype == INT8` 选择：INT8 `kCache`、BF16 `peCache`、FP32 `kScaleCache` 分别为 `[numBlocks, blockSize, 1, kvLoraRank]`、`[numBlocks, blockSize, 1, ropeHeadDim]`、`[numBlocks, blockSize, 1, kvLoraRank/128]`。此时 host 启动 `mla_prepare_c8_bfloat16_t`，融合 Q/KV RMSNorm、RoPE 和 [mla_cache_c8](mla_cache_c8.md) 的分组量化，输入、norm 参数和量化前结果使用 BF16。RMSNorm 使用传入的 `normEps`。C8 Prepare 的 `ropeHeadDim` 须为正的 16 倍数，且 `(kvLoraRank, ropeHeadDim)` 须落在钉死的 UB 容量包络内(`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM=6784` / `MLA_C8_MAX_ROPE_DIM=256`,host launch 前越界即抛错,见 [mla_prepare_c8](mla_prepare_c8.md) 的容量契约);非 C8 路径不变。
 
 可选的 `attnNormKvc` 非空时写出 KV Norm 结果；为空时仅保留 UB 中的 BF16 结果供量化使用，不申请临时 latent/PE。浮点缓存继续走原融合 kernel。
 
@@ -72,7 +72,7 @@ SFA-C8 由 `kCache.dtype == INT8` 选择：INT8 `kCache`、BF16 `peCache`、FP32
 | bfloat16_t | `csrc/kernels/mla_prepare_bfloat16_t.cpp` | `mla_prepare_bfloat16_t` |
 | bfloat16_t → INT8 cache | `csrc/kernels/mla_prepare_c8_bfloat16_t.cpp` | `mla_prepare_c8_bfloat16_t` |
 
-host 按 attnQkvc.dtype 选择(见 `csrc/op.cpp` 的 `XliteOpMlaPrepare`,关键字 `attnQkvc.dtype == FP16`);kernel 整体在 `#ifdef __DAV_C220_VEC__` 下,非向量核平台为空实现(见 `csrc/kernels/mla_prepare.h` 的 `MLA_PREPARE_FUNC_DEFINE` 宏 `#else` 分支)。
+host 按 attnQkvc.dtype 选择(见 `csrc/op.cpp` 的 `XliteOpMlaPrepare`,关键字 `attnQkvc.dtype == FP16`);kernel 整体在 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` 双架构守卫下(C220/C310 向量核),其余平台为空实现(见 `csrc/kernels/mla_prepare.h` 的 `MLA_PREPARE_FUNC_DEFINE` 宏 `#else` 分支)。
 
 ## 实现原理
 
@@ -80,7 +80,7 @@ host 按 attnQkvc.dtype 选择(见 `csrc/op.cpp` 的 `XliteOpMlaPrepare`,关键�
 
 1. **q_lora 段 norm**:`norm<Dtype>(attnQkvc, nullptr, qNorm, qNormBias, attnNormQc, token_num, qLoraRank, normEps, NormKind::Rms, cntPerToken=1, inStep=totalDim, outStep=qLoraRank, inOffset=0, ..., tpSize, ...)`——对每个 token 的前 qLoraRank 列做 RMSNorm(带 weight/bias),从 totalDim 宽的行中按 inStep 步长取样;
 2. **kv_lora 段 norm + 写 cache**:`norm<Dtype>(attnQkvc, nullptr, kvNorm, kvNormBias, attnNormKvc, ..., kvLoraRank, inOffset=qLoraRank, ..., kCache, slotMapping, blockSize, kCacheStride)`——同样的分段 RMSNorm,但子函数带 kcache/slot_mapping 参数时会把 norm 结果按 slot 直接写入 paged cache,块基址 = 物理块号 × MAX(kCacheStride, blockSize×kvLoraRank)(mla_prepare 传入 norm 的有效跨距,经 MAX 钳制 ≥ 自然步长 blockSize×kvLoraRank;norm 内层再做一次 `MAX(kcacheStride, block_size*total_dim)` 钳位);
-3. **pe 段 RoPE + 写 cache**:`rope_complex_and_cache<Dtype>(token_num, nLocalHeads=1, stepDim=totalDim, ropeDim=ropeHeadDim, offset=qLoraRank+kvLoraRank, ..., freqs, position, blockSize, peCache, slotMapping, peCacheStride)`——对每 token 的 pe 段做 complex 形式 RoPE(fp32 精度,偶/奇分量分别乘 cos/sin 再重组),结果写入 peCache(`attnQkvc` 不写回——`output_ptr` 传 `nullptr`,跳过 `rope_complex_and_cache` 的写回分支)。
+3. **pe 段 RoPE + 写 cache**:`rope_complex_and_cache<Dtype>(token_num, nLocalHeads=1, shape1=totalDim, ropeDim=ropeHeadDim, offset=qLoraRank+kvLoraRank, ..., freqs, position, blockSize, peCache, slotMapping, peCacheStride)`——对每 token 的 pe 段做 complex 形式 RoPE(fp32 精度,偶/奇分量分别乘 cos/sin 再重组),结果写入 peCache(`attnQkvc` 不写回——`output_ptr` 传 `nullptr`,跳过 `rope_complex_and_cache` 的写回分支)。
 
 **核偏移接力(coreOffset)**:三个子函数都是 grid-stride 并行(`tok = block_idx + coreOffset; tok < token_num; tok += block_num`),返回各自消耗后的 `nextCoreOffset`。mla_prepare 把上一个函数的 `nextCoreOffset` 作为下一个函数的 `coreOffset` 传入,使三个阶段在核间的任务边界连续错开,避免每个阶段都从 block 0 起算造成负载倾斜;三个阶段串行于同一 stream,天然满足写读依赖(attnQkvc 各段互不重叠,attnNormQc/Kvc 独立输出)。
 
@@ -90,9 +90,9 @@ SFA-C8 的 Q 阶段复用 `norm`，KV 阶段在同一核内完成 RMSNorm、RoPE
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-mla_prepare 为纯 AIV 融合 kernel,自身不做缓冲排布,片上存储全部来自子函数:每个子函数在入口自 UB 偏移 0 顺序累进 `__ubuf__` 指针并在尾部 `assert(off <= UB_SIZE)` 收口;浮点路径三个阶段(两次 `norm`、一次 `rope_complex_and_cache`)在同一核上**串行复用同一 UB**,任一时刻占用即当前阶段布局大小,峰值取最大阶段;C8 路径(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`)的 Q 阶段复用 `norm`,KV/RoPE/量化阶段为自有布局,与 Q 阶段串行。硬件容量:AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每核一份。
+mla_prepare 为纯 AIV 融合 kernel,自身不做缓冲排布,片上存储全部来自子函数:每个子函数在入口自 UB 偏移 0 顺序累进 `__ubuf__` 指针并在尾部 `assert` 收口(`norm` 为 `assert(off <= UB_SIZE)`,`rope_complex_and_cache`/`mla_prepare_c8` 为 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`);浮点路径三个阶段(两次 `norm`、一次 `rope_complex_and_cache`)在同一核上**串行复用同一 UB**,任一时刻占用即当前阶段布局大小,峰值取最大阶段;C8 路径(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`)的 Q 阶段复用 `norm`,KV/RoPE/量化阶段为自有布局,与 Q 阶段串行。硬件容量:AIV UB 预算取 `UB_SIZE`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 为 192KB/4KB×48 bank,C310/3510 为 248KB 可用——256KB bank 总量中保留 8KB;下表按约束侧 C220 的 192KB 计),每核一份。
 
-dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kernels/mla_prepare_float16_t.cpp` / `mla_prepare_bfloat16_t.cpp`),均为 2B,**UB 布局与 dtype 无关**,占用单列。典型配置取测试 `tests/kernels/test_mla_prepare.py` 的 `test_cases`:qLoraRank=2048、kvLoraRank=512、ropeHeadDim=64、token_num=80、blockSize=128;C8 路径同值(latentDim=kvLoraRank=512、ropeDim=64,`groupSize=128、groupNum=4`)。
+dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kernels/mla_prepare_float16_t.cpp` / `mla_prepare_bfloat16_t.cpp`),均为 2B,**UB 布局与 dtype 无关**,占用单列。典型配置取测试 `tests/kernels/test_mla_prepare.py` 的 `TEST_CASES`:qLoraRank=2048、kvLoraRank=512、ropeHeadDim=64、token_num=80、blockSize=128;C8 路径同值(latentDim=kvLoraRank=512、ropeDim=64,`groupSize=128、groupNum=4`)。
 
 **阶段 1:q_lora 段 RMSNorm(`csrc/kernels/norm.h` 的 `norm`,norm_dim=qLoraRank=2048;浮点/C8 两路径共用)**
 
@@ -120,31 +120,31 @@ dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kerne
 
 | 变量 | shape(每份) | dtype | 份数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `input0`/`input1` | `(vdim,)`=(64,) | Dtype | 2(事件0/1) | `ROUND_UP(vdim*sizeof(Dtype),256)` | 512 |
+| `inputUb0`/`inputUb1` | `(vdim,)`=(64,) | Dtype | 2(事件0/1) | `ROUND_UP(vdim*sizeof(Dtype),256)` | 512 |
 | `freqs0`/`freqs1` | `(ropeDim,)`=(64,) | float | 2(事件2/3) | `ROUND_UP(ropeDim*sizeof(float),256)` | 512 |
-| `out0`/`out1` | `(vdim,)` | Dtype | 2(事件0/1) | `ROUND_UP(vdim*sizeof(Dtype),256)` | 512 |
+| `outUb0`/`outUb1` | `(vdim,)` | Dtype | 2(事件0/1) | `ROUND_UP(vdim*sizeof(Dtype),256)` | 512 |
 | `inOutFP32` | `(ropeDim,)` | float | 1 | `ROUND_UP(ropeDim*sizeof(float),256)` | 256 |
 | `x_even`/`x_odd`/`cos`/`sin`/`x_even_cos`/`x_odd_sin`/`x_even_sin`/`x_odd_cos` | `(ropeDim,)` | float | 各 1 | `ROUND_UP(ropeDim*sizeof(float),256)` | 2048 |
-| `positionUB` | 256 个 uint64(`maxCnt`) | uint64 | 1 | `ROUND_UP(maxCnt*sizeof(uint64_t),256)` | 2048 |
-| `slotMappingUB` | 256 个 uint32 | uint32 | 1 | `ROUND_UP(maxCnt*sizeof(uint32_t),256)` | 1024 |
+| `positionUb` | 256 个 uint64(`maxCnt`) | uint64 | 1 | `ROUND_UP(maxCnt*sizeof(uint64_t),256)` | 2048 |
+| `slotMappingUb` | 256 个 uint32 | uint32 | 1 | `ROUND_UP(maxCnt*sizeof(uint32_t),256)` | 1024 |
 | **合计** | | | | | **6912** |
 
 **C8 路径阶段 2:KV RMSNorm + RoPE + 分组量化(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`,latentDim=512、ropeDim=64;Q 阶段布局同阶段 1)**
 
 | 变量 | shape(每份) | dtype | 份数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `inputs0`/`inputs1` | `(latentDim+ropeDim,)`=(576,) | Dtype | 2(事件2/3) | `ROUND_UP((latentDim+ropeDim)*sizeof(Dtype),256)` | 2560 |
-| `normalized0`/`normalized1` | `(latentDim,)`=(512,) | Dtype | 2 | `ROUND_UP(latentDim*sizeof(Dtype),256)` | 2048 |
-| `packed0`/`packed1` | 656 B 混合行(INT8 latent&#124;BF16 PE&#124;FP32 scale) | int8 视图 | 2(事件4/5) | `ROUND_UP(latentDim+ropeDim*sizeof(Dtype)+groupNum*sizeof(float),256)` | 1536 |
-| `trig0`/`trig1` | `(ropeDim,)` | float | 2(事件2/3) | `ROUND_UP(ropeDim*sizeof(float),256)` | 512 |
-| `x` | `(latentDim,)`(兼放 RoPE fp32 行) | float | 1 | `MAX(latentDim*sizeof(float), ROUND_UP(ropeDim*sizeof(float),256))` | 2048 |
-| `tmp` | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
-| `weight` | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
-| `bias` | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
+| `inputs[0]`/`inputs[1]` | `(latentDim+ropeDim,)`=(576,) | Dtype | 2(事件2/3) | `ROUND_UP((latentDim+ropeDim)*sizeof(Dtype),256)` | 2560 |
+| `normalized[0]`/`normalized[1]` | `(latentDim,)`=(512,) | Dtype | 2 | `ROUND_UP(latentDim*sizeof(Dtype),256)` | 2048 |
+| `packed[0]`/`packed[1]` | 656 B 混合行(INT8 latent&#124;BF16 PE&#124;FP32 scale;`pe`/`scale` 绑行内槽) | int8 视图 | 2(事件4/5) | `ROUND_UP(latentDim+ropeDim*sizeof(Dtype)+groupNum*sizeof(float),256)` | 1536 |
+| `trig[0]`/`trig[1]` | `(ropeDim,)` | float | 2(事件2/3) | `ROUND_UP(ropeDim*sizeof(float),256)` | 512 |
+| `x`(视图 `xUb`) | `(latentDim,)`(兼放 RoPE fp32 行) | float | 1 | `MAX(latentDim*sizeof(float), ROUND_UP(ropeDim*sizeof(float),256))` | 2048 |
+| `tmp`(视图 `tmpUb`) | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
+| `weightUb` | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
+| `biasUb` | `(latentDim,)` | float | 1 | `latentDim*sizeof(float)` | 2048 |
 | `rope[8]` | `(ropeDim,)` | float | 8 | `ROUND_UP(ropeDim*sizeof(float),256)` | 2048 |
-| `amaxBuf` | 1 个 256B repeat | float | 1 | `VECTOR_REPEAT_BYTESIZE` | 256 |
-| `factorBuf` | 1 个 256B repeat | float | 1 | `VECTOR_REPEAT_BYTESIZE` | 256 |
-| `halfValues` | `(groupSize,)`=(128,) | half | 1 | `groupSize*sizeof(half)` | 256 |
+| `amaxUb` | 1 个 256B repeat | float | 1 | `VECTOR_REPEAT_BYTESIZE` | 256 |
+| `factorUb` | 1 个 256B repeat | float | 1 | `VECTOR_REPEAT_BYTESIZE` | 256 |
+| `halfUb` | `(groupSize,)`=(128,) | half | 1 | `groupSize*sizeof(half)` | 256 |
 | **合计** | | | | | **17664** |
 
 **占用汇总**(各阶段布局串行复用同一 UB,峰值取最大阶段;字节数):
@@ -160,7 +160,7 @@ dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kerne
 
 - 峰值在阶段 1:q_lora 段 2048 维的 norm 每 norm_dim 元素占 24 B(4 条 Dtype 缓冲 8 B + 4 条 fp32 缓冲 16 B),共 49152 B,仅占 UB 25%——大头是 `calc0`/`calc1`/`weight_calc`/`bias_calc` 四条 fp32 行(32768 B,占该布局 67%);
 - 其余阶段(kv norm 12288 B、RoPE 6912 B、C8 量化 17664 B)与阶段 1 串行复用同一 UB,均远未顶满,远小于单算子 norm/mla_cache_c8 独立 launch 时的预算压力;
-- 容量来源:`csrc/kernels/norm.h` 的 `norm` 与 `csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部的 `assert(off <= UB_SIZE)`;host 侧 SFA-C8 校验(`csrc/op.cpp` 的 `XliteOpMlaPrepare`,关键字 `unsupported SFA-C8 configuration`)要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐,C8 布局中 `x`/`tmp`/`weight`/`bias` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源。
+- 容量来源:`csrc/kernels/norm.h` 的 `norm` 尾部的 `assert(off <= UB_SIZE)`;`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部为 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`(仅 debug 构建生效)。C8 路径的支持面由**编译期钉死的容量包络**兜底(issue #46):`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`(6784)/ `MLA_C8_MAX_ROPE_DIM`(256),`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局(190208B ≤ 192512B = `UB_SIZE - UB_GATHERMASK_GUARD`,C220 的 192KB UB 为约束侧),host 侧 `XliteOpMlaPrepare`(`csrc/op.cpp`)只做逐维越界判断、launch 前抛错(报错含钉住的上限与 issue #46 指引),与算子布局零耦合。host 侧 SFA-C8 校验(关键字 `unsupported SFA-C8 configuration`)另要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐。C8 布局中 `x`/`tmp`/`weightUb`/`biasUb` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源(包络即按其矩形角落钉死)。
 
 ## 关键代码位置
 

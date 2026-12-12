@@ -44,8 +44,71 @@ Python 入口 `fused_group_matmul_dequant(rt, in_, weights, scales, counts, star
 - **无 V2C 输入交接**：输入 `xQuant` 由前序 kernel（QuantDyn 或 dispatch 前移的 permutation）在同流上产出，流序保证可见性，AIC 进入即开始 group walk。旧三段融合核的 V2C 粗粒度 barrier（AIV `SyncAll<true>` 聚合 + flag 9，`PIPE_MTE3` 骑量化 store）随核内量化段一并删除。
 - **C2V per tile**（flag 8 挂 PIPE_FIX）：与两段融合 group 算子一致的已验证契约。AIC 侧**无退出回执**：MIX kernel 以全部核结束为准，AIC 可在配对 AIV 仍在 dequant 尾部 tile 时先行返回，与 dense 融合算子退出契约一致。
 - **V2C backpressure ack**（flag 9 挂 PIPE_MTE2，每 `V2C_SYNC_INTERVAL=4` tile 一次，延迟 `FUSION_PIPELINE_DEPTH=1` 个同步周期，与 dense 侧 !654 修复同款标定）：AIC 的 C2V set 流若无背压可任意超前两个配对 AIV 的 wait 消费流，大 walk 下 ffts flag 置位-消费配对被打乱，尾部 wait 永不触发，kernel 以 AI Core "timeout or trap" 挂死（26.11 gmd 线上报、26.10 dense 侧 !609 同款故障形态）。AIV 每 4 个已消费 tile（含空尾跳过，其 wait 计数已发生）set 一次 ack，骑 MTE2 队列保证发出时本批 GM 载入已退休；AIC 每 4 tile 前标量 wait 一次，walk 结束后排空剩余 `DEPTH` 个 ack，两侧计数恒等式为 `ceil(T/4) = floor((T-1)/4) + 1`（T 为该 AIC-pair 认领的 tile 总数，计数跨 expert 连续累计）。
-- **dequant 镜像 walk**：融合壳以 `walkBlockIdx = GetBlockIdx()/GetTaskRatio()`（父 AIC 索引）统一播种同一个 `GroupTileWalker` 骨架后，AIV 分支自带 tile 循环：每 tile 先显式 `WaitC2VFlag()`（排空 `CrossCoreWaitFlag(C2V_CROSS_CORE_FLAG)`）再调 `Dequant::RunGroupExpertTile`（`csrc/kernels/dequant.h`）按半行块（`halfM0 = m0/GetTaskRatio()`，`sub = GetBlockIdx()%2`）原位转换本 AIV 负责的行半块；方法内部的空行半块跳过发生在 wait 之后，保证等待计数与 AIC 的 set 计数恒等。每块 FP16 tile 落地即被配对 AIV 转换。行空间完全由 walker 给出（`Dequant::TaskTilesInit` 的 m 参数不被 group 镜像读取，仅绑定 GM 缓冲与行 stride n=kN）。
+- **dequant 镜像 walk**：融合壳以 `walkBlockIdx = block_idx`（两侧同为所属 AIC 核索引——AIC 侧 `block_idx` 即核号，AIV 侧原始 `block_idx` 恰为所属 AIC 组号，无需再除 `GetTaskRatio()`）统一播种同一个 `GroupTileWalker` 骨架后，AIV 分支自带 tile 循环：每 tile 先显式 `WaitC2VFlag()`（排空 `CrossCoreWaitFlag(C2V_CROSS_CORE_FLAG)`）再调 `Dequant::RunGroupExpertTile`（`csrc/kernels/dequant.h`）按半行块（`halfM0 = m0/GetTaskRatio()`，`sub = GetSubBlockIdx()`）原位转换本 AIV 负责的行半块；方法内部的空行半块跳过发生在 wait 之后，保证等待计数与 AIC 的 set 计数恒等。每块 FP16 tile 落地即被配对 AIV 转换。行空间完全由 walker 给出（`Dequant::TaskTilesInit` 的 m 参数不被 group 镜像读取，仅绑定 GM 缓冲与行 stride n=kN）。
 - **ffts mode id 路由**：MIX 组内路由官方 mode 为 `0x2`，C2V 方向统一用 `0x2`（CANN 自身实现只出现 `0x0` 与 `0x2`；早期版本 AIV 侧曾用非官方值 `0x3`，在 cann-9.0.1 上恰好同效，现已统一为 `0x2`）。flagId 8 与核内事件号空间独立。
+
+### 片上缓冲分配与占用汇总（AIC L1/L0A/L0B/L0C、AIV UB）
+
+融合壳 `FusedGroupMatmulDequant`（`csrc/kernels/fused_group_matmul_dequant.h` 的 `FusedGroupMatmulDequant`）无自有片上缓冲，布局完全继承两侧子算子：AIC 侧（`__DAV_C220_CUBE__` 或 `__DAV_C310_CUBE__`）经 `GroupMatmul` 复用 `Matmul::Init`（`csrc/kernels/group_matmul.h` 的 `GroupMatmul::Init` → `csrc/kernels/matmul.h` 的 `Matmul::Init`）——L1 上 `l1aBuf`/`l1bBuf` 两对乒乓自偏移 0 累进，`l1DeqScaleBuf`（本算子恒 hasDeqScale=true）逻辑位为 C1、偏移重置回 `l1bBuf[0]` 起点与其共享槽位；恒 hasBias=false，无 `l1BiasBuf` 与 C2 Bias Table 链路；L0A（A2）/L0B（B2）/L0C（CO1）三级物理独立、各自从 0 起排。AIV 侧（`__DAV_C220_VEC__` 或 `__DAV_C310_VEC__`）为 `Dequant<half>::Init`（`csrc/kernels/dequant.h` 的 `Dequant::Init`）的固定 UB 布局，行块缩为 m0/GetTaskRatio()=64 不影响 UB 尺寸。MIX 块内 AIC 与 AIV 分属不同物理核，L1/L0 与 UB 互不挤占。硬件容量（910B/dav C220，NpuArch 2201，CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`）：L0A 64KB、L0B 64KB、L1 512KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C；AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`，4KB×48 bank），每个 AIV subblock 各持一份独立 UB、布局相同。
+
+dtype 记法（宏 `FUSED_GROUP_MATMUL_DEQUANT_FUNC_DEFINE` 固定 `FusedGroupMatmulDequant<int8_t, int32_t, half>`）：AIC 侧 `Matmul<int8_t, int32_t, half>`，AIV 侧 `Dequant<half>`（模板参数只 typing 输入侧，输出固定 bf16 位流）。host 固定传显式 tiling m0=128、n0=256、k0=128×8/weightBits=128（int8，`csrc/op.cpp` 的 `XliteOpFusedGroupMatmulDeQuant`；AIV 镜像无哨兵解析、两侧必须同网格，故 host 先解析再下发）；仅 int8 一个实例化，占用列取单列；占用只由分块决定，与 kM（每专家行数）、kN、kK、专家数及路由规模完全无关——专家 walk 复用同一套静态排布。量化路径另有 fixpipe 用的 C2PIPE2GM 专用区（固定 2KB，CO1 之外）。下表 shape 为逻辑形状（L1/L0 内实际按 Nd2Nz/NZ 分形排布）。
+
+**AIC L1（A1/B1/C1，容量 512KB）**
+
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
+|---|---|---|---|---|---|
+| `l1aBuf` | `(m0, k8TileSize)`=`(128, 8×k0)`=`(128, 1024)` | int8_t | 2（事件0/1） | `m0*k8TileSize*sizeof(Dtype)` | 262144 |
+| `l1bBuf` | `(n0, k4TileSize)`=`(256, 4×k0)`=`(256, 512)` | int8_t | 2（事件2/3） | `n0*k4TileSize*sizeof(Dtype)` | 262144 |
+| `l1DeqScaleBuf` | `(n0,)`=`(256,)` | uint64_t | 1（事件5） | `n0*sizeof(uint64_t)` | 0（与 `l1bBuf[0]` 共享槽位） |
+| **合计** | | | | | **524288** |
+
+**AIC L0A（A2，容量 64KB）**
+
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
+|---|---|---|---|---|---|
+| `l0aBuf` | `(m0, k0)`=`(128, 128)` | int8_t | 2（事件0/1，kIdx2） | `m0*k0*sizeof(Dtype)` | 32768 |
+| **合计** | | | | | **32768** |
+
+**AIC L0B（B2，容量 64KB）**
+
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
+|---|---|---|---|---|---|
+| `l0bBuf` | `(n0, k0)`=`(256, 128)` | int8_t | 2（事件0/1，kIdx2） | `n0*k0*sizeof(Dtype)` | 65536 |
+| **合计** | | | | | **65536** |
+
+**AIC L0C（CO1 区，容量 128KB）**
+
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
+|---|---|---|---|---|---|
+| `l0cBuf` | `(m0, n0)`=`(128, 256)` | int32_t | 1（事件0） | `m0*n0*sizeof(MatDtype)`（Mmad 分形累加，按满 tile 计） | 131072 |
+| **合计** | | | | | **131072** |
+
+**AIV UB（每 AIV 一份，固定布局）**
+
+`nTile = DEQUANT_N_TILE = 12288`：in（half）+tmp（f32）+out（bf16）三段共 8B/元素，两套乒乓恰好填满 192KB（`csrc/kernels/dequant.h` 的 `DEQUANT_N_TILE` 注释）。
+
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用（B） |
+|---|---|---|---|---|---|
+| `inUbBuf` | `(nTile,)`=12288 | half | 2（事件0/1） | `nTile*sizeof(half)` | 49152 |
+| `tmpUbBuf` | `(nTile,)` | float32_t | 2（事件0/1） | `nTile*sizeof(float32_t)` | 98304 |
+| `outUbBuf` | `(nTile,)` | bfloat16_t | 2（事件0/1） | `nTile*sizeof(bfloat16_t)` | 49152 |
+| **合计** | | | | | **196608** |
+
+**占用汇总**（各表占用列之和 vs 硬件容量；字节数）：
+
+| 存储级 | 硬件容量 | 占用 | 占比 |
+|---|---|---|---|
+| L1（AIC） | 512 KB | 524288 B | 100% |
+| L0A（AIC） | 64 KB | 32768 B | 50% |
+| L0B（AIC） | 64 KB | 65536 B | 100% |
+| L0C（CO1，AIC） | 128 KB | 131072 B | 100% |
+| UB（AIV） | 192 KB | 196608 B | 100% |
+
+要点：
+
+- **AIV UB 由 `DEQUANT_N_TILE=12288` 恰好填满**（100%）：两套 in/tmp/out 乒乓共 8B/元素×2×12288=192KB，与独立 dequant / dense 融合管线（[fusion_operator_matmul_dequant_pipeline.md](fusion_operator_matmul_dequant_pipeline.md)）完全同一布局，n 维按 12288 元素列块循环、不随 kN 扩张；
+- AIC 侧默认分块恰好同时顶满 L1、L0B 与 L0C CO1（同 [matmul.md](matmul.md) 的容量分析），L0A 半满；与 [group_matmul.md](group_matmul.md) 的排布差异仅在于本算子恒 hasDeqScale=true——`l1DeqScaleBuf` 借用 `l1bBuf[0]` 头部 2048 B 槽位，不新增 L1 占用，`n0 ≤ 256` 钳制的容量来源是 CO1 之外的 C2PIPE2GM fixpipe buffer（2KB）；
+- **融合零新增缓冲**：融合壳只加 C2V/V2C 跨核 flag（占 ffts flagId 8/9 编号空间，不占存储），两侧布局与独立 group_matmul / dequant 完全一致；占用与专家数、kM、`coreOffset` 均衡解耦——walk 只改变 GM 绑定与 tile 数，不触片上排布。
 
 ## 性能特征（910B 实测，2026-10-15/16）
 

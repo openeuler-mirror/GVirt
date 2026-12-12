@@ -27,9 +27,9 @@ matmul_##dtype(x, y, z, m, n, k, nz, transpose, m0, n0, k0, swizzl, bias, deqSca
 
 Python 调用方式：
 
-- `matmul(rt, x, y, z, weight_nz, transpose)`（`tests/kernels/test_matmul.py` 的 `matmul(rt, x, y, z, ...)` 调用示例，关键字 `matmul(rt, x, y, z`）
-- `matmul_with_bias(rt, x, y, z, bias, weight_nz)`（`tests/kernels/test_matmul_with_bias.py` 的 `matmul_with_bias(...)` 调用示例，关键字 `matmul_with_bias(rt, x, y, z`）
-- `matmul_dequant(rt, x, y, bias, scale, z, weight_nz, transpose)`（`tests/kernels/test_matmul_int8.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x, y_in`；`tests/kernels/test_matmul_int4.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(rt, x_int4_pack`）
+- `matmul(rt, x, y, z, weight_nz, transpose)`（`tests/kernels/test_matmul.py` 的 `matmul(runtime, x, y, z, ...)` 调用示例，关键字 `matmul(runtime, x, y, z`）
+- `matmul_with_bias(rt, x, y, z, bias, weight_nz)`（`tests/kernels/test_matmul_with_bias.py` 的 `matmul_with_bias(...)` 调用示例，关键字 `matmul_with_bias(runtime, x, y, z`）
+- `matmul_dequant(rt, x, y, bias, scale, z, weight_nz, transpose)`（`tests/kernels/test_matmul_int8.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(runtime, x, y_in`；`tests/kernels/test_matmul_int4.py` 的 `matmul_dequant(...)` 调用示例，关键字 `matmul_dequant(runtime, x_int4_pack`）
 
 各接口的 `weight_nz` 参数已废弃并将被移除：传入值被忽略，NZ 权重布局由 `InitXTensor` 边界自动检测的 FRACTAL_NZ 存储格式决定（`csrc/xlite.h` 的 `IsNpuNzFormat`），matmul 类 op 据此选择 kernel 路径。
 
@@ -46,6 +46,8 @@ int4 路径中 x/y 为 int32 容器（`npu_convert_weight_to_int4pack` 打包结
 | int4b_t | int32_t | half | `csrc/kernels/matmul_int4b_t.cpp` | `matmul_int4b_t`（W4A4/W4A8：`in/weight INT4 + out FP16`，`csrc/op.cpp` 的 `XliteOpMatmul`，关键字 `aclrtlaunch_matmul_int4b_t`） |
 
 另外 host 侧还支持混合精度组合（`csrc/op.cpp` 的 `XliteOpMatmul`，BF16+FP32 混合精度分支，关键字 `in.dtype == BF16` 与 `FP32`）：`in BF16 + weight/out FP32`、`in BF16 + weight FP32 + out BF16`（均 `!transpose`），通过前置/后置 cast kernel 走 `matmul_float`。
+
+int4 路径在 A5（Ascend950PR，dav-c310，`__NPU_ARCH__` 3510）上整体编译裁剪：CANN 的 LoadData 2dv2 拒绝 int4b_t（`dav_3510/kernel_operator_mm_impl.h` 把 L1→L0A/L0B 加载类型 static_assert 限定为 uint8/int8/uint16/int16/half/bf16/float/int32/uint32），故 `csrc/kernels/matmul_int4b_t.cpp` 的 TU 以 `__DAV_C310__` 门控编译为空、`aclrtlaunch_matmul_int4b_t` 符号不存在；`CMakeLists.txt` 对 `SOC_VERSION ^Ascend950` 定义 `XLITE_DISABLE_INT4_MATMUL`，`csrc/op.cpp` 的 `XliteOpMatmul` 据此把 INT4 分派分支编译裁剪，A5 上 INT4 请求在运行时落入 "not supported" 报错（待 A5 原生 4bit 加载路径落地后移除该门控）。910B（dav C220）不受影响。
 
 kernel 任务类型为 `KERNEL_TYPE_AIC_ONLY`（`csrc/kernels/matmul.h` 的宏 `MATMUL_FUNC_DEFINE`，关键字 `KERNEL_TYPE_AIC_ONLY`），运行在 AI Cube 核上。
 
@@ -77,12 +79,12 @@ deqScale: GM --MTE2--> L1(C1) --FIX--> C2PIPE2GM(fixpipe buffer)
 
 ### 分块与多核并行
 
-- tile 划分：`mLoop = ceil(m/m0)`，`nLoop = ceil(n/n0)`（`csrc/kernels/matmul.h` 的 `Matmul::TaskTilesInit`，关键字 `mLoop = DIV_ROUND_UP(m, m0)`），`TaskTilesInit` 返回 `mLoop * nLoop` 个 tile；多核按 `for (idx = GetBlockIdx(); idx < tiles; idx += GetBlockNum())` 交错认领（`csrc/kernels/matmul.h` 的 `Matmul::Run`，关键字 `for (int64_t idx = GetBlockIdx()`）。
+- tile 划分：`mLoop = ceil(m/m0)`，`nLoop = ceil(n/n0)`（`csrc/kernels/matmul.h` 的 `Matmul::TaskTilesInit`，关键字 `mLoop = DIV_ROUND_UP(m, m0)`），`TaskTilesInit` 返回 `mLoop * nLoop` 个 tile；多核按 `for (idx = block_idx; idx < tiles; idx += block_num)` 交错认领（`csrc/kernels/matmul.h` 的 `Matmul::Run`，关键字 `for (int64_t idx = block_idx`；`block_idx`/`block_num` 为 CANN 块几何内建变量的裸形式，int64_t 语义与旧 `GetBlockIdx()`/`GetBlockNum()` 一致）。
 - 自持调度访问器（多批次驱动如 einsum 逐头批处理使用）：`RunTileByMN(midx, nidx)` 绕过 swizzle 重排直接执行指定 tile；`RebindGm(x, y, z)` 在保持 `TaskTilesInit` 几何的前提下换 A/B/C 基址,并因 residency 跟踪器键不含 GM 基址而同步重置全部跟踪器（`mROffset/nROffset/kRAOffset/kRBOffset/biasROffset`）；`MLoop()`/`NLoop()` 读出批几何；`BWholeKResident(k)` 判断 k 是否能整体驻留 B 的两个 L1 乒乓槽（`k ≤ 8*k0`,跨 tile B 复用的成立条件,chunked 遍历的准入门槛）（`csrc/kernels/matmul.h` 的 `Matmul::RunTileByMN` / `Matmul::RebindGm` / `Matmul::BWholeKResident`）。
 - 默认分块（`m0 == -1` 时）：`m0=128`，`n0=256`，`k0 = 128*8/dtypeBits`；hasBias/hasDeqScale 时钳制 `n0 ≤ 256` 以留出 fixpipe/bias buffer 空间（`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `if (m0 == (uint64_t)-1)`）。host 侧默认逻辑在 `csrc/auto_tuner.cpp` 的 `PickMatmulTiling`：`m0 = min(ROUND_UP(m,32), 128)`、`n0 = 256`（needExtraSpace 即 hasBias/hasDeqScale 时钳制 `n0 ≤ 256`）、`k0 = 1024/dtypeBits`，并在 `totalLoops < 3*aicNum` 且尾核负载不均时进一步缩小 n0（64/128/256/384）并可能减半 k0、缩 m0 到 64，以保证各 AICore 均载。
 - K 维两级量化：`k0` 即单次 Mmad 的 K 量程（最小单位）；L1 中 A 的预取窗 `k8TileSize = 8*k0`（整 8 次 Mmad 的重载周期，`kIdx8`），B 的预取窗 `k4TileSize = 4*k0`（`kIdx4`），L0A/L0B 乒乓单片 K 深度 = `k0`（`kIdx2`）（`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `k8TileSize = k0 << 3`），即 A 的 GM→L1 每 8 次 K 循环做一次，B 每 4 次一次，L0A/L0B 乒乓每 2 次一次。
 - 分形块尺寸：`mBlockSize=16`；`nBlockSize=16`，transpose 时 `nBlockSize = 32*8/dtypeBits`（float 8、fp16/bf16 16、int8 32、int4 64，int8/int4 转置对应 32x32x1B 分形单元）；`kBlockSize = 32*8/dtypeBits`，取值同为 float 8、fp16/bf16 16、int8 32、int4 64，`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `mBlockSize = 16`）。边界 tile 用 `mActual/nActual` 与对应 `ROUND_UP(..., xBlockSize)` 的 pad 值处理（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `mActual = m - mOffset`）。
-- swizzle 重排：`GetMNBlockIdx`（`csrc/kernels/matmul.h` 的 `Matmul::GetMNBlockIdx`）支持两种方向——`swizzleDirection=0`（Zn：沿 M 方向按 `swizzlCount` 分组、组间 N 序蛇形遍历）与 `=1`（Nz：沿 N 方向分组、组间 M 序蛇形遍历）——调整 tile 遍历顺序以提升 cache 命中。host 侧 `XlitePickSwizzle` 按 (n, k) 查表（实测 910B3 上 `{6144,2048}` 与 `{2048,6144}` 均取 `0xe01`，即 count=14、direction=1，`csrc/swizzle.cpp` 的 `XlitePickSwizzle`，关键字 `BestSwizzles` 表）。
+- swizzle 重排：`GetMNBlockIdx`（`csrc/kernels/matmul.h` 的 `Matmul::GetMNBlockIdx`）支持两种方向——`swizzleDirection=0`（Zn：沿 M 方向按 `swizzlCount` 分组、组间 N 序蛇形遍历）与 `=1`（Nz：沿 N 方向分组、组间 M 序蛇形遍历）——调整 tile 遍历顺序以提升 cache 命中；重排实现委托 `csrc/kernels/group_tile_walker.h` 的共享函数 `GetSwizzledMNBlockIdx`（fused_group_matmul_dequant 的 AIV 侧镜像遍历复用同一函数）。host 侧 `XlitePickSwizzle` 按 (n, k) 查表（实测 910B3 上 `{6144,2048}` 与 `{2048,6144}` 均取 `0xe01`，即 count=14、direction=1，`csrc/swizzle.cpp` 的 `XlitePickSwizzle`，关键字 `BestSwizzles` 表）。
 
 ### L1/L0 缓冲布局
 
@@ -95,11 +97,11 @@ deqScale: GM --MTE2--> L1(C1) --FIX--> C2PIPE2GM(fixpipe buffer)
 | l1BiasBuf | C1（L1） | 1 | `n0 * sizeof(MatDtype)` |
 | l1DeqScaleBuf | C1（L1） | 1 | `n0 * sizeof(uint64_t)` |
 | l0aBuf / l0bBuf | A2 / B2（L0） | 2（乒乓） | `m0/n0 * k0 * dtypeBits/8` |
-| l0BiasBuf | C2（Bias Table，1KB，数据块 64B） | 1 | - |
+| l0BiasBuf | C2（Bias Table，数据块 `C2_DATABLOCK`：2201/C220 64B、3510/A5 32B） | 1 | - |
 | fixpipeBuf | C2PIPE2GM（fixpipe buffer，2KB，数据块 128B） | 1 | - |
 | l0cBuf | CO1（L0C） | 1 | 累加结果 |
 
-bias 从 L1 到 C2 的搬运以 64B 数据块为单位（`C2_DATABLOCK`），deqScale 从 L1 到 fixpipe buffer 以 128B 数据块为单位（`FIXPIPE_DATABLOCK`），见 `csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`（bias L1→C2 段关键字 `C2_DATABLOCK`；deqScale L1→fbuf 段关键字 `FIXPIPE_DATABLOCK`）。
+bias 从 L1 到 C2 的搬运的数据块单位 `C2_DATABLOCK` 按架构双定义（`csrc/kernels/kernel_macro.h`）：2201/C220 为 64B，3510/A5（dav-c310）为 32B——3510 的 L1→C2 blockLen 单元缩半，且 dav_3510 兼容层对 BiasTable 路径（`DataCopyL12BTImpl`）不像 fixpipe 路径（`DataCopyL12FBImpl`）那样把块数重缩放回来，块计数原样透传，因此块数必须按 `DIV_ROUND_UP(nActualBlockPad * sizeof(MatDtype), C2_DATABLOCK)` 以 32B 计才能把整个 bias 向量完整 staging 进 BiasTable（按旧 64B 计数只搬一半，Mmad 会用未触碰的 BiasTable 字节初始化 L0C 后半 nPad/2 列）；`n0 ≤ 256` 钳制同时保证 staging 窗口不越出 BiasTable。deqScale 从 L1 到 fixpipe buffer 以 128B 数据块为单位（`FIXPIPE_DATABLOCK`，两架构一致），见 `csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`（bias L1→C2 段关键字 `C2_DATABLOCK`；deqScale L1→fbuf 段关键字 `FIXPIPE_DATABLOCK`）。
 
 ### 流水线同步（事件旗标）
 
@@ -111,6 +113,8 @@ bias 从 L1 到 C2 的搬运以 64B 数据块为单位（`C2_DATABLOCK`），deq
 - `M_MTE1`/`MTE1_M` EVENT_ID4：bias 的 C2 Bias Table（`l0BiasBuf`）生命周期，按 tile 配对：tile 入口无条件 `WaitFlag(M_MTE1)`（等上一 tile 的 Mmad 放行），本 tile 实际装载 bias 时 L1→C2 完成后 `SetFlag(MTE1_M)`，首个 Mmad 仅在装载发生时（局部量 `loadBias`）等待该旗标，释放统一在 tile 末尾 fixpipe 搬出之后——residency 命中跳过装载时（见「L1 residency」）旗标依然逐 tile 平衡；
 - `FIX_MTE2`/`MTE2_FIX` EVENT_ID5：deqScale 的 L1↔fixpipe 链路（属于 fixpipe barrier，`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `belong to fixpipe barrier` 注释）；
 - `M_FIX`/`FIX_M` EVENT_ID0：L0C 就绪与 fixpipe 搬出完成。
+
+此外两处 cube-pipe PipeBarrier 经 `AicPipeBarrier`（`csrc/kernels/kernel_macro.h` 的 `AicPipeBarrier`）门控到 AIC 通道：deqScale L1→fixpipe buffer 拷贝之后的 `PIPE_FIX` barrier（保证 fbuf 落数先于任何读取 fbuf 的 fixpipe 指令与放行 MTE2 回填 `l1DeqScaleBuf` 的旗标链），以及小 tile（`mActualBlockNum * nActualBlockNum < 10`，即 m/16 × n/16 不足 10 个 cube 分形块）Mmad 之间的 `PIPE_M` barrier（大 tile 由 Cube 调度器自行流水 Mmad 并化解 L0C 写读冒险，小 tile 需要 barrier 显式串行化）。A5（dav-c310）的 M/MTE1/FIX pipe 仅存在于 cube 核，`AicPipeBarrier` 在 vec 通道直接跳过该调用。
 
 乒乓选择器 `pingpongL1A`/`pingpongL1B` 是类成员、跨 tile 持久（`SetFlags` 时归零，`csrc/kernels/matmul.h` 的 `Matmul::SetFlags`）：L1 residency（见下节）让 L1 内容跨 tile 存活，「tile 退出时两级缓冲都已释放」的旧前提不再成立，tile 退出只归还事件旗标、不失效驻留数据。L1A 的乒乓在 `kIdx8==7` 或末轮翻转（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `kIdx8 == 7`），L1B 在 `kIdx4==3` 或末轮翻转（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `kIdx4 == 3`）。
 
@@ -134,12 +138,12 @@ bias 从 L1 到 C2 的搬运以 64B 数据块为单位（`C2_DATABLOCK`），deq
 ### 量化路径（int8 / int4）
 
 - int8（W8A8）：`Matmul<int8_t, int32_t, half>`（`csrc/kernels/matmul.h` 的宏 `MATMUL_FUNC_DEFINE`，关键字 `Matmul<int8_t, int32_t, half>`）。A/B 以 int8 进入 Mmad，L0C 累加为 int32；fixpipe 阶段以 `VDEQF16` 模式将 int32 乘以 deqScale 向量后转 fp16 写 GM（`csrc/kernels/kernel_macro.h` 的 `CopyToGmWithDequant`，关键字 `VDEQF16`）。
-- int4（W4A4 / W4A8 激活拆分）：`Matmul<int4b_t, int32_t, half>`。dtypeBits 按 4 计（`GetDTypeBits`，`csrc/kernels/kernel_macro.h` 的 `GetDTypeBits` 宏），因此 `kBlockSize=64`、`nBlockSize`（转置时）=64，`CopyGmToL1Nd2Nz` 对 int4 把 `srcDValue/dValue` 折半（int4 两两打包进一个字节，`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`），B 转置路径的 `CopyToL0BTCol` 用 `LoadDataWithTranspose` 以 32x32x1B 分形、dstGap=3 解包搬运（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。W4A8 场景下激活先由 `unpack_activation` 拆成 `[2m, k/2]` 的 int4 打包矩阵（行交错 low/high 4bit），本算子按 int4 GEMM 计算，结果再由 `msd_merge_dequant` 合并（见 group_matmul 文档与 `tests/kernels/test_matmul_int4.py`）。
+- int4（W4A4 / W4A8 激活拆分）：`Matmul<int4b_t, int32_t, half>`。dtypeBits 按 4 计（`GetDTypeBits`，`csrc/kernels/kernel_macro.h` 的 `GetDTypeBits` 宏），因此 `kBlockSize=64`、`nBlockSize`（转置时）=64，`CopyGmToL1Nd2Nz` 对 int4 把 `srcDValue/dValue` 折半（int4 两两打包进一个字节，`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`），B 转置路径的 `CopyToL0BTCol` 用 `LoadDataWithTranspose` 以 32x32x1B 分形、dstGap=3 解包搬运（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。W4A8 场景下激活先由 `unpack_activation` 拆成 `[2m, k/2]` 的 int4 打包矩阵（行交错 low/high 4bit），本算子按 int4 GEMM 计算，结果再由 `msd_merge_dequant` 合并（见 group_matmul 文档与 `tests/kernels/test_matmul_int4.py`）。A5（dav-c310）上该路径被整体编译裁剪，运行时报 "not supported"（见「支持的数据类型」）。
 - deqScale 的硬件格式：fixpipe 要求以 uint64_t 存储 fp32——高 32 位为 0、低 32 位为 fp32 二进制值（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `以uint64_t存储fp32` 注释）；有效精度为 TF32（低 13 位尾数忽略，`csrc/kernels/matmul.h` 顶部注释，关键字 `TF32 格式`）。Python 侧生成 `[2N]` fp32 数组，偶数位放 scale、奇数位补 0（`tests/kernels/test_matmul_int8.py` 的 fixpipe scale 构造段，关键字 `scale[0::2] = deqScale`）。
 
 ### 权重 NZ 与 bias 融合
 
-- `weightNZ=True` 时 y 已是 Fractal NZ 格式（`torch_npu.npu_format_cast(..., ACL_FORMAT_FRACTAL_NZ)` 或 `matrix_nd2nz`），kernel 走 `CopyGmToL1` 免去 ND→NZ 转换（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，B GM→L1 分支中 `CopyGmToL1` 的 nz 分支），节省 MTE2 带宽；float 类型不支持 NZ（测试中 `weight_nz and dtype != torch.float`）。
+- `weightNZ=True` 时 y 已是 Fractal NZ 格式（`torch_npu.npu_format_cast(..., ACL_FORMAT_FRACTAL_NZ)` 或 `matrix_nd2nz`），kernel 走 `CopyGmToL1` 免去 ND→NZ 转换（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，B GM→L1 分支中 `CopyGmToL1` 的 nz 分支），节省 MTE2 带宽；float 类型不支持 NZ 与 transpose（`tests/kernels/test_matmul.py` 的 `_cases`：`dtype == torch.float and (weight_nz or transpose)` 直接 continue）。
 - bias 仅在量化路径为 int32；浮点路径 MatDtype=float，bf16 调用时 host 先用 `cast_bfloat16_t_float` 把 bias 升精度（`csrc/op.cpp` 的 `XliteOpMatmul`，关键字 `aclrtlaunch_cast_bfloat16_t_float`）。bias 在首个 K 块通过 `Mmad(c, a, b, bias, params)` 一次进入 L0C（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `CalMmadWithBias` 首轮）。
 
 ### 片上缓冲分配与占用汇总（AIC L1/L0A/L0B/L0C）
@@ -181,7 +185,7 @@ dtype 记法（模板实参，见宏 `MATMUL_FUNC_DEFINE`）：`Dtype` 为 x/y �
 | `l0cBuf` | `(m0, n0)`=`(128, 256)` | MatDtype | 1（事件0） | `m0*n0*sizeof(MatDtype)`（Mmad 分形累加，无显式分配字节数，按满 tile 计） | 131072 |
 | **合计** | | | | | **131072** |
 
-bias 链路的 `l0BiasBuf`（C2 Bias Table，固定 1KB，64B 数据块）与 deqScale 链路的 `fixpipeBuf`（C2PIPE2GM，固定 2KB，128B 数据块）是 CO1 之外的独立专用硬件区，占用恒定、不计入上表；`n0 ≤ 256` 钳制的容量来源即这两区（deqScale `n0*8B ≤ 2KB`、bias `n0*4B ≤ 1KB`）。
+bias 链路的 `l0BiasBuf`（C2 Bias Table，数据块 `C2_DATABLOCK`：2201 64B / 3510 32B）与 deqScale 链路的 `fixpipeBuf`（C2PIPE2GM，固定 2KB，128B 数据块）是 CO1 之外的独立专用硬件区，占用恒定、不计入上表；`n0 ≤ 256` 钳制的容量来源即这两区（deqScale `n0*8B ≤ 2KB`、bias `n0*4B ≤ 1KB`，3510 侧 BiasTable 预算 4KB）。
 
 **占用汇总**（各表占用列之和 vs 硬件容量；字节数）：
 

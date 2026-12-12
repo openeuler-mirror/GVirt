@@ -77,13 +77,13 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 
 ## 实现原理
 
-两个 kernel 均为纯向量核(`__DAV_C220_VEC__` 分支,非 `__DAV_C220_VEC__` 下宏展开为空壳),无 AIC、无跨核接力、无外部 workspace,所有中间量都在单程序 UB 内完成。
+两个 kernel 均为纯向量核(`__DAV_C220_VEC__` / `__DAV_C310_VEC__` 双架构编译分支,C220 与 C310/A5 均有实现,其余架构下宏展开为空壳),无 AIC、无跨核接力、无外部 workspace,所有中间量都在单程序 UB 内完成。
 
 ### 分核与启动
 
-- **compress**:`KpoolTailCompress::Process` 以 `for (ti = GetBlockIdx(); ti < numTokens; ti += GetBlockNum())` 跨核跨步,每程序处理若干 token;launch 网格为 `PickMinBlockNum(rt.aivNum, numTokens)`(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`)。每程序在 `Init` 后先用 `LoadFloatVec` 把 `ape` 整体(`kpool*headDim` fp32)搬入 UB `apeF` 一次,之后逐 token 复用。
-- **spill**:`KpoolTailSpill::Process` 以 `pid = GetBlockIdx(); pid += GetBlockNum()` 跨步,任务空间为 `numReqs * cap`(`pid / cap` 为请求号、`pid % cap` 为保留偏移 `retainedOffset`);launch 网格为 `PickMinBlockNum(rt.aivNum, numReqs * cap)`。
-- 两 kernel 均以静默早退守护退化形状(`headDim == 0 || kpool == 0 || cap == 0 || numTokens == 0 || numReqs == 0` 及超预算),host 侧将这些条件全部镜像为 fail-closed 抛错(见下文),避免"跳过 launch 导致 cache 停留旧值且无任何报错"。
+- **compress**:`KpoolTailCompress::Process` 以 `for (ti = block_idx; ti < numTokens; ti += block_num)` 跨核跨步,每程序处理若干 token;launch 网格为 `PickMinBlockNum(rt.aivNum, numTokens)`(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`)。每程序在 `Init` 后先用 `LoadFloatVec` 把 `ape` 整体(`kpool*headDim` fp32)搬入 UB `apeF` 一次,之后逐 token 复用。
+- **spill**:`KpoolTailSpill::Process` 以 `pid = block_idx; pid += block_num` 跨步,任务空间为 `numReqs * cap`(`pid / cap` 为请求号、`pid % cap` 为保留偏移 `retainedOffset`);launch 网格为 `PickMinBlockNum(rt.aivNum, numReqs * cap)`。
+- 两 kernel 均以静默早退守护退化形状:compress 守护 `headDim == 0 || kpool == 0 || cap == 0 || numTokens == 0 || numReqs == 0` 及超预算(`headDim > KPOOL_TAIL_MAX_HEAD_DIM`、`kpool > KPOOL_TAIL_MAX_KPOOL`);spill 守护 `headDim == 0 || numTokens == 0 || numReqs == 0 || cap == 0`(spill 无 kpool 参数)。host 侧将这些条件全部镜像为 fail-closed 抛错(见下文),避免"跳过 launch 导致 cache 停留旧值且无任何报错"。
 
 ### compress:KpoolTailCompress
 
@@ -98,12 +98,12 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
    - `poolPos >= 0`(历史行):`physical = tailBlockTable[r]`,`pageOffset = eff % cap`,从 `tailCache + physical*tailStrideT + pageOffset*2*headDim` 读 k 行、`+headDim` 处读 gate 行;`physical` 越界(`< 0` 或 `>= tailBlocks`)时用 `Duplicate(0)` 填零;
    - `poolPos < 0`(位置 0 之前):`Duplicate(0)` 填零。
    每次行加载经 `PipeBarrier<PIPE_MTE2>()` + `SetFlag/WaitFlag<HardEvent::MTE2_V>(EVENT_ID0)` 保证 MTE2→V 的数据可见。
-4. **压缩计算**(`KpoolTailCompress::CompressAndStore`,全向量指令,均 Level-2 count 形态):
+4. **压缩计算**(`KpoolTailCompress::CompressAndStore`,全向量指令,均 Level-0 `isSetMask=false` repeat 形态:`Init` 已钉 norm + 满窗,本 kernel 无任何向量指令改写掩码寄存器,所有调用直接读该满窗;repeat = `headRepeat`,包络恰为 headDim):
    - 加权得分:逐池行 `Add(gF[p], gF[p], apeF[p])` 得 `scores_p = gate_p + ape_p`;
    - 数值稳定 softmax:先 `Max` 链跨池行取逐维最大值进 `maxF`,再逐行 `Sub` 减 max、`Exp`;`Add` 链累加得 `sumF`;
    - 加权求和:逐行 `Mul(tmpF, kF[p], gF[p])` + `Add(accF, accF, tmpF)` 累加,最后 `Div(accF, accF, sumF)` 归一;
    - 每条向量指令后 `PipeBarrier<PIPE_V>()` 串行定序(单程序内无流水重叠,正确性优先)。
-5. **分页 store**:池槽 `slot` 映射到 `(indexerBlock = slot / indexerBlockSize, indexerOffset = slot % indexerBlockSize)`,目标地址 `indexerCache[indexerBlock*idxStrideT + indexerOffset*headDim]` 视图(`idxStrideT` 为 indexerCache 的 dim-0 stride,dense 时等于 `indexerBlockSize*headDim`)。fp32 变体直接 `DataCopy(indexerCache[...], accF)`;fp16/bf16 变体先经 `ConvFloatToHalf`(单条 `Cast(..., CAST_RINT)`,保留按 `VECTOR_MAX_REPEAT` 分段的循环骨架)降到 `gTmpD` 再搬运。每次 store 前 `SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` 等 V 计算完成,`PipeBarrier<PIPE_MTE3>()` 等写出排空;末尾再以 `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)` 做 MTE3→MTE2 反向 fence,保证同一程序处理下一个 token 的 MTE2 装载不会越过本 token 的 MTE3 写出。
+5. **分页 store**:池槽 `slot` 映射到 `(indexerBlock = slot / indexerBlockSize, indexerOffset = slot % indexerBlockSize)`,目标地址 `indexerCache[indexerBlock*idxStrideT + indexerOffset*headDim]` 视图(`idxStrideT` 为 indexerCache 的 dim-0 stride,dense 时等于 `indexerBlockSize*headDim`)。fp32 变体直接 `DataCopy(indexerCache[...], accF)`;fp16/bf16 变体先经 `ConvFloatToHalf`(单条 Level-0 `Cast(..., CAST_RINT)`,repeat = headRepeat 的一次 repeat 受限调用覆盖整行;`repeatTimes` 为 uint8_t 字段,`assert(repeat <= VECTOR_MAX_REPEAT)` 超限即断言失败,不再有分段循环)降到 `gTmpD` 再搬运。每次 store 前 `SetFlag/WaitFlag<HardEvent::V_MTE3>(EVENT_ID0)` 等 V 计算完成,`PipeBarrier<PIPE_MTE3>()` 等写出排空;末尾再以 `SetFlag/WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0)` 做 MTE3→MTE2 反向 fence,保证同一程序处理下一个 token 的 MTE2 装载不会越过本 token 的 MTE3 写出。
 
 ### spill:KpoolTailSpill
 
@@ -137,12 +137,14 @@ compress 读 ring 的历史行、spill 覆写同一批 ring 行,二者通过同 
 
 | 迁移点 | AscendC 处理 | 说明 |
 |---|---|---|
-| `__gm__ T *` 类成员 + 指针算术 | `GlobalTensor<T>` 成员 + `SetGlobalBuffer` 一次绑定,行/槽寻址经 `gm[elemOffset]` 视图 | 逐元素标量读(`slotMapping[ti]`、`positions[ti]`、`queryStartLoc[r]` 等)改走 `GetValue(i)`(embed/dequant 先例);`GlobalTensor<int64_t>` 为本算子新触达的 dtype(positions) |
-| `__ubuf__ T *` 成员 + `reinterpret_cast((uintptr_t)off)` | `LocalTensor<T>(TPosition::VECCALC, off, 段容量)` 三参构造拷贝赋值 | 0 基窗口偏移直接作 `bufferAddr`(transpose/beta_decay 先例),256B 段布局逐字节一致 |
+| `__gm__ T *` 类成员 + 指针算术 | 保持裸 `__gm__` 指针成员(迁移期曾为 `GlobalTensor<T>` + `SetGlobalBuffer` 一次绑定,baseline pointer storage 回归),行/槽寻址经 `GmView` 包装 | 逐元素标量读(`slotMapping[ti]`、`positions[ti]`、`queryStartLoc[r]` 等)为裸 `__gm__` 下标直读(`int64_t` positions 为本算子触达的 dtype);`GmView` 只喂 DataCopy/Load 类搬运 |
+| `__ubuf__ T *` 成员 + `reinterpret_cast((uintptr_t)off)` | 保持裸 `__ubuf__` 指针成员(迁移期曾为 `LocalTensor<T>(TPosition::VECCALC, off, 段容量)` 三参构造拷贝赋值,回归后使用处以 `UbView(指针, 段元素数)` 绑定常量位置视图,`poolElems`/`headF32Elems`/`headDElems` 记录包络) | 0 基窗口偏移直接作地址,256B 段布局逐字节一致 |
 | 原 repeat 形向量指令(`headRepeat` 个 repeat、全掩码、连续 stride) | Level-2 count API 取包络 `calcCount = headRepeat × 64` | host 已校验 `headDim % 64 == 0`,包络 == 精确值;`ConvFloatToHalf` 的 `VECTOR_MAX_REPEAT` 分段循环保留,每段 count 取同包络(headDim ≤ 256 时恒单段) |
 | `ConvFloatToHalf` 的 fp16/bf16 dtype 分支 | 收敛为单条 `Cast(..., CAST_RINT)` | 两个 legacy 变体同为 round-to-nearest-even 后缀(`r`),仅 dst 宽度差异由 LocalTensor 模板参数携带(muls 先例) |
 | GM↔UB 单 burst 搬运 | `DataCopy` + `DataCopyParams(1, nBlocks, 0, 0)` | `lenBurst` 仍以 32B 块计(nBlocks = `DIV_ROUND_UP(bytes, 32)`),与原 `copy_gm_to_ubuf` 位实参一一对应;本算子无需 `DataCopyPad`(host 强制 headDim % 64 == 0,全部地址/长度 32B 对齐) |
 | `set_mask_norm` + `set_vector_mask(-1,-1)` 全局初始化 | 保留(两个类的 `Init` 内、`SetAtomicNone()` 之后) | 入口把掩码模式钉死为 bit 模式 + 全 1 掩码,防止同核上一内核残留 count 模式使后续位掩码被误读为计数 |
+
+迁移后的后续变更(不影响迁移结论):DAV 编译守卫已扩展为 `__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构形态;上表"Level-2 count API"一行描述的 count 形态随后已全部换为 Level-0 `isSetMask=false` repeat 形态(`Init` 钉满窗、无向量指令再改写寄存器,repeat 包络与 count 包络覆盖同一 lane 集),`ConvFloatToHalf` 的 `VECTOR_MAX_REPEAT` 分段循环也改为单次 repeat 受限调用 + 断言(见上文"压缩计算"与"分页 store")。掩码入口初始化从"保守保留"升级为 Level-0 调用的承载状态。
 
 迁移前后 `tests/kernels/test_kpool_tail_compress_chain.py` 全部 13 场景(3 dtype × S3A/S3A-PITCHED/S3B/S3A-D256 + headDim 对齐拒绝)逐场景误差值一致,数值逐位不变。
 
@@ -184,11 +186,3 @@ compress 读 ring 的历史行、spill 覆写同一批 ring 行,二者通过同 
 - BF16/FP16 与 FP32 的唯一差异是 `gTmpD`(256 B vs 512 B),因为 `k/gate/ape/tailCache` 恒为 FP32,只有 `indexerCache` 的 store 宽度随 dtype 改变;
 - spill 只复用一条 `rowF`,占用固定 512 B;两个 kernel 串行执行,各自的 UB 上限由 `assert(off <= UB_SIZE)` 守护;
 - host 侧以 `headDim <= KPOOL_TAIL_MAX_HEAD_DIM=256`、`kpool <= KPOOL_TAIL_MAX_KPOOL=8` 约束该布局的定长上界。
-
-## 关键代码位置
-
-- `csrc/kernels/kpool_tail_compress.h` 的 `KpoolTailCompress` — compress 模板类(`ProcessOneToken` / `GatherWindow` / `CompressAndStore` 为核心三步)
-- `csrc/kernels/kpool_tail_compress.h` 的 `KpoolTailSpill` — spill 模板类(`ProcessOneRow` 为核心)
-- `csrc/kernels/kpool_tail_compress.h` 的 `KPOOL_TAIL_COMPRESS_FUNC_DEFINE` / `KPOOL_TAIL_SPILL_FUNC_DEFINE` — 两个 kernel 的导出宏
-- `csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill` — host 封装:全部 fail-closed 校验、dtype 分派与两段 launch
-- 阶段 2 adapter 的模型路径 — k/gate 的 fp32 投影来源与本算子的衔接
