@@ -149,9 +149,10 @@ enum class NormKind {
 #define ADD_MAX_ROW_ELEMS 16320
 
 // silu_and_mul
-// silu_and_mul: byte budget (dim * sizeof(CalType)) of one UB piece for the
-// fp16/fp32 kernel (MAX_HIDDENSIZE_PER_PIECE aliases it); a wider slice zeroes
-// tokens_per_tile and hangs the tile loop (issue #40); bf16 splits, exempt.
+// Hidden-size (dim * sizeof(CalType)) byte budget of one UB piece for the
+// templated fp16/fp32 kernel (MAX_HIDDENSIZE_PER_PIECE aliases it): a wider
+// hidden slice zeroes tokens_per_tile and hangs the tile loop (issue #40), so
+// XliteOpSiluAndMul rejects it at the host; bf16 splits wide rows, exempt.
 #define SILU_AND_MUL_MAX_HIDDENSIZE_BYTES 38912
 
 // experts_counts_sum
