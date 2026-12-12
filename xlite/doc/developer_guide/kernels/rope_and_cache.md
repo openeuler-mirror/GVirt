@@ -26,7 +26,7 @@ Python 接口:`rope_and_cache(rt, inout, k_cache, v_cache, position, cosin, slot
 | inout | 输入/输出 | `[num_tokens, (num_heads + 2 * num_kv_heads) * head_dim]` | float16 / bfloat16 | 融合 QKV。host 侧按 TP 切分后的头数拆出 q/k/v 三个指针([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeCache` 中 q/k/v 指针拆分段),q 在行首,k、v 依次随其后;Q/K 旋转后原地写回 |
 | k_cache | 输出 | `[block_num, block_size, num_kv_heads, head_dim]` | 同 inout | KV cache 的 K 平面,按 slot 展开寻址 |
 | v_cache | 输出 | 同 k_cache | 同 inout | KV cache 的 V 平面,V 不做旋转,直接搬运写入 |
-| position | 输入 | `[num_tokens]`(MroPE 为 `[3, num_tokens]`) | int64 | 每 token 的位置 id;MroPE 时第 2/3 行为 h/w 位置。2D 时各行按 dim-0 跨度寻址,支持非连续(列切片产生的 pitch)且列数可超过 num_tokens(预分配缓冲);文本 1D 路按平坦连续读取,不消费跨度([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 MroPE 三路位置搬入段,关键字 `positionsGm[processed_num_tokens + positions_stride]`) |
+| position | 输入 | `[num_tokens]`(MroPE 为 `[3, num_tokens]`) | int64 | 每 token 的位置 id;MroPE 时第 2/3 行为 h/w 位置。2D 时各行按 dim-0 跨度寻址,支持非连续(列切片产生的 pitch)且列数可超过 num_tokens(预分配缓冲);文本 1D 路按平坦连续读取,不消费跨度([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 MroPE 三路位置搬入段,关键字 `positionsGm + processed_num_tokens + positions_stride`) |
 | positions_stride | 标量(host 推导) | - | uint32 | 2D position 的 dim-0 跨度(元素数),host 传 `position.stride[0]`;仅 MroPE 的 h/w 行寻址消费,1D 平坦读取路径不使用 |
 | cossin | 输入 | `[max_pos, rot_dim]` | **float32(推荐)** 或同 inout | 预计算表,前 `rot_dim/2` 列为 cos、后 `rot_dim/2` 列为 sin(见测试 `precompute_freqs_cis` 的 `cat((cos, sin), dim=-1)`)。FP32 时走精度优先的 fp32 旋转路径;与 inout 同 dtype 时走已废弃的 model-dtype 路径(bf16 舍入回退仿真 / fp16 直接计算) |
 | slot_mapping | 输入 | `[num_tokens]` | int32 | 每 token 在 cache 中的平坦 slot 索引 |
@@ -52,14 +52,14 @@ inout、kCache、vCache 三者必须同为 `float16_t` 或 `bfloat16_t`;cossin �
 
 ## 实现原理
 
-实现位于 [csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h),为 C220 向量核(`__DAV_C220_VEC__`)上的标量 C 风格 kernel,由 `XliteOpRopeCache`([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeCache`)以 `rt.aivNum` 个 AIV block 启动。kernel 主体 `rope_and_cache<Dtype, COSSIN_FP32>`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache`)以 `COSSIN_FP32` 模板参数在两条路径间静态分派,封装宏 `ROPEANDCACHE_FUNC_DEFINE` 根据 host 传入的 `cossinInFp32` 运行时选择实例([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `ROPEANDCACHE_FUNC_DEFINE` 宏)。
+实现位于 [csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h),为 C220/C310 向量核(`__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构守卫)上的标量 C 风格 kernel,由 `XliteOpRopeCache`([csrc/op.cpp](../../../csrc/op.cpp) 的 `XliteOpRopeCache`)以 `rt.aivNum` 个 AIV block 启动。kernel 主体 `rope_and_cache<Dtype, COSSIN_FP32>`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache`)以 `COSSIN_FP32` 模板参数在两条路径间静态分派,封装宏 `ROPEANDCACHE_FUNC_DEFINE` 根据 host 传入的 `cossinInFp32` 运行时选择实例([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `ROPEANDCACHE_FUNC_DEFINE` 宏)。
 
 ### 两级循环与多 Block 并行
 
-- 外层按批搬运 `positions`/`slot_mapping`(Mrope 还包括 pos_h/pos_w)到 UB 尾部暂存区,批量大小 `iter_posslot_num` 由剩余 UB 空间动态推出([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 `iter_posslot_num` 推导段);Mrope 的 h/w 行按 `positionsGm[processed_num_tokens + positions_stride]` / `positionsGm[processed_num_tokens + 2 * positions_stride]` 定位(文本行与 1D 路为 `positionsGm[processed_num_tokens]` 平坦读取),`positions_stride` 为 2D position 的 dim-0 跨度,非连续与列数超出 num_tokens 的缓冲均正确;
-- 内层将 token 条带化分配到各 block:`loop1 = (GetBlockIdx() + processed_num_tokens)`,步长 `GetBlockNum()`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 `loop1 = (GetBlockIdx() + processed_num_tokens)` 内层循环),即 token 级多核并行。
+- 外层按批搬运 `positions`/`slot_mapping`(Mrope 还包括 pos_h/pos_w)到 UB 尾部暂存区,批量大小 `iter_posslot_num` 由剩余 UB 空间动态推出([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 `iter_posslot_num` 推导段);Mrope 的 h/w 行按 `GmView(positionsGm + processed_num_tokens + positions_stride)` / `GmView(positionsGm + processed_num_tokens + 2 * positions_stride)` 定位(文本行与 1D 路为 `GmView(positionsGm + processed_num_tokens)` 平坦读取),`positions_stride` 为 2D position 的 dim-0 跨度,非连续与列数超出 num_tokens 的缓冲均正确;
+- 内层将 token 条带化分配到各 block:`loop1 = (block_idx + processed_num_tokens)`,步长 `block_num`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 `loop1 = (block_idx + processed_num_tokens)` 内层循环),即 token 级多核并行。
 
-每个 token 的 GM 地址由标量单元从 UB 暂存区读出 position/slot 计算得到:cos/sin 表偏移 `pos * rot_dim`(sin 再加 `rot_dim/2`);cache 侧把平坦 slot 按 `block_size` 分解为块号与块内偏移,K/V cache 各自按 `slot / block_size * key_cache_stride(value_cache_stride) + slot % block_size * num_kv_heads * head_dim` 寻址,连续 cache 时等价于 `slot * num_kv_heads * head_dim`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 slot/kcache 寻址段)。
+每个 token 的 GM 地址由标量单元从 UB 暂存区读出 position/slot 计算得到(pos/slot/pos_h/pos_w 各读取点均为裸 `__ubuf__` 指针解引用(`*(posUb + poslot_idx)`、`*(slotUb + poslot_idx)` 等,载荷与 `GetValue` 逐位一致、无隐式 pipe 处理,读取次序由批搬入后的覆盖性 `PipeBarrier<PIPE_ALL>` 保证):cos/sin 表偏移 `pos * rot_dim`(sin 再加 `rot_dim/2`);cache 侧把平坦 slot 按 `block_size` 分解为块号与块内偏移,K/V cache 各自按 `slot / block_size * key_cache_stride(value_cache_stride) + slot % block_size * num_kv_heads * head_dim` 寻址,连续 cache 时等价于 `slot * num_kv_heads * head_dim`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 中 slot/kcache 寻址段)。
 
 ### UB 内存布局
 
@@ -94,32 +94,32 @@ inout、kCache、vCache 三者必须同为 `float16_t` 或 `bfloat16_t`;cossin �
 
 **`calc_cossin_cast<Dtype, COSSIN_FP32>`**([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast`,fp32 路径与 bf16 旧路径共用):
 
-- 输入先经单条 Level-2 `Cast(..., CAST_NONE)`(共享 helper `ConvertInput`([csrc/kernels/kernel_macro.h](../../../csrc/kernels/kernel_macro.h) 的 `ConvertInput`)语义内联,fp16/bf16 两分支同为无舍入升精度,count 取 repeat × `VECTOR_MAX_NUM_OF_FP32` 包络)升精度到 fp32;`COSSIN_FP32` 时 cos/sin 已是 fp32,无需此步;
-- MroPE 合成:先按稀疏 lane 掩码 Level-0 `Duplicate` 清零,再 Level-0 `Add` 累加 h/w 两路表,最后 `DataCopy` 复制到后半形成全宽表([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 MroPE 合成段);
+- 输入先经单条 Level-0 `Cast<..., false>(..., CAST_NONE)`(共享 helper `ConvertInput`([csrc/kernels/kernel_macro.h](../../../csrc/kernels/kernel_macro.h) 的 `ConvertInput`)语义内联,fp16/bf16 两分支同为无舍入升精度;`isSetMask=false` 读入口/调用点 pin 的全窗寄存器,count 取 repeat × `VECTOR_MAX_NUM_OF_FP32` 包络)升精度到 fp32;`COSSIN_FP32` 时 cos/sin 已是 fp32,无需此步;
+- MroPE 合成:h/w 并、h、w 三个掩码组各以 `set_vector_mask` pin 一次稀疏 lane 窗口,组内 Level-0 `Duplicate` 清零与 `Add` 累加均 `isSetMask=false` 读寄存器;复制到后半的 UB→UB `DataCopy`(copy_ubuf_to_ubuf 在向量 pipe 上会读 mask 寄存器)前置恢复全窗,复制后保持全窗供后续乘法链([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 MroPE 合成段);
 - Level-0 `Mul` 计算 `x * sin` 与 `x * cos`(`n_head` 次 repeat,块步长 `head_stride`,表侧 repeat stride 0 即按行广播);head_dim=128 时 fp32 数据达 512B,超出单次 repeat 的 256B(`VECTOR_MAX_BYTESIZE`),乘法分前/后两半两次 `Mul`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 `Mul` x*sin/x*cos 段);
-- Level-0 `Sub`/`Add` 完成半旋转:前半取 `x[:half]*cos - x[half:]*sin`,后半取 `x[half:]*cos + x[:half]*sin`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 `Sub`/`Add` 半旋转段);
+- Level-0 `Sub`/`Add` 完成半旋转:前半取 `x[:half]*cos - x[half:]*sin`,后半取 `x[half:]*cos + x[:half]*sin`,半旋转对共享一次 `rotMask` 窗口 pin、两条调用均 `isSetMask=false`,链尾恢复全窗([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 `Sub`/`Add` 半旋转段);
 - **舍入分叉**:`COSSIN_FP32=true` 时**不在函数内做最终舍入**,把 fp32 结果留给调用方(其 fp32 缩放步骤之后由 `Cast` 统一舍入);`COSSIN_FP32=false && is_bf16` 时,在乘积之后做一次 bf16 往返舍入(`Cast(..., CAST_RINT)` + `Cast(..., CAST_NONE)`)仿真 torch_npu 的逐算子舍入([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 中 bf16 往返舍入段,注释"为了保证与torch_npu计算结果一致"),并在函数末尾把旋转结果舍入回 bf16 供调用方再次升精度缩放([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin_cast` 末尾 bf16 舍入段)。
 
 **`calc_cossin<Dtype>`**([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin`,仅 legacy fp16 直接计算路径)在 fp16 域执行同类计算:
 
-- MroPE 合成:先按稀疏 lane 掩码 Level-0 `Duplicate` 清零,再 Level-0 `Add` 累加 h/w 两路表,最后 `DataCopy` 复制到后半形成全宽表([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin` 中 MroPE 合成段);
+- MroPE 合成:h/w 并、h、w 三个掩码组各以 `set_vector_mask` pin 一次稀疏 lane 窗口,组内 Level-0 `Duplicate` 清零与 `Add` 累加均 `isSetMask=false` 读寄存器;复制到后半的 UB→UB `DataCopy`(copy_ubuf_to_ubuf 在向量 pipe 上会读 mask 寄存器)前置恢复全窗,复制后保持全窗供后续乘法链([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin` 中 MroPE 合成段);
 - Level-0 `Mul` 计算 `x * sin` 与 `x * cos`(`n_head` 次 repeat,块步长 `head_stride`,表侧 repeat stride 0 即按行广播,[csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin` 中 `Mul` x*sin/x*cos 段);
-- Level-0 `Sub`/`Add` 完成半旋转:前半取 `x[:half]*cos - x[half:]*sin`(mask 限制只写前 `half` 条 lane),后半取 `x[half:]*cos + x[:half]*sin`([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin` 中 `Sub`/`Add` 半旋转段)。head_dim=128 时全宽 mask 一次 repeat 覆盖 128 个 fp16;head_dim=64 时 mask 取低 64 lane。
+- Level-0 `Sub`/`Add` 完成半旋转:前半取 `x[:half]*cos - x[half:]*sin`(mask 限制只写前 `half` 条 lane),后半取 `x[half:]*cos + x[:half]*sin`,半旋转对共享一次窗口 pin、两条调用均 `isSetMask=false`、链尾恢复全窗([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `calc_cossin` 中 `Sub`/`Add` 半旋转段)。head_dim=128 时全宽 mask 一次 repeat 覆盖 128 个 fp16;head_dim=64 时 mask 取低 64 lane。
 
-原 `convert_input` / `convert_output`(kernel_macro.h 模板助手,现名 `ConvertInput`/`ConvertOutput`)的调用点保持单条 Level-2 `Cast` 内联:升精度两 dtype 分支(f16/bf16 → fp32)同为无舍入 `CAST_NONE` 故收敛为单条;降精度按 dtype 选 RoundMode——f16 = `CAST_NONE`、bf16 = `CAST_RINT`——两 mode 数值同为就近舍入(CANN RoundMode 文档语义),拼写分派仅因 dav_c220 无 f32→bf16 `CAST_NONE` 实现,`if constexpr` 分支保留;count 均取原 repeat 包络,尾 lane 的 UB 残留行为与迁移前一致。
+原 `convert_input` / `convert_output`(kernel_macro.h 模板助手,现名 `ConvertInput`/`ConvertOutput`)的调用点保持单条 Level-0 `Cast<..., false>` 内联:升精度两 dtype 分支(f16/bf16 → fp32)同为无舍入 `CAST_NONE` 故收敛为单条;降精度按 dtype 选 RoundMode——f16 = `CAST_NONE`、bf16 = `CAST_RINT`——两 mode 数值同为就近舍入(CANN RoundMode 文档语义),拼写分派仅因 dav_c220 无 f32→bf16 `CAST_NONE` 实现,`if constexpr` 分支保留;调用均 `isSetMask=false` 读 pin 的全窗寄存器(`calc_cossin_cast`/`calc_cossin` 退出前已恢复全窗),repeat 均取原 repeat 包络,尾 lane 的 UB 残留行为与迁移前一致。
 
 ### AscendC 迁移注记(路线 A)
 
 本算子已按路线 A 完成 CCE 内联 API → AscendC 迁移(函数骨架、UB 布局、逐行事件编排逐字节保持,仅替换调用表面):
 
-- 搬运:`__set_dmi_config` 句柄 + 3 参 `copy_gm_to_ubuf`/`copy_ubuf_to_gm` → `DataCopy(Local/Global, DataCopyParams)`(字段一一对应,sid 固化 0;尾批 pos/slot 只改 `blockLen` 字段);`copy_ubuf_to_ubuf` → `DataCopy(Local, Local, DataCopyParams)`(MroPE 合成的后半复制,gap 1/1 随 nBurst=1 为空语义,逐值平移);
-- 同步:`set_flag`/`wait_flag`/`pipe_barrier` → `SetFlag`/`WaitFlag<HardEvent::S_MTE2|MTE3_MTE2|MTE2_MTE3|MTE2_V|V_MTE3>`/`PipeBarrier<PIPE_V|PIPE_ALL>`(顺序与事件 ID 逐条平移,含运行时 eventID);`set_atomic_none` → `SetAtomicNone`;`block_idx`/`block_num` → `GetBlockIdx()`/`GetBlockNum()`;
-- 寻址:UB 裸指针布局(`reinterpret_cast<__ubuf__ T*>`) → 同偏移 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造(无 TPipe);UB 标量读 `*(p + i)` → `LocalTensor::GetValue`;GM 行偏移 `(__gm__ T*)p + off` → `GlobalTensor::operator[]` 视图;cossin GM 同一区域按 fp32/Dtype 绑两个 `GlobalTensor` 视图;
-- 旋转核心走 **Level-0**:`head_stride` 行距 repeat、表侧 `src1RepStride=0` 广播、`rot_dim=64` 半窗掩码(`{0xFFFFFFFF, 0}`)与 MroPE 稀疏 lane 掩码均不可折叠进 Level-2 规范 stride/count,故 `vmul`/`vsub`/`vadd`/`vector_dup` → `Mul`/`Sub`/`Add`/`Duplicate`(mask[0]=lo、mask[1]=hi,`BinaryRepeatParams`/dst 步长逐参平移,原逐点 `set_vector_mask` 编排折叠进 mask 实参);
-- 连续 repeat 形态走 **Level-2 包络计数**:`convert_input`/`convert_output`/`vmuls`/`vconv_bf162f32`/`vconv_f322bf16r` → `Cast`/`Muls`,count = repeat × 每 repeat lane 数(块取整包络,尾 lane UB 残留与迁移前一致);
-- 保留的 2 行 raw CCE:入口 `set_mask_norm()` + `set_vector_mask(-1, -1)`(hc_act / gather_sparse_kv_cache 先例)——Level-0 的 `SetMask` 只写掩码值不写掩码模式,此两行把模式钉在 norm,防同核前序内核残留 count 模式;其余全部向量调用均自设自恢复掩码,内核各路径出口掩码态与迁移前一致(末操作恒为 Level-2,自带恢复);
+- 搬运:`__set_dmi_config` 句柄 + 3 参 `copy_gm_to_ubuf`/`copy_ubuf_to_gm` → `DataCopy(Local/Global, DataCopyParams)`(字段一一对应,sid 固化 0;尾批 pos/slot 只改 `blockLen` 字段);`copy_ubuf_to_ubuf` → `DataCopy(Local, Local, DataCopyParams)`(MroPE 合成的后半复制,gap 1/1 随 nBurst=1 为空语义,逐值平移;拷贝在向量 pipe 上读 mask 寄存器,复制前须恢复全窗);
+- 同步:`set_flag`/`wait_flag`/`pipe_barrier` → `SetFlag`/`WaitFlag<HardEvent::S_MTE2|MTE3_MTE2|MTE2_MTE3|MTE2_V|V_MTE3>`/`PipeBarrier<PIPE_V|PIPE_ALL>`(顺序与事件 ID 逐条平移,含运行时 eventID);`set_atomic_none` → `SetAtomicNone`;`block_idx`/`block_num` 现用 CANN 裸名(期间曾改 `GetBlockIdx()`/`GetBlockNum()`,后随裸指针迁移统一回退,int64 语义不变);
+- 寻址:UB 布局最终形态仍为裸指针(`reinterpret_cast<__ubuf__ T*>`,0 基偏移不变)——期间曾改 `LocalTensor(TPosition::VECCALC, addr, size)` 三参构造,后因乒乓数组的运行期 position 触发 `--cce-auto-sync` 回归,恢复裸指针并在每个使用点经 `kernel_macro.h` 的 `UbView(ptr, elems)` 绑编译期 position 视图;UB 标量读保持 `*(p + i)` 裸解引用(载荷与 GetValue 逐位一致、无隐式 pipe 处理,读取次序由批搬入后的覆盖性 `PipeBarrier<PIPE_ALL>` 保证;期间曾绕经 `GetPhyAddr`,现随裸指针迁移回到直接解引用);GM 基址保持裸 `__gm__` 指针,行偏移在使用点经 `GmView(p + off)` 绑视图;cossin GM 同一区域按 fp32/Dtype 各持一个裸 `__gm__` 指针;
+- 旋转核心走 **Level-0**:`head_stride` 行距 repeat、表侧 `src1RepStride=0` 广播、`rot_dim=64` 半窗掩码(`{0xFFFFFFFF, 0}`)与 MroPE 稀疏 lane 掩码均不可折叠进 Level-2 规范 stride/count,故 `vmul`/`vsub`/`vadd`/`vector_dup` → `Mul`/`Sub`/`Add`/`Duplicate`(mask[0]=lo、mask[1]=hi,`BinaryRepeatParams`/dst 步长逐参平移);mask 发射为「组入口 `set_vector_mask` pin 一次窗口 + 组内调用 `isSetMask=false` 读寄存器 + 组尾恢复全窗」的 Level-0 false 形态(MroPE 三个掩码组、半旋转 `rotMask` 组与全窗乘法组各一套),不再逐调用发射掩码编排;
+- 连续 repeat 形态同为 Level-0 `isSetMask=false`(mask 实参加入口 pin 的全窗值):`convert_input`/`convert_output`/`vmuls`/`vconv_bf162f32`/`vconv_f322bf16r` → `Cast`/`Muls`,repeat = 原包络的 repeat 数(每 repeat 64/128 lane,块取整包络,尾 lane UB 残留与迁移前一致);
+- 保留的 2 行 raw CCE:入口 `set_mask_norm()` + `set_vector_mask(-1, -1)`(hc_act / gather_sparse_kv_cache 先例)——Level-0 的 `SetMask` 只写掩码值不写掩码模式,此两行把模式钉在 norm,并把全窗值 pin 进寄存器供全部 `isSetMask=false` 调用读取,防同核前序内核残留 count 模式;各掩码组退出前恢复全窗,内核各路径出口掩码态为 (norm, 全窗);
 - 本内核无 `vsin`/`vcos` 三角函数指令:RoPE 由 host 预计算 cos/sin 表驱动,内核只做查表 + 乘加,故 AscendC 的 `Sin`/`Cos`(vec_unary) 无迁移触点;
-- `ROPEANDCACHE_FUNC_DEFINE` 入口宏、内核签名、`__DAV_C220_VEC__` 守卫与 `#else` 空桩保持原样。
+- `ROPEANDCACHE_FUNC_DEFINE` 入口宏、内核签名、`__DAV_C220_VEC__ || __DAV_C310_VEC__` 双架构守卫(CANN dual-arch 形态)与 `#else` 空桩保持原样。
 
 ### 测试参考
 
@@ -127,7 +127,7 @@ inout、kCache、vCache 三者必须同为 `float16_t` 或 `bfloat16_t`;cossin �
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-[csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 在 kernel 主体入口处以标量偏移累进方式运行期排布全部 UB 缓冲(无独立 Init 成员缓冲):Q/K/V 与 cos/sin 暂存按 `PINGPONG_BUF_NUM=2` 组乒乓(事件 0/1),fp32 工作区随后,剩余空间整段留作 position/slot_mapping 分批暂存区,批大小 `iter_posslot_num` 由剩余空间自适应。本算子为纯向量核,仅使用 UB,硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB([csrc/kernels/kernel_macro.h](../../../csrc/kernels/kernel_macro.h) 的 `UB_SIZE`)。dtype 记法:`Dtype` 为 inout 模板实参(fp16/bf16,均 2B),UB 布局与 dtype 无关,不按 dtype 分列;模板布尔 `COSSIN_FP32` 的 true 分支(默认,FP32 cossin)与 legacy bf16 往返路径共用同一布局(条件 `COSSIN_FP32 || is_bf16`),legacy fp16 走更小的直接计算布局(见要点)。典型配置取 MroPE 回归用例的 Qwen3-VL-8B 形状([tests/kernels/test_rope_and_cache.py](../../../tests/kernels/test_rope_and_cache.py)):numHeads=8、numKvHeads=2、headDim=rotDim=128、blockSize=128、bf16;两列分别为标准单路 RoPE(pos_dim=1)与 MroPE 三路(pos_dim=3,即 Qwen3-VL-8B 实际形态),占用差异仅来自位置模式。
+[csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 的 `rope_and_cache` 在 kernel 主体入口处以标量偏移累进方式运行期排布全部 UB 缓冲(无独立 Init 成员缓冲):Q/K/V 与 cos/sin 暂存按 `PINGPONG_BUF_NUM=2` 组乒乓(事件 0/1),fp32 工作区随后,剩余空间整段留作 position/slot_mapping 分批暂存区,批大小 `iter_posslot_num` 由剩余空间自适应。本算子为纯向量核,仅使用 UB,硬件容量基准(910B/dav C220,NpuArch 2201):UB 192KB([csrc/kernels/kernel_param.h](../../../csrc/kernels/kernel_param.h) 的 `UB_SIZE`)。dtype 记法:`Dtype` 为 inout 模板实参(fp16/bf16,均 2B),UB 布局与 dtype 无关,不按 dtype 分列;模板布尔 `COSSIN_FP32` 的 true 分支(默认,FP32 cossin)与 legacy bf16 往返路径共用同一布局(条件 `COSSIN_FP32 || is_bf16`),legacy fp16 走更小的直接计算布局(见要点)。典型配置取 MroPE 回归用例的 Qwen3-VL-8B 形状([tests/kernels/test_rope_and_cache.py](../../../tests/kernels/test_rope_and_cache.py)):numHeads=8、numKvHeads=2、headDim=rotDim=128、blockSize=128、bf16;两列分别为标准单路 RoPE(pos_dim=1)与 MroPE 三路(pos_dim=3,即 Qwen3-VL-8B 实际形态),占用差异仅来自位置模式。
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 单路占用(B) | MroPE 占用(B) |
 | --- | --- | --- | --- | --- | --- | --- |

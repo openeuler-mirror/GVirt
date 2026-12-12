@@ -30,7 +30,7 @@ group_matmul_##dtype(x, ws, z, deqScales, counts, n, kN, kK, m0, n0, k0,
 | transpose | 标量 | - | bool | 权重是否 `[kK, kN]` 转置存储 |
 | swizzle | 标量 | - | uint64 | tile 遍历 swizzle（host 传 `rt.defaultMatmulSwizzle`，`csrc/op.cpp` 的 `XliteOpGroupMatmul`，关键字 `rt.defaultMatmulSwizzle`） |
 
-Python 调用方式（`tests/kernels/test_group_matmul.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, []`；`tests/kernels/test_group_matmul_int8.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(rt, x, weights, deq_scales_fixpipe`）：
+Python 调用方式（`tests/kernels/test_group_matmul.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(runtime, x, weights, []`；`tests/kernels/test_group_matmul_int8.py` 的 `group_matmul(...)` 调用示例，关键字 `group_matmul(runtime, x, weights, deq_scales_fixpipe`）：
 
 ```python
 group_matmul(rt, x, weights, deq_scales, counts, start, end, out_dim, in_dim, z, weight_nz, transpose)
@@ -50,6 +50,8 @@ group_matmul(rt, x, weights, deq_scales, counts, start, end, out_dim, in_dim, z,
 
 dtype 分派在 `csrc/op.cpp` 的 `XliteOpGroupMatmul`（dtype 分派链）：`in.dtype == INT8 && weightDtype == INT8 && output FP16` 走 int8；`in.dtype == INT4 && weightDtype == INT4 && output FP16` 走 int4。W4A8 场景 Python 侧把 int32 容器的激活与权重 View 成 INT4（`csrc/_C.cpp` 的 `GroupMatmul`：激活关键字 `_in.View(INT4`；权重关键字 `weightDtype = INT4`）。
 
+int4 路径在 A5（Ascend950PR，dav-c310，`__NPU_ARCH__` 3510）上整体编译裁剪：CANN 的 LoadData 2dv2 拒绝 int4b_t（`dav_3510/kernel_operator_mm_impl.h` 把 L1→L0A/L0B 加载类型 static_assert 限定为 uint8/int8/uint16/int16/half/bf16/float/int32/uint32），故 `csrc/kernels/group_matmul_int4b_t.cpp` 的 TU 以 `__DAV_C310__` 门控编译为空、`aclrtlaunch_group_matmul_int4b_t` 符号不存在；`CMakeLists.txt` 对 `SOC_VERSION ^Ascend950` 定义 `XLITE_DISABLE_INT4_MATMUL`，`csrc/op.cpp` 的 `XliteOpGroupMatmul` 据此把 INT4 分派分支编译裁剪，A5 上 INT4 请求在运行时落入 "not supported" 报错（W4A8 MSD 流水随之整体不可用，待 A5 原生 4bit 加载路径落地后移除该门控）。910B（dav C220）不受影响。
+
 ## 实现原理
 
 ### 整体结构：GroupMatmul + 共享 GroupTileWalker
@@ -58,8 +60,8 @@ dtype 分派在 `csrc/op.cpp` 的 `XliteOpGroupMatmul`（dtype 分派链）：`i
 
 1. `GroupMatmul::Init(m0, n0, k0, hasDeqScale, transpose, nz, swizzle)`——先在本地解析 tiling（与 `Matmul::Init` 的解析逻辑人为保持一致：`MATMUL_M0_N0_K0_DEFAULT_VALUE` 哨兵 → m0=128 / n0=256 / k0=128×8÷dtypeBits，单次 Mmad 的 K 量程；hasDeqScale 时 n0 钳到 256；group_matmul 不支持 bias，故不镜像 hasBias 钳位），再把解析后的显式值传给 `subOp.Init(..., /*hasBias=*/false, ...)` 并存入成员作 walker 种子——walker 在 TaskTilesInit 之前就要算 tile 数，必须用有效网格播种；subOp 收到的是显式值，`Matmul::Init` 内部的哨兵解析对 group 路径不再触发，两侧网格由构造保证一致（`BeginExpert` 中 `assert(tiles == w.tiles)` 为该契约兜底）；
 2. `SetFlags()` 一次性建立全部事件旗标（`csrc/kernels/matmul.h` 的 `Matmul::SetFlags`）；
-3. `GroupMatmul::RunTiles`：`w.Begin(counts, n, startIdx, endIdx, GetBlockIdx(), m0, n0, kN, int4Packed)` 播种后 `while (w.NextExpert()) { BeginExpert(w, ...); while (w.NextTile()) subOp.RunTileByIdx(w.idx); }`（standalone 内建循环，无任何跨核调用）：
-   - `GroupTileWalker::NextExpert` 从 GM 读 `kM = counts[i]`（int4Packed 时翻倍）；`kM <= 0` 的专家直接跳过；计算 `nLoop = ceil(kN/n0)`、`tiles = ceil(kM/m0) * nLoop`、`cursor = (blockIdx + blockNum - coreOffset) % blockNum`。前一专家的 close-out（再次调用时执行且仅执行一次）：`coreOffset = (coreOffset + tiles) % blockNum`、`off += kM`、`i++`——成功迭代返回时 `w.i` 仍指向当前专家（消费方用它做间接寻址），索引步进由 close-out 承担；
+3. `GroupMatmul::RunTiles`：`w.Begin(counts, n, startIdx, endIdx, block_idx, m0, n0, kN, int4Packed, /*swizzle=*/0)` 播种后 `while (w.NextExpert()) { BeginExpert(w, ...); while (w.NextTile()) subOp.RunTileByIdx(w.idx); }`（standalone 内建循环，无任何跨核调用；`Begin` 的 walkBlockIdx 实参取裸块几何 `block_idx`，walker 内部 `blockNum = block_num`——MIX 启动时两侧取同一原始块计数）：
+   - `GroupTileWalker::NextExpert` 从 GM 读 `kM = counts[i]`（int4Packed 时翻倍）；`kM <= 0` 的专家直接跳过；计算 `nLoop = ceil(kN/n0)`、`mLoop = ceil(kM/m0)`、`tiles = mLoop * nLoop`、`cursor = (walkBlockIdx + blockNum - coreOffset) % blockNum`。前一专家的 close-out（再次调用时执行且仅执行一次）：`coreOffset = (coreOffset + tiles) % blockNum`、`off += kM`、`i++`——成功迭代返回时 `w.i` 仍指向当前专家（消费方用它做间接寻址），索引步进由 close-out 承担；
    - `GroupMatmul::BeginExpert` 按 `w.i` 从 `ws`/`deqScales` 指针数组间接取权重/scale 地址，计算 `xOffBytes = w.off * kK * dtypeBits/8`、`zOffBytes = w.off * kN * sizeof(OutDtype)`，`subOp.TaskTilesInit(x + xOffBytes, weight, z + zOffBytes, nullptr, deqScale, w.kM, kN, kK)` 绑定本专家；融合 MIX 壳不进此内建循环——它自行 `BeginExpert` + tile 循环，每 tile `RunTileByIdx` 后显式 `SetC2VFlag()`（`CrossCoreSetFlag<0x2, PIPE_FIX>(C2V_CROSS_CORE_FLAG)`，挂 FIX 管队列、骑 CopyToGm 之后，set(N) 恒在 RunTileByIdx(N) 之后、RunTileByIdx(N+1) 之前，供融合核 AIV 镜像消费）；
 4. 所有专家完成后统一 `WaitFlags()`。
 
@@ -75,7 +77,7 @@ W4A8 的完整流水分三级（见 `tests/kernels/test_group_matmul_int4.py` �
 2. 本算子（int4 变体）：per-expert `(low4|high4) [2c, k] x W_int4` → INT32 L0C → fixpipe `VDEQF16` 乘 per-channel deq_scale → FP16 `[2c, n]`（行交错）。kernel 内 `kM = 2 * counts[i]`（`csrc/kernels/group_tile_walker.h` 的 `GroupTileWalker::NextExpert`，关键字 `kM *= 2`，由 `Begin` 的 `int4Packed` 入参启用）、`off` 按翻倍后的 kM 累加，保证 low/high 行与输出行一一交错对齐；
 3. `msd_merge_dequant`：`(y_high*16 + y_low + scale_bias) * per_token_scale` 合并为 BF16 `[m, n]`，其中 `scale_bias = 8 * sum_k(W[k,col] * deq_scale[col])` 补偿 low4 的 -8 偏移。
 
-int4 的搬运细节（在 matmul.h/kernel_macro.h 中）：`dtypeBits=4` 使 `kBlockSize=64`、`nBlockSize`（transpose）=64；`CopyGmToL1Nd2Nz` 对 int4 折半 srcDValue/dValue（`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`）；B 转置路径 `CopyToL0BTCol` 以 `LoadDataWithTranspose` 32x32x1B 分形、dstGap=3 解包（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。
+int4 的搬运细节（在 matmul.h/kernel_macro.h 中）：`dtypeBits=4` 使 `kBlockSize=64`、`nBlockSize`（transpose）=64；`CopyGmToL1Nd2Nz` 对 int4 折半 srcDValue/dValue（`csrc/kernels/kernel_macro.h` 的 `CopyGmToL1Nd2Nz`，关键字 `srcDValue / 2`）；B 转置路径 `CopyToL0BTCol` 以 `LoadDataWithTranspose` 32x32x1B 分形、dstGap=3 解包（`csrc/kernels/kernel_macro.h` 的 `CopyToL0BTCol`，关键字 `LoadDataWithTranspose`）。A5（dav-c310）上 int4 变体被整体编译裁剪，运行时报 "not supported"（见「支持的数据类型」）。
 
 ### 反量化（deqScale）
 

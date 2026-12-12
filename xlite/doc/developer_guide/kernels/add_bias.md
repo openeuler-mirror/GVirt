@@ -34,8 +34,9 @@ Python 调用方式（`tests/kernels/test_add_bias.py` 的 `add_bias(rt, z, bias
 
 1. `Init`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Init`）：设置 x/y/z 的 GlobalTensor；`rowNum = xNumel / yNumel`；分配输入队列 `queInX`（双缓冲 BUFFER_NUM=2）与输出队列 `queOutZ`（双缓冲）；bias 所在的 `yBuf`、以及非 float 时的 fp32 辅助缓冲 `yFp32Buf/xFp32Buf/zFp32Buf`（各 yNumel 个元素，VECCALC 位置）。
 2. `Process`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Process`）：
-   - 一次性将 bias 从 GM 拷入 UB（`DataCopy`，长度按 32B 块取整：`ROUND_UP(yNumel * sizeof(T), BLOCK_SIZE) / sizeof(T)`），`PipeBarrier<PIPE_ALL>` 后把 bias 升精度为 float32（非 float 时 `Cast(..., CAST_NONE, yNumel)`），此后 bias 以 fp32 形式常驻 UB，供所有行复用；
-   - 主循环 `for (loop = GetBlockIdx(); loop < rowNum; loop += GetBlockNum())`：行间由多 block 并行（block 间步长 GetBlockNum()），每行执行 CopyIn → Compute → CopyOut 三段。
+   - 入口先 `set_mask_norm()` 并（经 `ASCEND_IS_NOT_AIC` 守卫）`set_vector_mask((uint64_t)-1, (uint64_t)-1)` 把掩码模式与寄存器窗口钉死为 norm + 全 1 位掩码，`Compute` 里的 Level-0 `isSetMask=false` 向量调用直接读该满窗，不再逐调用发射 mask 状态；
+   - 一次性将 bias 从 GM 拷入 UB（`DataCopy`，长度按 32B 块取整：`ROUND_UP(yNumel * sizeof(T), BLOCK_SIZE) / sizeof(T)`），`PipeBarrier<PIPE_ALL>` 后把 bias 升精度为 float32（非 float 时 `Cast(..., CAST_NONE, yNumel)`，一次性 count 形态、其 mask dance 自恢复），此后 bias 以 fp32 形式常驻 UB，供所有行复用；
+   - 主循环 `for (loop = block_idx; loop < rowNum; loop += block_num)`：行间由多 block 并行（block 间步长 block_num），每行执行 CopyIn → Compute → CopyOut 三段。
 
 ### 分块与流水
 
@@ -46,8 +47,10 @@ Python 调用方式（`tests/kernels/test_add_bias.py` 的 `add_bias(rt, z, bias
 
 ### 计算步骤（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Compute`，关键字 `Cast` / `Add`）
 
-- float：`Add(zLocal, xLocal, yFp32Local, yNumel)` 直接在原 dtype 上逐元素加；
-- fp16/bf16：`Cast` x → fp32（CAST_NONE）→ `Add` fp32 加 bias（fp32）→ `Cast` 结果回原 dtype（CAST_RINT，四舍五入到偶数），即"升精度计算、舍入写回"。
+`Compute` 内 yNumel 拆为 `fullRep = yNumel / 64` 次满窗 repeat + 可选 `tail = yNumel % 64` 尾段，主体走 Level-0 `isSetMask=false` 形式（`fullMask` 位图 + repeat 计数，读入口钉住的满窗）：整数 repeat 段**每次一条调用**完成（`repeatTimes` 为 uint8_t 指令字段，`assert(fullRep <= VECTOR_MAX_REPEAT)` 超限即断言失败，杜绝静默截断）；尾段保持 count 形态（精确覆盖 tail 个 lane、调用自带 mask dance），保证 yNumel 非 64 对齐时不越过 yNumel 写入相邻队列槽位。
+
+- float：`Add<float, false>(zLocal, xLocal, yFp32Local, fullMask, fullRep, ...)` 直接在原 dtype 上逐元素加（尾段 count 形态 `Add`）；
+- fp16/bf16：`Cast` x → fp32（CAST_NONE）→ `Add` fp32 加 bias（fp32）→ `Cast` 结果回原 dtype（CAST_RINT，四舍五入到偶数），即"升精度计算、舍入写回"——三步主体均为 Level-0 满窗 repeat 形态，尾段各补一条 count 形态调用。
 
 ### 与 add kernel 的差异
 
@@ -60,7 +63,7 @@ add_bias 每行复用同一 bias 向量，因此 bias 只搬运/转换一次；�
 
 ### 片上缓冲分配与占用汇总（AIV UB）
 
-`KernelAddBias::Init`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Init`）经 Ascend C 的 `TPipe::InitBuffer` 统一分配全部 UB：输入队列 `queInX` 与输出队列 `queOutZ` 各双缓冲（BUFFER_NUM=2），bias 常驻的 `yBuf` 与非 float 路径的三个 fp32 辅助缓冲 `yFp32Buf`/`xFp32Buf`/`zFp32Buf` 单份（VECCALC 位置），框架按 `yNumel*sizeof(T)` 申请每个槽位。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：T 为 x/y/z 元素类型，实例化 fp16/bf16（2B）与 float（4B）两档——非 float 路径多出三份 fp32 辅助缓冲，占用差异由此而来，下表给两列。典型配置：测试基准每行 yNumel=HIDDEN_SIZE=7168（`tests/kernels/test_add_bias.py`，每次处理元素数 7168），单行整体处理、行内不分块。
+`KernelAddBias::Init`（`csrc/kernels/add_bias.h` 的 `KernelAddBias::Init`）经 Ascend C 的 `TPipe::InitBuffer` 统一分配全部 UB：输入队列 `queInX` 与输出队列 `queOutZ` 各双缓冲（BUFFER_NUM=2），bias 常驻的 `yBuf` 与非 float 路径的三个 fp32 辅助缓冲 `yFp32Buf`/`xFp32Buf`/`zFp32Buf` 单份（VECCALC 位置），框架按 `yNumel*sizeof(T)` 申请每个槽位。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`）；无 L1/L0A/L0B/L0C 占用。dtype 记法：T 为 x/y/z 元素类型，实例化 fp16/bf16（2B）与 float（4B）两档——非 float 路径多出三份 fp32 辅助缓冲，占用差异由此而来，下表给两列。典型配置：测试基准每行 yNumel=HIDDEN_SIZE=7168（`tests/kernels/test_add_bias.py`，每次处理元素数 7168），单行整体处理、行内不分块。
 
 **AIV UB（容量 192KB）**
 

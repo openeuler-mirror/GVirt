@@ -96,8 +96,8 @@ output  = sv_out / new_sum
 要点:
 
 - **首 tile 快路径**:`isFirstKvTile` 时直接把 sv/max/sum 拷到 output/lastMax/lastSum,无归并(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,关键字 `isFirstKvTile`)。注意 AIV 用的 `actualCalcSoftmaxLen = cachedLen + queryTaskStart + 1 - kvOffset`(clip 到 kvLen),行内 causal 位置在此长度内由 softmax 的 maskOff 机制处理。
-- **精度**:sv 以 fp32 参与归并(`vconv_*2f32`),scale/sum 全程 fp32,最后 `vconv_f322*` 回写;由于每次 update 都除以 new_sum,数值上等价于全局 softmax。
-- **归一化时机**:非首 tile 的 update 每步都除 new_sum(而非最后一步才除,见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,关键字 `vadd(newSumUb`),这样 output 始终保持归一化形态,lastSum/lastMax 记录未归一化的统计量。
+- **精度**:sv 经 `ConvertInput` 升 fp32 参与归并,scale/sum 全程 fp32,最后 `ConvertOutput` 舍回 dtype;由于每次 update 都除以 new_sum,数值上等价于全局 softmax。
+- **归一化时机**:非首 tile 的 update 每步都除 new_sum(而非最后一步才除,见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,关键字 `Add<float, false>(newSumLt`,这样 output 始终保持归一化形态,lastSum/lastMax 记录未归一化的统计量。
 
 ### 跨核 RingSync
 
@@ -120,7 +120,7 @@ output  = sv_out / new_sum
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-本算子是混合核(1 个 AIC + 2 个 AIV subblock),AIC 与 AIV 两级各自排布。AIC 侧与 attention 共用 `AicHelper`(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`):L1 上 `l1aBuf`(A1)/`l1bBuf`(B1)连续累进、各两份乒乓;L0A/L0B/L0C 物理独立、各从偏移 0 起排,`l0aBuf[1]` 置于 `l0aSvBytes` 偏移(QK 的 Q 固定 buf0,SV 阶段 buf0/buf1 乒乓,两阶段顺序执行复用同一 64KB)。AIV 侧无 Init 静态布局,同一任务循环内两个函数先后执行、各自在入口从偏移 0 排布 UB、退出即释放:softmax 段用 `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`),update 段用 `RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`),UB 峰值取两段较大者(softmax 段)。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`),每 subblock 一份独立 UB。
+本算子是混合核(1 个 AIC + 2 个 AIV subblock),AIC 与 AIV 两级各自排布。AIC 侧与 attention 共用 `AicHelper`(`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init`):L1 上 `l1aBuf`(A1)/`l1bBuf`(B1)连续累进、各两份乒乓;L0A/L0B/L0C 物理独立、各从偏移 0 起排,`l0aBuf[1]` 置于 `l0aSvBytes` 偏移(QK 的 Q 固定 buf0,SV 阶段 buf0/buf1 乒乓,两阶段顺序执行复用同一 64KB)。AIV 侧无 Init 静态布局,同一任务循环内两个函数先后执行、各自在入口从偏移 0 排布 UB、退出即释放:softmax 段用 `RunAivSoftmaxPingPong`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`),update 段用 `RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`),UB 峰值取两段较大者(softmax 段)。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`),每 subblock 一份独立 UB。
 
 dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例化均为 2B,占用与 dtype 无关,下表只给单占用列。典型配置取 llama_7B_TP1 的 MHA:nHeads=nKVHeads=32、headSize=128、blockSize=128,flash 特有参数取满 KV tile `tileSizeOfCachedKV=8192`(`MAX_KV_TILE_SIZE`,auto-tuner 默认);`AicHelper` 布局只依赖 headSize/blockSize/`XLITE_MAX_M0`/dtype,与 nHeads/nKVHeads/tileSizeOfCachedKV 无关,`cubeKvTile` 维持 128 不收缩。AIV softmax 段按满 tile 计(`outN = ROUND_UP(8192, 128) = 8192`;flash 调用下 `topK/swaSegWidth/attnSink` 均关闭、相关槽位不分配,`saveMaxSum=true` 使 `maxOut`/`sumOut` 槽位启用);update 段按 headSize=128 计。
 
@@ -205,6 +205,6 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例
 **有意保留的 CCE 表面**:
 
 - `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
-- `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);AIC 侧 `dbg_printf` 中既有的 `GetBlockIdx()` 为迁移前调试代码(AIC 上与裸值等价),保持原样;
+- `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);AIC 侧 `dbg_printf` 现已换用裸 `block_idx`;
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(flash_cxa/flash_mla_v2 等同款保留面);
 - `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。
