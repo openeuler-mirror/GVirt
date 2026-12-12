@@ -223,23 +223,27 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
 // (XliteOpGatherSparseKVCache -> XliteOpMLAV2 dense) otherwise (small
 // batches below XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD / fused-ineligible
 // geometry). Allocates both routes' workspaces from the runtime pool.
+// INT8 caches use the serial gather/dequant + BF16 MLA route.
 // Routing contract: exactly one caller, model.cpp's ForwardAttnMLAV2.
 void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache,
                       XTensor &peCache, XTensor &topkIndices, XTensor &blockTables,
                       XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
                       XTensor &oAbsorb, uint32_t numQueryTokens, uint32_t batch, uint32_t indexTopK,
                       uint32_t nHeads, uint32_t ropeHeadDim, uint32_t kvLoraRank, uint32_t nKvHeads,
-                      uint32_t blockSize, uint32_t maxQueryLen, float scale);
-// MLA attention without gather: paged XliteOpMLAV2 when the whole cached KV
+                      uint32_t blockSize, uint32_t maxQueryLen, float scale,
+                      const XTensor &kScaleCache = XTensor());
+// MLA attention without Top-K gather: paged XliteOpMLAV2 when the whole cached KV
 // fits one tile (maxSeqLen <= tileSizeOfCachedKV), flash (XliteOpFlashMLAV2)
 // otherwise. topkIndices stays an optional sparse mask on both routes.
+// INT8 caches are expanded into a BF16 cache shared by each request's queries.
 // Routing contract: exactly one caller, model.cpp's ForwardAttnMLAV2.
 void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,
                 XTensor &oAbsorb, XTensor &sync, XTensor &queryStartLoc, XTensor &queryLens,
                 XTensor &cachedLens, XTensor &blockTables, uint32_t topkWidth,
                 const XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
                 uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t maxSeqLen,
-                uint32_t numQueryTokens, uint32_t tileSizeOfCachedKV, float scale);
+                uint32_t numQueryTokens, uint32_t tileSizeOfCachedKV, float scale,
+                const XTensor &kScaleCache = XTensor());
 void XliteOpAddBias(XRuntime &rt, XTensor &input, XTensor &weight, XTensor &output);
 void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor &norm,
                           float normEps, XTensor &out, const XTensor &normBias = XTensor());

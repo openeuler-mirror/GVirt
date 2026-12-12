@@ -1047,7 +1047,11 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
             const bool isKda = layerTypes[i] == XMODEL_LAYER_ATTN_LINEAR;
             _kv[i].resize(isKda ? 2 : 4);
         } else if (c.attnType == XMODEL_ATTN_DSA) {
-            _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 4 : 3);
+            if (i < c.sfaC8Mask.size() && c.sfaC8Mask[i]) {
+                _kv[i].resize(5);
+            } else {
+                _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 4 : 3);
+            }
         } else if (c.attnType == XMODEL_ATTN_CXA) {
             // LI-C8 layers carry vllm's fp16 indexer-k scale pool as a 6th slot.
             _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 6 : 5);
@@ -5193,6 +5197,7 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_rw("index_rope_interleaved", &XModelConfig::indexRopeInterleaved)
         .def_rw("index_full_mask", &XModelConfig::indexFullMask)
         .def_rw("index_c8_mask", &XModelConfig::indexC8Mask)
+        .def_rw("sfa_c8_mask", &XModelConfig::sfaC8Mask)
         .def_rw("enable_dsa_cp", &XModelConfig::enableDsaCp)
         .def_rw("linear_num_k_heads", &XModelConfig::linearNumKHeads)
         .def_rw("linear_num_v_heads", &XModelConfig::linearNumVHeads)

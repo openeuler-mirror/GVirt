@@ -2057,15 +2057,17 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
                       XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
                       XTensor &oAbsorb, uint32_t numQueryTokens, uint32_t batch, uint32_t indexTopK,
                       uint32_t nHeads, uint32_t ropeHeadDim, uint32_t kvLoraRank, uint32_t nKvHeads,
-                      uint32_t blockSize, uint32_t maxQueryLen, float scale)
+                      uint32_t blockSize, uint32_t maxQueryLen, float scale,
+                      const XTensor &kScaleCache)
 {
+    const bool c8 = kCache.dtype == INT8;
     // maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD is a tautology for large
     // prefill here: ForwardAttnMLAV2 only routes a large prefill into the
     // gather family when the fused kernel is eligible AND the cost model pays
     // (GatherMlaLargePrefillFusedPays), so this arm only distinguishes the
     // small-prefill/decode batch split.
     const bool fused =
-        GatherMlaV2FusedEligible(indexTopK, nHeads, kvLoraRank, ropeHeadDim, blockSize) &&
+        !c8 && GatherMlaV2FusedEligible(indexTopK, nHeads, kvLoraRank, ropeHeadDim, blockSize) &&
         (maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD ||
          batch >= XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD);
     if (fused) {
@@ -2083,15 +2085,14 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
         rt.PutTensor(peDense);
         rt.PutTensor(kDense);
     } else {
-        XTensor &kDense =
-            rt.GetTensor({numQueryTokens, indexTopK, kvLoraRank}, kCache.dtype, DBG_LOC);
-        XTensor &peDense =
-            rt.GetTensor({numQueryTokens, indexTopK, ropeHeadDim}, kCache.dtype, DBG_LOC);
+        const enum XDtype dtype = c8 ? BF16 : kCache.dtype;
+        XTensor &kDense = rt.GetTensor({numQueryTokens, indexTopK, kvLoraRank}, dtype, DBG_LOC);
+        XTensor &peDense = rt.GetTensor({numQueryTokens, indexTopK, ropeHeadDim}, dtype, DBG_LOC);
         XliteOpGatherSparseKVCache(rt, kCache, peCache, blockTables, topkIndices, queryStartLoc,
                                    queryLens, cachedLens, kDense, peDense, batch, indexTopK,
-                                   blockSize, kvLoraRank, ropeHeadDim, nKvHeads);
-        XTensor &qk =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, indexTopK}, kCache.dtype, DBG_LOC);
+                                   blockSize, kvLoraRank, ropeHeadDim, nKvHeads, 1,
+                                   GM_UB_BURST_SIZE, kScaleCache);
+        XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, indexTopK}, dtype, DBG_LOC);
         XliteOpMLAV2(rt, qAbsorb, qr, kDense, peDense, qk, oAbsorb, queryStartLoc, queryLens,
                      cachedLens, blockTables, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
                      indexTopK, scale, 0, XTensor(), /*dense=*/true);
@@ -2101,7 +2102,7 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
     }
 }
 
-// MLA attention without gather (see op.h): paged when the whole cached KV
+// MLA attention without Top-K gather (see op.h): paged when the whole cached KV
 // fits one tile, flash otherwise. Large-DSA chunked prefill reaches the flash
 // route when the fused gather kernel is ineligible or the cost-model walk
 // (maxCachedLen + maxQueryLen/2) stays below the fused break-even (see
@@ -2113,34 +2114,52 @@ void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XT
                 XTensor &cachedLens, XTensor &blockTables, uint32_t topkWidth,
                 const XTensor &topkIndices, uint32_t nHeads, uint32_t ropeHeadDim,
                 uint32_t kvLoraRank, uint32_t blockSize, uint32_t batch, uint32_t maxSeqLen,
-                uint32_t numQueryTokens, uint32_t tileSizeOfCachedKV, float scale)
+                uint32_t numQueryTokens, uint32_t tileSizeOfCachedKV, float scale,
+                const XTensor &kScaleCache)
 {
+    const bool c8 = kCache.dtype == INT8;
+    const enum XDtype dtype = c8 ? BF16 : kCache.dtype;
+    XTensor *k = &kCache;
+    XTensor *pe = &peCache;
+    XTensor noBlockTables;
+    XTensor *table = &blockTables;
+    if (c8) {
+        k = &rt.GetTensor({batch, maxSeqLen, kvLoraRank}, BF16, DBG_LOC);
+        pe = &rt.GetTensor({batch, maxSeqLen, ropeHeadDim}, BF16, DBG_LOC);
+        table = &noBlockTables;
+        XTensor noIndices;
+        XliteOpGatherSparseKVCache(rt, kCache, peCache, blockTables, noIndices, queryStartLoc,
+                                   queryLens, cachedLens, *k, *pe, batch, maxSeqLen, blockSize,
+                                   kvLoraRank, ropeHeadDim, 1, 1, GM_UB_BURST_SIZE, kScaleCache);
+    }
     if (maxSeqLen <= tileSizeOfCachedKV) {
-        XTensor &qk =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, maxSeqLen}, kCache.dtype, DBG_LOC);
-        XliteOpMLAV2(rt, qAbsorb, qr, kCache, peCache, qk, oAbsorb, queryStartLoc, queryLens,
-                     cachedLens, blockTables, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
-                     maxSeqLen, scale, topkWidth, topkIndices, false, true);
+        XTensor &qk = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, maxSeqLen}, dtype, DBG_LOC);
+        XliteOpMLAV2(rt, qAbsorb, qr, *k, *pe, qk, oAbsorb, queryStartLoc, queryLens, cachedLens,
+                     *table, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch, maxSeqLen, scale,
+                     topkWidth, topkIndices, c8, !c8);
         rt.PutTensor(qk);
     } else {
         XTensor &qk =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, tileSizeOfCachedKV}, kCache.dtype, DBG_LOC);
-        XTensor &sv =
-            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, kvLoraRank}, kCache.dtype, DBG_LOC);
+            rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, tileSizeOfCachedKV}, dtype, DBG_LOC);
+        XTensor &sv = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, kvLoraRank}, dtype, DBG_LOC);
         XTensor &max = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
         XTensor &sum = rt.GetTensor({rt.aivNum * XLITE_MAX_M0 * 2}, FP32, DBG_LOC);
         XTensor &lastMax = rt.GetTensor({numQueryTokens, nHeads}, FP32, DBG_LOC);
         XTensor &lastSum = rt.GetTensor({numQueryTokens, nHeads}, FP32, DBG_LOC);
-        XliteOpFlashMLAV2(rt, qAbsorb, qr, kCache, peCache, qk, sv, max, sum, lastMax, lastSum,
-                          sync, oAbsorb, queryStartLoc, queryLens, cachedLens, blockTables, nHeads,
+        XliteOpFlashMLAV2(rt, qAbsorb, qr, *k, *pe, qk, sv, max, sum, lastMax, lastSum, sync,
+                          oAbsorb, queryStartLoc, queryLens, cachedLens, *table, nHeads,
                           ropeHeadDim, kvLoraRank, blockSize, batch, scale, tileSizeOfCachedKV,
-                          topkWidth, topkIndices, false);
+                          topkWidth, topkIndices, c8);
         rt.PutTensor(lastSum);
         rt.PutTensor(lastMax);
         rt.PutTensor(sum);
         rt.PutTensor(max);
         rt.PutTensor(sv);
         rt.PutTensor(qk);
+    }
+    if (c8) {
+        rt.PutTensor(*pe);
+        rt.PutTensor(*k);
     }
 }
 
