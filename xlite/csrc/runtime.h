@@ -121,7 +121,6 @@ struct ForwardTask {
     std::vector<std::vector<XTensor>> kvCache;
     std::vector<XTensor> deepstackInputEmbeds;
     std::vector<XTensor> freqsCis;
-    XTensor freqsCisSingle;
     XTensor inputIds;
     XTensor indices;
     XTensor output;

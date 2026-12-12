@@ -126,12 +126,12 @@ public:
                                    const std::optional<at::Tensor> &inputIds);
     void ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
                                    std::vector<std::vector<at::Tensor>> &kvCache,
-                                   at::Tensor &freqsCis, at::Tensor &output, uint64_t currStream,
-                                   std::vector<at::Tensor> &deepstackInput,
+                                   std::vector<at::Tensor> &freqsCis, at::Tensor &output,
+                                   uint64_t currStream, std::vector<at::Tensor> &deepstackInput,
                                    const std::optional<at::Tensor> &inputIds);
     void ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
                                    std::vector<std::vector<at::Tensor>> &kvCache,
-                                   at::Tensor &freqsCis, at::Tensor &output,
+                                   std::vector<at::Tensor> &freqsCis, at::Tensor &output,
                                    std::vector<at::Tensor> &auxOutputs, uint64_t currStream,
                                    std::vector<at::Tensor> &deepstackInput,
                                    const std::optional<at::Tensor> &inputIds);
@@ -325,8 +325,9 @@ private:
                              at::Tensor &output, uint64_t currStream);
     void ForwardWithInputsEmbeds(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
                                  std::vector<std::vector<at::Tensor>> &kvCache,
-                                 at::Tensor &freqsCis, at::Tensor &output, uint64_t currStream,
-                                 std::vector<at::Tensor> &deepstackInput, at::Tensor &inputIds);
+                                 std::vector<at::Tensor> &freqsCis, at::Tensor &output,
+                                 uint64_t currStream, std::vector<at::Tensor> &deepstackInput,
+                                 at::Tensor &inputIds);
     void EnsureForwardHandlers(XRuntime &rt);
     void InitMatmulWeight(const std::string &name, std::vector<at::Tensor> &w,
                           std::vector<at::Tensor> &iScale, std::vector<at::Tensor> &iOffset,
@@ -1301,7 +1302,7 @@ void _CModel::ForwardAndGetLogitsV2(XRuntime &rt, at::Tensor &input, CModelAttnM
 
 void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
                                         std::vector<std::vector<at::Tensor>> &kvCache,
-                                        at::Tensor &freqsCis, at::Tensor &output,
+                                        std::vector<at::Tensor> &freqsCis, at::Tensor &output,
                                         uint64_t currStream,
                                         std::vector<at::Tensor> &deepstackInput,
                                         const std::optional<at::Tensor> &inputIds)
@@ -1332,7 +1333,7 @@ void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelA
 
 void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
                                         std::vector<std::vector<at::Tensor>> &kvCache,
-                                        at::Tensor &freqsCis, at::Tensor &output,
+                                        std::vector<at::Tensor> &freqsCis, at::Tensor &output,
                                         std::vector<at::Tensor> &auxOutputs, uint64_t currStream,
                                         std::vector<at::Tensor> &deepstackInput,
                                         const std::optional<at::Tensor> &inputIds)
@@ -1506,16 +1507,20 @@ void _CModel::ForwardAndGetLogitsV1(XRuntime &rt, at::Tensor &input, CModelAttnM
 
 void _CModel::ForwardWithInputsEmbeds(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
                                       std::vector<std::vector<at::Tensor>> &kvCache,
-                                      at::Tensor &freqsCis, at::Tensor &output, uint64_t currStream,
-                                      std::vector<at::Tensor> &deepstackInput, at::Tensor &inputIds)
+                                      std::vector<at::Tensor> &freqsCis, at::Tensor &output,
+                                      uint64_t currStream, std::vector<at::Tensor> &deepstackInput,
+                                      at::Tensor &inputIds)
 {
     XModelAttnMeta _attnMeta;
-    XTensor _input, _output, _freqsCis, _inputIds;
+    XTensor _input, _output, _inputIds;
+    std::vector<XTensor> _freqsCis(freqsCis.size());
     aclrtStream currAclStream = nullptr;
 
     InitXTensor(_input, input, DBG_LOC);
     InitXTensor(_output, output, DBG_LOC);
-    InitXTensor(_freqsCis, freqsCis, DBG_LOC);
+    for (size_t i = 0; i < freqsCis.size(); i++) {
+        InitXTensor(_freqsCis[i], freqsCis[i], DBG_LOC);
+    }
     InitOptionalXTensor(_inputIds, inputIds, DBG_LOC);
 
     if (kvCache.size() != _kv.size()) {
@@ -1564,7 +1569,7 @@ void _CModel::ForwardWithInputsEmbeds(XRuntime &rt, at::Tensor &input, XModelAtt
         task.attnMeta = attnMeta;
         task.kvCache = _kv;
         task.deepstackInputEmbeds = _deepstackInputEmbeds;
-        task.freqsCisSingle = _freqsCis;
+        task.freqsCis = _freqsCis;
         task.inputIds = _inputIds;
         task.auxOutputs = _model->StealAuxOutputs();
         EnsureForwardHandlers(rt);
@@ -1620,7 +1625,10 @@ void _CModel::ForwardWithInputsEmbedsV1(XRuntime &rt, at::Tensor &input, CModelA
     _attnMeta.blockTablesCpu = attnMeta.blockTablesList;
     InitXTensor(_attnMeta.position, attnMeta.positions, DBG_LOC, /*allowPitched=*/true);
     at::Tensor ids = inputIds.value_or(at::Tensor());
-    ForwardWithInputsEmbeds(rt, input, _attnMeta, kvCache, freqsCis, output, currStream,
+    // V1 contract keeps a single shared rope table; the shared entry point takes the
+    // per-layer vector and broadcasts a one-table vector to every layer.
+    std::vector<at::Tensor> freqsVec = {freqsCis};
+    ForwardWithInputsEmbeds(rt, input, _attnMeta, kvCache, freqsVec, output, currStream,
                             deepstackInput, ids);
 }
 
@@ -4733,8 +4741,8 @@ static void model_forward_and_get_logits_v2(const c10::intrusive_ptr<_CModel> &s
 static void model_forward_with_inputs_embeds_v2(
     const c10::intrusive_ptr<_CModel> &self, const c10::intrusive_ptr<RuntimeHolder> &rt,
     at::Tensor input, const c10::intrusive_ptr<CModelAttnMetaV2> &attnMeta,
-    std::vector<std::vector<at::Tensor>> kvCache, at::Tensor freqsCis, at::Tensor output,
-    const std::optional<std::vector<at::Tensor>> &auxOutputs, int64_t currStream,
+    std::vector<std::vector<at::Tensor>> kvCache, std::vector<at::Tensor> freqsCis,
+    at::Tensor output, const std::optional<std::vector<at::Tensor>> &auxOutputs, int64_t currStream,
     std::vector<at::Tensor> deepstackInput, const std::optional<at::Tensor> &inputIds)
 {
     std::vector<at::Tensor> aux = auxOutputs.value_or(std::vector<at::Tensor>{});

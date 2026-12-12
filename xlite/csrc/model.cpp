@@ -3486,24 +3486,41 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
     rt.PutTensor(residual);
 }
 
+void XModel::NormalizeFreqsCis(std::vector<XTensor> &freqsCis) const
+{
+    // Broadcast a single shared rope table (GLM5/Qwen-VL) to all layers; V4/V4.1
+    // pass per-layer tables (YaRN scaling differs with compress_ratio).
+    if (freqsCis.empty()) {
+        throw std::runtime_error("freqs_cis must not be empty");
+    }
+    if (freqsCis.size() > 1) {
+        if (freqsCis.size() != _c.nLayers) {
+            throw std::runtime_error(
+                "freqs_cis must hold one shared table or one table per layer (" +
+                std::to_string(_c.nLayers) + "), got " + std::to_string(freqsCis.size()));
+        }
+        if (_c.hcMult == 0) {
+            throw std::runtime_error("per-layer freqs_cis requires the MHC path (hc_mult > 0)");
+        }
+    } else {
+        XTensor shared = freqsCis[0];
+        freqsCis.assign(_c.nLayers, shared);
+    }
+}
+
 void XModel::ForwardEmbedAndLayers(XRuntime &rt, XTensor &input,
                                    std::vector<std::vector<XTensor>> &kvCache,
                                    std::vector<XTensor> &deepstackInputEmbeds,
                                    std::vector<XTensor> &freqsCis, XTensor &h)
 {
+    NormalizeFreqsCis(freqsCis);
     _inputIds.Init(input.shape, input.dtype, input.ptr);
-    // GLM5 shares one RoPE; normalize 1 or nLayers entries for per-layer indexing.
+    // NormalizeFreqsCis above already broadcast a shared table or validated
+    // per-layer tables, so freqsCis holds exactly nLayers entries here. The MHC
+    // paths index per-layer; the non-MHC path below uses freqsCis[0] directly.
     std::vector<XTensor> freqs;
     if (_c.hcMult != 0) {
-        if (freqsCis.size() == 1) {
-            freqs.assign(_c.nLayers, freqsCis[0]);
-        } else if (freqsCis.size() >= _c.nLayers) {
-            freqs = freqsCis;
-        } else {
-            throw std::invalid_argument("ForwardEmbedAndLayers: freqsCis has " +
-                                        std::to_string(freqsCis.size()) + " entries, need 1 or " +
-                                        std::to_string(_c.nLayers));
-        }
+        freqs = freqsCis;
     }
     if (_c.hcMult == 0) {
         // under DP, different ranks may routed differently with `enableCommOptimize`
@@ -3572,7 +3589,7 @@ void XModel::RegisterForwardHandlers(XRuntime &rt)
     rt.RegisterForwardTaskHandler(
         ForwardTask::FORWARD_WITH_INPUTS_EMBEDS, wrap([this](XRuntime &rt, ForwardTask &t) {
             ForwardWithInputsEmbeds(rt, t.input, t.attnMeta, t.kvCache, t.deepstackInputEmbeds,
-                                    t.freqsCisSingle, t.inputIds, t.output);
+                                    t.freqsCis, t.inputIds, t.output);
         }));
     rt.RegisterForwardTaskHandler(ForwardTask::FORWARD_GET_LOGITS,
                                   wrap([this](XRuntime &rt, ForwardTask &t) {
@@ -3601,8 +3618,9 @@ void XModel::ForwardGetLogits(XRuntime &rt, XTensor &input, XTensor &indices, XT
 
 void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMeta &attnMeta,
                                      std::vector<std::vector<XTensor>> &kvCache,
-                                     std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
-                                     XTensor &inputIds, XTensor &output)
+                                     std::vector<XTensor> &deepstackInputEmbeds,
+                                     std::vector<XTensor> &freqsCis, XTensor &inputIds,
+                                     XTensor &output)
 {
     CheckForwardParam(rt, kvCache);
     rt.PrepareAttn(attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads, _c.nKvHeads,
@@ -3620,6 +3638,8 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
     rt.maxTokensDp = PadForDp(rt) ? output.OrigShape()[0] : rt.currTokens;
     output.View(rt.currTokens);
 
+    NormalizeFreqsCis(freqsCis);
+
     ConfigRtCommOptimize(rt, rt.currTokens);
     if (inputIds.ptr != nullptr && inputIds.numel != 0) {
         _inputIds.Init(inputIds.shape, inputIds.dtype, inputIds.ptr);
@@ -3630,14 +3650,23 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
         XTensor *xPadPtr = &rt.GetTensor({mPad, _c.hiddenSize}, embed.dtype, DBG_LOC);
         aclrtMemcpyAsync(xPadPtr->ptr, input.bytes, input.ptr, input.bytes,
                          ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
-        std::vector<XTensor> freqs(_c.nLayers, freqsCis);
-        ForwardLayersMhcCommOptimize(rt, *xPadPtr, kvCache, freqs, output);
+        ForwardLayersMhcCommOptimize(rt, *xPadPtr, kvCache, freqsCis, output);
         rt.PutTensor(*xPadPtr);
     } else if (_c.hcMult > 0) {
-        // vLLM feeds embeds: keep CommOptimize off for the naive MHC path.
+        // MHC models (GLM5, V4, V4.1): the naive/CommOptimize layer loops route
+        // attention through ForwardAttn, which has no MHC dispatch; reuse the MHC
+        // loop exactly like Forward() does. enableCommOptimize stays off (same
+        // rationale as in Forward: ReduceScatter would hit uninitialized MHC pad
+        // buffers). vLLM always feeds embeds for multimodal models (even text-only
+        // requests), so this is the MHC models' main serving path, not a corner case.
         rt.enableCommOptimize = false;
-        std::vector<XTensor> freqs(_c.nLayers, freqsCis);
-        ForwardLayersMhc(rt, input, kvCache, freqs, output);
+        // V4.1 (engramLayerIds non-empty) needs the engram-aware loop; same dispatch
+        // as the input_ids path (ForwardEmbedAndLayers).
+        if (!_c.engramLayerIds.empty()) {
+            ForwardLayersMhcEngram(rt, input, kvCache, freqsCis, output);
+        } else {
+            ForwardLayersMhc(rt, input, kvCache, freqsCis, output);
+        }
     } else if (rt.enableCommOptimize) {
         size_t mPad = ROUND_UP(input.shape[0], _c.defTpSize);
         XTensor *xPadPtr, xPad;
@@ -3649,10 +3678,10 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
             aclrtMemcpyAsync(xPadPtr->ptr, input.bytes, input.ptr, input.bytes,
                              ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream);
         }
-        ForwardLayersCommOptimize(rt, *xPadPtr, kvCache, deepstackInputEmbeds, freqsCis, output);
+        ForwardLayersCommOptimize(rt, *xPadPtr, kvCache, deepstackInputEmbeds, freqsCis[0], output);
         rt.PutTensor(*xPadPtr);
     } else {
-        ForwardLayersNaive(rt, input, kvCache, deepstackInputEmbeds, freqsCis, output);
+        ForwardLayersNaive(rt, input, kvCache, deepstackInputEmbeds, freqsCis[0], output);
     }
 }
 

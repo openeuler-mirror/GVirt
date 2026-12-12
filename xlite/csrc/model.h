@@ -246,8 +246,10 @@ public:
                              std::vector<XTensor> &freqsCis, XTensor &indices, XTensor &output);
     void ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMeta &attnMeta,
                                  std::vector<std::vector<XTensor>> &kvCache,
-                                 std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
-                                 XTensor &inputIds, XTensor &output);
+                                 std::vector<XTensor> &deepstackInputEmbeds,
+                                 std::vector<XTensor> &freqsCis, XTensor &inputIds,
+                                 XTensor &output);
+    void NormalizeFreqsCis(std::vector<XTensor> &freqsCis) const;
     void SetAuxOutputs(std::vector<XTensor> &aux)
     {
         _auxOutputs = aux;
