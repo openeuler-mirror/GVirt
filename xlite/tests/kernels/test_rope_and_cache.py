@@ -34,10 +34,8 @@ START_POS = 0
 BLOCK_SIZE = 128
 BLOCK_NUM = 1
 
-# use_fp32=True (default): fp32 cos/sin table, fp32 rotation, single final
-# rounding to the model dtype. use_fp32=False: deprecated model-dtype table
-# path (bf16 round-trip emulation / fp16 direct math); kept covered until the
-# legacy path is removed.
+# use_fp32=True (default): fp32 cos/sin table, fp32 rotation, single final rounding to
+# the model dtype; False: model-dtype table path (bf16 round-trip / fp16 direct math).
 TEST_CASES = [
     (torch.float16, 64, 64),
     (torch.float16, 128, 128),
@@ -174,8 +172,7 @@ def check_standard(runtime, test_dtype, head_dim, rot_dim, use_fp32):
     k = k.transpose(1, 2).contiguous()
 
     q = q * head_dim**-0.5
-    # single final rounding to the model dtype; no-op on the legacy path,
-    # where apply_rotary_emb already returned test_dtype
+    # single final rounding to the model dtype (no-op when the table is already test_dtype)
     q = q.to(test_dtype)
     k = k.to(test_dtype)
 
@@ -207,17 +204,11 @@ def check_standard(runtime, test_dtype, head_dim, rot_dim, use_fp32):
 
 
 # ---------------------------------------------------------------------------
-# Interleaved-mrope large-batch prefill regression (Qwen3-VL-8B crash shape).
-#
-# rope_and_cache stages positions/slotMapping in UB in slices of
-# iter_posslot_num = (UB_SIZE - params_start) / (8*pos_dim + 4) tokens. For
-# bf16 + mrope (pos_dim=3, localHeads=8/localKvHeads=2 @ headDim 128) the
-# staged region overflowed UB_SIZE by 32B and the scalar read of
-# slot[poslot_idx] on block 40 trapped ("scalar to access the internal buffer
-# of AICore is out of bounds"). Needs num_tokens >= 5849 to stage that many
-# tokens in one iteration; 8192 = the MNBt of the crashing service. The
-# legacy (use_fp32=False) mode keeps the exact crash-shape layout; the fp32
-# mode stages a smaller region but is exercised here as well.
+# Interleaved-mrope large-batch prefill regression (Qwen3-VL-8B crash shape):
+# rope_and_cache stages positions/slotMapping in UB slices sized (UB_SIZE -
+# params_start) / (8*pos_dim + 4) tokens; at bf16 + mrope (pos_dim=3, heads
+# 8/2, headDim 128) the staged region overflowed UB_SIZE by 32B and the scalar
+# slot read trapped. Needs num_tokens >= 5849; 8192 = the MNBt of the crash.
 # ---------------------------------------------------------------------------
 MROPE_SECTION = [24, 20, 20]
 mrope_mask_h = sum(1 << i for i in range(1, MROPE_SECTION[1] * 3, 3))
@@ -256,7 +247,7 @@ def check_mrope_large(runtime, test_dtype, use_fp32):
     q_std = apply_mrope_interleaved(q4, freqs_cis, MROPE_SECTION, position)
     k_std = apply_mrope_interleaved(k4, freqs_cis, MROPE_SECTION, position)
     q_std = q_std.transpose(1, 2).reshape(num_tokens, n_heads * head_dim) * head_dim**-0.5
-    q_std = q_std.to(test_dtype)  # single final rounding (no-op on legacy)
+    q_std = q_std.to(test_dtype)  # single final rounding (no-op when table is test_dtype)
     k_std = k_std.transpose(1, 2).reshape(num_tokens, n_kv_heads * head_dim).to(test_dtype)
     qkv_standard_out = torch.cat([q_std, k_std, v], dim=1)
 
@@ -288,12 +279,10 @@ def check_mrope_large(runtime, test_dtype, use_fp32):
 
 
 # ---------------------------------------------------------------------------
-# Non-contiguous / oversized 2D mrope positions regression: the H/W rows are
-# addressed through the dim-0 row pitch (stride[0]), not num_tokens. Case A
-# slices [3, 2*num_tokens] down to [3, num_tokens] (pitch = 2*num_tokens);
-# case B passes a contiguous [3, num_tokens + pad] buffer whose column count
-# exceeds num_tokens. Both must match the reference on the logical
-# [3, num_tokens] content; a row offset hardcoded to num_tokens reads garbage.
+# Non-contiguous / oversized 2D mrope positions regression: H/W rows are addressed via
+# the dim-0 row pitch (stride[0]), not num_tokens. Case A slices [3, 2N] to [3, N]
+# (pitch = 2N); case B passes [3, N + pad] with a column count over num_tokens. Both
+# must match the reference; a row offset hardcoded to num_tokens reads garbage.
 # ---------------------------------------------------------------------------
 def check_mrope_positions(runtime, test_dtype, label):
     n_heads, n_kv_heads = 8, 2
@@ -359,15 +348,11 @@ def check_mrope_positions(runtime, test_dtype, label):
 
 
 # ---------------------------------------------------------------------------
-# Non-interleaved (sectioned) mrope regression: mask_h/mask_w cover contiguous
-# channel runs instead of the interleaved 3-lane pattern. The mrope merge's two
-# UB->UB shift copies run on the vector pipe and read the mask register; before
-# the full-window restore around them (mask-emit PR round 1), the ambient was
-# the maskW Add's narrow leftover window and this layout silently dropped
-# lanes. The kernel treats the masks as opaque lane patterns, so the sectioned
-# layout only changes which channels pick the H/W position rows. The temporal
-# run sits at the top so neither mask needs bit 63 (the host binding passes the
-# masks as signed int64).
+# Non-interleaved (sectioned) mrope: mask_h/mask_w cover contiguous channel runs instead
+# of the 3-lane interleave. The mrope merge's UB->UB shift copies read the mask register
+# on the vector pipe — this layout pins the mask restore around them (a narrow leftover
+# window drops lanes). The temporal run sits at the top so neither mask needs bit 63
+# (the host binding passes the masks as signed int64).
 # ---------------------------------------------------------------------------
 MROPE_H_RANGE = (20, 40)  # H channels [20, 40); T covers the rest ([40, 64))
 MROPE_W_RANGE = (0, 20)  # W channels [0, 20)
@@ -405,7 +390,7 @@ def check_mrope_sectioned(runtime, test_dtype, use_fp32):
     q_std = apply_mrope_sectioned(q4, freqs_cis, MROPE_H_RANGE, MROPE_W_RANGE, position)
     k_std = apply_mrope_sectioned(k4, freqs_cis, MROPE_H_RANGE, MROPE_W_RANGE, position)
     q_std = q_std.transpose(1, 2).reshape(num_tokens, n_heads * head_dim) * head_dim**-0.5
-    q_std = q_std.to(test_dtype)  # single final rounding (no-op on legacy)
+    q_std = q_std.to(test_dtype)  # single final rounding (no-op when table is test_dtype)
     k_std = k_std.transpose(1, 2).reshape(num_tokens, n_kv_heads * head_dim).to(test_dtype)
     qkv_standard_out = torch.cat([q_std, k_std, v], dim=1)
 
@@ -437,11 +422,9 @@ def check_mrope_sectioned(runtime, test_dtype, use_fp32):
 
 
 # ---------------------------------------------------------------------------
-# Pitched (non-contiguous dim-0) cache regression: k/v caches are buf[::2]
-# views, so each cache's dim-0 stride is double the contiguous pitch and the
-# two caches differ in no other way. rope_and_cache must decompose the flat
-# slot via block_size and address each cache with its own stride; the K/V side
-# effects are checked at [slot//block_size, slot%block_size] on the views.
+# Pitched (non-contiguous dim-0) cache regression: k/v caches are buf[::2] views
+# (dim-0 stride double the contiguous pitch); the op must decompose the flat slot
+# via block_size and address each cache with its own stride; side effects on the views.
 # ---------------------------------------------------------------------------
 def check_pitched_caches(runtime, test_dtype):
     n_heads, n_kv_heads = 8, 2

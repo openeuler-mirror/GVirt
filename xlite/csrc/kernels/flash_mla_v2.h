@@ -5,7 +5,6 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 #include "kernel_operator.h"
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 #include "softmax_attn_aiv.h"
 #include "ring_sync.h"
@@ -60,9 +59,8 @@ public:
 
         // MIX_AIC_1_2 kernel: keep raw block_idx/block_num builtins here and in
         // the RunAic/RunAiv task splits. The AscendC block-id API returns a
-        // subblock-flattened id on the AIV but the raw block id on the AIC;
-        // the task split and the qk/sv ping-pong workspace addressing must
-        // agree on the raw id on both sides.
+        // subblock-flattened id on the AIV but the raw id on the AIC, and the
+        // task split and qk/sv workspace addressing must agree on both sides.
         this->qk[0] = (__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride;
         this->qk[1] = (__gm__ Dtype *)qk + block_idx * XLITE_MAX_M0 * qkStride +
                       block_num * XLITE_MAX_M0 * qkStride;
@@ -175,7 +173,6 @@ public:
                 if (needDoSV != 0) {
                     // wait vector softmax done
                     CrossCoreWaitFlag(2);
-                    // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
                                "kv [%u - %u)} use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
@@ -201,7 +198,7 @@ public:
             queryStart = -1;
         }
 
-        // do last softmax * V
+        // SV of the final tile: no successor QK to overlap with, so it runs here.
         if (needDoSV != 0) {
             CrossCoreWaitFlag(2);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), "
@@ -219,10 +216,9 @@ public:
     {
         SetAtomicNone();
         // Conservative mask-mode init: RunAiv itself issues no vector
-        // instructions and RunAivSoftmaxPingPong/Update re-init at their own entry
-        // (softmax_attn_aiv.h), but those functions mix Level-0 masked calls with
-        // the raw-pointer tree-reduction helpers that read the mask register, so
-        // keep the full-mask norm state here too.
+        // instructions, but the softmax/update callees mix Level-0 masked calls
+        // with raw-pointer tree reductions that read the mask register, so pin
+        // the full-mask norm state here too.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // Cross-core handshake (AIV side), mode 2 = inner-group aic/aiv sync:
@@ -302,10 +298,9 @@ public:
                 if (actualCalcSoftmaxLen > kvLen) {
                     actualCalcSoftmaxLen = kvLen;
                 }
-                // Since RunAicSVAbsorb reads (queryTokens, nHeads, 4 * svk0) from QK
-                // each time, softmax must be padded to 4 * svk0 to prevent residual values in
-                // QK from being included in SV computation along the cached token dimension and
-                // degrading accuracy.
+                // RunAicSVAbsorb reads (queryTokens, nHeads, 4 * svk0) from QK each
+                // time, so softmax pads to 4 * svk0 to keep residual QK values out
+                // of the SV accumulation along the cached-token dimension.
                 uint32_t outN = ROUND_UP(kvLen, 4 * svk0);
                 if (outN > tileSizeOfCachedKV) {
                     outN = tileSizeOfCachedKV;
@@ -314,7 +309,6 @@ public:
                 // wait aic qk done
                 CrossCoreWaitFlag(0);
 
-                // do softmax
                 dbg_printf(
                     "block%d subblock%u: {batch %d, query [%u - %u) "
                     "query x head group [%u - "
@@ -381,7 +375,7 @@ public:
             queryStart = -1;
         }
 
-        // do last update
+        // Update of the final tile: no successor SV to overlap with, so it runs here.
         if (needDoUpdate != 0) {
             // wait aic sv done
             CrossCoreWaitFlag(1);

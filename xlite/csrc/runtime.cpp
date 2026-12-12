@@ -23,14 +23,9 @@
 
 #include <dlfcn.h>
 
-// Per-communicator HCCL buffer size in MB. Sized from the largest collective message
-// this communicator will issue: msgBytes split across nRanks, doubled for the two
-// directions and rounded up to whole MB (min 1 MB). A msgBytes of 0 means "unknown"
-// and yields 0, i.e. the communicator is created without a per-domain buffer size.
-//
-// This avoids relying on the process-wide HCCL_BUFFSIZE env, which also shrinks buffers
-// used by the vLLM prefill path. Sizes are never clamped: a future model with a larger
-// payload is a legitimate reason to exceed it, and transfers are then split instead.
+// Per-communicator HCCL buffer in MB: sized from the largest collective (msgBytes/nRanks, doubled
+// for both directions, min 1 MB); msgBytes==0 means unknown and yields 0. Avoids the process-wide
+// HCCL_BUFFSIZE env, which would also shrink vLLM's prefill-path buffers.
 uint32_t XliteHcclBufferMb(uint64_t msgBytes, uint32_t nRanks)
 {
     if (msgBytes == 0) {
@@ -481,10 +476,8 @@ int XRuntime::InitHcclComm(void)
         return ret;
     }
 
-    // Node-ip lookups are bounds-checked: _ips holds one entry per node, so a wrong
-    // node index must abort the bootstrap with index/size in the message instead of
-    // reading past the vector (a silent OOB here hands a garbage std::string to XSock,
-    // which then looks like a network fault).
+    // Bounds-checked lookups: _ips holds one entry per node, and a silent OOB here would hand a
+    // garbage std::string to XSock, looking like a network fault rather than a topology error.
     static uint32_t portOffset = 0;
     if (_tpSize > 1) {
         ip = _ips.at(ROUND_DOWN(_rankId, _tpSize) / _nDevPerNode);
@@ -765,10 +758,9 @@ static void CheckAttnMetaV2(const XModelAttnMeta &attnMeta, uint32_t batch, uint
             continue;
         }
         if (attnMeta.attnType == XMODEL_ATTN_CXA && i == CXA_COMPRESS_KV) {
-            // block_tables[2] = compress_kv pool's paged table, sourced from the
-            // ratio==4 layer (flat table here; the ratio==128 per-ratio table is
-            // consumed via its own shape[1] in PrepareAttn). compBs compressed-
-            // tokens/block, so blocks = DIV_ROUND_UP(maxTotalLens, ratio*compBs).
+            // block_tables[2] is the compress_kv pool's flat paged table from the ratio==4
+            // layer (ratio==128 uses its own shape[1] in PrepareAttn); blocks =
+            // DIV_ROUND_UP(maxTotalLens, ratio * compBs), compBs being tokens/block.
             uint32_t compBs = blockSizes[i];
             const uint32_t flatCompressRatio = 4;
             uint32_t compMaxBlocks = DIV_ROUND_UP(maxTotalLens, flatCompressRatio * compBs);
@@ -929,11 +921,9 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
     if (batch == 0 || batch != attnMeta.cachedLensCpu.size()) {
         throw std::runtime_error("hybrid forward requires resolved lens/cachedLens");
     }
-    // Family slots: [0]=main KV, [1..1+nMambaTables)=mamba state indices;
-    // HYBRID_KDA with kpool compression appends a tail-ring table at the end.
-    // Tail table exists only for kpool compression; condition must stay in sync
-    // with model.cpp's hasTail (indexKpoolCompress && indexKpool > 1) -
-    // non-compressing configs pass no tail.
+    // Family slots: [0]=main KV, [1..1+nMambaTables)=mamba state indices; HYBRID_KDA with kpool
+    // compression appends a tail-ring table. hasTail must stay in sync with model.cpp's hasTail
+    // (indexKpoolCompress && indexKpool > 1): non-compressing configs pass no tail.
     const bool hasTail =
         attnMeta.attnType == XMODEL_ATTN_HYBRID_KDA && _indexKpoolCompress && _indexKpool > 1;
     const size_t minBlockTables = 2 + (hasTail ? 1 : 0);
@@ -945,13 +935,9 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
     if (nMambaTables == 0) {
         throw std::runtime_error("hybrid forward requires at least one mamba state table");
     }
-    // Widened mamba state descriptors: [rows >= batch, C] int32 with contiguous
-    // rows (stride == {C, 1}). C == 1 is the non-speculative live-page table;
-    // C >= 5 is the MTP layout: col 0 = committed/read page, cols 1..C-4 =
-    // per-span-token SSM snapshot write pages, col C-3 = conv page (the live
-    // page, so the rolling window never follows acceptance), col C-2 = conv
-    // readRow, col C-1 = conv writeRows. C in {2, 3, 4} cannot address a
-    // snapshot column beside the conv page.
+    // Widened mamba state descriptors [rows >= batch, C] int32: C==1 live-page table; C>=5 MTP
+    // (col 0 read page, cols 1..C-4 snapshot writes, col C-3 conv live, cols C-2/C-1 conv
+    // readRow/writeRows). C in {2,3,4} cannot address a snapshot column beside the conv page.
     for (size_t g = 0; g < nMambaTables; ++g) {
         const XTensor &tbl = attnMeta.blockTables[1 + g];
         const size_t cols = tbl.shape.size() == 2 ? tbl.shape[1] : 0;
@@ -974,9 +960,7 @@ void XRuntime::PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
         attnMeta.cachedLens.shape[0] < batch || attnMeta.cachedLens.ptr == nullptr) {
         throw std::runtime_error("hybrid forward requires cachedLens [batch] int32");
     }
-    // Keep each widened [batch, C] table intact; kernels resolve col 0 (read),
-    // cols 1..C-4 (snapshot writes), col C-3 (conv page) and cols C-2/C-1
-    // (conv window) themselves.
+    // Kernels resolve the columns themselves; pass each widened [batch, C] table intact.
     size_t linearPos = 0;
     for (size_t i = 0; i < layerTypes.size(); ++i) {
         if (layerTypes[i] == XMODEL_LAYER_ATTN_FULL) {
@@ -1110,10 +1094,9 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
             aicNum);
     }
 
-    // indexer_topk query-tile length and partitioning mode, decided once per
-    // forward from the host lens. CXA indexer layers and HYBRID_KDA kpool are the
-    // compress_ratio==4 ones (block-space KV); HYBRID_KDA's topK is likewise in
-    // block (pool) space. The tile feeds the kv-split sparse-tile count.
+    // indexer_topk query-tile length and partitioning mode, decided once per forward from host
+    // lens. Block-space KV (CXA indexer layers and HYBRID_KDA kpool, compress_ratio==4) counts
+    // topK in blocks; the tile feeds the kv-split sparse-tile count.
     bool kdaBlockSpaceKv =
         attnMeta.attnType == XMODEL_ATTN_HYBRID_KDA && indexKpoolCompress && indexKpool > 1;
     bool blockSpaceKv = attnMeta.attnType == XMODEL_ATTN_CXA || kdaBlockSpaceKv;
@@ -1313,10 +1296,9 @@ void XRuntime::RecordOutputEvent(uint64_t seq)
     CHECK_ACL(aclrtRecordNotify(_outNotifies[seq % XLITE_FWD_POOL_SIZE], stream));
 }
 
-// Caller thread, at SubmitForward: queue a wait on currStream for the slot's notify.
-// WaitAndReset pairs this wait with the forward thread's RecordOutputEvent signal
-// (which may not have fired yet — wait-before-signal). Must be queued BEFORE SubmitForward
-// so the forward thread cannot signal before the wait is pending.
+// Caller thread, at SubmitForward: queue a wait on currStream for the slot's notify. The
+// wait-before-signal order means the wait must be queued BEFORE submit, so the forward thread
+// cannot signal before the wait is pending.
 void XRuntime::WaitOutputEvent(aclrtStream currStream, uint64_t seq)
 {
     CHECK_ACL(aclrtWaitAndResetNotify(_outNotifies[seq % XLITE_FWD_POOL_SIZE], currStream, 0));
@@ -1326,10 +1308,9 @@ void XRuntime::ForwardThreadMain()
 {
     CHECK_ACL(aclrtSetDevice(_devid));
     SetCurrentContext();
-    // Subscribe this thread to rt.stream so HCCL's host callbacks land here and get
-    // drained. rt.stream was created on the main thread in Init(), and ACL routes a
-    // stream's callbacks to its creating/subscribing thread — without this, HCCL
-    // collectives on the forward thread enqueue callbacks no thread drains and hang.
+    // Subscribe this thread to rt.stream so HCCL host callbacks land here and get drained; ACL
+    // routes a stream's callbacks to its creating/subscribing thread. Without this, forward-thread
+    // HCCL collectives enqueue callbacks no thread drains and hang.
     _fwdSubscribed =
         (aclrtSubscribeReport(static_cast<uint64_t>(syscall(SYS_gettid)), stream) == XLITE_ACL_OK);
     ForwardThreadLoop();

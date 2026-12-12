@@ -159,8 +159,8 @@ def test_permutation_int8(runtime, n_routed_experts):
 # 8192 = 2*3719 + 754 tail), exercising permutation1's tile loop + tail beyond the single-tile
 # 384@16 case. Counts-only: the signal that tiling drops/double-counts tokens. Small DIM_MT
 # keeps buffers lean (permutation1 is DIM-independent). Vectorized bitmap — the scalar .item()
-# loop above is too slow at 8k tokens. (unpermutation at 8k tokens is a separate pre-existing
-# failure at 256 experts too, independent of this fix, so it's not asserted here.)
+# loop above is too slow at 8k tokens. unpermutation at 8k tokens fails independently (at 256
+# experts too), so it is not asserted here.
 N_TOKENS = 8192
 N_EXPERTS = 384
 DIM_MT = 256

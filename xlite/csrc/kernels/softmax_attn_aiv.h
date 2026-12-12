@@ -20,10 +20,9 @@ using namespace AscendC;
 static_assert(SOFTMAX_LONG_SUB_CONTEXT_SIZE ==
                   (VECTOR_MAX_REPEAT - 1) * (VECTOR_MAX_BYTESIZE / sizeof(float)),
               "kernel_param.h SOFTMAX_LONG_SUB_CONTEXT_SIZE must mirror VECTOR_MAX_REPEAT");
-// The clamped sink bound must itself fit this arch's UB at its own sub-block
-// count (256B units: in/out/calc + calcDst + (S+1)*2 max/sum + 1 sink slot),
-// mirroring the off computation in RunAivSoftmaxLong, so the host guard never
-// admits a row the device layout assert rejects.
+// The clamped sink bound must itself fit this arch's UB at its own sub-block count
+// (256B units: in/out/calc + calcDst + (S+1)*2 max/sum + 1 sink), mirroring the off
+// computation in RunAivSoftmaxLong — the host guard never admits a row the device rejects.
 static_assert(8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE +
                       (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM <= 65
                            ? (VECTOR_MAX_REPEAT - 1) / 2
@@ -32,38 +31,22 @@ static_assert(8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE +
                       (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM + 1) * 2 + 1 <=
                   UB_SIZE / VECTOR_MAX_BYTESIZE,
               "SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM must fit UB with the sink slot");
-// UB budget for RunAivSoftmaxPingPong at the worst-case feature mix (all of
-// saveMaxSum / topK / attnSink on simultaneously). Each assert must mirror the
-// UB allocation sequence in RunAivSoftmaxPingPong exactly:
-//   in[2] + out[2]     4 x ROUND_UP(len * sizeof(Dtype), VECTOR_MAX_BYTESIZE)
-//   cal (fp32)        ROUND_UP(len * sizeof(float), VECTOR_MAX_BYTESIZE)
-//   temp              (DIV_ROUND_UP(len * sizeof(float), VECTOR_MAX_BYTESIZE) / 2)
-//                        * VECTOR_MAX_BYTESIZE
-//   fixed slots x10    maxOut[2] + sumOut[2] (saveMaxSum) + cmp0 (2 slots) + cmp1
-//                        + cmpFp320 + cmpFp321 + sink (attnSink)
-//   indices[2] +
-//   currIndices       3 x ROUND_UP(topK * sizeof(int32_t), VECTOR_MAX_BYTESIZE)
-//   inTopK            ROUND_UP((topK + swaSegWidth) * sizeof(Dtype), VECTOR_MAX_BYTESIZE)
-//   indicesFp32       ROUND_UP(topK * sizeof(float), VECTOR_MAX_BYTESIZE)
-//   topkMask[2]       2 x ROUND_UP(topK / 8, VECTOR_MAX_BYTESIZE)
-//
-// len = MAX(outN, topK + swaSegWidth), and BOTH terms can dominate:
-//   - no-SWA paths (flash_attention / flash_mla_v2 / mla_v2): outN is the
-//     row, host-checked against MAX_SOFTMAX_PINGPONG_LEN (the flash/mla
-//     entries check the tile / maxSeqLen); swaSegWidth = 0. The standalone
-//     softmax op is caller-routed (softmax vs softmax_long) and, with topK=0
-//     and saveMaxSum off, affords wider rows than this all-features bound.
-//   - SWA paths: outN = swaSegWidth + compress width and dominates whenever
-//     the compress width exceeds topK (always, for cxa, whose topK path
-//     requires ncCalcLen > indexTopK; flash_cxa tile 0 whenever the compress
-//     tile is wider than topK). The row outN <= MAX_SOFTMAX_PINGPONG_LEN is
-//     enforced by XliteOpFlashCXA (swaSegWidth + tileSizeOfCachedKV) for
-//     flash_cxa and by the Python layer for cxa (tests/kernels/test_cxa.py,
-//     max_row check); swaSegWidth <= MAX_SWA_SEG_WIDTH is enforced by
-//     XliteOpCXA / XliteOpFlashCXA.
-// Both scenarios are therefore asserted at len = MAX_SOFTMAX_PINGPONG_LEN
-// (the guard below keeps the topK + swaSegWidth term inside the same bound);
-// they differ only in inTopK (topK vs topK + MAX_SWA_SEG_WIDTH).
+// UB budget for RunAivSoftmaxPingPong at the worst-case feature mix (saveMaxSum /
+// topK / attnSink all on); each assert mirrors the UB allocation sequence exactly:
+//   in[2] + out[2]  4 x ROUND_UP(len * sizeof(Dtype), VECTOR_MAX_BYTESIZE)
+//   cal (fp32)      ROUND_UP(len * sizeof(float), VECTOR_MAX_BYTESIZE)
+//   temp            (DIV_ROUND_UP(len * sizeof(float), VECTOR_MAX_BYTESIZE) / 2) *
+//   VECTOR_MAX_BYTESIZE fixed slots x10 maxOut[2] + sumOut[2] + cmp0 (2) + cmp1 + cmpFp320/1 + sink
+//   indices[2] + currIndices  3 x ROUND_UP(topK * sizeof(int32_t), VECTOR_MAX_BYTESIZE)
+//   inTopK          ROUND_UP((topK + swaSegWidth) * sizeof(Dtype), VECTOR_MAX_BYTESIZE)
+//   indicesFp32 / topkMask[2] topK-sized fp32 / 2 x topK/8 bitmaps, 256B-rounded
+// len = MAX(outN, topK + swaSegWidth), and both terms can dominate: no-SWA paths are
+// host-checked against MAX_SOFTMAX_PINGPONG_LEN (swaSegWidth = 0; the standalone softmax
+// op is caller-routed and, with topK=0 and saveMaxSum off, affords wider rows than this
+// all-features bound); SWA paths' outN = swaSegWidth + compress width, enforced by
+// XliteOpFlashCXA / the Python cxa layer. Both scenarios assert at
+// len = MAX_SOFTMAX_PINGPONG_LEN; they differ only in inTopK (topK vs
+// topK + MAX_SWA_SEG_WIDTH).
 static_assert(MAX_TOPK_NUM + MAX_SWA_SEG_WIDTH <= MAX_SOFTMAX_PINGPONG_LEN,
               "len = MAX(outN, topK + swaSegWidth): keep the topK+SWA term within the row bound");
 static_assert(ROUND_UP(MAX_SOFTMAX_PINGPONG_LEN * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) * 4 +
@@ -114,10 +97,9 @@ static_assert(
             ROUND_UP(MAX_TOPK_NUM / 8, VECTOR_MAX_BYTESIZE) * 2 <=
         UB_SIZE,
     "MAX_TOPK_NUM or MAX_SWA_SEG_WIDTH too large (calc in float16_t)");
-// The raw __ubuf__ windows below stay alive where the sub-32B-aligned scalar
-// block in the topK scatter loop still consumes them; the plan-bound views are
-// built once via the shared UbView helper, the ping-pong windows are re-viewed
-// at each use site.
+// The raw __ubuf__ windows below stay alive where the sub-32B-aligned scalar block
+// in the topK scatter loop still consumes them; plan-bound views are built once via
+// UbView, ping-pong windows re-viewed at each use site.
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxPingPong(
     __gm__ Dtype *buf, uint32_t m, uint32_t n, int calcLen, uint32_t outN = 0, bool seqHead = true,
@@ -138,10 +120,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     bool saveMaxSum = (maxBuf != nullptr && sumBuf != nullptr);
 
     SetAtomicNone();
-    // Conservative mask-mode init: the Level-0
-    // masked calls below (Gather/Duplicate/Sub/...) only write the mask value,
-    // and the ReduceMaxV2/ReduceSumV2 tree reductions read the mask register
-    // with the mode pinned at norm.
+    // Conservative mask-mode init: the Level-0 masked calls below only write the
+    // mask value, and the tree reductions read the mask register at mode norm.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -188,11 +168,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     __ubuf__ float *cmpFp321 = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
     off += topK != 0 ? VECTOR_MAX_BYTESIZE : 0;
     __ubuf__ uint8_t *topkMask0 = reinterpret_cast<__ubuf__ uint8_t *>((uintptr_t)off);
-    // Mask sizing: vcmpvs writes DIV_ROUND_UP(topK,64) x 8 B, the hit-block loop
-    // reads up to DIV_ROUND_UP(topK,128) x 16 B, and vand works in
-    // SOFTMAX_MASK_CHUNK-slot (256 B) repeats. Round topK up to the vand
-    // granularity so a kpool-widened topK (e.g. 2176) cannot overflow the
-    // 256 B a plain topK/8 would give.
+    // Mask sizing: vand works in SOFTMAX_MASK_CHUNK-slot (256B) repeats; round topK
+    // up to that granularity so a kpool-widened topK (e.g. 2176) cannot overflow
+    // the 256B a plain topK/8 would give.
     off += topK != 0 ? ROUND_UP(topK, SOFTMAX_MASK_CHUNK) / 8 : 0;
     __ubuf__ uint8_t *topkMask1 = reinterpret_cast<__ubuf__ uint8_t *>((uintptr_t)off);
     off += topK != 0 ? ROUND_UP(topK, SOFTMAX_MASK_CHUNK) / 8 : 0;
@@ -212,13 +190,10 @@ inline __aicore__ void RunAivSoftmaxPingPong(
     int lastHitBlock = -1;
     int curr = 0;
 
-    // Same-address tensor views over the UB plan above (capacities mirror the
-    // allocation expressions). Same-window multi-dtype views (Dtype/u16,
-    // u8/u16/u64, float/u32) follow the cast/gather/and lane layouts. The
-    // ping-pong windows (in/out/maxOut/sumOut/indices) stay raw pointer arrays
-    // and are re-viewed at each use site: a LocalTensor held in a
-    // runtime-indexed array turns its position into a runtime load, which
-    // keeps the DataCopy/GetValue position dispatch alive and arms
+    // Same-address views over the UB plan (multi-dtype windows follow the cast/gather/
+    // and lane layouts). The ping-pong windows stay raw pointer arrays re-viewed at each
+    // use site: a LocalTensor in a runtime-indexed array turns its position into a
+    // runtime load, keeping the DataCopy/GetValue position dispatch alive and arming
     // --cce-auto-sync around every indexed call.
     const uint32_t dtypeCap =
         (uint32_t)(ROUND_UP(len * sizeof(Dtype), VECTOR_MAX_BYTESIZE) / sizeof(Dtype));
@@ -320,10 +295,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                 actualCalcLen * sizeof(Dtype));
 
             int origActualCalcLen = actualCalcLen;
-            // Per-64-slot hit masks, cached during the vgather scan and reused by the scatter
-            // loop after softmax, so scatter reads them from scalars instead of slow UB loads.
-            // Each topLoop covers 128 slots = 2 x uint64; topK <= MAX_TOPK_RUN_NUM bounds the
-            // array.
+            // Per-64-slot hit masks, cached during the vgather scan and reused by the
+            // scatter loop, reading scalars instead of slow UB loads. Each topLoop covers
+            // 128 slots = 2 x uint64; topK <= MAX_TOPK_RUN_NUM bounds the array.
             constexpr int kMaxMaskEntries = 2 * DIV_ROUND_UP(MAX_TOPK_RUN_NUM, 128);
             uint64_t maskCache[kMaxMaskEntries];
             if (topK > 0) {
@@ -361,12 +335,10 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                      UnaryRepeatParams(1, 1, 8, 8));
 
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
-                // pipe handling. The separated V_S pair (SetFlag above right after
-                // the Cast, WaitFlag here, with MTE2/V code in between) orders the
-                // Cast results for both scalars (cmpFp320 cast once before the tile
-                // loop, cmpFp321 recast each tile); the S_V pair below acks the
-                // reads before the next tile rewrites cmpFp321.
+                // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read pipe
+                // handling. The V_S pair (SetFlag after the Cast, WaitFlag here) orders
+                // both scalars' Cast results; the S_V pair below acks the reads before
+                // the next tile rewrites cmpFp321.
                 float minIdx = *(reinterpret_cast<__ubuf__ float *>(cmpFp320Lt.GetPhyAddr()));
                 float maxIdx = *(reinterpret_cast<__ubuf__ float *>(cmpFp321Lt.GetPhyAddr()));
                 SetFlag<HardEvent::S_V>(EVENT_ID0);
@@ -401,10 +373,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     PipeBarrier<PIPE_V>();
                 }
                 for (int topLoop = 0; topLoop < topKLoopCnt; topLoop++) {
-                    // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit
-                    // per-read pipe handling; the V_S pair above the loop orders
-                    // the CompareScalar/And mask results (topkMask0 is not
-                    // rewritten inside the loop).
+                    // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
+                    // pipe handling; the V_S pair above the loop orders the mask results
+                    // (topkMask0 is not rewritten inside the loop).
                     uint64_t mask0 =
                         *(__ubuf__ uint64_t *)topkMask0U64.GetPhyAddr((uint32_t)(topLoop * 2));
                     uint64_t mask1 =
@@ -415,10 +386,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     maskCache[topLoop * 2] = mask0;
                     maskCache[topLoop * 2 + 1] = mask1;
                     if (mask0 != 0 || mask1 != 0) {
-                        // Gather Level-0: mask[] carries {lo, hi} = {mask0,
-                        // mask1}; the src view sits on the gather base
-                        // (in[curr] + swaSegWidth, srcBaseOffset 0) and dst/
-                        // index advance by the same 16/32-bit lane offsets.
+                        // Gather Level-0: mask[] = {mask0, mask1}; the src view sits on
+                        // the gather base (in[curr] + swaSegWidth) and dst/index advance
+                        // by the same 16/32-bit lane offsets.
                         uint64_t gatherMaskArr[2] = {mask0, mask1};
                         Gather(
                             inTopKU16[swaSegWidth + topLoop * 128],
@@ -434,10 +404,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                         lastHitBlock = topLoop;
                     }
                 }
-                // Restore the full norm-mode window: the gather loop above
-                // programmed per-iteration partial windows; every consumer below
-                // (Level-0 false dups / retained CCE reduce helpers) reads the
-                // mask register.
+                // Restore the full norm-mode window: the gather loop above programmed
+                // partial windows; every consumer below (Level-0 false dups, CCE reduce
+                // helpers) reads the mask register.
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
@@ -480,12 +449,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             }
             int repeat = DIV_ROUND_UP(actualCalcLen, calPad);
 
-            // softmaxOut/softmaxIn stay raw pointers: the scalar scatter block
-            // below reads 16-bit pairs at (swaSegWidth + k) offsets that are
-            // not expressible as wider-dtype element views for odd swaSegWidth,
-            // and the Convert faces re-view the selected window at each use
-            // (topK > 0 folds softmax into the gathered inTopK row, else the
-            // row's ping-pong window).
+            // softmaxOut/softmaxIn stay raw pointers: the scalar scatter block reads
+            // 16-bit pairs at (swaSegWidth + k) offsets, not expressible as wider-dtype
+            // views for odd swaSegWidth; the Convert faces re-view the window per use.
             __ubuf__ Dtype *softmaxOut = (topK > 0) ? inTopK : out[curr];
             __ubuf__ Dtype *softmaxIn = (topK > 0) ? inTopK : in[curr];
             const uint32_t softmaxCap = topK > 0 ? inTopKCap : dtypeCap;
@@ -502,12 +468,9 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     actualWinLen = swaSegWidth;
                 }
                 if (actualWinLen < (int)swaSegWidth) {
-                    // right mask: pad [actualWinLen, swaSegWidth) with min.
-                    // Dst stays at the repeat-aligned base; lanes are selected
-                    // through the Level-0 bit mask (mask[0]=lo word,
-                    // mask[1]=hi word). The explicit full-mask restore after
-                    // each dup is required: the retained CCE reduce helpers
-                    // read the mask register.
+                    // right mask: pad [actualWinLen, swaSegWidth) with min (dst at the
+                    // repeat-aligned base, lanes via the Level-0 bit mask). The full-mask
+                    // restore after each dup is required (CCE reduce helpers read it).
                     int wstart = actualWinLen / calPad;
                     int wend = DIV_ROUND_UP(swaSegWidth, calPad);
                     int wtail = swaSegWidth % calPad;
@@ -658,19 +621,16 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                  1, 1));
                     PipeBarrier<PIPE_V>();
                 }
-                // The scatter block below stays on raw __ubuf__ scalar
-                // loads/stores: its 16-bit pair reads sit at
-                // (swaSegWidth + k) * 2-byte offsets that are not expressible
-                // as wider-dtype element views for odd swaSegWidth, and the
-                // whole block is S-pipe scalar code, not a vector API.
+                // The scatter block stays on raw __ubuf__ scalar loads/stores: its
+                // 16-bit pair reads at (swaSegWidth + k)*2 offsets are not expressible
+                // as wider-dtype views for odd swaSegWidth, and it is S-pipe code.
                 __ubuf__ uint16_t *currOut = (__ubuf__ uint16_t *)(out[curr] + swaSegWidth);
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
-                // Scatter at 64-slot granularity (1 x uint64 mask); vgather's firstHitBlock/
-                // lastHitBlock are 128-slot block numbers, so multiply by 2 to align indices.
-                // Round up (not >>6) so the partial last group of a non-64-multiple topK
-                // (kpool-widened rows) still gets scattered.
+                // Scatter at 64-slot granularity; vgather's hit-block numbers are
+                // 128-slot units, so x2 aligns indices. Round up (not >>6) so the partial
+                // last group of a non-64-multiple topK still gets scattered.
                 int topkLoop = DIV_ROUND_UP(topK, 64);
                 for (int i = firstHitBlock < 0 ? topkLoop : firstHitBlock * 2;
                      i <= lastHitBlock * 2 + 1 && i < topkLoop; i++) {
@@ -762,63 +722,19 @@ inline __aicore__ void RunAivSoftmaxPingPong(
 }
 
 /*
- * Online Softmax Update Function - Incremental computation for Flash Attention
- *
- * Background:
- * In Flash Attention, when the KV sequence length exceeds the capacity for single-pass softmax
- * computation, the sequence must be processed in chunks. This function implements the online
- * softmax algorithm to incrementally merge results from multiple KV chunks.
- *
- * Online Softmax Algorithm:
- * The algorithm maintains running statistics (max and sum) across chunks to enable numerically
- * stable incremental updates. For each new chunk:
- *
- *   1. new_max = max(max_prev, max_curr)
- *   2. scale_prev = exp(max_prev - new_max)
- *   3. scale_curr = exp(max_curr - new_max)
- *   4. new_sum = sum_prev * scale_prev + sum_curr * scale_curr
- *   5. new_sv = sv_prev * scale_prev + sv_curr * scale_curr
- *
- * When processing the final chunk, the accumulated result is normalized by dividing by new_sum.
- *
- * Parameters:
- *   @param currSv      GM pointer to the current chunk's softmax-weighted values
- *                      (softmax * v_curr)
- *   @param currMax     GM pointer to the current chunk's local maximum values
- *   @param currSum     GM pointer to the current chunk's sum of exponentials
- *                      sum(exp(x_curr - local_max_curr))
- *   @param output      GM pointer to the accumulated output (also serves as sv_prev
- *                      for next merge)
- *   @param lastMax     GM pointer to the global maximum statistics across all processed
- *                      chunks
- *   @param lastSum     GM pointer to the global sum statistics across all processed
- *                      chunks
- *   @param m           Number of query rows to process in this batch
- *   @param nHeads      Number of query attention heads
- *   @param headSize    Dimension of each attention head
- *   @param isFirstKvTile Flag indicating if this is the first KV chunk
- *   @param actualCalcSoftmaxLen Base length for softmax computation (adjusted by causal mask)
- *   @param seqHead     currSv/currMax/currSum format; true: (seq, head); false: (head, seq)
- *   @param maskOff     Offset for causal mask calculation
- *   @param maskStride  Stride for causal mask calculation
- *
- * Implementation Details:
- *   - Uses Ping-Pong buffering (double buffering) for pipeline parallelism
- *   - Allocates UB buffers for: sv_prev, sv_curr, sv_out, max/sum statistics, scale factors
- *   - Employs event-based synchronization between pipeline stages (MTE2, V, MTE3)
- *   - Converts Dtype (half/bfloat16) to float32 for numerical precision in computation
- *   - Supports both aligned and unaligned memory access patterns
- *
- * Pipeline Stages:
- *   - MTE2: Memory transfer from GM to UB (load data)
- *   - V: Vector computation (softmax update operations)
- *   - MTE3: Memory transfer from UB to GM (store results)
- *
- * Event IDs Usage:
- *   - EVENT_ID0/1: Ping-Pong sync for input buffer loads
- *   - EVENT_ID2/3: Ping-Pong sync for output buffer stores
- *   - EVENT_ID4/5: GM read/write synchronization for first chunk path
- *   - EVENT_ID6: V<->S sync around the newSum scalar read in Step 10
+ * Online Softmax Update — incremental merge for Flash Attention chunked softmax.
+ * Maintains running (max, sum) across chunks for numerically stable updates:
+ *   new_max = max(max_prev, max_curr); scale_prev/curr = exp(local_max - new_max);
+ *   new_sum = sum_prev*scale_prev + sum_curr*scale_curr; likewise new_sv;
+ *   the final chunk normalizes the accumulated result by new_sum.
+ * currSv/currMax/currSum are this chunk's softmax*v / local max / exp-sum; output
+ * doubles as sv_prev for the next merge; lastMax/lastSum are the global stats;
+ * seqHead selects (seq,head) vs (head,seq) layouts; maskOff/maskStride drive the
+ * causal mask; m/nHeads/headSize pick the row/head geometry; isFirstKvTile takes the
+ * fast first-chunk path (no prev stats to merge); actualCalcSoftmaxLen is the causally
+ * masked softmax length. Dtype converts to fp32 for precision. Ping-pong UB with event
+ * sync across MTE2/V/MTE3 stages: EVENT_ID0/1 input ping-pong, 2/3 output ping-pong,
+ * 4/5 first-chunk GM sync, 6 V<->S around the newSum scalar read.
  */
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *currMax,
@@ -901,10 +817,9 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
     svOutFloatUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
     off += nFloatBytes;
 
-    // Same-address tensor views over the UB plan above; raw pointers stay for
-    // the retained raw-pointer helpers and scalar reads. u32 views feed the
-    // vbrcb broadcasts. The ping-pong windows follow the storage-discipline
-    // note at the top of this file (raw pointer arrays, re-viewed per use).
+    // Same-address views over the UB plan; raw pointers stay for the retained helpers
+    // and scalar reads; u32 views feed the vbrcb broadcasts. The ping-pong windows follow
+    // the file-top storage-discipline note (raw arrays, re-viewed per use).
     const uint32_t dtypeRowCap = nBytes / sizeof(Dtype);
     const uint32_t floatRowCap = nFloatBytes / sizeof(float);
     uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -929,11 +844,8 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
     LocalTensor<uint32_t> newSumU32 =
         UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(newSumUb), VECTOR_MAX_NUM_OF_FP32);
 
-    // Pipeline synchronization initialization using event flags
-    // These flags coordinate between different pipeline stages to ensure correct execution order
-    // EVENT_ID0/1: Ping-Pong sync for input buffer loads (MTE2 waits for V to finish)
-    // EVENT_ID2/3: Ping-Pong sync for output buffer stores (V waits for MTE3 to finish)
-    // EVENT_ID4/5: GM read/write synchronization for first chunk fast path
+    // Pipeline sync init (event flags): EVENT_ID0/1 ping-pong input loads (MTE2 waits V),
+    // EVENT_ID2/3 ping-pong output stores (V waits MTE3), EVENT_ID4/5 first-chunk GM sync.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
@@ -1151,22 +1063,17 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
 }
 
 /*
- * UB capacity (192KB), mirroring the UB allocation sequence below exactly:
- *   in + out + calc   (VECTOR_MAX_REPEAT - 1) * VECTOR_MAX_BYTESIZE * 2
- *   calcDst           VECTOR_MAX_BYTESIZE * DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad)
- *   max + sum         VECTOR_MAX_BYTESIZE * (subBlockNum + 1) * 2
- *   sink              VECTOR_MAX_BYTESIZE (attnSink != nullptr only)
- * Without attnSink the budget is exactly UB_SIZE at subBlockNum = 127:
- *   float16_t or bfloat16_t: subBlockNum <= 127, n <= 2064512
- * With attnSink (cxa) the extra slot leaves no room at 127:
- *   float16_t or bfloat16_t: subBlockNum <= 126, n <= 2048256
- * (C220 figures. C310's 248KB UB would fit more, but the stage1/stage2 merge
- * flags maxFlag[SOFTMAX_LONG_MAX_SUB_BLOCK_NUM] hold one slot per sub-block,
- * capping any long-path row at 128 sub-blocks regardless of arch — the sink
- * bound is clamped to that in kernel_param.h.)
- * The sink bound is enforced by the host guard (XliteOpCXA,
- * SOFTMAX_LONG_SINK_MAX_N in kernel_param.h) and the off <= UB_SIZE /
- * totalSubBlockNum asserts below, so an over-bound row fails fast (issue #36).
+ * UB capacity (192KB), mirroring the allocation sequence below exactly:
+ *   in + out + calc  (VECTOR_MAX_REPEAT - 1) * VECTOR_MAX_BYTESIZE * 2
+ *   calcDst          VECTOR_MAX_BYTESIZE * DIV_ROUND_UP(VECTOR_MAX_REPEAT - 1, calcPad)
+ *   max + sum        VECTOR_MAX_BYTESIZE * (subBlockNum + 1) * 2
+ *   sink             VECTOR_MAX_BYTESIZE (attnSink only)
+ * Without attnSink the budget is exactly UB_SIZE at subBlockNum = 127 (fp16/bf16
+ * n <= 2064512); with attnSink (cxa) the extra slot leaves no room at 127 (<= 126,
+ * n <= 2048256). C310's 248KB would fit more, but the stage1/stage2 merge flags
+ * hold one slot per sub-block, capping any long-path row at 128 sub-blocks (the
+ * sink bound is clamped to that in kernel_param.h). Enforced by the host guard
+ * (XliteOpCXA, SOFTMAX_LONG_SINK_MAX_N) and the off asserts below (issue #36).
  */
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(
@@ -1220,11 +1127,10 @@ inline __aicore__ void RunAivSoftmaxLong(
     // 127-sub-block row is 196864B > UB — fail fast instead of writing sink
     // past the UB limit.
     assert(off <= UB_SIZE);
-    // The stage1/stage2 merge flags below hold one slot per sub-block: rows
-    // beyond SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of
-    // bounds. On C220 this is subsumed by the UB assert above (the UB-fitting
-    // row cap is 127 sub-blocks); on C310 it also bounds the no-sink long
-    // path, whose UB-derived budget alone would admit 255.
+    // The stage1/stage2 merge flags hold one slot per sub-block: rows beyond
+    // SOFTMAX_LONG_MAX_SUB_BLOCK_NUM would index maxFlag out of bounds. C220 subsumes
+    // this in the UB assert (127 cap); on C310 it also bounds the no-sink long path,
+    // whose UB budget alone would admit 255.
     assert(totalSubBlockNum <= SOFTMAX_LONG_MAX_SUB_BLOCK_NUM);
 
     // Same-address tensor views over the UB plan above; per-block sub-windows
@@ -1314,12 +1220,10 @@ inline __aicore__ void RunAivSoftmaxLong(
             // winSize == 0 (compress-only attention) has no SWA segment: swaSegWidth == 0
             // and actualCaclWinLen == 0, so both masks below are no-ops.
             if (block == 0 && winSize > 0) {
-                // Right causal mask: pad columns [actualCaclWinLen, swaSegWidth) with -inf.
-                // Same Level-0 bit-mask form as RunAivSoftmaxPingPong's window
-                // masks: dst stays at the repeat-aligned base; lanes are
-                // selected through mask[2]; the explicit full-mask restore
-                // after each dup is likewise required (the Level-0 false
-                // consumers and CCE reduce helpers read the mask register).
+                // Right causal mask: pad [actualCaclWinLen, swaSegWidth) with -inf, in
+                // the same Level-0 bit-mask form as the ping-pong window masks (dst at the
+                // repeat-aligned base, lanes via mask[2]). The full-mask restore after
+                // each dup is likewise required (CCE reduce helpers read the register).
                 if (actualCaclWinLen < (int)swaSegWidth) {
                     int wstart = actualCaclWinLen / calcPad;
                     int wend = DIV_ROUND_UP(swaSegWidth, calcPad);
@@ -1396,10 +1300,9 @@ inline __aicore__ void RunAivSoftmaxLong(
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
 
             if (block == 0) {
-                // init max[]/sum[] slots for sub-block merge and the trailing
-                // totalMax/totalSum scalars; single-block (subBlockNum==1) still needs
-                // totalMax saved so attnSink can be folded once after the loop using the
-                // global max.
+                // init max[]/sum[] slots for the sub-block merge and trailing total
+                // scalars; subBlockNum==1 still saves totalMax so attnSink folds once
+                // after the loop with the global max.
                 Duplicate<float, false>(maxLt, min, (uint64_t)-1, (uint8_t)(subBlockNum + 1),
                                         (uint16_t)1, (uint8_t)8);
                 Duplicate<float, false>(sumLt, float(0), (uint64_t)-1, (uint8_t)(subBlockNum + 1),
@@ -1490,10 +1393,9 @@ inline __aicore__ void RunAivSoftmaxLong(
             PipeBarrier<PIPE_V>();
         }
 
-        // Fold attnSink into the global sum ONCE using the global max. Folding
-        // per sub-block with each block's local max would pollute the sink
-        // scalar across iterations and inflate the denominator, corrupting
-        // rows where subBlockNum > 1.
+        // Fold attnSink into the global sum ONCE with the global max: per-sub-block
+        // folding with local maxes would pollute the sink scalar across iterations and
+        // inflate the denominator when subBlockNum > 1.
         if (attnSink != nullptr) {
             Sub<float, false>(sinkLt, sinkLt, totalMaxLt, maskFull, (uint8_t)1,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
@@ -1545,10 +1447,9 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
 #if __NPU_ARCH__ == 3510
-            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp
-            // exonerated by A/B); 1/sum once via GetValue — its
-            // __inout_pipe__(S) fences the S read against the V writes, and
-            // the following V-pipe Muls reuses that ordering.
+            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp exonerated by
+            // A/B); 1/sum once via GetValue — its __inout_pipe__(S) fences the S read
+            // against the V writes, and the V-pipe Muls reuses that ordering.
             const float invTotalSum = 1.0f / totalSumLt.GetValue(0);
             Muls<float, false>(calcLt, calcLt, invTotalSum, maskFull, (uint8_t)curRepeat,
                                UnaryRepeatParams(1, 1, 8, 8));

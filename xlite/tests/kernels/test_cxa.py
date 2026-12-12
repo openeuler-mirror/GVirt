@@ -51,19 +51,18 @@ from xlite._C import cxa
 
 MAX_SOFTMAX_PINGPONG_LEN = 10496
 
-# flash path: tiles the KV-len dimension, mirroring flash_mla_v2. Long rows that
-# exceed MAX_SOFTMAX_PINGPONG_LEN run via flash instead of being skipped.
+# flash path: tiles the KV-len dimension; rows exceeding MAX_SOFTMAX_PINGPONG_LEN run
+# via flash instead of being skipped.
 enable_flash = True
 tile_size = 8192
 
-# block sizes (per-cache, per the CXA 5-tuple; here we pick)
+# per-cache block sizes (the cxa op takes them separately)
 swa_block_size = 64
 compress_block_size = 128
 
 # dense (gather) path mirrors the model's gate (csrc/model.cpp: ForwardAttnCXA):
 # decode (query_len == 1) or small prefill (query_len <= MAX_DENSE_QUERY_LEN), AND the
-# numCandidates guard (max(clen + qlen) // compress_ratio <= index_topk) so every row is a
-# dense row (identity gather;
+# numCandidates guard (max(clen + qlen) // compress_ratio <= index_topk) — identity gather.
 MAX_DENSE_QUERY_LEN = 6
 
 # model configurations:
@@ -97,10 +96,8 @@ WORK = [
     # long prefill: compressTotalLen > tile_size -> multi-tile merge path (kvNum >= 2).
     (1, [131071], [257]),
     (1, [32768], [256]),
-    # small-prefill (MTP) dense cases: query_len <= MAX_DENSE_QUERY_LEN with
-    # numCandidates <= index_topk (max(clen + qlen) // compress_ratio <= index_topk),
-    # exercising the per-query-token dense gather path. Mixed cached lengths within a
-    # batch; (1, [2045], [6]) sits at the guard boundary (2045+6=2051 -> 512 == index_topk).
+    # small-prefill (MTP) dense cases: per-query-token dense gather. Mixed cached
+    # lengths; (1, [2045], [6]) sits at the guard boundary (2045+6=2051 -> 512 == topk).
     (1, [0], [6]),
     (1, [1024], [6]),
     (1, [2045], [6]),
@@ -137,7 +134,6 @@ def build_swa_topk(window_size, total_len, q_len):
     base_pos = total_len - q_len  # absolute position of query row 0
     rows = torch.arange(q_len).unsqueeze(1)  # (q_len, 1)
     pos = base_pos + rows  # (q_len, 1) abs pos
-    # visible window start for each row
     win_start = (pos - window_size + 1).clamp(min=0)  # (q_len, 1)
     # columns: offsets 0..window_size-1 relative to win_start
     cols = torch.arange(window_size).unsqueeze(0)  # (1, window_size)
@@ -214,7 +210,6 @@ def test_cxa(runtime_large, request, model, work):
     compress_max_num_blocks = compress_num_blocks_per_sample
 
     # ---- reference: build sparse_attn inputs per sample ----
-    # q_standard: [total_query_len, n_heads, head_dim]
     q_standard = torch.randn(total_query_len, n_heads, head_dim, dtype=test_dtype)
     # attn_sink: [n_heads] fp32. Scaled up for compress models to expose the per-tile
     # sink-fold bug; small for pure-SWA (never hits multi-tile merge).
@@ -226,7 +221,6 @@ def test_cxa(runtime_large, request, model, work):
     for i in range(batch):
         n_compress = compressed_kv_lens[i]
         swa_full = torch.randn(total_lens[i], head_dim, dtype=test_dtype)
-        # compress segment: n_compress compressed tokens
         if n_compress > 0:
             comp_part = torch.randn(n_compress, head_dim, dtype=test_dtype)
             kv_i = torch.cat([swa_full, comp_part], dim=0)
@@ -241,10 +235,9 @@ def test_cxa(runtime_large, request, model, work):
         ql = query_len_list[i]
         swa_topk = build_swa_topk(window_size, tl, ql)  # (ql, window_size)
         if compress_ratio > 0 and kv_size > 0:
-            # number of compress indices this sample contributes
             n_comp = compressed_kv_lens[i]
-            # Sparse top-k path: rows with > index_topk visible compress tokens pick a
-            # random subset (shared by ref and kernel) so gather/scatter spans the segment.
+            # rows with > index_topk visible compress tokens pick a random subset
+            # (shared by ref and kernel) so gather/scatter spans the segment.
             if index_topk > 0:
                 base_pos = tl - ql
                 n_visible_np = (np.arange(ql) + base_pos + 1) // compress_ratio
@@ -289,7 +282,7 @@ def test_cxa(runtime_large, request, model, work):
     output_standard = torch.cat(ref_outputs, dim=0)  # (total_query_len, h, d)
 
     # ---- xlite side: build paged caches reading the SAME token data ----
-    # SWA paged cache: swa_num_blocks_per_sample blocks, each swa_block_size.
+    # SWA paged cache
     swa_cache_block_num = swa_max_num_blocks * batch
     swa_k_cache = torch.zeros(swa_cache_block_num, swa_block_size, head_dim, dtype=test_dtype)
     # compress paged cache
@@ -322,7 +315,6 @@ def test_cxa(runtime_large, request, model, work):
         n_compress = compressed_kv_lens[i]
         if n_compress == 0:
             continue
-        # compress content is kv_list[i][total_len:total_len+n_compress]
         tl = total_lens[i]
         comp_content = kv_list[i][tl : tl + n_compress]
         sample_block_start = i * compress_max_num_blocks
@@ -352,11 +344,9 @@ def test_cxa(runtime_large, request, model, work):
     for i in range(batch):
         ql = query_len_list[i]
         tl = total_lens[i]
-        # Convert coordinates for the op: the reference's compress indices are
-        # absolute (total_len + comp_idx) into [SWA(total_len) | compress], while
-        # the op expects compress-relative coordinates (compressed token j ->
-        # index j; the kernel places it at score column swaSegWidth + j, and the
-        # dense-mode gather resolves it through compress_block_tables). -1 stays -1.
+        # Convert coordinates for the op: the reference's compress indices are absolute
+        # (total_len + comp_idx) into [SWA | compress]; the op expects compress-relative
+        # coordinates (kernel places token j at column swaSegWidth + j). -1 stays -1.
         comp_part = topk_indices_list[i][:, window_size:]  # (ql, comp_topk_len)
         mask_neg = comp_part < 0
         comp_part = comp_part - tl
@@ -404,12 +394,11 @@ def test_cxa(runtime_large, request, model, work):
             topk_indices_op,
         )
         torch.npu.synchronize()
-        # The kernel rounds QK scores and softmax probabilities to bf16 in
-        # the scores workspace and emits bf16 outputs, while the reference
-        # computes in fp32 end to end; the output therefore carries a few
-        # bf16 ULP of rounding noise (observed max |diff| ~1.6e-2 = 1 bf16
-        # ULP at [2, 4), hitting ~2-3% of elements at small |ref|).
-        # Same bf16-attention tolerance rationale as attention_native_tail.
+        # The kernel rounds QK scores and softmax probabilities to bf16 in the scores
+        # workspace and emits bf16 outputs, while the reference computes in fp32 end to
+        # end; the output carries a few bf16 ULP of rounding noise (max |diff| ~1.6e-2
+        # = 1 bf16 ULP at [2, 4), ~2-3% of elements at small |ref|). Same tolerance
+        # rationale as attention_native_tail.
         torch.testing.assert_close(output_xlite, output_standard, atol=2e-2, rtol=5e-2, msg=f"{case_desc} sparse")
 
     # ---- flash (online-softmax, KV-len tiled) sparse path ----
@@ -447,27 +436,18 @@ def test_cxa(runtime_large, request, model, work):
             output_xlite_flash, output_standard, atol=2e-2, rtol=5e-2, msg=f"{case_desc} [flash, tile={tile_size}]"
         )
 
-    # ----- xlite dense mode: gather the per-query-token compress selection into a
-    # contiguous dense cache (query token q holds index_topk compressed tokens at
-    # [q * index_topk, (q + 1) * index_topk)), then run cxa in dense mode -- no
-    # block table inside the kernel, no top-k masking, the compress segment is
-    # attended causally and clamped to index_topk. SWA stays paged (unchanged).
-    # Mirrors the model's ForwardAttnCXA gate: decode (query_len == 1) or small
-    # prefill (query_len <= MAX_DENSE_QUERY_LEN), AND the numCandidates guard
-    # (max(clen + qlen) // compress_ratio <= index_topk) so every row is a dense
-    # row (identity gather. The reference reuses topk_indices_list[i] verbatim
-    # (identity for dense rows), so both sides attend the identical token set.
+    # ----- xlite dense mode: gather the per-query-token compress selection into a contiguous
+    # dense cache ([q*index_topk, (q+1)*index_topk) per token); no block table or top-k masking
+    # inside the kernel, SWA stays paged; the reference reuses topk_indices verbatim (identity).
     if compress_ratio == 0 or index_topk == 0:
         return
     max_total = max(cl + ql for cl, ql in zip(cached_lens_list, query_len_list))
     guard_ok = max_total // compress_ratio <= index_topk
     ql_ok = max(query_len_list) <= MAX_DENSE_QUERY_LEN
     if not (guard_ok and ql_ok):
-        # Mirror ForwardAttnCXA gate: ql > MAX_DENSE_QUERY_LEN or numCandidates > index_topk.
-        return
+        return  # dense gate: ql > MAX_DENSE_QUERY_LEN or numCandidates > index_topk
 
-    # Dense rows are identity gathers, so output_standard (built from the same
-    # topk_indices_list[i] above) is also the dense reference.
+    # Dense rows are identity gathers, so output_standard is also the dense reference.
     output_xlite_dense = torch.zeros(total_query_len, n_heads, head_dim, dtype=test_dtype)
     torch.npu.synchronize()
     cxa(
@@ -499,19 +479,12 @@ def test_cxa(runtime_large, request, model, work):
 
 
 # ---- long-softmax sink row capacity (issue #36) ----
-# RunAivSoftmaxLong fills its 192KB UB exactly at 127 compute sub-blocks; the
-# sink slot reserved when attn_sink is non-null leaves no room at 127, so the
-# sink path caps the row at 126 sub-blocks (kernel_param.h
-# SOFTMAX_LONG_SINK_MAX_N = 2048256), and the host guard in XliteOpCXA
-# (csrc/op.cpp) rejects wider sink rows before the launch. The
-# sub-block count is additionally capped at SOFTMAX_LONG_MAX_SUB_BLOCK_NUM
-# (128) on every arch — RunAivSoftmaxLong's stage1/stage2 merge flags
-# (maxFlag[]) hold one slot per sub-block — so on C310 (248KB UB), whose raw
-# UB derivation would allow 238 sink sub-blocks, the bound clamps to 128
-# sub-blocks / n <= 2080768. The c4a-ntok model is the only caller
-# family that reaches RunAivSoftmaxLong with a non-null attnSink, so its
-# geometry is reused. The no-sink 127-sub-block bound stays covered by
-# test_softmax.py's 2064512 long case.
+# RunAivSoftmaxLong's 192KB UB fits 127 compute sub-blocks, but the sink slot leaves
+# no room at 127, so the sink path caps at 126 sub-blocks (SOFTMAX_LONG_SINK_MAX_N =
+# 2048256, host-guarded in XliteOpCXA); every arch also caps sub-blocks at 128 (one
+# maxFlag[] slot each), so C310 (248KB UB) clamps to 128 / n <= 2080768. c4a-ntok is
+# the only family reaching this path with a sink; the no-sink 127 bound is covered
+# by test_softmax.py's 2064512 long case.
 _, SINK_HEADS, SINK_DIM, SINK_WINDOW, SINK_RATIO, _, SINK_DTYPE = next(m for m in MODELS if m[0] == "c4a-ntok")
 SINK_SCALE = SINK_DIM**-0.5
 # swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B (cxa.h Init).
@@ -555,7 +528,7 @@ def run_sink_capacity_case(runtime, total_len, query_len, attn_sink=None, ref_si
         .squeeze(0)
     )
 
-    # xlite side: paged caches reading the same token data (mirrors test_cxa).
+    # xlite side: paged caches reading the same token data.
     swa_blocks = (total_len + swa_block_size - 1) // swa_block_size
     compress_blocks = (n_compress + compress_block_size - 1) // compress_block_size
     swa_k_cache = torch.zeros(swa_blocks, swa_block_size, SINK_DIM, dtype=SINK_DTYPE)
@@ -602,10 +575,9 @@ def run_sink_capacity_case(runtime, total_len, query_len, attn_sink=None, ref_si
     return output, reference
 
 
-# Within-bound sink rows: subBlockNum 1 (total_len 4096) and 3 (total_len
-# 160000, incl. the multi-sub-block sink fold). Row width = swaSegWidth +
-# round_up(total_len / compress_ratio, 256), the quantity the host guard
-# bounds.
+# Within-bound sink rows: subBlockNum 1 (total_len 4096) and 3 (160000, incl. the
+# multi-sub-block sink fold). Row width = swaSegWidth + round_up(total_len /
+# compress_ratio, 256) — the quantity the host guard bounds.
 @pytest.mark.parametrize("total_len,sub_block_num", [(4096, 1), (160000, 3)], ids=["subBlockNum1", "subBlockNum3"])
 def test_cxa_sink_capacity_within_bound(runtime_large, total_len, sub_block_num):
     n_compress = total_len // SINK_RATIO
@@ -619,19 +591,12 @@ def test_cxa_sink_capacity_within_bound(runtime_large, total_len, sub_block_num)
 
 
 def test_cxa_sink_capacity_over_bound(runtime_large):
-    # Over-bound sink row: total_len 8322048 -> row width 272 + 2080512 = 2080784,
-    # the smallest 256-aligned width exceeding SOFTMAX_LONG_SINK_MAX_N on both
-    # arches (C220 2048256 = 126 sub-blocks; C310 2080768 = 128 sub-blocks after
-    # the maxFlag clamp): the sink slot leaves no UB room at 127 sub-blocks on
-    # C220, and the clamped bound rejects it on C310 too. The row is rejected by
-    # the guard inside XliteOpCXA, which runs after the cxa op entry allocated
-    # the scores workspace (aicNum*256 rows x row width) but before any kernel
-    # launch, so dummy one-block caches suffice. At full core count that
-    # workspace is far larger than the 3000MB tensor pool, which would fail the
-    # call with an unrelated pool error before the guard is reached — shrink the
-    # runtime core count for this one call (update_core_num: aicNum =
-    # round(origin * util) = 1, one 256-row workspace slab ~1GB fits the pool),
-    # then restore it.
+    # Over-bound sink row: total_len 8322048 gives row width 2080784, the smallest
+    # 256-aligned width exceeding SOFTMAX_LONG_SINK_MAX_N on both arches. The host
+    # guard fires after the scores workspace alloc (aicNum*256 rows x row width) but
+    # before any launch, so dummy one-block caches suffice; at full core count that
+    # workspace busts the 3000MB tensor pool (a pool error would preempt the guard),
+    # so shrink cores to aicNum=1 (one ~1GB slab) for this call, then restore.
     total_len = 4 * 2080512
     q = torch.randn(1, SINK_HEADS, SINK_DIM, dtype=SINK_DTYPE)
     attn_sink = torch.randn(SINK_HEADS, dtype=torch.float32)
@@ -677,37 +642,28 @@ def test_cxa_sink_capacity_over_bound(runtime_large):
     finally:
         runtime_large.update_core_num(1.0)
 
-    # Stream health after the rejected call: a subsequent within-bound cxa on
-    # the same runtime (and stream), at the restored full core count, still runs
-    # and matches its reference.
+    # Stream health after the rejected call: a within-bound cxa on the same
+    # runtime (and stream) still runs and matches its reference.
     output, reference = run_sink_capacity_case(runtime_large, 4096, query_len=1)
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-2)
 
 
 # ---- attn_sink numel contract (issue #52) ----
-# The softmax kernels gate the sink path on a non-null GM pointer and read
-# attnSink.GetValue(headIdx) for headIdx in [0, nHeads) (softmax_attn_aiv.h),
-# so an under-length sink with non-null storage reads past its allocation
-# into the softmax denominator -- silent numeric pollution, no error. The host
-# guard in XliteOpCXA / XliteOpFlashCXA (csrc/op.cpp NormalizeAttnSink)
-# normalizes an empty sink to the no-sink path and rejects 0 < numel < nHeads
-# before the launch, at both sink-carrying op entries (non-flash and flash;
-# the dense entry shares XliteOpCXA). The c4a-ntok geometry above is reused.
-#
-# torch 2.10 (CPU and NPU) returns data_ptr == 0 for every zero-numel
-# construction (incl. slices), so the empty-sink normalization branch is not
-# reachable from a torch tensor here; the numel == 0 case below pins the
-# observable contract (no error, no-sink semantics) whatever the allocator
-# does, and the normalization itself covers other torch versions/allocators.
+# The softmax kernels read attnSink.GetValue(headIdx) for headIdx in [0, nHeads):
+# an under-length sink reads past its allocation into the softmax denominator
+# (silent numeric pollution). NormalizeAttnSink (csrc/op.cpp) normalizes an empty
+# sink to the no-sink path and rejects 0 < numel < nHeads at both sink-carrying
+# entries (non-flash and flash; dense shares XliteOpCXA). torch 2.10 gives
+# zero-numel tensors data_ptr == 0, so the empty-sink branch is unreachable from
+# torch; the numel == 0 case pins the observable contract (no error, no-sink).
 SINK_CONTRACT_ENTRIES = [
     pytest.param({}, id="non-flash"),
     pytest.param({"enable_flash_attention": True, "tile_size_of_cached_kv": 8192}, id="flash"),
 ]
 
 
-# Under-length sink (numel=1 < n_heads=16, data_ptr non-null): both entries
-# must reject it before the launch with the expected/actual numel in the
-# message, and the stream must stay usable afterwards.
+# Under-length sink (numel=1 < n_heads=16, data_ptr non-null): rejected before the
+# launch with the expected/actual numel in the message; stream stays usable.
 @pytest.mark.parametrize("cxa_kwargs", SINK_CONTRACT_ENTRIES)
 def test_cxa_sink_numel_under_length(runtime_large, cxa_kwargs):
     under_sink = torch.randn(1, dtype=torch.float32)
@@ -720,8 +676,8 @@ def test_cxa_sink_numel_under_length(runtime_large, cxa_kwargs):
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-2)
 
 
-# Empty sink (numel=0): treated as absent -- no error, and the output matches
-# the no-sink reference (sink term exactly zero via a -inf sink).
+# Empty sink (numel=0): treated as absent — output matches the no-sink reference
+# (sink term exactly zero via a -inf sink).
 @pytest.mark.parametrize("cxa_kwargs", SINK_CONTRACT_ENTRIES)
 def test_cxa_sink_numel_empty(runtime_large, cxa_kwargs):
     empty_sink = torch.zeros(0, dtype=torch.float32)

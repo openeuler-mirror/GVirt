@@ -23,23 +23,20 @@
 //   high_nibble = floor(x / 16) (already signed from int8 arithmetic)
 //   low_nibble  = float(int8 & 0x0F) - 8 (sign-extend, 8 will be compensate in scale_bias)
 
-// Pack chains (both start from INT8 → FP16):
-//   HIGH NIBBLE: floor(int8/16) is already signed in [-8,7] — Cast with
-//     CAST_FLOOR keeps the signed quotient when packing to INT4.
-//   LOW NIBBLE: And(int8, 0x0F) gives [0,15], sign-extended to [-8,7] by the
-//     -8.0 Adds — the value re-packs exactly, so Cast with CAST_NONE.
+// Pack chains (both start from INT8 → FP16): high nibble floor(int8/16) is
+// already signed in [-8,7] — Cast with CAST_FLOOR keeps the signed quotient;
+// low nibble And(int8, 0x0F) gives [0,15], sign-extended to [-8,7] by the -8.0
+// Adds, so the value re-packs exactly — Cast with CAST_NONE.
 
 // Storage discipline: every UB window is a raw __ubuf__ pointer (byte offsets
-// from 0); the LocalTensor views over them are pinned at each use site via
-// UbView so the tensor positions stay compile-time (--cce-auto-sync would
-// otherwise arm a set_flag/wait_flag pair around every annotated call).
-// Slots reused under two dtypes (int8/int16 input and low_and views,
-// int4b_t/int8 output views) rebind the same address through the same casts.
+// from 0) pinned to LocalTensor views via UbView at each use site, keeping
+// tensor positions compile-time (--cce-auto-sync would otherwise arm a
+// set_flag/wait_flag pair around every annotated call); two-dtype slots rebind
+// the same address through the same casts.
 
 // Load one row of packed INT8 from GM into a UB input buffer (MTE2 pipe).
-// WaitFlag/SetFlag around the DMA provide ping-pong synchronization:
-//   WaitFlag(V→MTE2, eid)  — V must have finished reading this in_buf slot
-//   SetFlag(MTE2→V, eid)   — data ready in UB for V compute
+// WaitFlag/SetFlag provide ping-pong sync: WaitFlag(V→MTE2) — V finished
+// reading this slot; SetFlag(MTE2→V) — data ready for V compute.
 __aicore__ inline void unpack_load(__ubuf__ int8_t **in_bufs, __gm__ int8_t *packed_gm,
                                    uint32_t k_pad, uint32_t gm_row, uint32_t k, uint32_t eid)
 {
@@ -50,14 +47,10 @@ __aicore__ inline void unpack_load(__ubuf__ int8_t **in_bufs, __gm__ int8_t *pac
 }
 
 // Compute one row: split INT8 into low/high INT4 nibbles and pack into output
-// UB buffers (V pipe).
-//   WaitFlag(MTE2→V, eid)  — input data must be ready
-//   SetFlag(V→MTE2, eid)   — input buffer freed for future load
-//   WaitFlag(MTE3→V, eid)  — output buffer must be free from previous store
-//   SetFlag(V→MTE3, eid)   — output ready for MTE3 store
-// Counts stay repeat-envelope-rounded on purpose: the tails beyond k refresh
-// the same UB padding lanes the INT4 packing wrote, and the GM stores are
-// byte-exact either way.
+// UB buffers (V pipe). Ping-pong flag contract: the input slot waits MTE2→V
+// then frees V→MTE2; the output slot waits MTE3→V (free from the previous
+// store) then signals V→MTE3. Counts stay envelope-rounded on purpose: tails
+// beyond k refresh the same UB padding lanes, and GM stores are byte-exact.
 __aicore__ inline void unpack_compute(__ubuf__ int8_t **in_bufs, __ubuf__ int8_t **out_low_bufs,
                                       __ubuf__ int8_t **out_high_bufs, __ubuf__ int8_t *low_and_buf,
                                       __ubuf__ half *work_fp16, __ubuf__ half *fp16_buf,
@@ -135,8 +128,7 @@ __aicore__ inline void unpack_activation(GM_ADDR act_packed, GM_ADDR act_out, ui
     uint32_t int16_rep = DIV_ROUND_UP(kh_pad, VECTOR_MAX_NUM_OF_INT16);
 
     // UB layout: raw 0-based byte offsets, one pointer per segment; slots
-    // reused under two dtypes (int8/int16 input and low_and views,
-    // int4b_t/int8 output views) rebind the same address through casts at the
+    // reused under two dtypes rebind the same address through casts at the
     // use sites.
     uintptr_t off = 0;
     __ubuf__ int8_t *in_buf_0 = reinterpret_cast<__ubuf__ int8_t *>(off);
@@ -180,9 +172,8 @@ __aicore__ inline void unpack_activation(GM_ADDR act_packed, GM_ADDR act_out, ui
     }
     uint32_t n = (m - block_idx + block_num - 1) / block_num;
 
-    // Three-stage decoupled pipeline: iteration i does
-    //   store(i-1) ∥ load(i+1) ∥ compute(i)
-    // MTE3/MTE2 DMA instructions are dispatched before V's WaitFlag,
+    // Three-stage decoupled pipeline — iteration i does store(i-1) ∥ load(i+1) ∥
+    // compute(i): the MTE3/MTE2 DMA instructions dispatch before V's WaitFlag,
     // so they proceed even while V is blocked.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);

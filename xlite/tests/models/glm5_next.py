@@ -16,12 +16,9 @@
 #       / DeepSeek-V3.2 lineage
 #   * MoE (sigmoid + noaux_tc bias + swiglu_limit clamp)
 #
-# Quantization map (verified from the checkpoint): attention / indexer / MHC /
-# norms / gate are BF16; only the MLP linear weights (dense / experts / shared
-# gate_proj|up_proj|down_proj) are W8A8_DYNAMIC (int8 weight + per-channel scale,
-# dequantized inside deepseek_v3.linear()). Only the torch_npu forward path is
-# implemented; the xlite C++ path raises NotImplementedError. MTP layer 45 is
-# skipped (non-speculative generation).
+# Quantization map (checkpoint-verified): attention/indexer/MHC/norms/gate are
+# BF16; only MLP linear weights (dense/experts/shared) are W8A8_DYNAMIC (int8 +
+# per-channel scale, dequant in deepseek_v3.linear()). torch_npu path only; MTP 45 skipped.
 import json
 import math
 import os
@@ -35,15 +32,13 @@ import torch.nn.functional as F
 import torch_npu
 from torch import nn
 
-# ColumnParallelLinear / RowParallelLinear / ParallelEmbedding and the shared linear()
-# helper below are imported from deepseek_v3 and read *its* module-level world_size / rank
-# globals (not ours). Keep a handle on that module so GLM5Next.__init__ can mirror our TP
-# rebind into it; otherwise those layers allocate full-size weights and skip all_reduce.
+# The imported parallel-linear helpers read deepseek_v3's module-level world_size/rank
+# globals (not ours); keep a handle so GLM5Next.__init__ can mirror our TP rebind into
+# it, else those layers allocate full-size weights and skip all_reduce.
 from tests.models import deepseek_v3 as _ds3
 from tests.models.deepseek_kernel import weight_dequant
 
-# Reuse the low-level primitives from the GLM-5.2 reference (deepseek_v3.py).
-# The linear-attention / MHC / kpool pieces are GLM-5.3 only and live here.
+# The linear-attention / MHC / kpool pieces are GLM-5.3-only and live here.
 from tests.models.deepseek_v3 import (
     ColumnParallelLinear,
     LayerNorm,
@@ -217,8 +212,7 @@ class ModelArgs:
 
 
 # --------------------------------------------------------------------------------------
-# MHC (multi-head conv residual mixing). Faithful port of vllm
-# kernels/mhc/torch.py:mhc_pre_torch / mhc_post_torch. hc_mult3 = 2h + h^2 (here 24).
+# MHC (multi-head conv residual mixing). hc_mult3 = 2h + h^2 (here 24).
 # --------------------------------------------------------------------------------------
 class MHC(nn.Module):
     """Per-layer MHC mixing params (attn_hc / ffn_hc). fn=[hc_mult3, hc_mult*dim]."""
@@ -241,7 +235,7 @@ class MHC(nn.Module):
     def pre(self, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """residual: [bsz, seq, hc_mult, dim] -> (post_mix, comb_mix, layer_input).
 
-        Mirrors mhc_pre_torch: RMS-normalize the flattened mix logits by the input
+        RMS-normalize the flattened mix logits by the input
         RMS, then sigmoid (pre/post) and softmax+sinkhorn (comb). layer_input is
         the pre_mix-weighted sum of residual streams (single stream, bf16). The
         layer's input_layernorm is applied separately by the Block (equivalent to
@@ -279,7 +273,7 @@ class MHC(nn.Module):
     ) -> torch.Tensor:
         """out_j = post_mix_j * x + sum_i comb_mix_ij * residual_i.
 
-        Mirrors mhc_post_torch einsum "...ij,...ih->...jh".
+        Einsum "...ij,...ih->...jh".
         """
         mixed = torch.einsum("bsij,bsih->bsjh", comb_mix.to(torch.float32), residual.to(torch.float32))
         post_term = post_mix.to(torch.float32) * x.unsqueeze(-2).to(torch.float32)
@@ -287,9 +281,8 @@ class MHC(nn.Module):
 
 
 # --------------------------------------------------------------------------------------
-# Linear attention (KDA / Gated DeltaNet), torch reference per vllm
-# layers/mamba/gdn/kimi_gdn_linear_attn.py + third_party/flash_linear_attention/ops/kda.py.
-# Pure-torch, token-by-token recurrence (deterministic; not triton/aiter).
+# Linear attention (KDA / Gated DeltaNet): pure-torch token-by-token recurrence
+# (deterministic; not triton/aiter).
 # --------------------------------------------------------------------------------------
 def _causal_conv1d_prefill(x: torch.Tensor, weight: torch.Tensor, k: int) -> torch.Tensor:
     """Causal short conv1d with SiLU for prefill. x:[bsz,seq,proj]; weight:[proj,1,k]."""
@@ -338,8 +331,8 @@ class LinearAttention(nn.Module):
         self.b_proj = ColumnParallelLinear(self.dim, self.n_heads)
         self.g_a_proj = Linear(self.dim, self.head_dim)  # replicated
         self.g_b_proj = ColumnParallelLinear(self.head_dim, self.proj_size)
-        self.wo = RowParallelLinear(self.proj_size, self.dim)  # named "wo" to match the
-        # global o_proj->wo rename (MLA also uses "wo"); loaded row-parallel in load_weights.
+        self.wo = RowParallelLinear(self.proj_size, self.dim)  # named "wo" like MLA's
+        # o_proj rename; loaded row-parallel in load_weights.
         self.o_norm = RMSNorm(self.head_dim, args.norm_eps, bias=False)
         # conv1d / A_log / dt_bias stored FULL (small); sliced to local heads in forward
         self.q_conv1d = nn.Parameter(torch.empty(self.proj_size, 1, self.conv_k))
@@ -372,7 +365,7 @@ class LinearAttention(nn.Module):
 
         With linear_lower_bound=-5.0 the gate is bounded in (-5, 0) → decay
         exp(g') ∈ (0.0067, 1), retaining long-range memory. The unbounded
-        vllm form (-exp(A_log)*softplus(...)) was the root cause of the
+        vllm form (-exp(A_log)*softplus(...)) causes the
         greedy-decoding loop. Sliced to local heads; g1: [..., local_proj] -> [., H, D].
         """
         local_A = self.A_log[rank * self.n_local_heads : (rank + 1) * self.n_local_heads]
@@ -405,9 +398,9 @@ class LinearAttention(nn.Module):
             q = q.view(bsz, seqlen, self.n_local_heads, self.head_dim)
             k = k.view(bsz, seqlen, self.n_local_heads, self.head_dim)
             v = v.view(bsz, seqlen, self.n_local_heads, self.head_dim)
-            # q/k L2-norm (use_qk_l2norm_in_kernel=True), then scale q by
-            # head_dim ** -0.5 (kernel: b_q = b_q * scale). k is NOT scaled. Keep q/k/v
-            # fp32 for the delta-rule recurrence (vllm keeps the recurrent state fp32).
+            # q/k L2-norm, then scale q by head_dim**-0.5 (kernel: b_q = b_q * scale;
+            # k is NOT scaled). Keep q/k/v fp32 for the delta-rule recurrence (the
+            # recurrent state is fp32).
             q = _l2norm(q.float()) * self.scale
             k = _l2norm(k.float())
             v = v.float()
@@ -444,11 +437,8 @@ class LinearAttention(nn.Module):
             qt, kt, vt = q[:, t], k[:, t], v[:, t]  # [bsz, H, D]
             gt = gate[:, t].unsqueeze(-1)  # [bsz, H, D, 1]
             bt = beta[:, t, :, None, None]  # [bsz, H, 1, 1]
-            # Match the vllm fused_recurrent_gated_delta_rule kernel (IS_KDA):
-            #   S <- exp(gate) * S          (decay FIRST)
-            #   delta <- v - S k            (against the *decayed* S, not S_old)
-            #   S <- S + beta * (delta ⊗ k)
-            #   o <- S q
+            # Kernel-contract ordering (IS_KDA): decay FIRST, delta against the
+            # *decayed* S (not S_old), then S += beta*(delta ⊗ k), o = S q.
             S = torch.exp(gt) * S  # [bsz, H, D, 1] * [bsz,H,D,D]
             # State layout S[b,h,d,e] with d=k-index, e=v-index (so S is the transpose of
             # the vllm kernel's [v,k] state: my Sk/o einsums contract d with k). The decay
@@ -511,10 +501,8 @@ class LinearAttention(nn.Module):
 
 # --------------------------------------------------------------------------------------
 # Vision tower (GLM-5.3-Flash). Pure PyTorch, weights replicated on every rank.
-# Mirrors HF Glm5NextVisionModel (modeling_glm5_next.py:1515-1883). out_hidden_size
-# (4096) == LM dim, so image features scatter directly into inputs_embeds at the
-# image_token_id placeholder rows (no projection needed). Only the image (not video)
-# path is implemented.
+# out_hidden_size (4096) == LM dim, so image features scatter directly into
+# inputs_embeds at the image_token_id placeholder rows. Image (not video) path only.
 # --------------------------------------------------------------------------------------
 class VisionRMSNorm(nn.Module):
     """RMSNorm = x * rsqrt(mean(x^2)+eps) * weight (matches Glm5NextRMSNorm)."""
@@ -763,10 +751,9 @@ class Indexer(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         if not (self.compress and self.kpool > 1):
             raise NotImplementedError("GLM5 reference Indexer requires index_kpool_compress=True and index_kpool>1")
-        # wq_b loaded FULL (not TP-sharded), BF16. wk / weights_proj are distinct in this
-        # checkpoint (the GLM-5.2 Indexer fuses them into one fp32 wk_weights_proj); kept
-        # fp32 so the index scores retain precision -- the bf16 checkpoint weights copy_
-        # into the fp32 params. The kpool gate / ape are fp32 for the same reason.
+        # wq_b loaded FULL (not TP-sharded), BF16. wk/weights_proj kept fp32 so the
+        # index scores retain precision (bf16 ckpt weights copy_ into the fp32 params);
+        # kpool gate/ape are fp32 for the same reason.
         self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim)
         self.wk = Linear(self.dim, self.head_dim, dtype=torch.float32)
         self.weights_proj = Linear(self.dim, self.n_heads, dtype=torch.float32)
@@ -783,14 +770,10 @@ class Indexer(nn.Module):
             )
 
     def forward(self, x: torch.Tensor, qr: torch.Tensor, start_pos: int, mask) -> torch.Tensor:
-        # Mirrors the native vllm-ascend kpool indexer:
-        #   1. one cache entry per kpool consecutive tokens, per-dim
-        #      softmax(gate + ape)-weighted sum of the raw K (NO sigmoid);
-        #   2. pool-granular scores  sum_h w[s,h] * (q[s,h].k_pool[p]) * scale
-        #      (NO relu -- the native chain has none);
-        #   3. top topk//kpool pools per row, expanded to kpool tokens each,
-        #      plus the row's trailing incomplete-pool tokens appended
-        #      (out width topk + kpool - 1, -1 padding).
+        # Mirrors the native vllm-ascend kpool indexer: one cache entry per kpool tokens
+        # (per-dim softmax(gate+ape)-weighted sum of raw K, NO sigmoid); pool-granular
+        # scores (NO relu — the native chain has none); top topk//kpool pools * kpool
+        # tokens + trailing incomplete-pool tokens (out width topk+kpool-1, -1).
         bsz, seqlen, _ = x.shape
         end_pos = start_pos + seqlen
         q = self.wq_b(qr).view(bsz, seqlen, self.n_heads, self.head_dim)
@@ -1128,20 +1111,18 @@ class GLM5Next(nn.Module):
         self.tp_rank = rank % self.tp_size
         world_size = self.tp_size
         rank = self.tp_rank
-        # Mirror the TP rebind (and the full-world EP values) into deepseek_v3's module
-        # globals. The imported ColumnParallelLinear / RowParallelLinear / ParallelEmbedding
-        # and linear() read deepseek_v3.world_size / .rank, not ours; without this they build
-        # full-size params (only 1/tp_size loaded -> zeros) and RowParallelLinear.forward
-        # never all_reduces (world_size==1), corrupting every TP-sharded projection.
+        # Mirror the TP rebind + full-world EP values into deepseek_v3's globals: the
+        # imported parallel layers / linear() read those, not ours; without the rebind
+        # they build full-size params (1/tp_size loaded -> zeros) and skip all_reduce.
         _ds3.world_size = world_size
         _ds3.rank = rank
         _ds3.global_rank = global_rank
         _ds3.global_world_size = global_world_size
         global sp_dense_replicated
         sp_dense_replicated = os.getenv("XLITE_SP_DENSE_REPLICATED", "0") == "1"
-        # Same guard as qwen3_5_moe: MoE modules shard by global_world_size while
-        # load_weights skips experts by args.moe_ep_size, so a config that omits
-        # moe_ep_size (ModelArgs default 16) silently bypasses most expert weights.
+        # MoE modules shard by global_world_size while load_weights skips experts by
+        # args.moe_ep_size; a config omitting moe_ep_size (default 16) silently bypasses
+        # most expert weights.
         assert args.moe_ep_size * args.moe_tp_size == self.global_world_size, (
             f"moe parallel size(moe_ep_size={args.moe_ep_size}, moe_tp_size={args.moe_tp_size}) "
             f"must be same with world_size(world_size={self.global_world_size})"
@@ -1192,7 +1173,6 @@ class GLM5Next(nn.Module):
                 f"image tokens ({n}) * dim != image_features ({img_feats.shape[0]})"
             )
             inputs_embeds = inputs_embeds.masked_scatter(img_mask, img_feats.to(inputs_embeds.dtype))
-        # broadcast single stream to hc_mult residual streams
         seqlen = inputs_embeds.size(1)
         residual = inputs_embeds.unsqueeze(2).expand(-1, -1, self.hc_mult, -1).contiguous()
         mask = None
@@ -1245,10 +1225,9 @@ class GLM5Next(nn.Module):
             if name == "rot.weight":
                 continue
             if name.startswith("model.visual."):
-                # Vision tower: load weights 1:1 into self.visual.* (no rename, no TP shard).
-                # param_dict keys are "model.<named_param>" (the "model." prefix is added to
-                # every named_parameters() name except lm_head), so the checkpoint key
-                # "model.visual.blocks.0.attn.qkv.weight" matches the param_dict key directly.
+                # Vision tower: load 1:1 into self.visual.* (no rename, no TP shard); ckpt
+                # keys are already "model.visual...": param_dict prefixes "model." onto
+                # every named_parameters() name except lm_head, so keys match directly.
                 param = param_dict.get(name)
                 if param is None:
                     logger.warning("vision: no param for %s", name)
@@ -1446,19 +1425,16 @@ class GLM5Next(nn.Module):
                 param.data[:, : lw.shape[1]].copy_(lw)
                 continue
 
-            # ---- default: full copy (MHC fn/base/scale, conv1d, A_log, dt_bias, o_norm,
-            #      f_a_proj, g_a_proj, indexer wk/weights_proj/k_norm, kpool gate/ape,
-            #      norms, gate.weight/bias) ----
+            # ---- default: full copy (replicated params: MHC, conv1d, A_log, dt_bias,
+            #      o_norm, f/g_a_proj, indexer wk/weights_proj/k_norm, kpool gate/ape) ----
             param.data.copy_(convert_pyslice_to_tensor(loaded_weight))
 
         torch.npu.empty_cache()
 
         # ------------------------------------------------------------------
-        # xlite C++ backend init (AttnHybridKda). Runtime rank = GLOBAL rank;
-        # MoE EP spans the full world (moe_tp=1, ep=world, the only supported
-        # split). Heterogeneous per-layer kv_cache: KDA layers get a 2-tuple
-        # (paged conv+ssm pool), sparse-MLA layers a 4-tuple
-        # (kCache/peCache/indexKCache/tailCache). See init_xlite_kvcache.
+        # xlite C++ backend init (AttnHybridKda). Runtime rank = GLOBAL rank; MoE EP
+        # spans the full world (the only supported split). Per-layer kv_cache is
+        # heterogeneous (KDA 2-tuple / sparse-MLA 4-tuple; see init_xlite_kvcache).
         # ------------------------------------------------------------------
         if forward_backend == "xlite":
             local_rank = int(os.getenv("LOCAL_RANK", "0"))
@@ -1690,10 +1666,9 @@ class GLM5Next(nn.Module):
             for j in range(self.layers[i].ffn.experts_start_idx, self.layers[i].ffn.experts_end_idx)
         ]
 
-        # W8A8 deq_scale for MLP weights only (attention/indexer/MHC/norms/gate
-        # are BF16 -> no quant scales; C++ InitMatmulWeight skips empty lists).
-        # deq vectors are interleaved 2x-out (low|high nibble slots); w8a8 keeps
-        # the scale in the low half.
+        # W8A8 deq_scale for MLP weights only (the rest is BF16; C++ skips empty
+        # lists). deq vectors are interleaved 2x-out (low|high nibble slots);
+        # w8a8 keeps the scale in the low half.
         if args.quantization in ("w8a8", "w4a8"):
             for i in range(args.n_dense_layers):
                 self.layers[i].ffn.w13.weight.xlite_scale[0::2] = self.layers[i].ffn.w13.weight.scale[0::1]
@@ -1737,10 +1712,9 @@ class GLM5Next(nn.Module):
                 for j in range(self.layers[i].ffn.experts_start_idx, self.layers[i].ffn.experts_end_idx)
             ]
 
-            # MLA attention (fused qkv_a, q_b, o_proj) are int8 + per-row scale in
-            # the checkpoint (kv_b / indexer / MHC / norms are true BF16). Same
-            # 2x-out interleave (low|high), w8a8 keeps the low half. KDA layers
-            # have no MLA weights -> empty(1) placeholders (C++ skips BF16).
+            # MLA qkv_a/q_b/o_proj are int8 + per-row scale (kv_b/indexer/MHC/norms
+            # are true BF16); same 2x-out interleave, w8a8 in the low half. KDA layers
+            # get empty(1) placeholders.
             for i in range(args.n_layers):
                 a = mla_attn(i)
                 if a is None:
@@ -1821,10 +1795,9 @@ class GLM5Next(nn.Module):
         return kv_size
 
     def prepare_xlite_attnmeta_v2(self, tokens: torch.Tensor, start_pos: int):
-        # Main-family metadata via the shared helper ([block_size] builds exactly
-        # one slot_mapping + main block table), then append the two GLM5 family
-        # slots: block_tables[1] = mamba state indices [batch, 1] (page 0
-        # reserved) and block_tables[2] = per-request tail-ring block ids.
+        # Shared helper builds the main-family metadata; then append the two GLM5
+        # family slots: block_tables[1] = mamba state indices (page 0 reserved),
+        # block_tables[2] = per-request tail-ring block ids.
         pages = torch.arange(1, tokens.size(0) + 1, dtype=torch.int32)
         meta = prepare_xlite_attnmeta_v2(
             AttnMetaV2,

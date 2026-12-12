@@ -18,13 +18,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     float rotateScale = 1.0f)
 {
     SetAtomicNone();
-    // Raw mask init: the SetMask/SetVectorMask choreography below (the
-    // dav_c220 vreducev2 window pins; the dav_c310 count-mode helper leaves a
-    // transient (0, count) residue that its trailing restore clears) writes
-    // mask values only, mode-sensitively, so pinning
-    // norm mode up front prevents inheriting a residual count mode left by an
-    // earlier kernel on the same core. Every other vector op is a Level-0/
-    // Level-2 AscendC call that sets (and, for Level-2, restores) its own mask.
+    // Pin norm mode: the SetMask/SetVectorMask choreography below writes mask
+    // values only, mode-sensitively; a residual count mode from an earlier
+    // kernel would be inherited (other vector ops manage their own masks).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -70,16 +66,12 @@ __aicore__ __inline__ void rope_complex_and_cache(
     int totalHeadFPBytes = vdim * nLocalHeads * sizeof(float);
     int rotateRepeat = DIV_ROUND_UP(vdim * nLocalHeads, calcPad);
 
-    // Level-0 masks: fullMask equals the entry set_vector_mask(-1, -1); halfMask equals
-    // the legacy SetMask(ropeDim / 2) register value around the pair-math chain (only the
-    // low ropeDim/2 fp32 lanes participate). Level-0 reads mask[1] as set_vector_mask's
-    // first arg and mask[0] as its second, so the elements mirror SetMask's argument
-    // order bit for bit (rope_and_cache's rotMask is the same convention).
+    // Level-0 masks: fullMask = the entry set_vector_mask(-1,-1); halfMask = the
+    // SetMask(ropeDim/2) pair-math window. Level-0 reads mask[1] as
+    // set_vector_mask's first arg (argument-order swap; same as rope_and_cache).
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-    // Per-head cast window (ropeDim <= 64): norm-mode bit form of the legacy
-    // set_vector_mask(0x0, ropeDim) count window - exactly the first ropeDim
-    // lanes, so sub-64 rope dims keep the count window's lane set (a fixed
-    // 64-lane window would over-cover them).
+    // Per-head cast window (ropeDim <= 64): exactly the first ropeDim lanes, so
+    // sub-64 rope dims are not over-covered by a fixed 64-lane window.
     uint64_t headMask[2] = {ropeDim >= 64 ? (uint64_t)-1 : (((uint64_t)1) << ropeDim) - 1, 0x0ULL};
     uint32_t halfLen = ropeDim / 2;
     uint64_t halfMask[2] = {
@@ -90,11 +82,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
 
     int maxCnt = 256;
     uint64_t off = 0;
-    // The token-loop ping-pong buffers stay raw __ubuf__ pointers (a6d49217
-    // form); views are pinned at each use site (UbView) so the tensor position
-    // stays compile-time. Buffers consumed by the GatherMask primitives keep
-    // their __ubuf__ pointers (the UbView hoist below dereferences them);
-    // everything else binds a LocalTensor at that address.
+    // Token-loop ping-pong buffers stay raw __ubuf__ pointers; views are pinned
+    // at each use site (UbView) so tensor positions stay compile-time; the
+    // GatherMask-consumed buffers keep their raw pointers.
     __ubuf__ Dtype *inputUb0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += ROUND_UP(totalInputBytes, VECTOR_MAX_BYTESIZE);
     __ubuf__ Dtype *inputUb1 = reinterpret_cast<__ubuf__ Dtype *>(off);
@@ -175,10 +165,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     LocalTensor<uint32_t> inOutU32View = UbView((__ubuf__ uint32_t *)inOutFP32, totalRepeat * 64);
     __ubuf__ uint32_t *freqsU32[2] = {(__ubuf__ uint32_t *)freqs[0], (__ubuf__ uint32_t *)freqs[1]};
 
-    // ropeDim == 64 aligns the flat table rows with heads, so one multi-repeat vgather
-    // plus one vconv interleaves the whole token, replacing the per-head
-    // [vgather + vconv + barriers] chain that dominates outInterleaved prefill time.
-    // Shapes that fail the conditions keep the per-head chain.
+    // ropeDim == 64 aligns the flat table rows with heads, so one multi-repeat
+    // vgather + vconv interleaves the whole token -- far cheaper than the per-
+    // head chain, which dominates outInterleaved prefill time.
     uint64_t flatTableBytes =
         ROUND_UP(ropeDim * nLocalHeads * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
     bool flatGather = outInterleaved && ropeDim == calcPad && totalRepeat <= 255 &&
@@ -218,10 +207,8 @@ __aicore__ __inline__ void rope_complex_and_cache(
     }
 
     // Fill the vgather index table: byte offsets that interleave the half-split
-    // [real|imag] rope result into [r0,i0,r1,i1,...]. Flat rows are head-aligned
-    // (row h = row 0 + h*ropeDim*4), so the scalar unit writes only row 0 and one
-    // vadds per head adds the base on the vector unit, keeping per-launch scalar
-    // cost O(nLocalHeads).
+    // [real|imag] result into [r0,i0,r1,i1,...]. Flat rows are head-aligned
+    // (row h = row 0 + h*ropeDim*4): scalar writes row 0, vadds add the bases.
     if (outInterleaved) {
         SetFlag<HardEvent::V_S>(EVENT_ID4);
         WaitFlag<HardEvent::V_S>(EVENT_ID4);
@@ -233,12 +220,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
             SetFlag<HardEvent::S_V>(EVENT_ID4);
             WaitFlag<HardEvent::S_V>(EVENT_ID4);
             for (uint32_t h = 1; h < nLocalHeads; h++) {
-                // Level-0 under the entry-pinned full mask (set_mask_norm +
-                // set_vector_mask(-1, -1) above; the SetValue fills in between
-                // are scalar stores that leave the register alone): the count
-                // form's ropeDim = 64 int32 elements (flatGather implies
-                // ropeDim == calcPad) is exactly one full repeat, so one
-                // full-mask repeat covers the identical lanes.
+                // Level-0 under the entry-pinned full mask (the SetValue fills
+                // are scalar stores): ropeDim = 64 int32 elements is exactly one
+                // full repeat, so one full-mask repeat covers the identical lanes.
                 Adds<int32_t, false>(vgatherIndicesI32Ub[h * ropeDim], vgatherIndicesI32Ub,
                                      int32_t(h * ropeDim * sizeof(float)), fullMask, (uint8_t)1,
                                      UnaryRepeatParams(1, 1, 8, 8));
@@ -316,14 +300,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
 
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-        // Upcast to fp32: both dtype branches are no-rounding upcasts, so one
-        // CAST_NONE covers both. Level-0 keeps the multi-head repeat strides
-        // (rope-region dst pitch vs input row pitch); isSetMask=false reads the
-        // full ambient mask (entry pin on the first token, the pair-math
-        // restore / full-mask sets on later ones - no vector op between the
-        // loop top and here re-programs the register). fp32 input is already
-        // the calc dtype: a per-head 2D copy stages it instead (Cast would emit
-        // nothing for the same-type pair and leave inOutUb stale).
+        // Upcast to fp32: no-rounding upcasts for both dtypes (one CAST_NONE);
+        // Level-0 keeps the multi-head repeat strides and reads the full ambient
+        // mask. fp32 input: a 2D copy (same-type Cast emits nothing; stale dst).
         if constexpr (std::is_same_v<Dtype, float>) {
             DataCopy(inOutUb, UbView(ropeIn, headElems),
                      DataCopyParams((uint16_t)nLocalHeads, (uint16_t)rope_blocks,
@@ -350,15 +329,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
         PipeBarrier<PIPE_V>();
 
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
-        // [cos(k/(theta^(2t/dim))] / [sin(k/(theta^(2t/dim))] / [x0, x2, x4, ...] /
-        // [x1, x3, x5, ...]: pattern 1 (0x5555) takes the even lanes, pattern 2
-        // (0xaaaa) the odd lanes - the legacy de-interleave; geometry stays in
-        // 32B block units, 8 blocks per repeat (256B window per register).
-        // Both fork paths write the dense prefix; c220 keeps the
-        // SetMask(ropeDim) window below, while the c310 count-mode squeeze
-        // leaves the (0, count) residue that the helper restores to the
-        // full mask. Consumers read only the first ropeDim/2 (arch rationale
-        // in kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+        // [cos/sin] / [x0, x2, ...] / [x1, x3, ...]: pattern 1 (0x5555) takes the
+        // even lanes, pattern 2 (0xaaaa) the odd; both forks write the dense prefix
+        // (c220 keeps the SetMask(ropeDim) window, c310 restores full).
 #if defined(__DAV_C220_VEC__)
         // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);
@@ -381,22 +354,15 @@ __aicore__ __inline__ void rope_complex_and_cache(
                                        (__ubuf__ uint32_t *)inOutFP32, (uint16_t)totalRepeat);
 #endif
         PipeBarrier<PIPE_V>();
-        // The pair-math chain below runs entirely isSetMask=false: the half
-        // window is pinned once here per token instead of every call
-        // re-emitting set_vector_mask(halfMask[1], halfMask[0]) (the value its
-        // halfMask argument still documents). SetMask(ropeDim) above stays
-        // because it clears the (0, mask) count-mode residue the GatherMask
-        // impl leaves behind (its trailing SetMaskNorm already restored norm
-        // mode); the pin overwrites the register value after it.
-        // set_vector_mask takes (high, low) while the Level-0 mask array is
-        // {low, high}, so the two arguments swap. The set_vector_mask(-1, -1)
-        // after the chain restores the full window for the doRotate Muls.
+        // The pair-math chain runs isSetMask=false: the half window is pinned once
+        // per token (SetMask(ropeDim) above cleared the GatherMask residue).
+        // set_vector_mask takes (high, low), the Level-0 array is {low, high} --
+        // swap; the (-1,-1) after the chain restores full.
         set_vector_mask(halfMask[1], halfMask[0]);
 
-        // The half-rotation lane window (SetMask(ropeDim/2) value) folds into
-        // the Level-0 mask params; the cos/sin repeat-broadcast (src1RepStride=0)
-        // and the row-pitch strides are not expressible with Level-2 canonical
-        // strides.
+        // The half-rotation window folds into the Level-0 mask params; the cos/sin
+        // repeat-broadcast (src1RepStride=0) and row-pitch strides are not
+        // expressible with Level-2 canonical strides.
         // x[0::2] * cos
         Mul<float, false>(
             xEvenCosUb, xEvenUb, cosUb, halfMask, (uint8_t)nLocalHeads,
@@ -453,18 +419,13 @@ __aicore__ __inline__ void rope_complex_and_cache(
         }
 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);
-        // out FP32 -> Dtype: the flat path converts the whole token at once
-        // (heads stay contiguous, so the strides match the non-interleaved
-        // path); non-flat keeps the per-head loop; the non-interleaved path
-        // converts all heads at once.
+        // out FP32 -> Dtype: the flat and non-interleaved paths convert the whole
+        // token at once; non-flat keeps the per-head loop.
         if (outInterleaved) {
             if (flatGather) {
                 // Level-0 Gather under the full mask; the absolute source base is
-                // carried by inOutU32 (srcBaseOffset = 0 - the impl adds the
-                // tensor base to the table entries). The Casts below run
-                // isSetMask=false: the register still holds the full window the
-                // pair-math restore left (the Gather's own full-mask set keeps
-                // it live), which the doRotate Muls also read.
+                // carried by inOutU32 (srcBaseOffset = 0 -- the impl adds the
+                // tensor base to the table entries). Casts below: isSetMask=false.
                 Gather(interleavedU32, inOutU32, vgatherIndicesUb, 0, fullMask,
                        (uint8_t)totalRepeat, 8);
                 PipeBarrier<PIPE_V>();
@@ -487,13 +448,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
                                             (uint16_t)(input_blocks - rope_blocks)));
                 }
             } else {
-                // Per-head gather + cast under one explicit lane window: the
-                // legacy count-mode window (set_mask_count +
-                // set_vector_mask(0x0, ropeDim)) becomes a norm-mode bit mask
-                // of exactly the first ropeDim lanes (ropeDim <= 64)
-                // programmed once outside the head loop; the Casts read it
-                // with isSetMask=false instead of paying the count dance per
-                // call. set_vector_mask takes (high, low): high=0, low=window.
+                // Per-head gather + cast under one explicit lane window: exactly
+                // the first ropeDim lanes (ropeDim <= 64), programmed once outside
+                // the head loop; the Casts read it isSetMask=false.
                 assert(ropeDim <= 64);
                 set_vector_mask(0x0ULL, headMask[0]);
                 for (uint32_t h = 0; h < nLocalHeads; h++) {
@@ -569,10 +526,8 @@ __aicore__ __inline__ void rope_complex_and_cache(
                                    UnaryRepeatParams(1, 1, 8, 8));
             } else {
                 // Upcast: both dtypes are no-rounding == one CAST_NONE; Level-0
-                // with the repeat envelope (canonical strides, repeat * 64 lanes)
-                // reads the full ambient mask (every writeback path above leaves
-                // the full window: the flat Gather's full-mask set, the per-head
-                // loop's restore, or the pair-math reset).
+                // reads the full ambient mask (every writeback path above
+                // leaves the full window).
                 Cast<float, Dtype, false>(rotateFp32Ub, UbView(outUb[curr], headElems),
                                           RoundMode::CAST_NONE, fullMask, (uint8_t)rotateRepeat,
                                           UnaryRepeatParams(1, 1, 8, 4));

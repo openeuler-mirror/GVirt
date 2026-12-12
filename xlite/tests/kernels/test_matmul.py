@@ -24,11 +24,11 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import matmul
 
-# Per-dtype comparison tolerances. For k up to ~7.6k an element's exact result
-# can land on an output-dtype rounding tie, which xlite and the torch_npu
-# reference round in opposite directions (~1 output ulp apart), so allow ~2
-# ulp relative error. The absolute floor covers fp32 accumulation-order noise
-# on near-zero (cancelled) outputs, which is ~1e-3 for the largest k here.
+# Per-dtype comparison tolerances. For k up to ~7.6k an exact result can land on
+# an output-dtype rounding tie, which xlite and the torch_npu reference round in
+# opposite directions (~1 output ulp), so allow ~2 ulp relative error; the
+# absolute floor covers fp32 accumulation-order noise on near-zero (cancelled)
+# outputs (~1e-3 at the largest k here).
 ATOL_RTOL = {
     torch.float16: (1e-2, 2e-3),
     torch.bfloat16: (1e-2, 1.6e-2),
@@ -104,11 +104,10 @@ def test_matmul_large(runtime, n):
     matmul(runtime, x, y, z, weight_nz=True, transpose=False)
     torch.npu.synchronize()
 
-    # Own tolerances, not ATOL_RTOL: the error of a k=4096 dot product scales
-    # with the accumulation magnitude (~sqrt(k)), not the output value, so
-    # cancellation-prone outputs exceed the table's relative budget; ~1 abs is
-    # normal bf16 noise here, while the overflow this guards against reads
-    # entirely wrong rows and produces diffs of hundreds.
+    # Own tolerances, not ATOL_RTOL: the error of a k=4096 dot product scales with
+    # the accumulation magnitude (~sqrt(k)), not the output value, so cancellation-
+    # prone outputs exceed the table's relative budget; ~1 abs is normal bf16 noise
+    # here, while the guarded overflow reads wrong rows and diffs by hundreds.
     torch.testing.assert_close(standard, z, atol=1.0, rtol=0.02)
 
 

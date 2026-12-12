@@ -590,11 +590,9 @@ class GLM4MoE(nn.Module):
         global world_size, rank, global_rank, global_world_size
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if dist.is_initialized() else 0
-        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively
-        # in C++ (passed via self.global_rank/tp_size/dp_size); torch_npu does NOT
-        # support DP (asserted in generate.py). Dense runs pure-TP.
-        # global_rank/global_world_size stay at pre-rebind full-world values for
-        # MoE EP placement (Block builds attn+MoE together, so can't reorder).
+        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively in
+        # C++; torch_npu does NOT support DP. global_* keep pre-rebind full-world values
+        # for MoE EP placement (Block builds attn+MoE together, so can't reorder).
         global_rank = rank
         global_world_size = world_size
         self.global_rank = rank
@@ -932,7 +930,7 @@ class GLM4MoE(nn.Module):
             param.copy_(loaded_weight)
             torch.npu.empty_cache()
 
-        # transpose
+        # transpose experts weights for xlite
         if forward_backend == "xlite":
             for layer_id, layer in enumerate(self.layers):
                 if is_layer_moe(self.args, layer_id):

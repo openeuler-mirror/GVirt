@@ -11,11 +11,6 @@
 Collected by the default pytest run (the stable gate); also directly
 executable: ``python tests/kernels/test_indexer_prepare.py``.
 
-Migrated from the legacy loop script ``indexer_prepare.py`` after the
-round-2 review of PR #736: the deterministic 507035 regression was exposed
-by this coverage but stayed out of the pytest gate (the CI ran green while
-the device crashed), so the 104 scenarios now run as first-class cases.
-
 Fused DSA indexer prepare kernel (``norm_ropex_cache_muls``):
   * LayerNorm over ``kw[:, :index_head_dim]`` (in place).
   * Interleaved (GPT-J) RoPE on the ``rope_head_dim`` prefix of ``kw`` and
@@ -58,7 +53,7 @@ models = [
     ("indexer_128_64_fp16", 128, 64, 64, torch.float16),
 ]
 
-# work configurations: batch_size, cached_lens, query_lens (mirrors indexer_topk)
+# work configurations: batch_size, cached_lens, query_lens
 work = [
     (1, [0], [1]),
     (1, [0], [4]),
@@ -75,15 +70,13 @@ work = [
     (4, [5012, 127, 2189, 500], [4, 2, 6, 8]),
 ]
 
-# topK values to exercise (must be <= 2048). On the long path both the
-# ``muls`` tail gate (``ipos >= top_k``) and the q-RoPE skip gate key on
-# ``topK``: tokens at or beyond ``topK`` get muls + q-RoPE, lower
-# positions are left untouched.
+# topK values to exercise (must be <= 2048). On the long path both the muls tail gate
+# (ipos >= top_k) and the q-RoPE skip gate key on topK: tokens at/beyond topK get
+# muls + q-RoPE, lower positions are left untouched.
 topk_values = [512, 2048]
 
-# absolute/relative tolerances for torch.testing.assert_close. bf16 has ~3
-# digits of precision; the fused norm+rope path accumulates FP32 round-trips,
-# so we keep the bounds loose but tight enough to catch real regressions.
+# bf16 has ~3 digits of precision and the fused norm+rope path accumulates FP32
+# round-trips: loose bounds, still tight enough to catch real regressions.
 ATOL = 2e-2
 RTOL = 1.5e-2
 
@@ -159,8 +152,7 @@ def run_case(
 
         freqs_cis = precompute_freqs_cis(rope_head_dim, MAX_SEQ_LEN, ROPE_THETA)
 
-        # paged indexer k-cache: one block row per token (slot_mapping maps
-        # token -> flat slot; with BLOCK_SIZE rows we pack tokens across
+        # paged indexer k-cache: slot_mapping maps token -> flat slot (packed across
         # blocks). block_size=0 disables caching, so keep BLOCK_SIZE>0.
         block_num = (num_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
         index_k_cache = torch.zeros(block_num, BLOCK_SIZE, index_head_dim, dtype=test_dtype)
@@ -175,11 +167,11 @@ def run_case(
             q = torch.zeros(num_tokens, index_n_heads * index_head_dim, dtype=test_dtype, device="npu")
 
     # ---------------- reference ----------------
-    # When block_size>0 the kernel writes the LayerNorm+RoPE result into the
-    # paged index_k_cache (output_norm_gm = kcache + (slot//block_size)*stride0
-    # + (slot%block_size)*norm_dim) and does NOT modify kw in place.
-    # kw[:, :index_head_dim] is read as the norm input
-    # and is otherwise left untouched. Build the cache reference accordingly.
+    # When block_size>0 the kernel writes the LayerNorm+RoPE result into the paged
+    # index_k_cache (output_norm_gm = kcache + (slot//block_size)*stride0 +
+    # (slot%block_size)*norm_dim) and does NOT modify kw in place; kw[:,
+    # :index_head_dim] is read as the norm input and is otherwise left untouched.
+    # Build the cache reference accordingly.
     freqs_per_token = torch.view_as_complex(torch.view_as_real(freqs_cis)[position])
 
     # 1) LayerNorm over kw[:, :index_head_dim].
@@ -196,10 +188,9 @@ def run_case(
     index_k_cache_ref = torch.zeros(block_num, BLOCK_SIZE, index_head_dim, dtype=test_dtype, device="npu")
     index_k_cache_ref.view(-1, index_head_dim)[:num_tokens] = ln_rot
 
-    # 4) Long path: muls on the kw tail and q-RoPE both gate on position >=
-    #    topK. Select per row up front -- ``q_heads`` is a view of ``q_ref``,
-    #    so writing RoPE in place before the select would clobber the un-rope'd
-    #    rows.
+    # 4) Long path: muls and q-RoPE both gate on position >= topK. Select per row up
+    #    front — q_heads is a view of q_ref, so writing RoPE in place before the select
+    #    would clobber the un-rope'd rows.
     if is_long:
         pos_gt_topK = position >= topK
         tail = kw_ref[:, index_head_dim : index_head_dim + index_n_heads]

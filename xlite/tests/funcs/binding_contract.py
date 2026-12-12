@@ -29,10 +29,9 @@ def main(_device):
     # in/outputs are positional-only slots
     expect_type_error("split_col keyword into positional-only slot", lambda: split_col(rt=None, in_=None, outputs=None))  # type: ignore[call-arg,arg-type]
 
-    # Exhaustive: every contract wrapper generated in xlite._C (from the
-    # _C.pyi markers) must reject shape violations with TypeError and let
-    # valid shapes through to the op layer, where the None probes fail the
-    # dispatcher's type check (RuntimeError) before any device work.
+    # Exhaustive: every contract wrapper must reject shape violations with
+    # TypeError and let valid shapes through to the op layer, where the None
+    # probes fail the dispatcher's type check before any device work.
     import xlite._C as _C
 
     # Drift guard: only the 4 bench ops (compiled out unless XLITE_BENCH_TIMED=ON)
@@ -45,11 +44,9 @@ def main(_device):
         f"only {_EXPECTED_MISSING} may be missing (XLITE_BENCH_TIMED controls them)"
     )
 
-    # Enum drift guard: the Python IntEnum values in _C.py must match the C++
-    # enums (runtime.h XModelAttnType, model.h XModelScoringFuncType). Values are
-    # hardcoded on both sides with no compile-time link, so a C++ reordering would
-    # silently misroute attn_type/scoring_func. The expected maps mirror the C++
-    # enum order (0-based, MAX_TYPE sentinel excluded).
+    # Enum drift guard: values are hardcoded in _C.py and in the C++ enums
+    # (runtime.h XModelAttnType, model.h XModelScoringFuncType) with no compile-
+    # time link; a C++ reorder would silently misroute attn_type/scoring_func.
     _EXPECTED_ENUMS = {
         _C.AttnType: {"AttnMHA": 0, "AttnMLA": 1, "AttnDSA": 2, "AttnHybridGdn": 3, "AttnHybridKda": 4, "AttnCxA": 5},
         _C.ScoringFuncType: {"ScoringFuncSoftmax": 0, "ScoringFuncSigmoid": 1, "ScoringFuncSqrtsoftplus": 2},
@@ -83,20 +80,16 @@ def main(_device):
         except RuntimeError:
             pass  # op-layer value check on None — the wrapper forwarded fine
         checked += 1
-    # Every marked op that is not missing must have a contract wrapper; a
-    # mismatch means a wrapper was skipped or _CONTRACT drifted from _MISSING.
+    # Every marked op must have been probed; fewer means a wrapper was skipped
+    # or _CONTRACT drifted from _MISSING.
     assert checked == len(_C._CONTRACT), (
         f"probed {checked} wrappers but _CONTRACT has {len(_C._CONTRACT)} (missing={sorted(_C._MISSING)})"
     )
     print(f"PASS {checked} contract wrappers probed (shape violations + pass-through)")
 
-    # Class-proxy probes: Model/ModelConfig are Python proxies over ScriptObjects
-    # (torch::class_ can't be subclassed). Each def_rw field is a _Fwd descriptor
-    # so downstream's AttributeSetterMixin gate (hasattr(type(self), name))
-    # passes. Failure is silent and invisible to the op probes above: a
-    # pyi-declared field not registered in C++ def_rw (e.g. enable_dsa_cp once
-    # drifted) makes reads raise AttributeError; a missing descriptor makes the
-    # mixin silently drop writes. Probe the class surface directly.
+    # Class-proxy probes: each def_rw field needs a _Fwd descriptor so the
+    # downstream mixin gate (hasattr(type(self), name)) passes — op probes can't
+    # see this (no C++ def_rw reads AttributeError; no descriptor drops writes).
 
     def _probe_class_proxy(class_name, real_cls):
         # Exercise the downstream mixin pattern (mixin first in MRO).
@@ -129,8 +122,8 @@ def main(_device):
     model_proxy = _probe_class_proxy("Model", _C.Model)
 
     # Model.init must unwrap a proxy config before handing it to C++ (a proxy
-    # straight to intrusive_ptr<T> is UB). Confirm it reaches C++ (RuntimeError
-    # from an under-configured model), not a TypeError type rejection.
+    # straight to intrusive_ptr<T> is UB). Confirm the call reaches C++
+    # (RuntimeError from an under-configured model), not a TypeError.
     try:
         model_proxy.init(cfg_proxy, 0)
     except RuntimeError:
@@ -139,11 +132,9 @@ def main(_device):
         raise AssertionError(f"Model.init rejected a proxy config (unwrap missing?): {e}") from e
     print("PASS class proxies probed (ModelConfig + Model fields, init unwrap)")
 
-    # vector<bool> round-trip type guard: _C.pyi declares index_full_mask /
-    # index_c8_mask as List[bool], but the C++ IValueField used to route both
-    # through the ListInt branch, so reads came back as [1, 0, 1] (int). Value
-    # equality (1 == True) hides that, so assert the element type directly on a
-    # non-trivial pattern. Guards the c10::List<bool> path in _C.cpp::IValueField.
+    # vector<bool> round-trip type guard: value equality (1 == True) hides an
+    # int list coming back, so assert the element type directly on a non-trivial
+    # pattern. Guards the c10::List<bool> path in _C.cpp::IValueField.
     for _field in ("index_full_mask", "index_c8_mask", "sfa_c8_mask"):
         setattr(cfg_proxy, _field, [True, False, True, False])
         _got = getattr(cfg_proxy, _field)

@@ -90,7 +90,6 @@ def run_case(runtime, name, n_heads, head_dim, test_dtype, batch, cached_lens_li
         weight_chunk = weight_standard[offset : offset + qlen, head_dim : head_dim + n_heads]
         offset += qlen
 
-        # reshape to [query_len, n_heads, head_dim]
         q_chunk = q_chunk.view(qlen, n_heads, head_dim)
 
         # scores = q * k_cache^T, result: [query_len, n_heads, cached_len + query_len]
@@ -106,7 +105,6 @@ def run_case(runtime, name, n_heads, head_dim, test_dtype, batch, cached_lens_li
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # extract this sample's k
         current_k = k_cache[i : i + 1, : qlen + clen]
 
         total_len = clen + qlen

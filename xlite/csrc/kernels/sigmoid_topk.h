@@ -9,7 +9,6 @@
 #include "kernel_macro.h"
 #include "kernel_operator.h"
 
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -62,12 +61,11 @@ public:
         this->nTopkGroup = nTopkGroup;
         this->nExpertsPerGroup = numRoutedExperts / nGroup;
         this->nScores = nGroup == 1 ? numRoutedExperts : (nTopkGroup * nExpertsPerGroup);
-        // SelectTopK() unconditionally 4-way merges (vmrgsort4), so the bitonic sort needs at
-        // least 4 * SORT_BLOCK_SIZE candidates. Models with few routed experts -- GLM-4.7-Flash
-        // has 64 with nGroup=1, so nScores=64 -- would otherwise underflow `tailLen` and make
-        // vmrgsort4 read and write past sortTmpUb/sortMrgTmpUb. Pad the sort width up and size
-        // every buffer the sort touches for the padded width. For all previously supported shapes
-        // sortPad <= pad, so the layout is unchanged (DeepSeek-V3: nScores=128 -> no regression).
+        // vmrgsort4 always 4-way merges, so the sort needs at least 4 * SORT_BLOCK_SIZE
+        // candidates; fewer (GLM-4.7-Flash: nScores=64) would underflow `tailLen` and
+        // read/write past sortTmpUb/sortMrgTmpUb. Pad the sort width and size every
+        // sort-touched buffer for it (sortPad <= pad for previously supported
+        // shapes, so the layout is unchanged).
         this->nSortScores = MAX(nScores, (uint32_t)(4 * SORT_BLOCK_SIZE));
         this->topK = topK;
         this->normTopKProb = normTopKProb;
@@ -86,11 +84,9 @@ public:
         uint32_t padOut = ROUND_UP(nOut, VECTOR_MAX_NUM_OF_FP32) * sizeof(float);
         uint32_t padDtypeOut = ROUND_UP(nOut, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
         uint64_t off = 0;
-        // Raw __ubuf__ members (baseline storage form): `off` byte addresses
-        // accumulate from 0; the views are pinned at each use site via UbView so
-        // the tensor position stays compile-time. The *Elems members carry the
-        // element counts for those bindings (the groupScores/groupIndices and
-        // weightsTopK windows are VECTOR_MAX_BYTESIZE-sized constants).
+        // Raw __ubuf__ members: `off` byte addresses accumulate from 0; views are
+        // pinned at each use site (UbView) so tensor positions stay compile-time;
+        // *Elems carries those bindings' element counts.
         this->fp32BufElems = pad / sizeof(float);
         this->idxBufElems = idxPad / sizeof(float);
         this->sortTmpElems = 2 * idxPad / sizeof(float);
@@ -147,20 +143,18 @@ public:
     __aicore__ inline void Run()
     {
         SetAtomicNone();
-        // Mask state: the retained raw vreducev2-based GatherMask and the
-        // kernel_macro.h SetMask/ReduceSum helpers do not self-manage the mask
-        // register (the Level-0 isSetMask=false calls below also read the pinned
-        // full mask), so the global mask init stays.
+        // GatherMask and the kernel_macro.h SetMask/ReduceSum helpers do not
+        // self-manage the mask register (the Level-0 isSetMask=false calls below
+        // also read the pinned full mask), so the global mask init stays.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         DataCopyPad(UbView(indicesInUb, idxBufElems), GmView(indicesGm),
                     DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(uint32_t)), 0, 0, 0),
                     DataCopyPadExtParams<uint32_t>());
-        // The correction bias is a token-invariant constant, yet it used to ride the per-token
-        // MTE2->V flag chain in CopyInScores(): with M=8192 that re-DMA'ed the same 1KB 8192
-        // times and made MTE2 the longest pipeline (41% of task duration). Copy it ONCE here,
-        // before the loop, fenced by the same PIPE_ALL barrier as the indices copy -- the
-        // pattern already used by sqrtsoftplus_hash_topk.h.
+        // The correction bias is token-invariant: copying it per token in CopyInScores
+        // re-DMA'ed 1KB M times and made MTE2 the longest pipeline (41% of task duration at
+        // M=8192). Copy it ONCE here, before the loop, fenced by the same PIPE_ALL barrier
+        // as the indices copy.
         if (biasGm != nullptr) {
             DataCopyPad(UbView(biasInUb, fp32BufElems), GmView(biasGm),
                         DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(float)), 0, 0, 0),
@@ -168,11 +162,10 @@ public:
         }
         PipeBarrier<PIPE_ALL>();
         if (biasGm == nullptr) {
-            // Models with no e_score_correction_bias (GLM-4.7-Flash routes on plain sigmoid) pass
-            // a null bias. Zero the UB bias once so the unconditional bias adds in
-            // CalcGroupScores() stay exact no-ops instead of DMA'ing an invalid GM address.
-            // The count envelope (calcRepeat*64 lanes) covers the whole biasIn buffer
-            // exactly (calcRepeat*64*4 == pad). Level-0 under the pinned full mask.
+            // Null bias (no e_score_correction_bias): zero the UB bias once so the
+            // unconditional bias adds in CalcGroupScores() are exact no-ops instead
+            // of DMA'ing an invalid GM address. calcRepeat*64 lanes cover biasIn
+            // exactly; Level-0 under the pinned full mask.
             Duplicate<float, false>(UbView(biasInUb, fp32BufElems), float(0), (uint64_t)-1,
                                     (uint8_t)calcRepeat, (uint16_t)1, (uint8_t)8);
             PipeBarrier<PIPE_V>();
@@ -203,17 +196,13 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-    // vmrgsort4 always merges 4 blocks, so when nScores < 4 * SORT_BLOCK_SIZE the sort width is
-    // padded up to nSortScores. The score/indices padding lanes are pinned once here with
-    // FLOAT_MIN / index 0: they always sort last, can never claim a top-K slot, and never feed
-    // vgather an out-of-range index. The nGroup > 1 gather loop writes exactly nScores lanes, so
-    // this one-time fill holds for the whole run; the nGroup == 1 vadd, however, spans
-    // calcRepeat * VECTOR_MAX_NUM_OF_FP32 lanes and for a non-64-multiple nRoutedExperts (e.g. 96
-    // -> 128 lanes) rewrites the padding every token -- PadScoresTail() re-pins it per token.
-    // FLOAT_MIN (finite -3.4e38) rather than -inf, matching the padding convention already used by
-    // topk.h and by groupScores above, so vbitsort's bitwise ordering stays well defined.
-    // indicesIn is the sort key vector when nGroup == 1; the DMA in Run() only filled
-    // nRoutedExperts entries, so its padding is zeroed here once (it is never rewritten).
+    // nScores < 4 * SORT_BLOCK_SIZE: pad the sort width up to nSortScores. Padding lanes are
+    // pinned with FLOAT_MIN / index 0: they always sort last, never claim a top-K slot, never
+    // feed vgather an out-of-range index. The nGroup > 1 gather loop writes exactly nScores
+    // lanes, so the fill holds for the whole run; the nGroup == 1 vadd spans calcRepeat * 64
+    // lanes and for a non-64-multiple nRoutedExperts rewrites the padding every token --
+    // PadScoresTail() re-pins it. FLOAT_MIN (finite, not -inf) keeps vbitsort's bitwise
+    // ordering defined (topk.h convention); indicesIn's padding is zeroed once here.
     __aicore__ inline void InitSortTail()
     {
         if (nSortScores <= nScores) {
@@ -232,12 +221,11 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-    // nGroup == 1: CalcGroupScores()'s vadd rewrites `scores` every token over calcRepeat repeats,
-    // which for a non-64-multiple nRoutedExperts reaches into the sort padding and clobbers the
-    // one-time FLOAT_MIN fill from InitSortTail(). Re-pin those lanes per token, fenced against
-    // the V-pipe writes (leading barrier) and before the V-pipe sort reads them (trailing
-    // barrier). nGroup > 1 shapes never rewrite the padding and nSortScores <= nScore shapes have
-    // none at all: both early-return at zero cost.
+    // nGroup == 1: CalcGroupScores()'s vadd rewrites `scores` every token over
+    // calcRepeat repeats, which for a non-64-multiple nRoutedExperts clobbers
+    // InitSortTail()'s FLOAT_MIN fill. Re-pin per token, fenced against the V
+    // writes (leading barrier) and before the V sort reads (trailing barrier);
+    // no padding (or nGroup > 1) early-returns.
     __aicore__ inline void PadScoresTail()
     {
         if (nGroup != 1 || nSortScores <= nScores) {
@@ -280,7 +268,7 @@ public:
                         DataCopyPadExtParams<Dtype>());
             PipeBarrier<PIPE_V>();
         }
-        // Only the scores depend on the token; bias was hoisted to Run().
+        // Only the scores depend on the token; bias is copied once in Run().
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         // EPLB: table row queued after the scores-ready flag so the handoff never waits
         // on the table DMA (sqrtsoftplus's shape).
@@ -312,11 +300,9 @@ public:
             PipeBarrier<PIPE_V>();
         }
 
-        // 0 - x. Level-0 isSetMask=false forms (calcRepeat*64 is an exact number
-        // of full repeats, so the full mask + repeat is bit-equivalent to the
-        // count form): the count forms re-emit set_mask_count + a dynamic
-        // set_vector_mask plus a full-mask restore per call; these read the
-        // pinned full mask instead.
+        // 0 - x. Level-0 isSetMask=false (calcRepeat*64 is an exact number of
+        // full repeats, so full mask + repeat is bit-equivalent to the count
+        // form): reads the pinned full mask instead of the count dance.
         Duplicate<float, false>(calc, float(0), (uint64_t)-1, (uint8_t)calcRepeat, (uint16_t)1,
                                 (uint8_t)8);
         PipeBarrier<PIPE_V>();
@@ -332,7 +318,7 @@ public:
                           UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // 1 + exp(-x). NB: the duplicate's dstRepStride was fixed from 0 to 8 here.
+        // 1 + exp(-x). NB: the duplicate's dstRepStride is 8 (32B blocks), not 0.
         Duplicate<float, false>(reduceTmp, float(1), (uint64_t)-1, (uint8_t)calcRepeat, (uint16_t)1,
                                 (uint8_t)8);
         PipeBarrier<PIPE_V>();
@@ -394,14 +380,10 @@ public:
                UbView(indicesInUb, idxBufElems),
                (int32_t)DIV_ROUND_UP(nTopkGroup, SORT_BLOCK_SIZE));
         PipeBarrier<PIPE_V>();
-        // GatherMask pattern 2 (odd lanes) unpacks the group indices from the
-        // (score, index) pairs of the sort window - exactly nTopkGroup indices.
-        // dav_c220: vreducev2 reads the SetMask(nTopkGroup) ambient as its
-        // window; the full-mask restore re-widens the register for the Level-0
-        // consumers below. dav_c310: the full-register odd stream carries the
-        // same first nTopkGroup indices as that window's squeeze (the ambient
-        // stays pinned full). Arch rationale in kernel_macro.h:
-        // KmGatherMask / KmGatherMaskDintlv.
+        // GatherMask pattern 2 (odd lanes) unpacks exactly nTopkGroup group indices from the
+        // (score, index) pairs. dav_c220: vreducev2 reads the SetMask(nTopkGroup) ambient;
+        // the full-mask restore re-widens it for the Level-0 consumers below. dav_c310: the
+        // full-register odd stream carries the same first nTopkGroup indices (ambient full).
 #if defined(__DAV_C220_VEC__)
         SetMask(nTopkGroup);
         KmGatherMask(UbView(groupIndicesUb, VECTOR_MAX_BYTESIZE / sizeof(uint32_t)),
@@ -495,9 +477,7 @@ public:
         }
 
         // Pattern 2 extracts the topK index payload from the fully merged
-        // (score, index) run under the pinned full mask; both fork paths
-        // exit with the ambient at the full mask (see kernel_macro.h:
-        // KmGatherMask / KmGatherMaskDintlv).
+        // (score, index) run; both fork paths exit with the ambient full mask.
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
                      GatherMaskParams(1, 1, 8, 0));
@@ -508,14 +488,11 @@ public:
         PipeBarrier<PIPE_V>();
         DumpBuffer(indicesTopKUb, "indicesTopK 4", 160, 1, 0, true);
 
-        // srcBlkStride=0 keeps the non-canonical stride: the 8 source blocks of
-        // the repeat re-read the same 32B block (indices repeat every 8 lanes);
-        // Level-2 would normalize the stride and change behavior, so pass
-        // Level-0 with the original strides. isSetMask=false reads the full
-        // window, which is full on both paths: nGroup > 1 restored it in
-        // CalcGroupScores after its GatherMask; nGroup == 1 early-returns and
-        // the Run entry pin still holds (this SelectTopK KmGatherMask has zero
-        // register side effects on both arch forks).
+        // srcBlkStride=0 keeps the non-canonical stride (the 8 source blocks of the repeat
+        // re-read the same 32B block; Level-2 would normalize it and change behavior).
+        // isSetMask=false reads the full window, which holds on both paths: nGroup > 1
+        // restored it in CalcGroupScores, and nGroup == 1 early-returns with the Run entry
+        // pin intact (KmGatherMask leaves the register alone on both arch forks).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<int32_t, false>(sortMrgTmp.ReinterpretCast<int32_t>(),
                              indicesTopK.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,
@@ -537,8 +514,8 @@ public:
         if (normTopKProb) {
             // src1 stride (0, 0) broadcasts reduceTmpUb[0..7] per 32B block;
             // Level-0 keeps the non-canonical stride (same rationale as the
-            // vmuls above). isSetMask=false reads the full window the Brcb
-            // above leaves (its impl emits a ResetMask).
+            // vmuls above). isSetMask=false reads the full window the Brcb leaves
+            // (its impl emits a ResetMask).
             Div<float, false>(weightsTopK, weightsTopK, reduceTmp, fullMask, 1,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
@@ -636,14 +613,11 @@ private:
     __gm__ uint32_t *routingTableGm;    // EPLB
     __gm__ uint8_t *routingMapBytesGm;  // EPLB: uint8 view; bitmap rows are byte-strided
 
-    // Raw UB slots (baseline storage form). The AscendC call surface goes
-    // through constant-position UbView bindings at the use sites; the retained
-    // raw-pointer surfaces -- DumpBuffer debugging and the kernel_macro.h
-    // bitmapSet helper -- consume the raw pointers directly, and the
-    // int32/uint32 semantics of Gather/Brcb/Muls and the pattern-form
-    // GatherMask src reinterpret derive same-address views on the spot via
-    // ReinterpretCast. The bf16-only slots are bound and used only in the
-    // bf16 instantiation.
+    // Raw UB slots. The AscendC call surface goes through constant-position UbView bindings
+    // at the use sites; the raw-pointer surfaces (DumpBuffer debugging, kernel_macro.h
+    // bitmapSet) consume the raw pointers directly, and int32/uint32 semantics
+    // (Gather/Brcb/Muls, GatherMask src) derive same-address views via ReinterpretCast.
+    // bf16-only slots exist only in the bf16 instantiation.
     __ubuf__ float *scoresInUb;
     __ubuf__ Dtype *scoresInTmpUb;
     __ubuf__ float *biasInUb;

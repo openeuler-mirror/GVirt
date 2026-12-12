@@ -34,11 +34,9 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
     const uint64_t residualFp32Len = ROUND_UP(hcMult * dTile * sizeof(float), UB_BUF_ALIGN_SIZE);
     const uint64_t residualDtypeLen = ROUND_UP(hcMult * dTile * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
 
-    // GM operands stay raw __gm__ pointers (the function parameters); row addressing
-    // goes through GmView(ptr + offset) at each use site. The UB layout keeps the legacy
-    // 0-based byte-offset plan with raw __ubuf__ pointers; the ping-pong pairs aggregate
-    // into two-element pointer arrays and views are bound at each use site via UbView
-    // (kernel_macro.h) so the tensor position stays compile-time.
+    // GM operands stay raw __gm__ pointers (the function parameters); row
+    // addressing goes through GmView(ptr + offset) at each use site. The UB
+    // layout keeps raw __ubuf__ pointer arrays rebound via UbView at use sites.
     const uint32_t postElems = (uint32_t)(postLen / sizeof(float));
     const uint32_t combElems = (uint32_t)(combLen / sizeof(float));
     const uint32_t fp32Elems = (uint32_t)(fp32Len / sizeof(float));
@@ -109,15 +107,15 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            // One unconditional up-cast (upcasts are lossless, CAST_NONE means no rounding;
-            // the dtype pair is carried by the tensor types). Counts stay exact dCur —
-            // narrower than ConvertInput's repeat envelope; GM stores below are byte-exact,
-            // so tail lanes never leave UB. The exact count is a layout constraint, not a
-            // style choice: the UB plan rounds each buffer to 32B only, so a 64-lane repeat
-            // envelope would run past the residualFp32 tail row into xFp32's head (Muls
-            // then reads the polluted lanes) for hidden < 2048 with hidden % 64 != 0;
-            // the Muls/Axpy envelopes would likewise spill into the ping-pong neighbor
-            // slots. Do not convert this file to Level-0 false forms (device-verified).
+            // One unconditional up-cast (lossless, CAST_NONE; the dtype pair is
+            // carried by the tensor types). Counts stay exact dCur (narrower than
+            // ConvertInput's repeat envelope; GM stores below are byte-exact, so
+            // tail lanes never leave UB) — a layout constraint, not a style choice:
+            // the UB plan rounds buffers to 32B only, so a 64-lane envelope would
+            // run past residualFp32's tail into xFp32 (Muls reads polluted lanes)
+            // for hidden < 2048 with hidden % 64 != 0, and Muls/Axpy would spill
+            // into the ping-pong neighbor slots. No Level-0 false forms here
+            // (device-verified).
             Cast(UbView(xFp32, fp32Elems), UbView(inXDtypeArr[curr], dtypeElems),
                  RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {
@@ -149,11 +147,9 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
                 }
 
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                // Down-cast round mode dispatched per dtype (fp16: CAST_NONE, bf16: CAST_RINT)
-                // — numerically the same round-to-nearest-even, split only because dav_c220
-                // implements CAST_NONE for f32->f16 but not f32->bf16. Counts stay exact dCur,
-                // narrower than ConvertOutput's repeat envelope (byte-exact GM stores; the
-                // 32B-only UB layout cannot absorb a 64-lane envelope here).
+                // Down-cast round mode per dtype (fp16: CAST_NONE, bf16: CAST_RINT) —
+                // both round-to-nearest-even, split only because dav_c220 implements
+                // CAST_NONE for f32->f16 but not f32->bf16. Counts stay exact dCur.
                 constexpr RoundMode kRound =
                     std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
                 Cast(UbView(outDtypeArr[curr], dtypeElems), UbView(outFp32, fp32Elems), kRound,

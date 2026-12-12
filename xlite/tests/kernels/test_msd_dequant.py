@@ -38,9 +38,9 @@ from xlite._C import msd_merge_dequant
 
 # (m, n) test cases — m output rows, n columns. Small N (n <= 8064,
 # MSD_MERGE_DEQUANT_MAX_N) to stay within the kernel's single-row UB layout
-# (24B/elem on n_pad + 32B counts slice, no N-tiling); the host rejects
-# larger n. [8, 8064] pins that bound: a lowered MSD_MERGE_DEQUANT_MAX_N or a
-# regressed UB layout fails this case (host rejection or numeric error).
+# (24B/elem on n_pad + 32B counts slice, no N-tiling; larger n is host-rejected).
+# [8, 8064] pins that bound: a lowered MSD_MERGE_DEQUANT_MAX_N or a regressed UB
+# layout fails this case.
 CASES = [
     pytest.param(8, 96, id="m8-n96"),
     pytest.param(40, 512, id="m40-n512"),
@@ -60,9 +60,9 @@ MULTI_CASES = [
 ]
 
 # Determinism cases: bias_buf is reused across an expert's rows and reloaded on
-# expert switches, so multi-expert row layouts stress the MTE2-overwrite vs
-# V-read interleaving (single expert never reloads after its first row and
-# cannot expose it). RUNS identical launches must produce bit-identical output.
+# expert switches, so multi-expert row layouts stress the MTE2-overwrite vs V-read
+# interleaving (a single expert never reloads after its first row and cannot expose
+# it). RUNS identical launches must produce bit-identical output.
 DETERMINISM_RUNS = 10
 
 DETERMINISM_CASES = [

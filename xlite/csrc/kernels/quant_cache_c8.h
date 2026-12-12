@@ -38,13 +38,10 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
     // exact element counts and the GM stores stay byte-exact.
 
     // Ping-pong UB layout (sections 256B-aligned): only the cross-pipe buffers
-    // double (xRow/slotBuf are MTE2-written, quant/scaleF16 MTE3-read);
-    // V-internal buffers stay single — the V pipe serializes rows. The
-    // ping-pong slots are raw __ubuf__ pointer arrays (a runtime-indexed
-    // LocalTensor array washes the tensor position) rebound at each use site
-    // via UbView (kernel_macro.h); the single V-internal tensors bind their
-    // section through the (TPosition, addr, size) ctor with a constant
-    // position. No TPipe.
+    // double (xRow/slotBuf MTE2-written, quant/scaleF16 MTE3-read); V-internal
+    // buffers stay single — the V pipe serializes rows. Ping-pong slots are
+    // raw __ubuf__ arrays rebound via UbView; single tensors bind through the
+    // (TPosition, addr, size) ctor.
     uintptr_t off = 0;
     __ubuf__ dtype *xRow[2];
     xRow[0] = reinterpret_cast<__ubuf__ dtype *>(off);
@@ -152,9 +149,8 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
             float factor = absmax != 0.0f ? float(127) / absmax : 0.0f;
 
             // round_nearest via the int32r round-trip (see indexer_prepare_c8);
-            // calcRepeat x 64 == dim is an exact repeat envelope (dim % 64 ==
-            // 0), so the Level-0 isSetMask=false calls cover the identical
-            // lanes.
+            // calcRepeat x 64 == dim is an exact repeat envelope (dim % 64 == 0),
+            // so the Level-0 calls cover the identical lanes.
             Muls<float, false>(scaleF32, absValues, 1.0f / float(127), fullMask, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             Muls<float, false>(xRowF32, xRowF32, factor, fullMask, (uint8_t)calcRepeat,
@@ -176,10 +172,9 @@ __aicore__ inline void quant_cache_c8(GM_ADDR x, GM_ADDR slots, GM_ADDR kCache, 
                                       UnaryRepeatParams(1, 1, 4, 8));
             PipeBarrier<PIPE_V>();
 
-            // paged stores: the int8 row keeps the byte-granular DataCopyPad
-            // (b8 primitive tolerates unaligned cache views, which the aligned
-            // Copy* helpers cannot express); the fp16 scale store goes through
-            // the helper's b16 path.
+            // paged stores: the int8 row keeps the byte-granular DataCopyPad (b8
+            // primitive tolerates unaligned cache views, which the aligned Copy*
+            // helpers cannot express); the fp16 scale uses the helper's b16 path.
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             DataCopyPad(kCacheGm[static_cast<uint64_t>(block) * kCacheStride +

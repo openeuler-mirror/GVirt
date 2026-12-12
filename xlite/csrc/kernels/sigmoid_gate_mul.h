@@ -9,11 +9,10 @@
 // out = attn * sigmoid(gate_raw) [+ add].
 // attn/out: [num_tokens, dim].
 // gate:     [num_tokens, dim] elementwise, or [num_tokens, 1] broadcast (gateDim == 1).
-// add:      optional [num_tokens, dim] addend fused into the same pass (nullptr disables).
-//           Fusing the trailing elementwise add (e.g. the MoE shared-expert residual)
-//           saves one kernel launch and one GM round trip of the intermediate result.
-//           The addend is loaded in Dtype and summed in FP32, so it requires !attnFp32
-//           (the attnFp32 path reads attn as float and would need a float addend layout).
+// add:      optional [num_tokens, dim] addend fused into the same pass (nullptr disables):
+//           saves one launch and one GM round trip of the intermediate result.
+//           The addend is loaded in Dtype and summed in FP32, so it requires
+//           !attnFp32 (that path reads attn as float, needing a float addend).
 template <typename Dtype>
 __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ Dtype *out,
                                  __gm__ Dtype *add, uint32_t numTokens, uint32_t dim,
@@ -79,10 +78,9 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     __ubuf__ float *rawGate = reinterpret_cast<__ubuf__ float *>(off);
     off += f32Len;
     __ubuf__ float *ones = reinterpret_cast<__ubuf__ float *>(off);
-    // Doc mask for the Level-0 full-window calls below: every vector op in
-    // this kernel runs under the entry-pinned full window (no op re-programs
-    // the register), so isSetMask=false reads it instead of re-emitting the
-    // count-form mask dance per call.
+    // Doc mask for the Level-0 full-window calls below: every vector op runs
+    // under the entry-pinned full window (nothing re-programs the register), so
+    // isSetMask=false reads it instead of the count-form mask dance.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     Duplicate(UbView(ones, (uint32_t)(f32Len / sizeof(float))), float(1), tile);
     PipeBarrier<PIPE_V>();
@@ -102,9 +100,8 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     const uint32_t f32Elems = (uint32_t)(f32Len / sizeof(float));
 
     // GM row addressing goes straight through the raw __gm__ parameter bases
-    // (attn is re-viewed as float on the attnFp32 path); add may be null
-    // (fused add disabled) and is only indexed under add != nullptr, so
-    // forming the null-based views is safe.
+    // (attn re-viewed as float on the attnFp32 path); add may be null (fused
+    // add disabled) and is only indexed under add != nullptr.
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);

@@ -48,32 +48,22 @@ BLOCK_SIZE = 128
 # dense workspace per serial call -- 256 rows keeps even topk=2048 at ~604MB,
 # inside the runtime_large pool.
 GOLDEN_BLOCK_ROWS = 256
-# Direct-golden budget: the serial route materializes the whole
-# [total_q, topk, rank+rope] dense cache in one call; shapes above it run in
-# the row-blocked large-prefill test instead.
+# Direct-golden budget: the serial route materializes the whole [total_q, topk,
+# rank+rope] dense cache; shapes above it run the row-blocked test instead.
 GOLDEN_DIRECT_BYTES = 1300 * 1024 * 1024
 
-# model configurations: name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, dtype
-# NOTE: kv_lora_rank must be >= rope_head_dim (the fused kernel binds K/PE
-# positionally with no host-side channel swap; the serial
-# XliteOpGatherSparseKVCache swaps channels to satisfy the device assert, the
-# fused path cannot). The "base" toy config (kv_lora=16 < rope=64) is
-# therefore excluded; real models (dsv3, glm5) satisfy the constraint.
+# (name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, dtype).
+# kv_lora_rank >= rope_head_dim: the fused kernel binds K/PE positionally (no host channel
+# swap, unlike the serial route); the "base" toy config (kv_lora=16 < rope=64) is excluded.
 MODELS = [
-    # Head counts follow the perf benches / PR description (glm5=16, ds_v3=8):
-    # same two geometries, only the labels' head-count pairing is fixed here.
+    # head counts follow the perf benches: glm5=16, ds_v3=8
     ("deepseek_v3", 8, 64, 128, 128, 512, torch.bfloat16),
     ("glm5", 16, 64, 192, 256, 512, torch.bfloat16),
 ]
 
-# Work configurations: (batch, cached_lens, query_lens, [pitched]).
-# Invariant: the per-case topk clamp (topk = min(topk, max(cached + query)))
-# must keep the fused op's %16 DMA-alignment precondition. Entries whose clamp
-# engages (max(cached + query) < 128) are 16-aligned so the clamped width
-# stays aligned; entries above 128 never clamp (their topk is already a
-# multiple of 16). A decode row with an empty or near-empty cache can never
-# satisfy it (its clamped width is 1), so the short-cached entries start at 16
-# candidates.
+# Work: (batch, cached_lens, query_lens, [pitched]). The topk clamp (min(topk, max(cached+query)))
+# must preserve the op's %16 DMA alignment: clamp-engaging entries (max < 128) are 16-aligned,
+# above 128 never clamps; near-empty decode rows clamp to width 1, so short cached starts at 16.
 WORK = [
     (1, [111], [1]),  # decode, short cached
     (1, [4096], [1]),  # decode, mid cached
@@ -89,10 +79,9 @@ WORK = [
     (1, [127], [1], True),  # pitched cache
     (2, [4000] * 2, [1] * 2, True),  # pitched multi-batch
     (3, [2047, 100, 8191], [1, 0, 1]),  # zero-query batch (cursor skips, startLoc slot kept)
-    # Large-batch decode through the tile-level fused kernel (the binding is
-    # fused-only: EVERY case above also reaches the same fused kernel in the
-    # test arm, so the A/B covers fusion at all batch sizes).
-    (12, [2047] * 12, [1] * 12),  # was the old serial/fused routing boundary
+    # Large-batch decode through the tile kernel (the binding is fused-only: every case
+    # above also reaches the same fused kernel in the test arm).
+    (12, [2047] * 12, [1] * 12),
     (16, [4000] * 16, [1] * 16),  # large-batch decode
     (14, [8191, 127] * 7, [3] * 14),  # large batch + small prefill, mixed sparse/dense rows
     (16, [4000] * 16, [1] * 16, True),  # pitched paged caches through the tile kernel
@@ -110,11 +99,9 @@ WORK = [
 
 TOPK_VALUES = (128, 1024, 2048)
 
-# Large-prefill shapes (thousands of query rows): (work_cfg, topk_list). The
-# row-blocked golden keeps the serial workspace at GOLDEN_BLOCK_ROWS rows per
-# call, so the production topk=2048 is affordable at full 8k-row scale. Every
-# (shape, topk) combo whose direct-golden workspace exceeds the budget in the
-# A/B test above has a row-blocked twin here.
+# Large-prefill shapes (thousands of query rows): (work_cfg, topk_list). The row-blocked
+# golden keeps the serial workspace at GOLDEN_BLOCK_ROWS rows per call, so topk=2048 is
+# affordable at full 8k-row scale; every over-budget combo above has a twin here.
 LARGE_WORK = [
     ((1, [8191], [8192]), (1024, 2048)),
     ((1, [2047], [2048]), (1024, 2048)),
@@ -140,9 +127,9 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
     Both arms consume the exact same tensors (returned in the dict), so any
     output divergence isolates to the tile-level fusion. Weights are cast to
     the production 3-D per-head FRACTAL_NZ layout; the cast entries are None
-    when NZ is unavailable on the container (the caller skips the case --
-    post !703 the kernels detect NZ solely by the format tag, so an untagged
-    weight would fake ND coverage instead).
+    when NZ is unavailable on the container (the caller skips the case -- the
+    kernels detect NZ solely by the format tag, so an untagged weight would
+    fake ND coverage instead).
     """
     name, n_heads, rope_head_dim, nope_head_dim, v_head_dim, kv_lora_rank, test_dtype = model_cfg
     scale = (nope_head_dim + rope_head_dim) ** -0.5
@@ -154,10 +141,8 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
         f"gather_mla_v2 {name} (batch={batch}, cached={cached_lens_list}, "
         f"query={query_len_list}, pitched={pitched}) topk={topk}"
     )
-    # Reproducibility: the suite's conftest already seeds per test
-    # (reproducible_rng: torch.manual_seed(crc32(nodeid))); this explicit
-    # per-label seed additionally pins the fixture data so a failing case
-    # reruns with identical inputs even when invoked in isolation.
+    # conftest already seeds per test; this per-label seed additionally pins the fixture
+    # data so a failing case reruns identically even when invoked in isolation.
     torch.manual_seed(zlib.crc32(label.encode()))
 
     q_with_qr = torch.randn(total_query_len, n_heads, nope_head_dim + rope_head_dim, dtype=test_dtype)
@@ -184,22 +169,15 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
 
     wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
     wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
-    # Cast the 3-D (h, t, d) view, NOT a 2-D (h*t, d) reshape: a 3-D cast
-    # yields per-head FRACTAL_NZ fractals concatenated in head order, which is
-    # exactly what einsum's per-head RebindGm (byte offset hIdx * t * d *
-    # sizeof) addresses. The 2-D whole-matrix cast produces a single
-    # column-block-major fractal that only coincides with the per-head layout
-    # when n_heads == 1 (verified: 3-D cast nd-vs-nz max_abs 0.0 vs 39.9 for
-    # 2-D, all four mla_v2 modes). Both arms must run the production weight
-    # layout, else the A/B would compare two identically-mislaid weights.
+    # Cast the 3-D (h,t,d) view, not a 2-D reshape: only 3-D yields per-head NZ fractals in
+    # head order (einsum's per-head RebindGm; 2-D matches only n_heads == 1). Both arms must
+    # use this production layout, else the A/B compares two identically-mislaid weights.
     wukT_xlite = nd2nz_or_skip(wukT_xlite, f"{label} wukT")
     wuv_xlite = nd2nz_or_skip(wuv_xlite, f"{label} wuv")
 
-    # qr split shared by both arms (the bindings take qWithQr + qr and do the
-    # absorb einsum internally)
+    # qr split shared by both arms (the bindings do the absorb einsum internally)
     qr_xlite = q_with_qr[..., nope_head_dim:].contiguous()
 
-    # write per-sample KV into the block cache
     for i in range(batch):
         qlen = int(query_lens[i].item())
         clen = int(cached_lens[i].item())
@@ -234,8 +212,7 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
     topk_indices, _ = torch.sort(topk_indices, dim=-1)
     topk_indices = topk_indices.to(dtype=torch.int32)
 
-    # cross-stream race fix: default-stream fills must retire before xlite
-    # computes on the runtime stream
+    # cross-stream: default-stream fills must retire before xlite computes on runtime stream
     torch.npu.synchronize()
 
     return {
@@ -273,8 +250,7 @@ def call_golden(rt, inp, output, *, batch=0, rows=None):
     shifting cached_lens by the block's row offset, and the topk indices stay
     absolute (they address the shared paged cache). Per-row softmax
     independence makes the block-by-block concatenation equal to the full
-    golden -- the narrowing was validated against the direct golden during
-    PR verification."""
+    golden."""
     if rows is None:
         q, qr, qsl = inp["q"], inp["qr"], inp["query_start_loc"]
         lens, cached, bt, ti = inp["query_lens"], inp["cached_lens"], inp["block_tables"], inp["topk_indices"]
@@ -350,9 +326,9 @@ def gather_mla_cases():
     """One case per (model, work, effective topk).
 
     The topk clamp mirrors the test protocol: topk = min(topk, max(cached +
-    query)); duplicates are deduped (test_mla.py's mla_cases idiom). Every
-    WORK entry's max(cached+query) is 16-aligned so the fused op's %16
-    DMA-alignment precondition survives the clamp."""
+    query)); duplicates are deduped. Every WORK entry's max(cached+query) is
+    16-aligned so the fused op's %16 DMA-alignment precondition survives the
+    clamp."""
     for model in MODELS:
         name = model[0]
         for i, work_cfg in enumerate(WORK):
@@ -445,16 +421,13 @@ def test_gather_mla_v2_large_prefill_ab(runtime_large, model, work_cfg, topk):
 
 # ---------------------------------------------------------------------------
 # Determinism poison (A -> P -> A pool reuse): the poison run's larger calcLen
-# writes exactly the workspace lanes the victim leaves unwritten, with x100
-# values; the victim's two outputs must stay bit-exact (the dense path relies
-# on read ⊆ write + the softmax's outN = ROUND_UP(calcLen, 4*svk0) zero-fill
-# writeback, never on workspace zeroing). The batch=1 entries victimize the
-# serial dense/flash paths, the batch=16 entry the fused kernel's tile ring
-# (3*ROW_TILE*aicNum rows, a different reuse window than the serial workspace
-# -- clean-workspace A/B does not lock it, mutation-tested). Mutation boundary:
-# removing the outN padding reddens the fused victim (max_abs 608); shrinking
-# the gather write bound does not (the fused reader substitutes the zero
-# buffer) -- that one stays A/B's territory.
+# writes the lanes the victim leaves unwritten with x100 values; the victim's
+# outputs must stay bit-exact (read ⊆ write + softmax ROUND_UP(calcLen, 4*svk0)
+# zero-fill writeback, never workspace zeroing). batch=1 victims the serial
+# dense/flash paths, batch=16 the fused tile ring — a reuse window the clean-
+# workspace A/B does not lock (mutation-tested: dropping the outN padding
+# reddens the fused victim, max_abs 608; shrinking the gather write bound stays
+# A/B's territory).
 # ---------------------------------------------------------------------------
 
 POISON_MAG = 100.0
@@ -528,10 +501,8 @@ def poison_case(model_cfg, batch, cached, q_len, topk, mag):
 
 def poison_run(rt, via, c):
     if via == "fused":
-        # The victim AND the poison run both traverse the fused kernel (the
-        # binding is fused-only: any batch reaches the tile kernel): the
-        # poison's larger calcLen saturates topk and writes the tile-ring/qk
-        # lanes the victim leaves unwritten, with x100 values.
+        # Victim and poison both traverse the fused kernel (binding is fused-only): the
+        # poison's larger calcLen saturates topk and writes lanes the victim leaves unwritten.
         gather_mla_v2(
             rt,
             c["q"],
@@ -628,9 +599,8 @@ def test_gather_mla_v2_poison_determinism(runtime_large, model, poison_cfg):
     batch, cached_victim, q_len, topk, cached_poison, via = poison_cfg
     victim = poison_case(model, batch, cached_victim, q_len, topk, mag=1.0)
     poison = poison_case(model, batch, cached_poison, q_len, topk, mag=POISON_MAG)
-    # The victim runs its OWN route (fused configs victimize the fused kernel;
-    # dense/flash configs victimize the serial dense path), so A and A' bracket
-    # the poison on the exact workspace reuse window under lock.
+    # The victim runs its OWN route (fused configs victimize the fused kernel; dense/flash
+    # the serial path), so A and A' bracket the poison on the exact reuse window.
     victim_via = "fused" if via == "fused" else "dense"
     poison_run(runtime_large, victim_via, victim)
     out_a = victim["out"].clone()
@@ -706,15 +676,12 @@ def test_gather_mla_v2_host_guards(runtime_large, case_id, n_heads, rope, nope, 
 class TestGatherMlaFusedPaysPinning:
     """Pin the large-prefill cost-model flip points (host predicate, no NPU work).
 
-    PR#793 reverted the unconditional fused routing; the cost model
-    (GatherMlaLargePrefillFusedPays) is what re-lands it safely. These cases
-    pin the default-part calibrated boundary -- L* = 10240 at the GLM
-    calibration point (topk 2048 / 8 local heads) -- so any change to the
-    model shows up here instead of as a serving regression. Derivation and
-    the full calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
-    soc_name selects the part-specific WALK_EQUIV (only 910B4 = 78,
-    everything else = 40); the 910B4 flip is spot-checked in
-    test_part_flip.
+    The cost model (GatherMlaLargePrefillFusedPays) gates the fused routing via the
+    part-specific WALK_EQUIV (soc_name: only 910B4 = 78, everything else = 40; the 910B4
+    flip is spot-checked in test_part_flip). These cases pin the calibrated boundary --
+    L* = 10240 at the GLM calibration point (topk 2048 / 8 local heads) -- so any change
+    to the model shows up here instead of as a serving regression. Derivation and the
+    full calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
     """
 
     # GLM per-card geometry, default part: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
@@ -742,9 +709,8 @@ class TestGatherMlaFusedPaysPinning:
         assert self.pay(q=8192, c=8192)
 
     def test_th_scaling(self):
-        # L* = WALK_EQUIV * topk / heads halves under either topk/2 or
-        # heads*2: a walk that ties L* at the calibration point flips once
-        # L* halves.
+        # L* = WALK_EQUIV * topk / heads halves under topk/2 or heads*2: a walk that
+        # ties L* at the calibration point flips once L* halves.
         assert not self.pay(q=16384, c=2048)  # walk 10240 == L*(10240)
         assert self.pay(q=16384, c=2048, topk=1024)  # L* = 5120 < walk 10240
         assert self.pay(q=8192, c=2048, topk=1024)  # walk 6144 > L*(5120)
@@ -820,10 +786,9 @@ class TestGatherMlaV2FusedEligiblePinning:
         assert self.eligible(block=96)  # 96 % 32 == 0
 
     def test_zero_topk_passes_predicate_throws_in_op(self):
-        # The one deliberate predicate/throw-set divergence (op.h): 0 clears
-        # the ceiling and the 16-alignment, so the predicate passes, but the
-        # op still throws ("indexTopK must be > 0") -- a zero-width gather
-        # is a caller bug, kept fail-loud rather than routed around.
+        # The one deliberate predicate/throw-set divergence: 0 clears the ceiling and
+        # 16-alignment, so the predicate passes but the op still throws ("indexTopK
+        # must be > 0") — a zero-width gather is a caller bug, kept fail-loud.
         assert self.eligible(topk=0)
 
 

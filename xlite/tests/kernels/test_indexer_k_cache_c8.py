@@ -37,7 +37,7 @@ DEVICE = torch.device("npu:0")
 # Token counts for random inputs.
 TEST_CASES = [0, 1, 17, 129, 257]
 
-# Table dtypes exercised by the happy path, in the legacy order.
+# Table dtypes exercised by the happy path.
 TABLE_NAMES = ["bf16", "fp32", "complex"]
 
 EDGE_CASES = ["zero", "constant", "tiny-scale", "affine-only"]
@@ -184,8 +184,8 @@ def make_norm():
 
 @pytest.mark.parametrize("tokens", TEST_CASES, ids=lambda t: f"tokens{t}")
 def test_random_freq_tables(runtime, tokens):
-    # The legacy script advanced one generator across token counts; seed a
-    # fresh one per case so each parametrized test is reproducible alone.
+    # Seed a fresh generator per case so each parametrized test is
+    # reproducible in isolation.
     with torch.device("cpu"):
         generator = torch.Generator().manual_seed(9128)
         k_norm, k_norm_bias = make_norm()

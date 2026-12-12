@@ -38,12 +38,11 @@ __aicore__ inline void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR
     uint32_t repeats = DIV_ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
     uint32_t repeats32 = DIV_ROUND_UP(dim * sizeof(float), VECTOR_MAX_BYTESIZE);
     uint32_t wCastRepeat = DIV_ROUND_UP(n_routed_experts, VECTOR_MAX_NUM_OF_FP32);
-    // Level-0 isSetMask=false forms below: they read the entry-pinned norm/full
-    // mask env instead of re-emitting a per-call set_mask_count + dynamic
-    // set_vector_mask + full-mask restore on the scalar pipe. Every count they
-    // replace was exactly a repeat envelope, so the full-mask repeats cover the
-    // same lanes; the block-rounded row copies and GM write-back read tail lanes
-    // past dim, which stay defined this way.
+    // Level-0 isSetMask=false forms below: they read the entry-pinned full-mask
+    // env instead of re-emitting the per-call count-form mask dance on the
+    // scalar pipe. Every count they replace was exactly a repeat envelope, so
+    // the full-mask repeats cover the same lanes; the block-rounded row copies
+    // and GM write-back read tail lanes past dim, which stay defined this way.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     const uint64_t rowLen = ROUND_UP(dim * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE);
@@ -122,10 +121,9 @@ __aicore__ inline void unpermutation(GM_ADDR input, GM_ADDR routing_map, GM_ADDR
                 DataCopy(UbView(row, rowElems), GmView(inputGm + (start + j) * dim), rowParams);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                // Full-mask repeat forms, strides transcribed from the
-                // pre-migration vconv/vmuls/vadd; Add is in-place
-                // (dst == src1); the f32->bf16 downcast uses CAST_RINT
-                // (round-to-nearest-even, matching torch).
+                // Full-mask repeat forms; the fp32 accumulation is in-place on
+                // row2 (Add dst == src1) and the f32->bf16 downcast uses
+                // CAST_RINT (round-to-nearest-even, matching torch).
                 Cast<float, bfloat16_t, false>(UbView(rowf32, rowF32Elems), UbView(row, rowElems),
                                                RoundMode::CAST_NONE, fullMask, (uint8_t)repeats32,
                                                UnaryRepeatParams(1, 1, 8, 4));

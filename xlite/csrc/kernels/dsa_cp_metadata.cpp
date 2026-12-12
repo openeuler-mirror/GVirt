@@ -11,9 +11,8 @@ extern "C" __global__ __aicore__ void dsa_cp_metadata(
     uint32_t shardBegin, uint32_t shardEnd, uint32_t localTokenCapacity)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
-    // GM views of the metadata arrays, bound once at entry; scalar accesses go
-    // through GetValue/SetValue, which lower to the same __gm__ dereferences
-    // as the legacy raw pointer arithmetic.
+    // GM views of the metadata arrays, bound once at entry; scalar accesses go through
+    // GetValue/SetValue, which lower to the same __gm__ dereferences as raw pointers.
     GlobalTensor<int32_t> queryStartLocGm;
     queryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
     GlobalTensor<int32_t> queryLensGm;
@@ -28,11 +27,9 @@ extern "C" __global__ __aicore__ void dsa_cp_metadata(
     localCachedLensGm.SetGlobalBuffer((__gm__ int32_t *)localCachedLens);
     GlobalTensor<int32_t> localSlotMappingGm;
     localSlotMappingGm.SetGlobalBuffer((__gm__ int32_t *)localSlotMapping);
-    // Scalar GM accesses use the data cache. Metadata may have been updated by
-    // DMA since the previous layer/step; publish scalar writes for vector DMA.
-    // The view passed to DataCacheCleanAndInvalid keeps the exact legacy dcci
-    // address and SINGLE_CACHE_LINE mode (the 2-arg intrinsic the old
-    // kernel_macro.h wrapper emitted).
+    // Scalar GM accesses use the data cache. Metadata may have been updated by DMA since
+    // the previous layer/step; publish scalar writes for vector DMA. The view form keeps
+    // the same dcci address and SINGLE_CACHE_LINE mode the raw wrapper emitted.
     for (uint32_t i = 0; i < batch; i += 16) {
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryStartLocGm[i]);
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryLensGm[i]);

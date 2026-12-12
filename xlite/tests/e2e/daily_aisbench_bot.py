@@ -1,43 +1,43 @@
 #!/usr/bin/env python3
 """
-xlite 每日自动化精度测试机器人
+xlite daily automated accuracy-test bot.
 
-功能说明:
-1. 拉取最新代码
-2. 编译项目生成 wheel 包
-3. 执行精度基准测试脚本 (batch_aisbench.py)
-4. 解析测试报告并在单次运行内对比精度
-5. 检测精度问题 (xlite 与 aclgraph 差异过大或精度低于阈值时告警)
-6. 发送通知到群组
+Steps:
+1. pull the latest code
+2. build the project wheel
+3. run the accuracy benchmark (batch_aisbench.py)
+4. parse the report and compare accuracies within the single run
+5. detect accuracy problems (xlite vs aclgraph gap too large, or accuracy below threshold)
+6. send a group notification
 
-精度对比逻辑:
-- 对比同一模型在不同 backend (xlite full, xlite decode-only, aclgraph) 下的精度
-- aclgraph 精度作为基线，自身不做阈值检查
-- xlite backends: 精度低于数据集阈值、或比 aclgraph 低超过数据集允许差值时告警
-  (阈值按数据集定义在 dataset_spec.py 的 DatasetSpec 中)
+Accuracy comparison logic:
+- compares one model's accuracy across backends (xlite full, xlite decode-only, aclgraph)
+- aclgraph accuracy is the baseline and gets no threshold check itself
+- xlite backends warn when accuracy is below the dataset threshold, or lower than aclgraph
+  by more than the dataset's allowed gap (thresholds are defined per dataset in
+  dataset_spec.py's DatasetSpec)
 
-架构说明:
-- 在单一容器中完成拉取代码、编译项目、运行精度测试
-- 从远程仓库拉取代码到 /workspaces/code/opencode/GVirt
+Pull, build, and the accuracy test all run in a single container; code is pulled from the
+remote repo into /workspaces/code/opencode/GVirt.
 
-使用方法:
+Usage:
     python3 daily_aisbench_bot.py --receiver "927280411401503971"
 
-    可选参数:
-    --model-args: 传递给 batch_aisbench.py 的模型参数字符串，格式参考 batch_aisbench.py 的参数格式
-    --skip-pull: 跳过代码拉取
-    --skip-build: 跳过编译
-    --receiver: 接收者ID，默认 927280411401503971
-    --env-type: 环境类型 (blue/yellow)，默认 yellow
-               - yellow 环境: 需要执行 source /home/env.sh
-               - blue 环境: 不需要 source /home/env.sh
+    Options:
+    --model-args: model argument string passed to batch_aisbench.py (see its arg format)
+    --skip-pull: skip the code pull
+    --skip-build: skip the build
+    --receiver: receiver ID, default 927280411401503971
+    --env-type: environment type (blue/yellow), default yellow
+               - yellow: requires `source /home/env.sh`
+               - blue: no source needed
 
-退出码:
-    0 - 成功，无精度警告
-    1 - 执行失败
-    2 - 成功，但检测到精度警告
+Exit codes:
+    0 - success, no accuracy warnings
+    1 - execution failure
+    2 - success, but accuracy warnings detected
 
-目录结构:
+Paths:
     PROJECT_ROOT = /workspaces/code/opencode/GVirt
     REPORT_DIR = /home/daily_aisbench_reports
 """
@@ -51,46 +51,45 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-# 导入共享工具模块
 from daily_bot_utils import (
     build_project,
-    # 环境检测
+    # environment detection
     detect_model_device,
-    # 版本信息
+    # version info
     get_last_release_tag,
     get_vllm_ascend_version,
     get_xlite_commit,
     get_xlite_version,
     install_wheel,
     log_error,
-    # 日志工具
+    # logging helpers
     log_info,
     log_success,
     log_warning,
     move_log_file,
-    # 代码拉取和编译
+    # pull & build
     pull_latest_code,
-    # 数据存储
+    # metrics storage
     save_metrics_json,
-    # 通知发送
+    # notification
     send_notification,
-    # 配置设置
+    # config
     set_env_type,
     set_machine_ip,
     setup_logging,
     should_disable_xccl,
 )
 
-# 数据集规格 (每个数据集的精度阈值定义于此)
+# Dataset specs (per-dataset accuracy thresholds live here).
 from dataset_spec import DATASETS
 
-# ====================== 本地配置 ======================
-# 每日精度报告存储目录 (宿主机路径)
+# ====================== local config ======================
+# Host-side path (reports are consumed outside the container).
 REPORT_DIR = Path("/home/daily_aisbench_reports")
 E2E_DIR = Path(__file__).parent.resolve()
 
 
-# ====================== 精度基准测试执行函数 ======================
+# ====================== accuracy benchmark execution ======================
 def run_aisbench_benchmark(
     model_args: str,
     debug: bool = False,
@@ -100,30 +99,26 @@ def run_aisbench_benchmark(
     vllm_timeout: int = 1800,
 ) -> Path | None:
     """
-    执行精度基准测试脚本 (batch_aisbench.py)
+    Run the accuracy benchmark script (batch_aisbench.py).
 
-    参数:
-        model_args: 模型参数字符串，格式为 "--models model1 model2 --tps tp1 tp2 --eps ep1 ep2 ... --datasets ds1 ds2 ..."，
-            参考 batch_aisbench.py 的参数格式
-        debug: 是否为调试模式，调试模式下会直接将测试过程输出到stdout，非调试模式下会将错误输出到日志文件
-        reference_commit: 指定复用前期某个 xlite commit hash 测试；仅当 model_args 中包含 --reuse 或 -r 参数时生效
-        timeout: ais_bench 子进程超时时间（秒）
-        retry: ais_bench 失败时的重试次数
-        vllm_timeout: vLLM 服务器启动超时时间（秒）
+    Args:
+        model_args: model argument string, "--models model1 model2 --tps tp1 tp2 --eps ep1 ep2 ...
+            --datasets ds1 ds2 ..." (see batch_aisbench.py's argument format)
+        debug: debug mode streams the test output to stdout; otherwise errors go to the log file
+        reference_commit: xlite commit hash whose earlier results to reuse; only effective when
+            model_args contains --reuse or -r
+        timeout: ais_bench subprocess timeout (seconds)
+        retry: ais_bench retry count on failure
+        vllm_timeout: vLLM server startup timeout (seconds)
 
-    返回:
-        报告目录路径，失败返回 None
-
-    说明:
-        测试结果会保存到 daily_aisbench_reports/YYYYMMDD/ 目录下
+    Returns:
+        The report dir, or None on failure. Results land under daily_aisbench_reports/YYYYMMDD/.
     """
     log_info("开始执行精度基准测试...")
 
-    # 检测模型设备
     device = detect_model_device()
     model_dir = f"/mnt/{device}/models" if device else "/mnt/sdb/models"
 
-    # 创建当前版本报告目录 (版本号+日期)
     last_release_version = get_last_release_tag()
     current_commit = get_xlite_commit() or "unknown"
     current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -134,11 +129,9 @@ def run_aisbench_benchmark(
     report_subdir = REPORT_DIR / f"xlite-{last_release_version}" / f"{current_time}-{current_commit}"
     report_subdir.mkdir(parents=True, exist_ok=True)
 
-    # 将日志文件移动到报告目录
     move_log_file(report_subdir)
 
     try:
-        # 使用 batch_aisbench.py 进行精度测试
         aisbench_cmd = [
             "python",
             str(E2E_DIR / "batch_aisbench.py"),
@@ -158,7 +151,6 @@ def run_aisbench_benchmark(
         aisbench_cmd_str = " ".join(aisbench_cmd)
         log_info(f"执行命令: {aisbench_cmd_str}")
 
-        # 根据是否禁用 XCCL 设置环境变量
         env = os.environ.copy()
         if should_disable_xccl():
             env["XLITE_DISABLE_XCCL"] = "1"
@@ -167,7 +159,7 @@ def run_aisbench_benchmark(
             env.pop("XLITE_DISABLE_XCCL", None)
             log_info("未设置环境变量 XLITE_DISABLE_XCCL，使用默认 XCCL 设置进行测试")
 
-        # 执行精度测试脚本 (model_args 是 shell 风格参数字符串，需要 shell=True)
+        # model_args is a shell-style argument string, hence shell=True.
         result = subprocess.run(
             aisbench_cmd_str, cwd=str(E2E_DIR), env=env, shell=True, capture_output=not debug, text=True, check=False
         )
@@ -184,7 +176,7 @@ def run_aisbench_benchmark(
         return None
 
 
-# ====================== 报告解析函数 ======================
+# ====================== report parsing ======================
 def _parse_accuracy(value: object) -> float | None:
     """Parse a report accuracy cell into the tri-state the analysis works on.
 
@@ -221,21 +213,21 @@ def _parse_spec_decode(value: object) -> tuple[str, int]:
 
 def parse_aisbench_report(report_path: Path) -> dict:
     """
-    解析精度基准测试报告文件 (CSV格式)
+    Parse an accuracy benchmark report file (CSV format).
 
-    参数:
-        report_path: 报告文件路径 (CSV格式)
+    Args:
+        report_path: report file path (CSV)
 
-    返回:
-        解析后的指标字典，结构如下:
+    Returns:
+        Parsed metrics dict:
         {
-            "timestamp": "报告生成时间",
+            "timestamp": "report generation time",
             "results": [
                 {
-                    "model_name": "模型名称",
-                    "backend": "backend类型 (xlite full/xlite decode-only/aclgraph)",
-                    "accuracy": 精度值,
-                    "error": "错误信息"
+                    "model_name": "model name",
+                    "backend": "backend type (xlite full/xlite decode-only/aclgraph)",
+                    "accuracy": accuracy value,
+                    "error": "error message"
                 },
                 ...
             ]
@@ -256,7 +248,6 @@ def parse_aisbench_report(report_path: Path) -> dict:
                 xlite = row.get("xlite", "").lower() in ["true", "y", "yes", "1"]
                 xlite_full_mode = row.get("xlite_full_mode", "").lower() in ["true", "y", "yes", "1"]
 
-                # 确定 backend 类型
                 if xlite:
                     if xlite_full_mode:
                         backend = "xlite full"
@@ -295,13 +286,13 @@ def parse_aisbench_report(report_path: Path) -> dict:
 
 def parse_aisbench_markdown_report(report_path: Path) -> dict:
     """
-    解析精度基准测试报告文件 (Markdown格式)
+    Parse an accuracy benchmark report file (Markdown format).
 
-    参数:
-        report_path: 报告文件路径 (Markdown格式)
+    Args:
+        report_path: report file path (Markdown)
 
-    返回:
-        解析后的指标字典
+    Returns:
+        Parsed metrics dict.
     """
     metrics = {"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "results": []}
 
@@ -311,9 +302,8 @@ def parse_aisbench_markdown_report(report_path: Path) -> dict:
 
     content = report_path.read_text(encoding="utf-8")
 
-    # 定义表格行的正则表达式
-    # 格式: | Model | Dataset | TP | EP | DP | Spec | Backend | Metric | Accuracy | Error |
-    # Spec 单元格为 `<method>:<num>` (如 mtp:3) 或 n/a (未启用), 旧报告为纯数字 (MTP tokens)
+    # Row format: | Model | Dataset | TP | EP | DP | Spec | Backend | Metric | Accuracy | Error |
+    # Spec cell is `<method>:<num>` (e.g. mtp:3) or n/a (disabled); legacy reports use a bare integer
     table_pattern = re.compile(
         r"\|\s*([^|]+)\s*\|\s*([^|]+)\s*\|\s*(\d+)\s*\|\s*([YN])\s*\|\s*(\d+)\s*\|"
         r"\s*([A-Za-z_]\w*:\d+|n/a|\d+)\s*\|\s*([^|]+)\s*\|\s*([^|]+)\s*\|\s*([\d.]+|n/a|[Nn]a[Nn])\s*\|\s*([^|]*)\s*\|"
@@ -343,7 +333,7 @@ def parse_aisbench_markdown_report(report_path: Path) -> dict:
     return metrics
 
 
-# ====================== 单次运行内精度对比函数 ======================
+# ====================== within-run accuracy comparison ======================
 def _result_group_key(result: dict) -> str:
     """Group results by model+deployment, plus the dataset when present.
 
@@ -356,33 +346,33 @@ def _result_group_key(result: dict) -> str:
 
 def analyze_accuracy_within_run(metrics: dict) -> dict:
     """
-    在单次运行内对比 xlite 与 aclgraph 的精度，并按数据集阈值检查
+    Compare xlite vs aclgraph accuracy within a single run and check dataset thresholds.
 
-    精度列的三种状态 (来自 batch_aisbench 报告):
-    - None: 未实际运行 (如权重缺失、服务器未启动、评测超时)，记 n/a，不算警告
-    - NaN: 已运行但未产生有效精度数值，归为 nan_accuracy 警告
-    - 数值: aclgraph 作为基线不做阈值检查；xlite full/decode-only 检查
-      1) 精度低于该数据集的 min_accuracy (low_accuracy)
-      2) 比 aclgraph 低超过该数据集的 gap_threshold (xlite_vs_aclgraph)
+    The accuracy column is tri-state (as written by batch_aisbench):
+    - None: never actually ran (missing weights, server down, eval timeout) -> n/a, no warning
+    - NaN: ran but produced no valid accuracy -> nan_accuracy warning
+    - number: aclgraph is the baseline (no threshold check); xlite full/decode-only check
+      1) accuracy below the dataset's min_accuracy (low_accuracy)
+      2) lower than aclgraph by more than the dataset's gap_threshold (xlite_vs_aclgraph)
 
-    参数:
-        metrics: 当前运行指标数据
+    Args:
+        metrics: current run metrics
 
-    返回:
-        分析结果字典，结构如下:
+    Returns:
+        Analysis dict:
         {
-            "timestamp": "测试时间",
+            "timestamp": "test time",
             "warnings": [
                 {
                     "type": "xlite_vs_aclgraph" | "low_accuracy" | "nan_accuracy",
-                    "model_name": "模型名称",
-                    "backend": "backend类型",
-                    "xlite_accuracy": 精度值 (仅 xlite_vs_aclgraph 类型),
-                    "aclgraph_accuracy": 精度值 (仅 xlite_vs_aclgraph 类型),
-                    "difference": 差异比例 (仅 xlite_vs_aclgraph 类型),
-                    "gap_threshold": 差值阈值 (仅 xlite_vs_aclgraph 类型),
-                    "accuracy": 精度值 (仅 low_accuracy 类型),
-                    "threshold": 最低精度阈值 (仅 low_accuracy 类型),
+                    "model_name": "model name",
+                    "backend": "backend type",
+                    "xlite_accuracy": accuracy (xlite_vs_aclgraph only),
+                    "aclgraph_accuracy": accuracy (xlite_vs_aclgraph only),
+                    "difference": gap ratio (xlite_vs_aclgraph only),
+                    "gap_threshold": gap threshold (xlite_vs_aclgraph only),
+                    "accuracy": accuracy (low_accuracy only),
+                    "threshold": min accuracy threshold (low_accuracy only),
                 },
                 ...
             ]
@@ -390,27 +380,26 @@ def analyze_accuracy_within_run(metrics: dict) -> dict:
     """
     analysis = {"timestamp": metrics.get("timestamp", ""), "warnings": []}
 
-    # 按模型名称分组结果 (同模型多数据集时，分组键包含数据集名)，并记录各分组的数据集名
+    # Group by model (+dataset when present, see _result_group_key); remember each group's dataset.
     model_results: dict[str, dict[str, float | None]] = {}  # {model_name: {backend: accuracy}}
     group_dataset: dict[str, str] = {}
     for result in metrics.get("results", []):
         model_name = _result_group_key(result)
         backend = result["backend"]
         model_results.setdefault(model_name, {})
-        model_results[model_name][backend] = result.get("accuracy")  # None / NaN / 数值
+        model_results[model_name][backend] = result.get("accuracy")  # None / NaN / float
         group_dataset.setdefault(model_name, result.get("dataset", ""))
 
-    # 对每个模型进行检查
     for model_name, backends in model_results.items():
         aclgraph_acc = backends.get("aclgraph")
         spec = DATASETS.get(group_dataset.get(model_name, ""))
         if spec is None:
             log_warning(f"{model_name}: 未知数据集 `{group_dataset.get(model_name, '')}`，跳过阈值检查")
 
-        # 检查所有 backend (NaN 单独归为 nan_accuracy，不参与数值比较)
+        # Check every backend; NaN becomes its own nan_accuracy warning, never a numeric comparison.
         for backend, accuracy in backends.items():
             if accuracy is None:
-                continue  # not run → n/a，不算警告
+                continue  # not run -> n/a, not a warning
             if math.isnan(accuracy):
                 analysis["warnings"].append(
                     {
@@ -421,7 +410,7 @@ def analyze_accuracy_within_run(metrics: dict) -> dict:
                 )
                 log_warning(f"{model_name} ({backend}): accuracy=NaN [警告: 精度结果无效]")
             elif spec is not None and backend != "aclgraph":
-                # 基线 (aclgraph) 自身不做阈值检查；仅检查 xlite backends
+                # aclgraph is the baseline and skips threshold checks; only xlite backends are checked.
                 if accuracy < spec.min_accuracy:
                     analysis["warnings"].append(
                         {
@@ -461,41 +450,41 @@ def analyze_accuracy_within_run(metrics: dict) -> dict:
     return analysis
 
 
-# ====================== 报告生成函数 ======================
+# ====================== report generation ======================
 def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) -> tuple[str, str | None]:
     """
-    生成精度测试报告 (HTML格式，用于通知消息)
+    Build the accuracy test report (HTML-styled, for notification messages).
 
-    返回两个字符串，分成两条通知发送 (标题行已含 [i/n] 通知序号):
-    - 第一条: 标题 + 汇总 + 详细数据表格 (不含警告详情)
-    - 第二条 (可选): 标题 + 警告详情 (仅在有警告时生成)
+    Returns two strings sent as two notifications (title lines carry the [i/n] index):
+    - first: title + summary + detailed data table (no warning details)
+    - second (optional): title + warning details (only when warnings exist)
 
-    警告按类别分档: xlite_vs_aclgraph (精度回退) / low_accuracy (低精度) / nan_accuracy (已运行但精度为 NaN)。
-    配色: 标题/统计与警告状态一致 (有警告 red、正常 green)，不使用 blue；
-    表格数值正常时为普通文本，异常值标红并带 ❓/🔥 标记，未运行记 `n/a` (普通文本)。
+    Warnings fall into classes: xlite_vs_aclgraph (accuracy regression) / low_accuracy /
+    nan_accuracy (ran but NaN). Colors: title/stats match the warning state (red when
+    warnings, green when clean), never blue; table values are plain text when normal,
+    red with a marker when abnormal, `n/a` (plain) when not run.
 
-    参数:
-        metrics: 当前测试指标数据
-        analysis: 分析结果字典
-        report_dir: 报告目录
+    Args:
+        metrics: current run metrics
+        analysis: analysis result dict
+        report_dir: report directory
 
-    返回:
+    Returns:
         (report_main, report_warnings)
-        - report_main: 包含标题、汇总摘要和详细数据表格的报告
-        - report_warnings: 包含标题和警告详情的报告，无警告时为 None
+        - report_main: title, summary, and the detailed data table
+        - report_warnings: title and warning details, None when no warnings
     """
     vllm_ascend_version = get_vllm_ascend_version()
     xlite_version = get_xlite_version()
 
-    # 获取当前测试日期（从report_dir中提取）
     current_date = "unknown_date"
     if report_dir:
         match = re.search(r"^(\d{8})", str(report_dir.name))
         if match:
             current_date = match.group(1)
 
-    # 按模型名称分组结果 (同模型多数据集时，分组键包含数据集名)
-    # 与 analyze_accuracy_within_run 一致: None = not run (表格记 n/a)、NaN = 已运行但无效 (红色 NaN)
+    # Group by model (+dataset when present) as in analyze_accuracy_within_run: None = not run (n/a),
+    # NaN = ran but invalid (red NaN).
     model_results: dict[str, dict[str, float | None]] = {}
     for result in metrics.get("results", []):
         model_name = _result_group_key(result)
@@ -503,21 +492,19 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
         model_results.setdefault(model_name, {})
         model_results[model_name][backend] = result.get("accuracy")  # type: ignore[assignment]
 
-    # 统计警告数量（按类别分档）
     warnings = analysis.get("warnings", [])
     xlite_warnings = [w for w in warnings if w["type"] == "xlite_vs_aclgraph"]
     low_acc_warnings = [w for w in warnings if w["type"] == "low_accuracy"]
     nan_warnings = [w for w in warnings if w["type"] == "nan_accuracy"]
     total_warnings = len(warnings)
 
-    # 有效精度判定: None 与 NaN 都视为无效
+    # Valid accuracy: both None and NaN count as invalid.
     has_valid_metric = any(
         accuracy is not None and not math.isnan(accuracy)
         for backends in model_results.values()
         for accuracy in backends.values()
     )
 
-    # 添加报告路径
     ip_address = os.environ.get("MACHINE_IP", "")
     if not ip_address:
         try:
@@ -529,8 +516,8 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
     ip_address = ip_address or "unknown-ip"
     report_path = f"{ip_address}:{report_dir}" if report_dir else ""
 
-    # 构建消息主体 (不含标题行，标题由 _with_title 拼接)；标题/统计配色与警告状态一致，不使用 blue
-    # (无任何有效精度数据时同样是异常状态，标题也标红)
+    # Body without the title line (_with_title prepends it); title/stat color matches the warning
+    # state, never blue (no valid accuracy data is also an abnormal, red state).
     state_color = "red" if total_warnings > 0 or not has_valid_metric else "green"
     header_lines = [
         "",
@@ -538,7 +525,7 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
     ]
 
     def _with_title(prefix: str, lines: list[str]) -> str:
-        """首行拼上带 [i/n] 通知序号与状态配色的标题行"""
+        """Prepend the title line with its [i/n] notification index and state color."""
         return "\n".join(
             [f'<font color="{state_color}"><b>{prefix} xlite {current_date} 精度测试报告</b></font>', *lines]
         )
@@ -566,7 +553,7 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
         header_lines.append(f"报告保存路径: {report_path}")
     header_lines.append("")
 
-    # ====== 第二条通知: 标题 + 警告详情 (仅在有警告时生成；NaN 项也要上报) ======
+    # ====== second notification: warning details (only when warnings exist; NaN items included) ======
     report_warnings: str | None = None
     if total_warnings > 0:
         warning_lines = list(header_lines)
@@ -603,7 +590,7 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
 
         report_warnings = _with_title("[2/2]", warning_lines)
 
-    # 所有精度指标均为 n/a 或 NaN（无有效数据）时，发送简短的异常活动说明，而非生成空数据表格
+    # All accuracies n/a or NaN: send a short anomaly note instead of an empty table.
     if not has_valid_metric:
         note_lines = list(header_lines)
         note_lines.append('🚨 <font color="red"><b>未获取到有效精度数据</b></font> 👀')
@@ -614,7 +601,6 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
         report_main = _with_title("[1/2]" if report_warnings else "[1/1]", note_lines)
         return report_main, report_warnings
 
-    # 详细数据表格
     main_lines = list(header_lines)
     if model_results:
         main_lines.append("📋【详细数据】")
@@ -653,14 +639,14 @@ def generate_accuracy_report(metrics: dict, analysis: dict, report_dir: Path) ->
 
 def generate_summary_report(analysis: dict, report_dir: Path) -> str:
     """
-    生成精度测试总结报告 (纯文本格式，用于保存到文件)
+    Build the plain-text accuracy summary (saved to a file).
 
-    参数:
-        analysis: 分析结果字典
-        report_dir: 报告目录
+    Args:
+        analysis: analysis result dict
+        report_dir: report directory
 
-    返回:
-        报告文本
+    Returns:
+        The report text.
     """
     current_version = get_xlite_version()
     current_commit = get_xlite_commit()
@@ -679,12 +665,10 @@ def generate_summary_report(analysis: dict, report_dir: Path) -> str:
         "=" * 60,
     ]
 
-    # 添加警告信息
     warnings = analysis.get("warnings", [])
     if warnings:
         report_lines.append("\n[警告] 检测到以下问题:")
 
-        # 分类警告
         xlite_warnings = [w for w in warnings if w["type"] == "xlite_vs_aclgraph"]
         low_acc_warnings = [w for w in warnings if w["type"] == "low_accuracy"]
         nan_warnings = [w for w in warnings if w["type"] == "nan_accuracy"]
@@ -720,24 +704,23 @@ def generate_summary_report(analysis: dict, report_dir: Path) -> str:
     return "\n".join(report_lines)
 
 
-# ====================== 主函数 ======================
+# ====================== main ======================
 def main():
     """
-    主函数 - 执行完整的自动化精度测试流程
+    Run the full automated accuracy-test flow.
 
-    流程:
-    1. 解析命令行参数
-    2. 拉取最新代码
-    3. 编译项目
-    4. 安装 wheel 包
-    5. 执行精度基准测试
-    6. 解析测试报告
-    7. 在单次运行内对比 xlite 与 aclgraph 精度
-    8. 检查最低精度阈值
-    9. 生成并发送报告
-    10. 返回退出码
+    Steps:
+    1. parse arguments
+    2. pull the latest code
+    3. build the project
+    4. install the wheel
+    5. run the accuracy benchmark
+    6. parse the report
+    7. compare xlite vs aclgraph accuracy within the run
+    8. check the minimum accuracy thresholds
+    9. generate and send reports
+    10. return the exit code
     """
-    # 解析命令行参数
     default_model_args = (
         "--models Qwen3-30B-A3B --tps 8 --eps 1 --dps 1 --datasets ceval --xlite 2 1 0 --broadcast-xlite"
     )
@@ -776,18 +759,15 @@ def main():
     set_env_type(args.env_type)
     set_machine_ip(os.environ.get("MACHINE_IP", ""))
 
-    # 设置日志文件到默认目录（确保所有日志都能被保存）
     setup_logging(REPORT_DIR / "daily_logs", log_prefix="daily_aisbench")
     log_info("日志文件路径已设置")
 
-    # 打印启动信息
     log_info("=" * 60)
     log_info("xlite 每日自动化精度测试机器人启动")
     log_info(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     log_info(f"环境类型: {args.env_type}")
     log_info("=" * 60)
 
-    # 调试模式：如果指定了报告目录，跳过前面的步骤
     if args.report_dir:
         log_info("调试模式：使用指定的报告目录，跳过拉取、编译、测试步骤")
         report_dir = Path(args.report_dir)
@@ -796,12 +776,10 @@ def main():
             sys.exit(1)
         log_info(f"使用报告目录: {report_dir}")
     else:
-        # 步骤1: 拉取最新代码
         if not args.skip_pull and not pull_latest_code():
             log_error("代码拉取失败，终止执行")
             sys.exit(1)
 
-        # 步骤2: 编译项目
         wheel_path = None
         if not args.skip_build:
             success, wheel_path = build_project(REPORT_DIR)
@@ -809,12 +787,10 @@ def main():
                 log_error("编译失败，终止执行")
                 sys.exit(1)
 
-        # 步骤3: 安装 wheel 包
         if wheel_path and not install_wheel(wheel_path):
             log_error("wheel 包安装失败，终止执行")
             sys.exit(1)
 
-        # 步骤4: 执行精度基准测试
         report_dir = run_aisbench_benchmark(
             model_args=args.model_args,
             debug=args.debug,
@@ -827,8 +803,6 @@ def main():
             log_error("精度基准测试失败，终止执行")
             sys.exit(1)
 
-    # 步骤5: 查找并解析当前版本报告
-    # 查找 CSV 报告
     csv_reports = list(report_dir.glob("aisbench_results.csv"))
     md_reports = list(report_dir.glob("aisbench_results.md"))
 
@@ -844,42 +818,33 @@ def main():
 
     log_info(f"当前版本报告: {current_report}")
 
-    # 保存当前版本指标
     current_json = report_dir / "metrics_current.json"
     save_metrics_json(current_metrics, current_json)
 
-    # 步骤6: 在单次运行内对比 xlite 与 aclgraph 精度，并检查最低精度阈值
     analysis_result = analyze_accuracy_within_run(current_metrics)
 
-    # 保存分析结果
     analysis_json = report_dir / "analysis.json"
     save_metrics_json(analysis_result, analysis_json)
 
-    # 步骤7: 生成并发送报告
     summary_report = generate_summary_report(analysis_result, report_dir)
     report_main, report_warnings = generate_accuracy_report(current_metrics, analysis_result, report_dir)
 
-    # 保存报告到文件
     summary_file = report_dir / "daily_summary.txt"
     summary_file.write_text(summary_report, encoding="utf-8")
     log_info(f"总结报告已保存至: {summary_file}")
 
-    # 打印报告
     print("\n" + summary_report)
 
-    # 发送通知
     warnings = analysis_result.get("warnings", [])
     if report_warnings is not None:
-        # 有警告: 发两条通知 [1/2] [2/2]
+        # With warnings: two notifications [1/2] data + [2/2] warning details.
         log_warning("检测到精度警告，发送通知 [1/2] 数据 + [2/2] 警告详情")
         send_notification(report_main, args.receiver)
         send_notification(report_warnings, args.receiver)
     else:
-        # 无警告: 发一条通知 [1/1]
         log_success("所有模型精度符合要求")
         send_notification(report_main, args.receiver)
 
-    # 步骤8: 设置退出码
     has_warnings = len(warnings) > 0
 
     if has_warnings:

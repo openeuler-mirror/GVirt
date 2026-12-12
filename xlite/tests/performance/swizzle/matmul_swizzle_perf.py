@@ -104,18 +104,13 @@ def process_job(x):
     (swizzle, (m, n, k)) = x
     name = mp.current_process().name
     device = int("".join(filter(str.isnumeric, name))) - 1
-    # TODO: Process all swizzle values on a single NPU may decrease
-    # variance caused by per-device differences in clocks and voltages.
-    # From my tests this may decrease error by ~2%, but we can use
-    # --num_devices=1 on candidate swizzles.
+    # TODO: pinning all swizzle values to one NPU may cut per-device clock/voltage
+    # variance (~2% in my tests); --num_devices=1 works for candidate swizzles.
 
     return run_test(m, n, k, swizzle, device)
 
 
 def worker_init():
-    # Warm-up run
-    # x = (32, 2048, 2048)
-    # process_job(x)
     pass
 
 

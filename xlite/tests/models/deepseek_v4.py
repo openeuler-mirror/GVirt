@@ -912,8 +912,8 @@ class Transformer(nn.Module):
     @torch.inference_mode()
     def forward_xlite(self, tokens: torch.Tensor, start_pos: int = 0):
         """Forward using V2 device-tensor attention metadata (zero-copy path)."""
-        # fp32: head.weight is fp32 in checkpoint (see HC-head def, l.722); XliteOpMatmul
-        # casts the bf16 hidden state to fp32 and computes logits in fp32.
+        # fp32: head.weight is fp32 in checkpoint; XliteOpMatmul casts the bf16 hidden
+        # state to fp32 and computes logits in fp32.
         logits = torch.empty(
             world_size, tokens.size(0), self.args.vocab_size // world_size, device=tokens.device, dtype=torch.float32
         )
@@ -924,8 +924,7 @@ class Transformer(nn.Module):
         attn_meta = self.prepare_xlite_attnmeta_v2(tokens, start_pos)
         stream = torch.npu.current_stream().npu_stream
         h = torch.empty(tokens.numel(), self.args.dim, device=tokens.device)
-        # v4 freqs_cis is per-layer (compress vs non-compress layers differ in rope_theta);
-        # pass a list, one entry per layer, instead of v3's single tensor.
+        # v4 freqs_cis is per-layer (compress vs non-compress layers differ in rope_theta).
         freqs_cis = [layer.attn.freqs_cis for layer in self.layers]
         self.xlite_model.forward_v2(
             rt=self.xlite_rt,
@@ -993,10 +992,9 @@ class Transformer(nn.Module):
                 if idx < moe_ep_id * n_local_experts or idx >= (moe_ep_id + 1) * n_local_experts:
                     continue
 
-            # Map V4 checkpoint naming convention -> model param naming.
-            # V4 ckpt uses weight_scale / weight_offset (not scale / weight_offset param attrs).
-            # The model params are named like layers.N.attn.wq_a.weight / .scale / .weight_offset.
-            # Build target name by replacing weight_scale -> scale, weight_offset -> weight_offset.
+            # Map V4 ckpt naming -> param naming: params are layers.N.attn.wq_a.weight/
+            # .scale/.weight_offset; the ckpt's weight_scale/weight_offset need the
+            # weight_scale -> scale rename to resolve.
             is_scale = name.endswith(".weight_scale")
             is_offset = name.endswith(".weight_offset")
             if is_scale:
@@ -1006,11 +1004,9 @@ class Transformer(nn.Module):
             else:
                 target_name = name
 
-            # Merge w1 (gate) and w3 (up) checkpoint weights into the model's w13
-            # param (w13 has shape [inter_dim*2, dim]; w1 lands in [:inter_dim],
-            # w3 in [inter_dim:]). Same merge applies to .scale / .weight_offset
-            # rows — v4 ckpt stores them per-row ([inter_dim, 1] each), so each
-            # half is copied into the corresponding half of the merged [inter_dim*2, 1] param.
+            # Merge w1 (gate) + w3 (up) ckpt weights into w13 [inter_dim*2, dim]
+            # (w1 -> [:inter], w3 -> [inter:]); the per-row scale/offset halves
+            # merge the same way.
             segs = target_name.split(".")
             if len(segs) >= 2 and segs[-2] in ("w1", "w3"):
                 stride_id = 0 if segs[-2] == "w1" else 1
@@ -1056,10 +1052,9 @@ class Transformer(nn.Module):
                 continue
 
             # ===== Per-row scale/offset for int8 Linear (shard along output dim) =====
-            # For ColumnParallel int8 layers (wq_b, wo_a), shard rows.
-            # indexer.wq_b / indexer.weights_proj Replicated
-            # For RowParallel int8 layers (wo_b), the weight is [N, part_in] -> scale/offset is [N, 1] (NOT sharded along N).
-            # For plain int8 Linear (wq_a, wkv, experts.w13/w2, shared_experts.w13/w2), scale/offset is full [N, 1] (NOT sharded).
+            # ColumnParallel (wq_b, wo_a): shard rows; indexer.wq_b/weights_proj and
+            # RowParallel wo_b ([N, part_in] -> [N,1] scale) are NOT sharded; plain
+            # int8 Linear (wq_a, wkv, experts) keeps the full [N, 1].
             if is_scale or is_offset:
                 loaded_weight = convert_pyslice_to_tensor(loaded_weight)
                 # Determine if this layer is ColumnParallel (shard output dim).
@@ -1259,11 +1254,9 @@ class Transformer(nn.Module):
         config.index_head_dim = args.index_head_dim
         config.index_n_heads = args.index_n_heads
         config.index_topk = args.index_topk
-        # LI-C8 A/B: XLITE_TEST_C8=1 mirrors the vllm adapter's index_c8_mask
-        # ([r == 4 for r in compress_ratios], vllm_ascend/xlite/xlite.py) so the
-        # raw harness can run the C8 int8 indexer (int8 k cache + fp16 scale +
-        # int8 quantized query/topk) against the float baseline. The kv pools
-        # switch accordingly in init_xlite_kvcache.
+        # LI-C8 A/B: XLITE_TEST_C8=1 arms the C8 int8 indexer (int8 k cache + fp16
+        # scale + quantized query/topk) on ratio==4 layers, matching the adapter's
+        # index_c8_mask; kv pools switch accordingly in init_xlite_kvcache.
         if os.getenv("XLITE_TEST_C8") == "1":
             config.index_c8_mask = [r == 4 for r in args.compress_ratios][: args.n_layers]
 
@@ -1275,10 +1268,9 @@ class Transformer(nn.Module):
         self.xlite_model.attn_norm = [layer.attn_norm.weight.to(torch.bfloat16).contiguous() for layer in self.layers]
         self.xlite_model.mlp_norm = [layer.ffn_norm.weight.to(torch.bfloat16).contiguous() for layer in self.layers]
 
-        # Helpers for v4 w8a8 dynamic quant weights. v4's Linear has weight.scale
-        # of shape [out_features, 1] (fp32) and weight.weight_offset of the same
-        # shape. C++ expects xlite_scale layout [out_features*2, 1] with the
-        # scale replicated at [0::2] (matches v3's Linear.xlite_scale field).
+        # Helpers for v4 w8a8 weights: Linear.weight.scale is [out, 1] fp32; C++
+        # expects xlite_scale [out*2, 1] with the scale replicated at [0::2]
+        # (the fixpipe deq layout).
         def _xlite_scale_of(weight):
             s = weight.scale  # [out_features, 1] fp32
             out = torch.zeros(s.shape[0] * 2, 1, dtype=s.dtype, device=s.device)
@@ -1325,7 +1317,6 @@ class Transformer(nn.Module):
         self.xlite_model.attn_wo_b = [layer.attn.wo_b.weight for layer in self.layers]
         self.xlite_model.attn_sink = [layer.attn.attn_sink for layer in self.layers]
         # v4 attention wkv (dim -> head_dim int8 Linear; output goes to kv_norm).
-        # New v4 field (not in v3 DSA).
         self.xlite_model.attn_wkv = [layer.attn.wkv.weight for layer in self.layers]
         self.xlite_model.attn_wkv_deq_scale = [_xlite_scale_of(layer.attn.wkv.weight) for layer in self.layers]
         # v4 attention wq_a (separate v4 field — v4's wq_a is q_a only, different
@@ -1344,14 +1335,9 @@ class Transformer(nn.Module):
         # v4 has no separate attn_out projection (uses wo_a/wo_b), leave empty.
         self.xlite_model.attn_out = []
 
-        # Compressor + Indexer (per-layer; empty tensor for non-applicable layers).
-        # v4 attention has a compressor iff compress_ratio != 0; an indexer iff
-        # compress_ratio == 4. Layers without the relevant submodule get an empty
-        # tensor (C++ InitOptionalXTensor skips empty/undefined tensors).
-
-        # Attention.compressor (exists iff compress_ratio != 0)
-        # Attention.compressor (exists iff compress_ratio != 0). wkv/wgate are
-        # fp32 Linear in v4 — no w8a8 four-pack, only the weight tensor is needed.
+        # Compressor + Indexer per-layer: compressor iff ratio != 0, indexer iff
+        # ratio == 4; others get empty tensors (C++ InitOptionalXTensor skips them).
+        # Compressor wkv/wgate are fp32 Linear — no w8a8 four-pack, weight only.
         self.xlite_model.comp_ape = _per_layer(lambda L, _idx: L.attn.compressor.ape if L.attn.compress_ratio else None)
         self.xlite_model.comp_w_kv = _per_layer(
             lambda L, _idx: L.attn.compressor.wkv.weight if L.attn.compress_ratio else None
@@ -1410,9 +1396,8 @@ class Transformer(nn.Module):
             layer.ffn.gate.bias if layer.ffn.gate.bias is not None else torch.empty(0) for layer in self.layers
         ]
         self.xlite_model.tid2eid = [layer.ffn.gate.tid2eid for layer in self.layers if layer.ffn.gate.hash]
-        # v4 shared/routed experts are SwiGLU FFNs with merged w13 (gate+up)
-        # and w2 (down). se_up_gate/re_up_gate hold the merged w13 weight,
-        # se_down/re_down hold w2.
+        # v4 shared/routed experts: se_up_gate/re_up_gate hold the merged w13
+        # (gate+up), se_down/re_down hold w2.
         self.xlite_model.se_up_gate = [layer.ffn.shared_experts.w13.weight for layer in self.layers]
         self.xlite_model.se_down = [layer.ffn.shared_experts.w2.weight for layer in self.layers]
         self.xlite_model.re_up_gate = [
@@ -1425,10 +1410,8 @@ class Transformer(nn.Module):
             for layer in self.layers
             for i in range(layer.ffn.experts_start_idx, layer.ffn.experts_end_idx)
         ]
-        # deq_scale for SE/RE int8 weights: v4's Linear has weight.scale of shape
-        # [out_features, 1] (fp32). v3's xlite_scale is [out_features*2, 1] with
-        # scale replicated at [0::2] — C++ MoE group_matmul expects this layout.
-        # Constructed via _xlite_scale_of defined above.
+        # deq_scale for SE/RE int8 weights (via _xlite_scale_of): C++ MoE
+        # group_matmul expects the [out*2, 1] fixpipe layout.
         self.xlite_model.se_up_gate_deq_scale = [
             _xlite_scale_of(layer.ffn.shared_experts.w13.weight) for layer in self.layers
         ]
@@ -1511,14 +1494,9 @@ class Transformer(nn.Module):
                 indexer_k_scale = None
 
             if has_compress:
-                # compress_kv pool is paged by a single block_tables[2] shared
-                # across all ratios (full-deletion: no per-ratio host table).
-                # Size it to the generic stride ceil(max_seq_len / comp_bs) *
-                # max_batch so the generic identity block_tables[2] (built in
-                # prepare_xlite_attnmeta_v2) never overflows for any ratio — the
-                # kernel bounds its block walk by calcLen/r, so high-ratio layers
-                # use a sparse subset of this pool. (Was per-ratio
-                # max_seq_len//ratio, which only fit a per-ratio table.)
+                # compress_kv is paged by one generic identity block_tables[2] shared
+                # across ratios; size for ceil(msl/comp_bs)*batch so it never overflows
+                # for any ratio (the kernel bounds its block walk by calcLen/r).
                 comp_kv_blocks = _blocks(args.max_seq_len, bs_compress_kv)
                 comp_state_blocks = _blocks(args.max_seq_len, bs_state)
                 compress_kv = torch.zeros(

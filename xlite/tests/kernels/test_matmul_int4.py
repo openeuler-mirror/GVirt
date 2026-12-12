@@ -39,15 +39,15 @@ CASES = [
 
 def npu_quant_matmul_cpu(
     x: torch.Tensor,  # INT8 [M, K]
-    weight: torch.Tensor,  # INT8 [N, K] (注意 NPU 通常存储为 [N, K])
-    deq_scale: torch.Tensor,  # FP32, shape 可广播到 [M, N]
-    bias: torch.Tensor,  # INT32 量化偏置 [N]
+    weight: torch.Tensor,  # INT8 [N, K] (NPU typically stores it as [N, K])
+    deq_scale: torch.Tensor,  # FP32, broadcastable to [M, N]
+    bias: torch.Tensor,  # INT32 quantized bias [N]
     output_dtype: torch.dtype = torch.float16,
     transpose: bool = False,
 ) -> torch.Tensor:
     """
-    模拟 torch_npu.npu_quant_matmul
-    公式: output = (matmul(x, weight^T) + bias) * deq_scale
+    CPU emulation of torch_npu.npu_quant_matmul.
+    Formula: output = (matmul(x, weight^T) + bias) * deq_scale
     """
     x_i32 = x.to("cpu").to(torch.int32)
     w_i32 = weight.to("cpu").to(torch.int32)
@@ -84,7 +84,7 @@ def test_matmul_int4(runtime, m, n, k, transpose, weight_nz):
     x = torch.randint(low=-8, high=8, size=(m, k), dtype=torch.int8)
     x_i32 = x.to(torch.int32)
 
-    # 权重: int32 承载 int4 数据，值必须在 [-8, 7] 范围内
+    # Weights: int32 carries int4 data, values must stay within [-8, 7].
     if transpose:
         weight_int32 = torch.randint(low=-8, high=8, size=(k, n), dtype=torch.int32)
     else:
@@ -99,12 +99,9 @@ def test_matmul_int4(runtime, m, n, k, transpose, weight_nz):
     standard = npu_quant_matmul_cpu(x, weight_int32, deq_scale=antiquant_scale, bias=bias, transpose=transpose)
 
     if weight_nz:
-        # sentinel-protected cast (a GE-less environment raises at the
-        # cast before any probe could run); the kernel judges NZ by
-        # the tag of the tensor it receives — the int4pack output
-        # wrapped through MatmulDeQuant's InitXTensor (csrc/_C.cpp ->
-        # xlite.h's InitXTensor, keyword out.nz = IsNpuNzFormat(in)) —
-        # so the tag check sits after the pack below
+        # The sentinel-protected cast runs first (a GE-less environment raises before
+        # any probe), and the kernel judges NZ by the tag of the received tensor
+        # (InitXTensor: out.nz = IsNpuNzFormat(in)), so the check sits after the pack.
         weight_int32 = nd2nz_or_skip(
             weight_int32, f"[{m}, {k}] x [{k}, {n}](transpose = {transpose}) int4 weight_nz: {weight_nz}"
         )

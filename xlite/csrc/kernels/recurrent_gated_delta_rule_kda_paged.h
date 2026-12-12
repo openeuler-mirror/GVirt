@@ -51,9 +51,8 @@ public:
                                 uint32_t stateBlockSize, uint32_t aligned)
     {
         SetAtomicNone();
-        // Pin norm mode + full mask at entry: a previous kernel on this core
-        // may leave a count-mode/partial mask residue (mask state never
-        // self-restores).
+        // Pin norm mode + full mask at entry: a previous kernel's mask residue
+        // never self-restores.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         qGm = (__gm__ Dtype *)query;
@@ -89,9 +88,8 @@ public:
         this->stateBlockSize = stateBlockSize;
         this->aligned = aligned;
 
-        // UB slots are raw __ubuf__ pointers at cumulative byte offsets; use
-        // sites pin constant-position views (UbView) so the tensor position
-        // stays compile-time.
+        // UB slots are raw __ubuf__ pointers at cumulative byte offsets; use sites
+        // pin constant-position views (UbView) so the tensor position stays compile-time.
         uint64_t off = 0;
         ioTmp = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += 512;
@@ -126,10 +124,8 @@ public:
         scalarF = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += 256;
         assert(off <= UB_SIZE);
-        // Full-mask repeat envelope: DIV_ROUND_UP(kDim, 64) x 64 lanes. Level-0
-        // isSetMask=false reads the entry-pinned full window instead of paying
-        // the Level-2 count-form mask dance (set_mask_count + dynamic
-        // set_vector_mask + full restore).
+        // Full-mask repeat envelope (DIV_ROUND_UP(kDim, 64) x 64 lanes); Level-0
+        // reads the entry-pinned full window, avoiding the count-form mask dance.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Duplicate<float, false>(UbView(onesF, VEC_ELEMS), 1.0f, fullMask,
                                 (uint8_t)DIV_ROUND_UP(kDim, 64), 1, 8);
@@ -162,14 +158,9 @@ public:
                                        const LocalTensor<float> &src, uint32_t count)
     {
         if constexpr (!std::is_same<Dtype, float>::value) {
-            // f32->Dtype downcast over the repeat*64-lane envelope, kept inline:
-            // the shared ConvertOutput reads the caller's mask register and this
-            // site runs right after Level-0 partial-mask ops. CAST_NONE and
-            // CAST_RINT both denote round-to-nearest-even (CANN RoundMode doc),
-            // but dav_c220 implements the CAST_NONE spelling only for f32->f16;
-            // f32->bf16 must take the CAST_RINT spelling. Level-0 false reads
-            // the full window (MatVec's end-of-call restore pins it before both
-            // call sites that follow partial-mask ops).
+            // Inline downcast: the shared ConvertOutput reads the caller's mask
+            // register, unsafe after this site's Level-0 partial-mask ops. Both
+            // round modes mean round-to-nearest-even; c220 CAST_NONE is f32->f16 only.
             constexpr RoundMode kRound =
                 std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -224,9 +215,8 @@ public:
     // Sigmoid in fp32 on a contiguous lane buffer: 1 / (1 + exp(-x)).
     __aicore__ inline void SigmoidLane(const LocalTensor<float> &lane, uint32_t repeats)
     {
-        // Full-mask repeat envelope: repeats x 64 lanes. The Level-0 false
-        // calls read the caller-pinned full window (both callers enter right
-        // after LoadVector's false Cast, which leaves the register untouched).
+        // Full-mask repeat envelope: repeats x 64 lanes; Level-0 reads the
+        // caller-pinned full window (callers enter right after LoadVector's Cast).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<float, false>(lane, lane, (float)-1.0, fullMask, (uint8_t)repeats,
                            UnaryRepeatParams(1, 1, 8, 8));
@@ -273,9 +263,9 @@ public:
         LocalTensor<float> gUb = UbView(gF, VEC_ELEMS);
         LoadVector(gUb, GmView(gateGm + index), kDim);
         uint32_t repeats = DIV_ROUND_UP(kDim, 64);
-        // Full-mask repeat envelope: repeats x 64 lanes; the Level-0 false
-        // calls read the full window (LoadVector's false Cast leaves the
-        // register untouched, so the entry pin still governs).
+        // Full-mask repeat envelope: repeats x 64 lanes; Level-0 reads the full
+        // window (LoadVector's Cast leaves the register untouched, so the entry
+        // pin governs).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Add<float, false>(gUb, gUb, UbView(dtBiasF, VEC_ELEMS), fullMask, (uint8_t)repeats,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
@@ -313,9 +303,9 @@ public:
         LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
         LocalTensor<float> scalarUb = UbView(scalarF, ROW_ELEMS);
         for (uint32_t col = 0; col < kDim; col += 64) {
-            // Only the first MIN(64, kDim - col) lanes compute; the Level-0
-            // mask form programs the exact window the count form covered with
-            // one set_vector_mask instead of the count-mode dance.
+            // Only the first MIN(64, kDim - col) lanes compute; Level-0
+            // programs the exact window with one set_vector_mask (no count-mode
+            // dance).
             uint64_t maskArr[2];
             KdaMask(MIN(64u, kDim - col), maskArr);
             Mul(productUb[col], buf[col], buf[col], maskArr, (uint8_t)1,
@@ -376,11 +366,9 @@ public:
         uint32_t count = 64 * kDim;
         if (!stateFp32) {
             if constexpr (!std::is_same<Dtype, float>::value) {
-                // Same f32->Dtype downcast fork as StoreVector, kept inline for
-                // the same mask-state reason (site runs after Level-0
-                // partial-mask ops, so MatVec's end-of-call full-window restore
-                // feeds this false Cast); count is a multiple of 64, so the
-                // envelope equals the exact element count.
+                // Same inline downcast fork as StoreVector: runs after Level-0
+                // partial-mask ops (MatVec's full-window restore feeds it);
+                // count is a multiple of 64, so the envelope equals the count.
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
@@ -447,19 +435,16 @@ public:
             }
         }
         PipeBarrier<PIPE_V>();
-        // Restore the full window for the callers: the partial-window ops above
-        // leave the last KdaMask window in the register, while the next
-        // consumers (false-form Sub/Muls on delta, StoreState/StoreVector
-        // downcasts) read the entry-pinned full mask (CCE-era precedent kept
-        // the end-of-MatVec restore for exactly this handoff).
+        // Restore the full window for callers: the partial-window ops above
+        // leave the last KdaMask window, while the next consumers (false-form
+        // Sub/Muls, downcasts) read the entry-pinned full mask.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
     }
 
     __aicore__ inline void ProcessHead(uint32_t b, uint32_t h)
     {
-        // Full-window value shared by the false-form calls below (they read the
-        // entry-pinned register; it is only ever re-programmed by partial-window
-        // true-form ops whose consumers re-pin, so the pin stays live here).
+        // Full-window value shared by the false-form calls below; the register
+        // is only re-programmed by partial-window ops whose consumers re-pin.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         int32_t page = GdnStatePage(GmView(indicesGm), cachedLens, b, tableRowStride, tableColumns,
                                     stateBlockSize, aligned != 0);
@@ -532,19 +517,14 @@ public:
         StoreVector(GmView(outGm + vo), outUb, vDim);
     }
 
-    // One task owns a sequence/head/V tile throughout the query. FP32 scratch
-    // remains in UB; each token's snapshot follows the widened page table:
-    // token t of span [start, end) writes column 1+(t-start) while that lies
-    // within [1, C-4] (0 = skip). The span-final token falls back to col 0
-    // when its snapshot target is null, so non-spec rows always persist their
-    // final state; a final token beyond the snapshot columns keeps the legacy
-    // col-0 commit. Column C-3 is reserved for the conv page.
+    // One task owns a sequence/head/V tile; FP32 scratch stays in UB. Token t of
+    // span [start, end) snapshots to column 1+(t-start) while within [1, C-4]
+    // (0 = skip; C-3 = conv page). The span-final token falls back to col 0 when
+    // its target is null/out-of-range, so non-spec rows persist their final state.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {
-        // Full-window value shared by the false-form calls below (the register
-        // stays at the entry-pinned full window except where partial-window
-        // true-form ops run; MatVec re-pins the full window before handing off
-        // to its false-form consumers).
+        // Full-window value shared by the false-form calls below; the register
+        // stays entry-pinned except under partial-window ops (MatVec re-pins).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         GlobalTensor<int32_t> boundsGm;
         GlobalTensor<int32_t> hasInitialGm;

@@ -23,9 +23,9 @@ from xlite._C import quant
 DTYPES = [torch.bfloat16]  # add torch.float16 here once fp16 kernel is instantiated
 
 # All aligned cases (k % 32 == 0) go through the batched engine via the
-# standalone tile dispatch (tileRows = ceil(m / block_num), one tile per
-# block); the launch plan comes from tileRows under the actual-k kPad.
-# K_TILE_MAX bounds kPad (k above it splits into kLoop chunks).
+# standalone tile dispatch (tileRows = ceil(m / block_num), one tile per block;
+# the launch plan comes from tileRows under the actual-k kPad; K_TILE_MAX bounds
+# kPad — k above it splits into kLoop chunks).
 CASES = [
     # ---- multi-row tiles (rows >= 2) ----
     pytest.param(8192, 2048, id="m8192-n2048"),  # kPad=2048, rows=7, tail group r=2

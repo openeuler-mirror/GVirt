@@ -46,11 +46,10 @@ def test_sigmoid_gate_mul(runtime, dtype, shape, gate_kind):
     attn = normed.to(dtype)
     raw_gate = gate if gate_kind == "full" else gate[:, :1].contiguous()
 
-    # Existing MHA public entry keeps its sigmoid semantics. Reference the
-    # kernel's single-rounding semantics (sigmoid in fp32, multiply in
-    # fp32, one cast) like the GDN expected above; casting sigmoid to the
-    # dtype before the multiply double-rounds and disagrees with the
-    # kernel by 1 ULP on a few large-magnitude elements.
+    # The MHA public entry keeps sigmoid semantics: single rounding (sigmoid in
+    # fp32, multiply in fp32, one cast) like the GDN expected above; casting
+    # sigmoid to the dtype before the multiply double-rounds and disagrees with
+    # the kernel by 1 ULP on a few large-magnitude elements.
     expected_mha = (attn.float() * torch.sigmoid(raw_gate.float())).to(dtype)
 
     torch.npu.synchronize()

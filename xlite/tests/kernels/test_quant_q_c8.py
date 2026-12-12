@@ -55,10 +55,9 @@ def make_edge_inputs():
 
 
 def check_values(q8, scaled_weights, rows, head_weight, rotate_scale, name):
-    # Quantization uses the FP32 absmax of the un-rotated row; the rotate
-    # factor is folded into scaled_weights only. Match the kernel's fp32
-    # op order (c/127 rounded once, then two fp32 multiplies) so the fp16
-    # fused weights compare exactly.
+    # Quantization uses the FP32 absmax of the un-rotated row; the rotate factor is
+    # folded into scaled_weights only. Match the kernel's fp32 op order (c/127 rounded
+    # once, then two fp32 multiplies) so the fp16 fused weights compare exactly.
     rows_f = rows.float()
     amax = rows_f.abs().amax(-1)
     c = torch.tensor(rotate_scale, dtype=torch.float32, device="cpu")

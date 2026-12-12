@@ -19,12 +19,12 @@ order-independent byte-multiset oracle.
 
 Coverage: decode (query_len=1) and variable-length (prefill/mixed) queries x
 orders x burst sizes (512..16384) x topK (1..2048, including partial chunks and
-non-multiple-of-8 topK kept as shape stress; indices are GM scalar reads, so the
-old misaligned-GM-source concern is gone), compress_ratio 1/2, a deterministic
-grouping-edge pattern, permuted block tables, host channel swap, nope
-single-channel variants, a cachedLens window reload case (15697 rows, one row
-past the nope-k single-window capacity so the lens window actually reloads),
-and host-side rejection of a channel emptiness mismatch.
+non-multiple-of-8 topK kept as shape stress; indices are GM scalar reads),
+compress_ratio 1/2, a deterministic grouping-edge pattern, permuted block
+tables, host channel swap, nope single-channel variants, a cachedLens window
+reload case (15697 rows, one row past the nope-k single-window capacity so the
+lens window actually reloads), and host-side rejection of a channel emptiness
+mismatch.
 
 Long-running coverage, so the module is marked ``slow`` and excluded from the
 default pytest run; opt in with ``pytest -m slow``. Also directly executable with
@@ -53,9 +53,8 @@ models = [
     ("glm5", 512, 64, torch.bfloat16),
 ]
 
-# decode work configs: batch, cached_lens, query_lens (query_len=1 per batch);
-# cached_lens[b] < topK rows exercise the dense-attention template path (a decode
-# row is dense iff cached_lens[b] + 1 <= topK, i.e. cached_lens[b] < topK)
+# decode work configs: batch, cached_lens, query_lens (query_len=1 per batch).
+# cached_lens[b] < topK rows exercise the dense template path (dense iff cached + 1 <= topK).
 work = [
     (1, [16384], [1]),
     (3, [32751] * 3, [1] * 3),
@@ -67,11 +66,9 @@ work = [
     (1, [127], [1]),  # dense for both topKs; only prefix [0, 128) gathered
     (1, [4096], [1]),
     (2, [2048, 2049], [1, 1]),  # boundary: 2048+1=2049 > 2048, 2049+1=2050 > 2048 => both sparse
-    # variable-length (prefill/mixed) queries: the causal candidate range
-    # (cached_len + q + 1) // ratio grows with q, so one row can transition
-    # dense->sparse across its query tokens (e.g. [2047] + qlen 64 at topK=2048:
-    # q=0 dense (2048==topK), q=63 sparse (2111>2048)) — exercises the packed
-    # inOffset = queryStartLoc[b] + q addressing
+    # variable-length (prefill/mixed) queries: the causal candidate range grows with q, so
+    # one row can transition dense->sparse across its tokens ([2047] + qlen 64 at topK=2048:
+    # q=0 dense, q=63 sparse) — exercises the packed inOffset = queryStartLoc[b] + q addressing
     (1, [0], [128]),  # pure prefill, no cached KV (always dense up to topK)
     (1, [100], [30]),  # prefill after a prefix cache
     (1, [2047], [64]),  # q=0 dense -> q=63 sparse at topK=2048
@@ -101,7 +98,7 @@ topk_values = [512, 2048]
 # cnt 8 (confined by GM_UB_BURST_SIZE_TILING)
 burst_sizes = [512, 5120, 8192, 16384]
 
-# topk index orders: ascending (indexer_topk contract), descending (legacy), random
+# topk index orders: ascending (indexer_topk contract), descending (reverse order), random
 orders = ["asc", "desc", "random"]
 
 
@@ -134,8 +131,7 @@ PRIMARY_CASES = [
     for burst_copy_size in burst_sizes
 ]
 
-# topK not a multiple of 8 (kept as shape stress; indices are GM scalar
-# reads, so the old misaligned-GM-source motivation is gone) or of 32
+# topK not a multiple of 8 (shape stress; indices are GM scalar reads) or of 32
 # (partial tail chunk; cached_len=99 is dense at topK=100); topK=16/1 edge
 UNALIGNED_CASES = [
     pytest.param(topK, order, burst, id=f"k{topK}-{order}-burst{burst}")
@@ -206,10 +202,8 @@ def gen_topk_indices(valid_len, topK, clustered, order):
     if not clustered:
         ids = torch.randperm(valid_len)[:topK].tolist()
     else:
-        # seed with ~topK/2 random ids, extend each into a short consecutive
-        # run (clamped to valid_len), dedup, then top up randomly. Run lengths
-        # and top-up ids are drawn in one vectorized call each -- the former
-        # per-run torch.randint().item() loop dominated profile time.
+        # seed with ~topK/2 random ids, extend each into a short consecutive run
+        # (clamped to valid_len), dedup, then top up randomly (vectorized draws).
         chosen = set()
         seeds = torch.randperm(valid_len)[: topK // 2 + 1].tolist()
         runs = torch.randint(1, 9, (len(seeds),)).tolist()
@@ -220,9 +214,8 @@ def gen_topk_indices(valid_len, topK, clustered, order):
                     break
             if len(chosen) >= topK:
                 break
-        # top up in batches until full: when valid_len is barely above topK a
-        # fixed draw count cannot cover the domain (coupon-collector), so loop
-        # in vectorized chunks instead of one .item() call per draw
+        # top up in vectorized batches until full: when valid_len is barely above
+        # topK a fixed draw count cannot cover the domain (coupon-collector)
         while len(chosen) < topK:
             chosen.update(torch.randint(0, valid_len, (topK,)).tolist())
         ids = list(chosen)[:topK]
@@ -309,8 +302,7 @@ def gather_chunk_groups(phys, off, chunk, cnt, burst_cnt):
 
 
 def _sorted_byte_rows(t):
-    """Tensor (N, D) -> lexicographically sorted array of per-row byte strings
-    (vectorized form of the former per-row tobytes + Python sorted)."""
+    """Tensor (N, D) -> lexicographically sorted array of per-row byte strings."""
     flat = np.ascontiguousarray(t.cpu().contiguous().view(torch.uint8).numpy().reshape(len(t), -1))
     return np.sort(flat.view(f"S{flat.shape[1]}").reshape(-1))
 
@@ -360,9 +352,8 @@ def run_test(
 
     # shared_single_block: every row maps to physical block 0 (huge batch, one block)
     kvcache_block_num = 1 if shared_single_block else max_num_blocks * batch
-    # pitched: keep every other physical block so dim-0 stride doubles — the
-    # kernels must address blocks via the passed cache stride, not the
-    # contiguous pitch (InitXTensor forwards the non-contiguous stride)
+    # pitched: every other physical block kept so dim-0 stride doubles — kernels must
+    # address blocks via the passed stride (InitXTensor forwards the non-contiguous stride)
     pitch = 2 if pitched else 1
     if channels == "pe":
         k_cache_xlite = torch.zeros(0, dtype=test_dtype)
@@ -389,10 +380,9 @@ def run_test(
         padded[:, :max_num_blocks] = block_tables
         block_tables = padded
 
-    # topk_indices: [total_query_len, topK] (packed, one row per query token);
-    # for query token q of batch b the causal candidate range is
-    # [0, (cached_lens[b] + q + 1) // compress_ratio), so dense rows
-    # (candidate <= topK) get dummy in-range indices the kernel must not read
+    # topk_indices: [total_query_len, topK] (packed, one row per query token); token q of
+    # batch b has causal candidates [0, (cached_lens[b] + q + 1) // compress_ratio) — dense
+    # rows get dummy in-range indices the kernel must not read
     topk_indices_list = []
     gq = 0  # global query-token index, for varying the clustering seed
     for i in range(batch):
@@ -426,10 +416,9 @@ def run_test(
     query_start_loc_np = np.cumsum(query_lens_np) - query_lens_np
     query_start_loc = torch.tensor(query_start_loc_np.tolist(), dtype=torch.int32, device="npu").flatten()
 
-    # reference gather mirroring the kernel chunk-by-chunk over packed query
-    # tokens: sparse rows fill all topK slots from topk_indices; dense rows take
-    # the prefix via the identity template (slot i -> token i); suffix slots stay
-    # untouched (zero-init here)
+    # reference gather mirroring the kernel chunk-by-chunk: sparse rows fill all topK
+    # slots from topk_indices; dense rows take the prefix via the identity template
+    # (slot i -> token i); suffix slots stay untouched (zero-init here)
     k_dense_ref = torch.zeros(total_query_len, topK, 1, kv_lora_rank, dtype=test_dtype, device="cpu")
     pe_dense_ref = torch.zeros(total_query_len, topK, 1, rope_head_dim, dtype=test_dtype, device="cpu")
     # stage the caches on host once: the reference below gathers group by group
@@ -576,10 +565,9 @@ def test_gather_permuted_blocks(runtime, order):
 @pytest.mark.parametrize("order", ("asc", "random"))
 def test_gather_persistent_table(runtime, order):
     _, kv_lora_rank, rope_head_dim, test_dtype = models[0]
-    # persistent block tables: over-wide 1-D flat tables whose per-row trails
-    # hold stale in-bounds ids (physical block 0) — the kernel must stride rows
-    # by the table width and never follow a trail id; mixed sparse/dense rows,
-    # plus the fragmented-mapping variant padded the same way
+    # persistent block tables: over-wide 1-D flat tables whose per-row trails hold stale
+    # in-bounds ids (physical block 0) — the kernel must stride rows by the table width
+    # and never follow a trail id; mixed sparse/dense rows + the fragmented variant
     run_test(
         runtime,
         kv_lora_rank,
@@ -641,12 +629,9 @@ def test_gather_single_channel(runtime, channels, compress_ratio, batch, cached_
 
 
 def test_gather_cached_lens_window_reload(runtime):
-    # cachedLens window reload: a batch one row past the nope-k window
-    # capacity; three metadata arrays share the UB left by two chunk buffers,
-    # all rows share one physical block to keep the batch cheap. Layout:
-    # swapped channels put the 64-wide channel first, so the nope variant runs
-    # with two 4096B chunk buffers; the kernel splits the UB left after the
-    # BLOCK_SIZE headroom reserve three ways and rounds down to 32B.
+    # cachedLens window reload: one row past the nope-k window capacity. Swapped channels put
+    # the 64-wide channel first (two 4096B chunk buffers); the kernel splits the UB left after
+    # the BLOCK_SIZE headroom three ways, rounded down to 32B; one shared physical block.
     ub_size = 196608  # 192KB, kernel_param.h (NpuArch 2201)
     window_bytes = (ub_size - 2 * 4096 - 32) // 3 // 32 * 32
     reload_batch = window_bytes // 4 + 1

@@ -14,7 +14,7 @@ dispatch counts into the bound load view gated by the device-side flag.
 The table is built exactly like vllm-ascend's build_expert_replica_routing_table:
     table[row][L] = logical_to_physical[L][(row + ep_rank + L) % replica_count[L]]
 so consecutive tokens alternate between a duplicated expert's replicas — the tie-splitting
-strategy absorbed from upstream instead of pinning one replica per logical expert.
+strategy instead of pinning one replica per logical expert.
 
 Collected by the default pytest run; also directly executable:
 ``python tests/kernels/test_eplb_gate_topk.py``.

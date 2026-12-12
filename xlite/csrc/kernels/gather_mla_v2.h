@@ -11,13 +11,10 @@
 #include "gather_sparse_kv_cache.h"
 
 // XLITE_GATHER_MLA_ROW_TILE / XLITE_GATHER_MLA_TILE_WS_PHASES come from op.h;
-// redefined here so the header compiles standalone (keep in sync). The tile
-// workspace is triple-buffered, one phase per pipeline stage: gather writes
-// tile N into phase N%3, QK reads it one step behind, deferred SV two steps
-// behind -- 2 phases would collide (tile N-2's SV would read the phase tile
-// N's gather writes). Each phase holds ROW_TILE*block_num rows, one per
-// (group, tile-row) pair; within a phase, row r of group g lands at
-// r*block_num + block_idx -- groups never alias.
+// redefined here so the header compiles standalone (keep in sync). The tile workspace is
+// triple-buffered: gather writes tile N into phase N%3, QK reads one step behind, deferred
+// SV two behind — 2 phases would collide. Each phase holds ROW_TILE*block_num rows, row r
+// of group g at r*block_num + block_idx — groups never alias.
 #ifndef XLITE_GATHER_MLA_ROW_TILE
 #define XLITE_GATHER_MLA_ROW_TILE 1
 #endif
@@ -34,11 +31,9 @@
 // reads an ungathered workspace row).
 #define MLA_DENSE_FLAG_GATHER 2
 
-// Row base (the global row mapping to workspace row 0) of the tile whose
-// first row is batch-local token firstIdx, on the triple-buffered dense
-// workspace: -block_idx disambiguates MIX groups (row r of group g lands at
-// r*block_num + block_idx), wsPhase selects the phase. Shared by the AIC
-// read side and the AIV gather side so they cannot drift.
+// Row base of the tile whose first row is batch-local token firstIdx, on the triple-
+// buffered dense workspace: -block_idx disambiguates MIX groups, wsPhase selects the
+// phase. Shared by the AIC read side and the AIV gather side so they cannot drift.
 __aicore__ inline int32_t MlaTileWsRowBase(int32_t queryStart, uint32_t firstIdx, uint32_t wsPhase)
 {
     uint32_t tileWsRows = XLITE_GATHER_MLA_ROW_TILE * block_num;
@@ -562,45 +557,28 @@ inline __aicore__ void RunAivSoftmaxLongCapped(
 // FusionGatherMLAV2: the fused gather_mla_v2 operator
 // ============================================================================
 //
-// One MIX_AIC_1_2 launch fuses the whole DSA dense-attention sequence --
-// per-row gather (MTE2/MTE3), QK (cube), softmax (vector), SV (cube) -- over
-// a per-query-row dense layout. Routing lives in one caller (model.cpp's
-// ForwardAttnMLAV2); the canonical host contract is XliteOpGatherMLAV2
-// (op.h/op.cpp).
+// One MIX_AIC_1_2 launch fuses the DSA dense-attention sequence (gather, QK, softmax, SV)
+// over a per-query-row dense layout. Routing lives in ForwardAttnMLAV2 (model.cpp); the
+// canonical host contract is XliteOpGatherMLAV2 (op.h/op.cpp).
 //
-// Structured like FusionMatmulDequantPipeline (AIC/AIV boundary inside #if
-// branches, single-stage helpers per half): RunTileByIdx walks one
-// ROW_TILE-row tile through the four stages -- gather, QK, softmax, SV --
-// with two one-tile-lag deferrals: the SV of tile N runs on tile N+1's entry
-// (behind flag1), the softmax of tile N on tile N+1's entry (behind
-// flag0*N). Row r covers batch-local token firstIdx + r*rowStride. Flag
-// set/wait counts pair 1:1 (flag0 with a wait, flag1 with an SV), keeping
-// both halves balanced.
-//
-// Gather is group-aligned (groupIdx % block_num == block_idx, matching the
-// AIC's firstCore): no cross-group workspace sharing, no all-core sync. The
-// gather subOp is the standalone kernel's GatherSparseKVCache class on its
-// fused path; the AIV-half UB (softmax region + gather slots) is laid out by
-// LayoutAivFusedUb, derived from PlanSoftmaxLongUb + the subOp's slot
-// helpers.
+// RunTileByIdx walks a ROW_TILE-row tile through the four stages with two one-tile-lag
+// deferrals — SV of tile N on tile N+1's entry (flag1), softmax of tile N on tile N+1's
+// (flag0*N) — flag set/wait counts pairing 1:1 so both halves stay balanced. Gather is
+// group-aligned (groupIdx % block_num == block_idx, like the AIC's firstCore): no
+// cross-group workspace sharing, no all-core sync. The AIV-half UB (softmax region +
+// gather slots) is laid out by LayoutAivFusedUb from PlanSoftmaxLongUb + the subOp's
+// slot helpers.
 template <typename Dtype>
 class FusionGatherMLAV2
 {
 public:
-    // Row-tile batching: gather ROW_TILE query rows per tile, then one
-    // softmax + SV round trip. Held at 1: decode-shaped callers have <= 1
-    // group row (nGroupRows <= 1 whenever queryLen <= block_num) and small
-    // batches route to the serial two-op path (model.cpp), while the
-    // large-prefill route already runs flat per-chunk time at 1 (measured
-    // 22ms/chunk, query=8192/topk=2048); a wider tile only inflates the
-    // ROW_TILE*block_num rows-per-phase workspace (at topK=2048/kvLoraRank=
-    // 512/aicNum=20: ~503MB+63MB at 4 vs ~126MB+16MB at 1). The multi-row
-    // machinery below (curRows>1 per-row loops, r*nHeads row offsets,
-    // r*rowStride causal lens) stays dormant. Re-enabling ROW_TILE > 1
-    // requires:
-    //   1. the host geometry check in op.cpp stays the only enforcement of
-    //      ROW_TILE*nHeads + 4 <= XLITE_MAX_M0: the softmax's expBuf parks
-    //      at qk rows [nHeads, nHeads+4), so wider tiles overwrite it;
+    // Row-tile batching held at 1: decode callers have <= 1 group row (nGroupRows <= 1
+    // when queryLen <= block_num) and small batches take the serial two-op path
+    // (model.cpp), while large-prefill already runs flat per-chunk time at 1 (22ms/chunk
+    // at query=8192/topk=2048); a wider tile only inflates the workspace (~566MB at 4 vs
+    // ~142MB at 1, topK=2048/kvLoraRank=512/aicNum=20). Re-enabling ROW_TILE > 1 requires:
+    //   1. keeping the op.cpp geometry check the sole enforcement of ROW_TILE*nHeads + 4
+    //      <= XLITE_MAX_M0 (the softmax expBuf parks at qk rows [nHeads, nHeads+4));
     //   2. scaling that parking offset with curRows (AivBuildSoftmaxCtx);
     //   3. re-profiling the flag2-per-tile handshake count.
     static constexpr uint32_t ROW_TILE = XLITE_GATHER_MLA_ROW_TILE;
@@ -667,11 +645,9 @@ public:
         LayoutAivFusedUb();
 #endif
 
-        // Core-mode setup (mirrors Dequant::Init / Matmul::Init: capability
-        // configuration belongs to Init, not Run). The VEC arm is already
-        // pinned by gatherOp.Init just above (atomic/mask state, idempotent).
-        // set_padding/set_nd_para are cube-side matmul config primitives with
-        // no AscendC equivalent (kept CCE surface, same as mla_v2.h).
+        // Core-mode setup belongs to Init, not Run (mirrors Dequant/Matmul::Init). The
+        // VEC arm is already pinned by gatherOp.Init above; set_padding/set_nd_para are
+        // cube-side matmul primitives with no AscendC equivalent (kept CCE surface).
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
         set_padding(0);
         SetAtomicNone();
@@ -679,10 +655,9 @@ public:
 #endif
     }
 
-    // Reset per-launch chain state (mirrors Dequant::SetFlags). flag0/1 need
-    // no intra-core pre-arm (the stage helpers manage the helper's pipe
-    // flags); the gather slots pre-arm inside gatherOp.SetFlags (EVENT_ID6/7,
-    // 2 slots -- the standalone EVENT_ID0 channels stay unused).
+    // Reset per-launch chain state (mirrors Dequant::SetFlags). flag0/1 need no pre-arm
+    // (the stage helpers manage the pipes); the gather slots pre-arm in gatherOp.SetFlags
+    // (EVENT_ID6/7, 2 slots; the standalone EVENT_ID0 channels stay unused).
     __aicore__ inline void SetFlags()
     {
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
@@ -703,16 +678,13 @@ public:
 #endif
     }
 
-    // One row tile of the fused pipeline, the four stages in document order:
-    //   CUBE: wait flag2 -> SV of the previous tile (deferred, behind flag1)
-    //         -> QK of this tile's rows (flag0 per row -> AIV softmax).
-    //   VEC : gather this tile's rows (MTE2/MTE3, overlapping the previous
-    //         tile's deferred softmax on the V pipe) -> set flag2 -> run the
-    //         previous tile's deferred softmax -> stage this tile's ctx.
-    // firstIdx must be the REAL batch-local token index (firstCore +
-    // bs*block_num), NOT the tile ordinal bs -- the group-aligned sequence's
-    // k-th element is firstCore + k*block_num, so the ordinal misaddresses
-    // rows as soon as queryLen > 1; rowStride = block_num.
+    // One row tile of the fused pipeline:
+    //   CUBE: wait flag2 -> SV of the previous tile (flag1) -> QK of this tile's rows
+    //         (flag0 per row -> AIV softmax).
+    //   VEC : gather this tile's rows (overlapping the deferred softmax on the V pipe)
+    //         -> set flag2 -> run the deferred softmax -> stage this tile's ctx.
+    // firstIdx must be the REAL batch-local token index (firstCore + bs*block_num), NOT
+    // the tile ordinal bs — the sequence's k-th element is firstCore + k*block_num.
     __aicore__ inline void RunTileByIdx(uint32_t batchIdx, int firstIdx, int rowStride,
                                         uint32_t curRows, int32_t queryStart, int32_t cachedLen)
     {
@@ -772,10 +744,8 @@ public:
 
             int firstCore = (block_idx + block_num - aicCoreOffset) % block_num;
 
-            // This group's rows for the batch are the arithmetic sequence
-            // firstCore + k*block_num (group-aligned: groupIdx % block_num ==
-            // block_idx, matching the AIC's firstCore). Computed, not
-            // collected -- no row-count cap and no scalar-local array.
+            // This group's rows are the arithmetic sequence firstCore + k*block_num (group-
+            // aligned, matching the AIC's firstCore). Computed, not collected.
             int nGroupRows = firstCore < queryLen
                                  ? (queryLen - firstCore + (int)block_num - 1) / (int)block_num
                                  : 0;
@@ -791,10 +761,9 @@ public:
     }
 
 private:
-    // Per-task geometry for the dense loops, single source for the AIC (QK
-    // column count / SV) and AIV (softmax outN) sides: dense tiles one query
-    // token per task (m0 = nHeads, queryTaskSize = 1), so task idx ==
-    // batch-local token idx.
+    // Per-task geometry for the dense loops, single source for the AIC (QK/SV) and AIV
+    // (softmax outN) sides: one query token per task (m0 = nHeads, queryTaskSize = 1),
+    // so task idx == batch-local token idx.
     struct DenseTaskGeo {
         int queryTaskStart;   // batch-local token index (== task idx)
         int queryTaskLen;     // dense tile: always 1
@@ -922,20 +891,17 @@ private:
         return outN;
     }
 
-    // AIV-half fused UB layout: softmax region + gather pingpong slots (the
-    // consumers are concurrent -- gather MTE overlaps the softmax V pipe).
-    // Sizes are DERIVED, not hand-kept: the softmax region is the worst-case
-    // PlanSoftmaxLongUb total (single source alongside RunAivSoftmaxLongCapped
-    // above), slot sizes come from the subOp's static helpers.
+    // AIV-half fused UB: softmax region + gather pingpong slots (gather MTE overlaps the
+    // softmax V pipe). Sizes are DERIVED — the softmax region from the worst-case
+    // PlanSoftmaxLongUb total (single source alongside RunAivSoftmaxLongCapped above),
+    // slot sizes from the subOp's static helpers.
     __aicore__ inline void LayoutAivFusedUb()
     {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-        // The clamp lives inside PlanSoftmaxLongUb (single point): the
-        // watermark below and RunAivSoftmaxLongCapped's runtime layout derive
-        // from
-        // the same clamped maxSubCtx, so the reserved region always covers
-        // the actual occupancy. AivBuildSoftmaxCtx's ctx.softmaxMaxCtx passes
-        // the same unclamped ROUND_UP(maxSeqLen, dtypePad).
+        // The clamp lives inside PlanSoftmaxLongUb (single point): the watermark below and
+        // RunAivSoftmaxLongCapped's runtime layout derive from the same clamped maxSubCtx,
+        // so the reserved region always covers the actual occupancy (ctx.softmaxMaxCtx
+        // passes it unclamped).
         uint32_t dtypePad = VECTOR_MAX_BYTESIZE / (uint32_t)sizeof(Dtype);
         uint32_t softmaxMaxSubCtx = ROUND_UP(maxSeqLen, dtypePad);
         SoftmaxLongUbPlan sm =
@@ -976,13 +942,11 @@ private:
         // RunAivSoftmaxLongCapped maxSubContextSize arg (single sub-block,
         // expBuf never written).
         uint32_t softmaxMaxCtx = 0;
-        // Multi-row addressing (dormant, ROW_TILE=1): row r's causal len is
-        // calcSoftmaxLen + r*rowStride and its QK block sits r*nHeads rows
-        // into the slot; a single batched RunAivSoftmaxLongCapped cannot express
-        // rowStride > 1 (its per-row len assumes consecutive tokens) -- rows
-        // r>=1 would skip softmax and feed raw QK logits to SV (observed
-        // qlen>=24 output diff ~1e9). curRows<=1 keeps the single-call path
-        // bit-identical.
+        // Multi-row addressing (dormant, ROW_TILE=1): row r's causal len is calcSoftmaxLen
+        // + r*rowStride, its QK block r*nHeads rows into the slot; a single batched
+        // RunAivSoftmaxLongCapped cannot express rowStride > 1, so rows r>=1 would skip
+        // softmax and feed raw QK logits to SV (observed qlen>=24 diff ~1e9). curRows<=1
+        // keeps the single-call path bit-identical.
         uint32_t rowStride = 1;
     };
 
@@ -1054,12 +1018,9 @@ private:
 #endif
     }
 
-    // One batched softmax + its flag0/flag1 handshake over a staged ctx.
-    // Full-row softmax over the gathered dense row (gather already selected
-    // the tokens); curRows > 1 runs one softmax per row -- row r's QK block
-    // sits r*nHeads rows into the staged slot (AicQkRows wrote one
-    // nHeads-row block per tile row), and its causal len is the first row's
-    // plus r*rowStride.
+    // One batched softmax + its flag0/flag1 handshake over a staged ctx (gather already
+    // selected the tokens). curRows > 1 runs one softmax per row — row r's QK block sits
+    // r*nHeads rows into the staged slot, its causal len the first row's plus r*rowStride.
     __aicore__ inline void AivSoftmaxBatch(const AivSoftmaxCtx &ctx)
     {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -1161,22 +1122,17 @@ private:
     __ubuf__ uint32_t *topkBufs[2] = {nullptr, nullptr};
 #endif
 
-    // ---- VEC-half gather state (declared on both halves so the VEC branch
-    // of the protocol methods can reference them under #if; CUBE never reads
-    // them): aivWsPhase is the VEC twin of the CUBE-side aicWsPhase (both
-    // must start 0 so MlaTileWsRowBase agrees across the core pair);
-    // gatherSlot alternates per row across the whole launch, never reset per
-    // tile. ----
+    // ---- VEC-half gather state (declared on both halves for #if references; CUBE never
+    // reads them): aivWsPhase is the VEC twin of aicWsPhase (both must start 0 so
+    // MlaTileWsRowBase agrees across the core pair); gatherSlot alternates per row across
+    // the whole launch, never reset per tile. ----
     uint32_t aivWsPhase = 0;
     uint32_t gatherSlot = 0;
 };
 
-// Kernel entry export macro for the fused gather_mla_v2 operator: instantiates
-// the gather_mla_v2_<dtype> __global__ entry over FusionGatherMLAV2 (with its
-// embedded GatherSparseKVCache subOp), so compilation units such as
-// gather_mla_v2_bfloat16_t.cpp can emit the launchable kernel
-// (GATHER_SPARSE_KV_CACHE_FUNC_DEFINE in gather_sparse_kv_cache.h is the
-// standalone gather counterpart of this macro).
+// Kernel entry export macro: instantiates the gather_mla_v2_<dtype> __global__ entry over
+// FusionGatherMLAV2 so units like gather_mla_v2_bfloat16_t.cpp emit the launchable kernel
+// (GATHER_SPARSE_KV_CACHE_FUNC_DEFINE is the standalone-gather counterpart).
 #define GATHER_MLA_V2_FUNC_DEFINE(dtype)                                                           \
     extern "C" __global__ __aicore__ void gather_mla_v2_##dtype(                                   \
         GM_ADDR qAbsorb, GM_ADDR qr, GM_ADDR kDense, GM_ADDR peDense, GM_ADDR pagedKCache,         \

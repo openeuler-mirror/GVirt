@@ -44,7 +44,7 @@ def test_dequant(runtime, case, has_scale):
     inout = torch.randn(m, n, dtype=torch.float16)
     scales = torch.randn(m, dtype=torch.float)
 
-    # torch 采用四舍五入，偶数优先的策略
+    # torch rounds to nearest, ties to even.
     if has_scale:
         standard = (inout.to(torch.float) * scales.unsqueeze(-1)).to(torch.bfloat16)
     else:

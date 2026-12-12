@@ -44,19 +44,18 @@ public:
         this->nRoutedExperts = numRoutedExperts;
         this->topK = topK;
         this->normTopKProb = normTopKProb;
-        // SelectTopK() unconditionally 4-way merges (vmrgsort4 with validBits=0xF), so the bitonic
-        // sort must hand it at least 4 * SORT_BLOCK_SIZE candidates. With fewer routed experts
-        // vbitsort fills only nRoutedExperts/SORT_BLOCK_SIZE blocks and the merge would consume
-        // uninitialised sortTmp lanes, silently corrupting topK. Pad the sort width up and size
-        // every sort-touched buffer for it. Mirrors the fix already in sigmoid_topk.h.
+        // vmrgsort4 always 4-way merges (validBits=0xF): the sort must hand it
+        // at least 4 * SORT_BLOCK_SIZE candidates, else the merge consumes
+        // uninitialized sortTmp lanes and silently corrupts topK. Pad the sort
+        // width and size every sort-touched buffer for it.
         this->nSortScores = MAX(numRoutedExperts, (uint32_t)(4 * SORT_BLOCK_SIZE));
 
         uint32_t pad = ROUND_UP(numRoutedExperts, VECTOR_MAX_NUM_OF_FP32) * sizeof(float);
         uint32_t sortPad = ROUND_UP(nSortScores, VECTOR_MAX_NUM_OF_FP32) * sizeof(float);
-        // indicesIn is DMA'd as nRoutedExperts entries but consumed as nSortScores sort keys, and
-        // calc feeds vbitsort at the padded width, so both (and the sort scratch) take the wider.
-        // nSortScores >= numRoutedExperts, so idxPad >= pad and they are equal for every
-        // nRoutedExperts >= 4 * SORT_BLOCK_SIZE: existing shapes keep their exact UB layout.
+        // indicesIn is DMA'd as nRoutedExperts entries but consumed as nSortScores
+        // sort keys, so both (and the sort scratch) take the wider; idxPad == pad
+        // for nRoutedExperts >= 4 * SORT_BLOCK_SIZE (existing shapes keep their
+        // exact UB layout).
         uint32_t idxPad = MAX(pad, sortPad);
         uint32_t padDtype =
             ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
@@ -64,11 +63,9 @@ public:
         uint32_t padOut = ROUND_UP(nOut, VECTOR_MAX_NUM_OF_FP32) * sizeof(float);
         uint32_t padDtypeOut = ROUND_UP(nOut, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
         uint64_t off = 0;
-        // Raw __ubuf__ members (baseline storage form): `off` byte addresses
-        // accumulate from 0; the views are pinned at each use site via UbView so
-        // the tensor position stays compile-time. The *Elems members carry the
-        // element counts for those bindings (the reduceTmp/weightsTopK/
-        // indicesTopK windows are VECTOR_MAX_BYTESIZE-sized constants).
+        // Raw __ubuf__ members: `off` byte addresses accumulate from 0; views are
+        // pinned at each use site (UbView) so tensor positions stay compile-time;
+        // *Elems carries those bindings' element counts.
         this->fp32BufElems = pad / sizeof(float);
         this->idxBufElems = idxPad / sizeof(float);
         this->sortTmpElems = 2 * idxPad / sizeof(float);
@@ -86,8 +83,8 @@ public:
         off += padOut;
         calcUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += idxPad;
-        // Brcb reinterprets reduceTmp as uint32 in place: ReinterpretCast at the
-        // call sites, matching the old vbrcb (__ubuf__ uint32_t *) casts.
+        // Brcb reinterprets reduceTmp as uint32 in place (ReinterpretCast at the
+        // call sites).
         reduceTmpUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += VECTOR_MAX_BYTESIZE;
         sortTmpUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
@@ -122,9 +119,8 @@ public:
         SetAtomicNone();
         // Mask state: the kernel_macro.h ReduceMax/ReduceSum/MrgSort helpers
         // follow the "enter with set_mask_norm, leave with the full mask
-        // restored" convention, and the GatherMask fork (dav_c220 window pin /
-        // dav_c310 DINTLV) relies on the normal/full-mask entry state like the
-        // Level-0 calls below, so the global mask init stays.
+        // restored" convention, and the GatherMask fork relies on that entry
+        // state like the Level-0 calls below, so the global mask init stays.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // Prepare the identity indices, shared by all tokens.
@@ -164,10 +160,10 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-    // vmrgsort4 always merges 4 * SORT_BLOCK_SIZE lanes, so the sort width is padded up to
-    // nSortScores. indicesIn is the sort key vector and is DMA'd once for nRoutedExperts entries,
-    // so zero the padding lanes here (one-time). index 0 duplicates a real expert but can never be
-    // selected, because PadCalcTail() pins its score to FLOAT_MIN, which always sorts last.
+    // vmrgsort4 always merges 4 * SORT_BLOCK_SIZE lanes, so the sort width is
+    // padded up to nSortScores; indicesIn is DMA'd once for nRoutedExperts
+    // entries, so zero the padding lanes here. Padding index 0 duplicates a
+    // real expert but its FLOAT_MIN score (PadCalcTail) always sorts last.
     __aicore__ inline void InitSortTail()
     {
         // Early-returns when no padding (nRoutedExperts >= 4 * SORT_BLOCK_SIZE): the loop body
@@ -182,25 +178,23 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-    // CalcSoftmax() rewrites calc every token over DIV_ROUND_UP(nRoutedExperts,
-    // VECTOR_MAX_NUM_OF_FP32) repeats, which can reach past nRoutedExperts yet never covers the
-    // whole padded width, so the padding lanes are re-pinned per token. Softmax outputs are
-    // strictly positive, hence FLOAT_MIN -- not 0 -- is required to guarantee they sort last and
-    // never claim a top-K slot. Matches the padding convention in topk.h / sigmoid_topk.h.
-    // Early-returns for every nRoutedExperts >= 4 * SORT_BLOCK_SIZE: no cost on existing shapes.
+    // CalcSoftmax() rewrites calc every token over calcRepeat repeats, which can
+    // reach past nRoutedExperts yet never covers the whole padded width, so the
+    // padding lanes are re-pinned per token (no-op without padding). Softmax
+    // outputs are strictly positive, hence FLOAT_MIN -- not 0 -- is required to
+    // guarantee they sort last and never claim a top-K slot (topk.h convention).
     __aicore__ inline void PadCalcTail()
     {
         if (nSortScores <= nRoutedExperts) {
             return;
         }
-        // Fence CalcSoftmax()'s V-pipe writes first. When calcRepeat * VECTOR_MAX_NUM_OF_FP32
-        // reaches past nRoutedExperts (e.g. 96 experts -> 2 repeats -> 128 lanes), those V writes
-        // overlap the padding lanes: without this barrier the S-pipe stores below can retire
-        // before them and be overwritten with in-flight garbage, silently polluting topK.
+        // Fence CalcSoftmax()'s V writes first: when calcRepeat * 64 lanes
+        // reaches past nRoutedExperts, those writes overlap the padding lanes, and
+        // without this barrier the S stores below can retire first and be
+        // overwritten with in-flight garbage, silently polluting topK.
         PipeBarrier<PIPE_ALL>();
         // FLOAT_MIN is a double literal and aicore forbids double conversions:
-        // materialize it as a float local before the tail-fill stores (same
-        // pattern as sigmoid_topk.h).
+        // materialize it as a float local before the tail-fill stores.
         const float tailFill = FLOAT_MIN;
         for (uint32_t i = nRoutedExperts; i < nSortScores; i++) {
             calcUb[i] = tailFill;
@@ -282,11 +276,9 @@ public:
         Brcb(reduceTmp.ReinterpretCast<uint32_t>(), reduceTmp.ReinterpretCast<uint32_t>(), 1,
              BrcbRepeatParams(0, 0));
         PipeBarrier<PIPE_V>();
-        // socres_i - max_socres
         // src1BlkStride=0 keeps the per-32B-block broadcast (each block reads
         // reduceTmp block 0 = max from the Brcb window); Level-2 would
-        // normalize the stride and read outside it, so pass Level-0 with the
-        // original strides.
+        // normalize the stride and read outside it.
         Sub<float, false>(calc, socresIn, reduceTmp, fullMask, (uint8_t)repeat,
                           BinaryRepeatParams(1, 1, 0, 8, 8, 0));
         PipeBarrier<PIPE_V>();
@@ -324,18 +316,15 @@ public:
         Sort32(sortTmp, calc, UbView(indicesInUb, idxBufElems),
                (int32_t)(nSortScores / SORT_BLOCK_SIZE));
         PipeBarrier<PIPE_V>();
-        // MrgSort() folds every vbitsort block into one descending run. Multi-repeat
-        // levels merge four equal, full-width queues; only the final/remain level
-        // prunes to topK. The result lands in sortTmp or sortMrgTmp depending on
-        // how many merge levels ran, hence the returned buffer address.
+        // MrgSort() folds every vbitsort block into one descending run; only the
+        // final/remain level prunes to topK. The result lands in sortTmp or
+        // sortMrgTmp depending on how many merge levels ran (hence topSort).
         __ubuf__ float *topSort;
         MrgSort(sortTmpUb, sortMrgTmpUb, nSortScores / SORT_BLOCK_SIZE, &topSort, topK);
         PipeBarrier<PIPE_V>();
         // Extract the index payload (pattern 2 = odd lanes) and the weights
-        // payload (pattern 1 = even lanes) under the pinned full mask; on
-        // dav_c310 KmGatherMaskDintlv<true, true> runs both extractions as
-        // separate count-mode squeezes. Arch rationale in kernel_macro.h:
-        // KmGatherMask / KmGatherMaskDintlv.
+        // payload (pattern 1 = even lanes); on dav_c310 Dintlv runs both as
+        // separate count-mode squeezes.
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(indicesTopK, UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)2,
                      GatherMaskParams(1, 1, 8, 0));
@@ -447,15 +436,11 @@ private:
     __gm__ uint32_t *routingTableGm;    // EPLB
     __gm__ uint8_t *routingMapBytesGm;  // EPLB: uint8 view; bitmap rows are byte-strided
 
-    // Raw UB slots (baseline storage form). The AscendC call surface goes
-    // through constant-position UbView bindings at the use sites;
-    // DataCopyPad/Cast/Duplicate/Brcb/Sort32, the Level-0 Sub/Div and the
-    // kernel_macro.h ReduceMax/ReduceSum/MrgSort helpers consume those views;
-    // the retained raw-pointer surface (bitmapSet) consumes the raw pointers
-    // directly, the Brcb uint32 reinterpret and the pattern-form GatherMask
-    // payloads go through ReinterpretCast, and the S-pipe scalar accesses use
-    // SetValue/GetValue on the views; the bf16-only slots are bound and used
-    // only in the bf16 instantiation.
+    // Raw UB slots. The AscendC call surface goes through constant-position UbView bindings
+    // at the use sites (Level-0 Sub/Div, kernel_macro.h ReduceMax/ReduceSum/MrgSort, and
+    // the S-pipe SetValue/GetValue access); the raw-pointer surface (bitmapSet) consumes
+    // the raw pointers directly, and the Brcb uint32 reinterpret / GatherMask payloads go
+    // through ReinterpretCast. bf16-only slots exist only in the bf16 instantiation.
     __ubuf__ float *socresInUb;
     __ubuf__ uint32_t *indicesInUb;
     __ubuf__ uint32_t *routingMapOutUb;

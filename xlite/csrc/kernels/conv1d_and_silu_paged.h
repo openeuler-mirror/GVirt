@@ -132,11 +132,10 @@ public:
     {
         int K = (int)kernelDim;
         int winLen = kChanTile * K;
-        // Shifted-window gather table: lane p = c*K+j reads
-        //   j < K-1 -> s_f[p+1]      (state tap, shift by one lane in group)
-        //   j = K-1 -> s_f[winLen+c] (appended input row)
-        // Raw UB stores: SetValue on a tensor view would re-arm the implicit
-        // per-write pipe handling around every element of the table.
+        // Shifted-window gather table: lane p = c*K+j reads s_f[p+1] for
+        // state taps (j < K-1), s_f[winLen+c] for the appended input row.
+        // Raw UB stores: SetValue would re-arm implicit per-write pipe
+        // handling around every element.
         for (int p = 0; p < winLen; ++p) {
             int c = p / K;
             int j = p % K;
@@ -165,17 +164,11 @@ public:
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
     }
 
-    // Convert nElem contiguous UB Dtype src to float dst. Upcasts only support
-    // CAST_NONE; call sites pass nElem that is a multiple of 64 and at most
-    // kPrefillT * kChanTile = 4096 lanes, so one repeat-bounded call covers
-    // the whole conversion (repeat = nElem / 64 <= 64).
-    // Level-0 under the ambient full window (Init pins it; no vector op in
-    // this kernel re-programs the register at f32 granularity): drops the
-    // count form's per-call mask dance. repeatTimes is a uint8_t instruction
-    // field: the assert fails loudly if a future call site violates either
-    // precondition (non-64-multiple nElem silently drops its tail; more than
-    // VECTOR_MAX_REPEAT repeats wraps the field) instead of silently
-    // truncating.
+    // Upcasts only support CAST_NONE; call sites pass nElem that is a multiple of 64 and at
+    // most 4096 lanes, so one repeat-bounded call covers the whole conversion; Level-0 under
+    // the ambient full window (no vector op here re-programs the register) drops the count
+    // dance. repeatTimes is a uint8_t field: the assert fails loudly on violations
+    // (non-64-multiple nElem silently drops its tail; >VECTOR_MAX_REPEAT wraps the field).
     __aicore__ inline void ConvUbToFloat(const LocalTensor<Dtype> &src, int nElem,
                                          const LocalTensor<float> &dstF)
     {
@@ -213,8 +206,8 @@ public:
                 XLITE_V_FENCE();
             }
         }
-        // Level-0 under the ambient full window: the count forms re-emitted the
-        // mask dance per call (count=64 = one full 64-lane repeat).
+        // Level-0 under the ambient full window (count=64 = one full repeat):
+        // drops the count form's per-call mask dance.
         Muls<float, false>(calcBufUb, outFUb, (float)-1.0, fullMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -232,9 +225,8 @@ public:
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
             // f32->Dtype downcast: CAST_NONE and CAST_RINT both denote
-            // round-to-nearest-even (CANN RoundMode doc), but dav_c220 implements
-            // the CAST_NONE spelling only for f32->f16; f32->bf16 must take the
-            // CAST_RINT spelling.
+            // round-to-nearest-even, but dav_c220 implements CAST_NONE only for
+            // f32->f16; f32->bf16 must take CAST_RINT.
             constexpr RoundMode kRound =
                 std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
             Cast<Dtype, float, false>(outBufUb, calcBufUb, kRound, fullMask, (uint8_t)1,
@@ -242,17 +234,15 @@ public:
         }
         PipeBarrier<PIPE_V>();
         // vconv UB writeback is not covered by pipe_barrier alone (this part's
-        // errata); the DMA-out below reads out_buf on MTE3 immediately, so use
-        // the proven V->MTE3 event fence (generic conv kernel's SiLU pattern).
+        // errata); the DMA-out below reads out_buf on MTE3, so fence V->MTE3.
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     }
 
-    // Gather the weight tile's columns into [K][64] form: dst[j*64 + c] =
-    // w_f[c*K + j]. The inner tap loop then reduces with a contiguous
-    // multiply-add per tap instead of re-running the same per-tap gather for
-    // every batch element (decode) or token (prefill). Caller must have loaded
-    // w_f and handed off_k to V before calling.
+    // Gather the weight tile's columns into [K][64] form (dst[j*64+c] =
+    // w_f[c*K+j]) so the tap loop reduces with one contiguous
+    // multiply-add per tap instead of re-running the gather per batch
+    // element/token. Caller must have loaded w_f and handed off_k to V.
     __aicore__ inline void GatherWeightCols(const LocalTensor<float> &dst)
     {
         int K = (int)kernelDim;
@@ -388,10 +378,8 @@ public:
                         sfUb[(r + 1) * kChanTile], (uint32_t)(kChanTile * sizeof(float)));
                 }
             } else {
-                // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
-                // only for f32->f16; f32->bf16 must take the CAST_RINT spelling.
-                // Level-0 under the ambient full window (count = rows x 64-lane
-                // envelope).
+                // f32->Dtype: dav_c220 implements CAST_NONE only for f32->f16;
+                // f32->bf16 must take CAST_RINT. Level-0 ambient full window.
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
@@ -415,12 +403,9 @@ public:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
-    // Paged path: vLLM-Ascend GDN conv pages. Per page layout is
-    // [stateRows, channels] (stateRows >= K-1) with channels contiguous.
-    // Legacy/narrow tables read row0; full MTP tables read their explicit
-    // readRow. The shifted K-1 result rows are committed to the page head.
-    // All rows/inputs are contiguous 64-channel slices, so no vgather-based
-    // window assembly is needed.
+    // Paged path: vLLM-Ascend GDN conv pages, per page [stateRows, channels] with channels
+    // contiguous; legacy/narrow tables read row0, full MTP tables their explicit readRow.
+    // All rows/inputs are contiguous 64-channel slices, so no vgather window assembly.
     __aicore__ inline void ProcessPaged()
     {
         int K = (int)kernelDim;
@@ -493,11 +478,10 @@ public:
         for (uint32_t task = block_idx; task < batch * tiles; task += block_num) {
             uint32_t b = task / tiles;
             uint64_t c0 = (task % tiles) * kChanTile;
-            // Conv page/row selector: C == 1 uses the legacy col-0 page,
-            // readRow 0 and K-1 rows; compact C == 3/C == 4 keep the col-0
-            // page but read readRow/writeRows from cols C-2/C-1; C >= 5 owns
-            // a dedicated page column at C-3 so its rolling window never
-            // follows acceptance, with readRow/writeRows at C-2/C-1.
+            // Conv page/row selector: C==1 uses the legacy col-0 page (readRow 0, K-1
+            // rows); C==3/4 keep the col-0 page but read readRow/writeRows from cols
+            // C-2/C-1; C>=5 owns a dedicated page column at C-3 so the rolling
+            // window never follows acceptance.
             uint64_t rowBase = (uint64_t)b * tableRowStride;
             const uint32_t convPageCol = tableColumns > 4 ? tableColumns - 3 : 0;
             int32_t start = boundsGm.GetValue(b);
@@ -584,10 +568,10 @@ public:
                 PipeBarrier<PIPE_V>();
             }
 
-            // Time-axis blocks: each block stages T input rows into the extended
-            // window y_f = [history(K-1), input(T)] and computes the T outputs
-            // directly. out[t] only depends on the inputs (no shift dependency),
-            // so no per-token state shift or full-pipe drain is needed.
+            // Time-axis blocks: each block stages T input rows into the extended window
+            // y_f = [history(K-1), input(T)] and computes the T outputs directly; out[t]
+            // depends only on the inputs (no shift dependency), so no per-token state
+            // shift or full-pipe drain is needed.
             for (int32_t t0 = start; t0 < end; t0 += kPrefillT) {
                 int T = (int)(end - t0);
                 if (T > kPrefillT) {
@@ -617,14 +601,12 @@ public:
                     XLITE_V_FENCE();
                 }
 
-                // Compute and store the T outputs from the extended window.
-                // Batched over the time axis: the win_f[j] weight column is
-                // broadcast across the T tokens (src1 repeat stride 0). The
-                // repeat-dimension broadcast needs the Level-0 positional form;
-                // the Level-2 count API cannot express it (auto canonical
-                // strides), and mask[0]=lo/mask[1]=hi. isSetMask=false: the
-                // ambient full window (Init pin; no vector op re-programs the
-                // register) replaces every call's redundant re-emission.
+                // Compute and store the T outputs, batched over the time
+                // axis: the win_f[j] weight column is broadcast across the
+                // T tokens (src1 repeat stride 0). The repeat-dimension
+                // broadcast needs the Level-0 positional form (the Level-2
+                // count API cannot express it; mask[0]=lo/mask[1]=hi);
+                // isSetMask=false reads the ambient full window (Init pin).
                 uint64_t maskFull[2] = {(uint64_t)-1, (uint64_t)-1};
                 for (uint32_t j = 0; j < K; ++j) {
                     if (j == 0) {
@@ -731,10 +713,8 @@ public:
             }
             // Commit the final history y_f[0..rows-1] back to the page.
             if constexpr (!std::is_same<Dtype, float>::value) {
-                // f32->Dtype downcast: dav_c220 implements the CAST_NONE spelling
-                // only for f32->f16; f32->bf16 must take the CAST_RINT spelling.
-                // Level-0 under the ambient full window (count = rows x 64-lane
-                // envelope).
+                // f32->Dtype: dav_c220 implements CAST_NONE only for f32->f16;
+                // f32->bf16 must take CAST_RINT. Level-0 ambient full window.
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;

@@ -141,10 +141,9 @@ public:
     __aicore__ inline void WaitIpcFlag(uint32_t rankId, uint32_t flagId, uint32_t expectValue)
     {
         uint32_t flagValue = 0;
-        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S
-        // pair; the 2-rank A/B retest found the raw form equal-or-faster
-        // (small collectives -1~-3%, large shapes neutral). Same family as
-        // ring_sync's generation poll.
+        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S pair; the raw
+        // form measured equal-or-faster on a 2-rank A/B (small collectives -1~-3%, large
+        // shapes neutral). Same family as ring_sync's generation poll.
         do {
             DataCopyParams copyParams;
             copyParams.blockLen = sizeof(uint32_t);
@@ -288,10 +287,9 @@ public:
         }
         SetAtomicNone();
 
-        // trailing consumers-done barrier (mirrors all_gather's exit): no rank
-        // exits before every rank finished fetching this rank's input, because
-        // the tensor pool recycles the input address as soon as this kernel
-        // retires and the next op overwrites it
+        // Trailing consumers-done barrier (all_gather's exit contract): no rank exits
+        // before every rank finished fetching this rank's input — the tensor pool recycles
+        // the input address once this kernel retires and the next op overwrites it.
         CrossCoreSetFlag<0x0, PIPE_MTE3>(1);
         CrossCoreWaitFlag(1);
         if (coreIdx == 0) {

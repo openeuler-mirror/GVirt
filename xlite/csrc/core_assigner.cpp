@@ -18,7 +18,7 @@ float XCoreAssigner::AssignCoreForPrefill()
     _isPrefillRunning = true;
     _prefillOccupied = _isDecodeRunning ? _prefillConfigRatio : XLITE_MAX_CORE_RATIO;
 
-    // 保证分配核数不超过总核数
+    // Wait until the combined allocation fits within the total core ratio.
     _cv.wait(lock, [this]() -> bool {
         if (!_isDecodeRunning) {
             return true;
@@ -37,7 +37,7 @@ float XCoreAssigner::AssignCoreForDecode()
     _isDecodeRunning = true;
     _decodeOccupied = _isPrefillRunning ? _decodeConfigRatio : XLITE_MAX_CORE_RATIO;
 
-    // 保证分配核数不超过总核数
+    // Wait until the combined allocation fits within the total core ratio.
     _cv.wait(lock, [this]() -> bool {
         if (!_isPrefillRunning) {
             return true;

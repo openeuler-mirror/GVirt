@@ -25,13 +25,14 @@
 //   scaleBiasPtrs  INT64[nRoutedExperts] — full GM pointer array (same storage as group_matmul's
 //                              weight/deqScale arrays). Entries outside [startIdx,endIdx) may be
 //                              null; the kernel indexes the owning slot by GLOBAL expert id.
-//   counts    uint32[nRoutedExperts] — per-expert token counts (un-doubled, same row axis as out).
-//                              Indexed by global expert id; only [startIdx,endIdx) carry tokens.
-//   startIdx, endIdx      — [startIdx, endIdx) is the range of experts this pass processes
-//                              (mirrors group_matmul). The kernel prefetches this local slice of
-//                              counts to UB (length endIdx-startIdx, ≤8), scans its prefix sums
-//                              to find each row's LOCAL expert id, then re-adds startIdx to index
-//                              the global pointer/counts arrays. numExperts=endIdx-startIdx.
+//   counts    uint32[nRoutedExperts] — per-expert token counts (un-doubled,
+//                              same row axis as out). Indexed by global expert
+//                              id; only [startIdx,endIdx) carry tokens.
+//   startIdx, endIdx      — [startIdx, endIdx) is the range of experts this pass
+//                              processes (mirrors group_matmul). The kernel prefetches the local
+//                              counts slice to UB (length endIdx-startIdx, ≤8), scans its prefix
+//                              sums for each row's LOCAL expert id, then re-adds startIdx to
+//                              index the global arrays. numExperts=endIdx-startIdx.
 //   perTokenScale [m]    float  — per-token activation dequant scale
 //   pnum_tokens               — optional dynamic token count (clamps m)
 //
@@ -74,15 +75,11 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     uint32_t n_pad = ROUND_UP(n, VECTOR_MAX_NUM_OF_FP16);
     uint32_t fp32_rep = DIV_ROUND_UP(n_pad, VECTOR_MAX_NUM_OF_FP32);
 
-    // UB layout: raw 0-based byte offsets, counts_buf additionally 32B
-    // aligned; the single segments bind their offset through the (TPosition,
-    // addr, size) ctor with a constant position, while the ping-pong slots
-    // are raw __ubuf__ pointer arrays (a runtime-indexed LocalTensor array
-    // washes the tensor position) rebound at each use site via UbView
-    // (kernel_macro.h). No TPipe. low0/low1 span [low | high] of their slot
-    // and low_fp32_buf spans [low_fp32_buf | merged_fp32], so the one-shot
-    // upcast below converts both halves (and fills both fp32 destinations) in
-    // a single Cast.
+    // UB layout: raw 0-based byte offsets, counts_buf 32B aligned; single
+    // segments bind via the (TPosition, addr, size) ctor, ping-pong slots are
+    // raw __ubuf__ arrays (a runtime-indexed LocalTensor array washes the
+    // position) rebound via UbView. low slots span [low | high] and
+    // low_fp32_buf spans [low_fp32_buf | merged_fp32], so one Cast does both.
     uint64_t off = 0;
     __ubuf__ half *low_bufs[PINGPONG];
     low_bufs[0] = reinterpret_cast<__ubuf__ half *>(off);
@@ -147,21 +144,18 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         // per-token scale of this row
         float tokenScale = scaleGm.GetValue(row);
 
-        // Rolling expert locator: resume from where the previous row's scan
-        // stopped and advance to this row's expert. Rows advance monotonically
-        // and experts partition the row axis by counts prefix sums, so the
-        // scan only ever moves forward — amortized O(1) per row.
+        // Rolling scan: resume from the previous row and advance to this row's
+        // expert; rows advance monotonically and experts partition the row axis
+        // by counts prefix sums — amortized O(1) per row.
         while (expert_id + 1 < numExperts && row >= curr_expert_row + countsPtr[expert_id]) {
             curr_expert_row += countsPtr[expert_id];
             expert_id++;
         }
 
-        // low, high, from GM -> UB. Interleaved layout: token r's low is row
-        // 2r, high is row 2r+1. GM rows 2r and 2r+1 are contiguous, and the UB
-        // low/high buffers are adjacent (high = low + n_pad), so when n is a
-        // multiple of the 128-element vector granularity (no pad between the
-        // halves) one 2-row block copy moves both; otherwise the pad forces
-        // two row copies.
+        // low, high, GM -> UB. Token r's low is row 2r, high row 2r+1; the GM
+        // rows are contiguous and the UB buffers adjacent (high = low + n_pad),
+        // so a 128-aligned n lets one 2-row block copy move both, else the pad
+        // forces two row copies.
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + event_id);
         if (n % VECTOR_MAX_NUM_OF_FP16 == 0) {  // n_pad(for cast) == n, only need one copy
             CopyGmToUbufAligned(UbView(low_bufs[event_id], 2 * n_pad), mergedGm[low_row_offset],
@@ -181,10 +175,9 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         PipeBarrier<PIPE_V>();
 
         // scale_bias, GM -> UB. Single buffer, reloaded every row: the reload
-        // waits until the previous row's reader (the bias-consuming Add)
-        // releases the buffer, then the copy-done flag hands it to this row's
-        // Add. The row's GM address is read from the pointer table (S pipe)
-        // and rebound into a fresh GlobalTensor.
+        // waits for the previous row's bias-consuming Add to release the buffer,
+        // then the copy-done flag hands it to this row's Add; GM address read
+        // from the pointer table (S pipe).
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
         GlobalTensor<float> bias_row_gm;
         bias_row_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(

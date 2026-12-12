@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-xlite 每日自动化测试机器人共享工具模块
+Shared utilities for the xlite daily automation bots.
 
-本模块提供两个机器人脚本共享的基础功能:
-- 日志输出工具
-- 命令执行工具
-- 代理设置 (联网命令使用)
-- 代码拉取和项目编译
-- 版本信息获取
-- 通知发送
+Provides the base facilities shared by both bot scripts:
+- logging helpers
+- command execution
+- proxy setup (for networked commands)
+- code pull and project build
+- version info
+- notification sending
 
-使用方法:
+Usage:
     from daily_bot_utils import (
         Colors, log_info, log_success, log_warning, log_error,
         setup_logging, run_command,
@@ -35,32 +35,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# ====================== 路径配置 ======================
-# 项目根目录
+# ====================== path config ======================
 PROJECT_ROOT = Path("/workspaces/code/opencode/GVirt")
-# xlite 项目目录
 XLITE_DIR = PROJECT_ROOT / "xlite"
-# e2e 测试脚本目录
 E2E_DIR = XLITE_DIR / "tests" / "e2e"
 
-# ====================== 全局配置 ======================
-# Webhook URL
+# ====================== global config ======================
 WEBHOOK_URL = "http://cid-service.huawei.com/service-ldap/msg/espace"
-# 单条消息实际发送字节数上限 (\\n-></br> 替换后的 UTF-8 字节数)。
-# 超过该上限平台会"发送成功但静默丢弃", 故 send_notification 会按行边界切分。
-# 经验值: ~4300B 安全 (实测 4495B 收到、5055B 丢失)。
+# Byte cap per message (UTF-8 bytes after the \n-></br> replacement): beyond it the platform
+# reports success but silently drops the message, so send_notification splits at line/scenario
+# boundaries. ~4300B is the safe empirical value (4495B delivered, 5055B lost).
 MAX_MESSAGE_BYTES = 4300
-# 机器IP地址
 MACHINE_IP = ""
-# 环境类型: blue 或 yellow，默认 yellow (可用 XLITE_ENV_TYPE 环境变量覆盖，便于传递给
-# batch_aisbench 等独立子进程)
-# yellow 环境需要 source /home/env.sh，blue 环境不需要
+# Environment type, 'yellow' or 'blue' (overridable via the XLITE_ENV_TYPE env var so child
+# processes like batch_aisbench see it too). yellow needs `source /home/env.sh`, blue doesn't.
 ENV_TYPE = os.environ.get("XLITE_ENV_TYPE", "yellow")
 
 
-# ====================== 日志输出工具类 ======================
+# ====================== logging helpers ======================
 class Colors:
-    """终端颜色常量，用于美化日志输出"""
+    """Terminal color constants for log pretty-printing."""
 
     RED = "\033[91m"
     GREEN = "\033[92m"
@@ -69,37 +63,34 @@ class Colors:
     RESET = "\033[0m"
 
 
-# 日志文件路径
 LOG_FILE: Path | None = None
 
 
 def setup_logging(report_dir: Path, log_prefix: str = "daily_bot"):
     """
-    设置日志文件路径
+    Set the log file path.
 
-    参数:
-        report_dir: 报告目录
-        log_prefix: 日志文件名前缀 (如 'daily_benchmark', 'daily_aisbench')
+    Args:
+        report_dir: report directory
+        log_prefix: log filename prefix (e.g. 'daily_benchmark', 'daily_aisbench')
     """
     global LOG_FILE
 
-    # 确保报告目录存在
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    # 创建日志文件路径
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     LOG_FILE = report_dir / f"{log_prefix}_{timestamp}.log"
 
 
 def move_log_file(new_report_dir: Path) -> Path | None:
     """
-    将日志文件移动到新的报告目录
+    Move the log file into a new report directory.
 
-    参数:
-        new_report_dir: 新的报告目录
+    Args:
+        new_report_dir: the new report directory
 
-    返回:
-        新的日志文件路径
+    Returns:
+        The new log file path
     """
     global LOG_FILE
     if LOG_FILE and LOG_FILE.exists():
@@ -117,10 +108,10 @@ def move_log_file(new_report_dir: Path) -> Path | None:
 
 def _write_to_file(msg: str):
     """
-    将消息写入日志文件
+    Append a message to the log file.
 
-    参数:
-        msg: 要写入的消息
+    Args:
+        msg: message to write
     """
     if LOG_FILE:
         try:
@@ -131,48 +122,48 @@ def _write_to_file(msg: str):
 
 
 def log_info(msg: str):
-    """输出信息级别日志 (蓝色)"""
+    """Log at info level (blue)."""
     formatted_msg = f"[INFO] {msg}"
     print(f"{Colors.BLUE}{formatted_msg}{Colors.RESET}")
     _write_to_file(formatted_msg)
 
 
 def log_success(msg: str):
-    """输出成功日志 (绿色)"""
+    """Log a success (green)."""
     formatted_msg = f"[SUCCESS] {msg}"
     print(f"{Colors.GREEN}{formatted_msg}{Colors.RESET}")
     _write_to_file(formatted_msg)
 
 
 def log_warning(msg: str):
-    """输出警告日志 (黄色)"""
+    """Log a warning (yellow)."""
     formatted_msg = f"[WARNING] {msg}"
     print(f"{Colors.YELLOW}{formatted_msg}{Colors.RESET}")
     _write_to_file(formatted_msg)
 
 
 def log_error(msg: str):
-    """输出错误日志 (红色)"""
+    """Log an error (red)."""
     formatted_msg = f"[ERROR] {msg}"
     print(f"{Colors.RED}{formatted_msg}{Colors.RESET}")
     _write_to_file(formatted_msg)
 
 
-# ====================== 参数列表处理工具 ======================
-# batch_aisbench.py 按模型参数 (--models/--tps/--datasets 等) 共用的列表处理工具
+# ====================== list-parameter helpers ======================
+# List helpers shared by batch_aisbench.py's per-model parameters (--models/--tps/--datasets etc.).
 
 _RE_REPEAT_ENTRY = re.compile(r"^([1-9]\d*)\s*[~\*]\s*(.+)\s*$")
 
 
 def expand_values(values: list[str], cast: Callable[[str], Any] = str, name: str = "entry") -> list[Any]:
     """
-    展开 `N~<value>` / `N*<value>` 条目为 N 份, 并把每个值转换为 cast 类型
+    Expand `N~<value>` / `N*<value>` entries to N copies and cast each value.
 
-    `N~` 前缀可省略 (默认 1 份). 例如:
+    The `N~` prefix is optional (defaults to 1 copy). For example:
         ["3~Qwen3-30B", "Qwen3-32B"] -> ["Qwen3-30B"] * 3 + ["Qwen3-32B"]
         (["2~4", "8"], int) -> [4, 4, 8]
 
-    注意: 也可用 `*` 代替 `~`, 但 `~` 更不易与 shell 通配符混淆.
+    Note: `*` also works as the separator, but `~` is less confusable with shell globs.
     """
     expanded: list[str] = []
     for entry in values:
@@ -188,54 +179,56 @@ def expand_values(values: list[str], cast: Callable[[str], Any] = str, name: str
 
 
 def pad_to_last(values: list[Any], n: int) -> list[Any]:
-    """用最后一个条目把列表补齐到长度 n"""
+    """Pad the list to length n by repeating the last entry."""
     return values + [values[-1]] * (n - len(values))
 
 
 def tile_each(values: list[Any], n: int) -> list[Any]:
-    """把每个条目重复 n 次: [A, B] n=2 -> [A, A, B, B]"""
+    """Repeat every entry n times: [A, B] with n=2 -> [A, A, B, B]"""
     return [v for v in values for _ in range(n)]
 
 
-# ====================== 配置设置函数 ======================
+# ====================== config setters ======================
 def set_env_type(env_type: str):
     """
-    设置环境类型
+    Set the environment type.
 
-    参数:
-        env_type: 环境类型 ('blue' 或 'yellow')
+    Args:
+        env_type: environment type ('blue' or 'yellow')
     """
     global ENV_TYPE
     ENV_TYPE = env_type
-    # 同步到环境变量，让独立子进程 (如 batch_aisbench.py) 也感知环境类型
+    # Mirror to the env var so child processes (e.g. batch_aisbench.py) see the type too.
     os.environ["XLITE_ENV_TYPE"] = env_type
-    # 环境类型变化后，已缓存的代理变量不再有效
+    # Cached proxy vars are stale after an env-type change.
     global _PROXY_ENV_VARS
     _PROXY_ENV_VARS = None
 
 
 def set_machine_ip(ip: str):
     """
-    设置机器IP地址
+    Set the machine IP address.
 
-    参数:
-        ip: IP地址
+    Args:
+        ip: IP address
     """
     global MACHINE_IP
     MACHINE_IP = ip
 
 
-# ====================== 代理设置工具 ======================
-# yellow 环境的联网代理脚本路径；blue 环境可直接访问外网，无需 source
+# ====================== proxy helpers ======================
+# Proxy script path for the yellow env; blue reaches the internet directly.
 PROXY_ENV_SCRIPT = "/home/env.sh"
 
 _PROXY_ENV_VARS: dict[str, str] | None = None
 
 
 def get_proxy_source_cmd() -> str:
-    """shell 命令前缀: yellow 环境下先 source 代理脚本，其余环境返回空串.
+    """
+    Shell command prefix: sources the proxy script in the yellow env, empty elsewhere.
 
-    用于在本地 bash 子进程中执行联网命令时注入代理 (git clone 等):
+    Used to inject the proxy when running networked commands in a local bash subprocess
+    (git clone etc.):
     ``run_command(["bash", "-c", f"{get_proxy_source_cmd()}git clone ..."])``
     """
     if ENV_TYPE == "yellow" and os.path.exists(PROXY_ENV_SCRIPT):
@@ -244,10 +237,11 @@ def get_proxy_source_cmd() -> str:
 
 
 def proxy_env() -> dict[str, str]:
-    """代理脚本设置的环境变量字典 (供 env_with_proxy() 合并，一般不直接使用).
+    """
+    Env vars set by the proxy script (merged by env_with_proxy(); rarely used directly).
 
-    yellow 环境且代理脚本存在时，在 bash 中 source 该脚本并提取新增/变更的
-    环境变量 (结果缓存)；否则返回空 dict。
+    In the yellow env with the script present, sources it in bash and extracts the
+    added/changed variables (result cached); otherwise returns an empty dict.
     """
     global _PROXY_ENV_VARS
     if _PROXY_ENV_VARS is None:
@@ -275,11 +269,13 @@ def proxy_env() -> dict[str, str]:
 
 
 def env_with_proxy() -> dict[str, str]:
-    """当前环境变量 + 代理脚本补充的代理变量，作为 subprocess 调用的 env 使用.
+    """
+    Current env vars plus the proxy script's additions, for use as a subprocess env.
 
-    代理变量以 setdefault 方式合并: 调用方环境中已存在的变量优先 (如启动进程时
-    已指定代理，则沿用之)，代理脚本只补缺。回环地址始终不走代理 (评测客户端需
-    直连本地 vLLM 服务)::
+    Proxy vars merge via setdefault: variables already present in the caller's
+    environment win (e.g. a proxy set at process start is kept), the script only fills
+    gaps. Loopback addresses never go through the proxy (eval clients must reach the
+    local vLLM servers directly)::
 
         subprocess.run(["git", "clone", url], env=env_with_proxy())
     """
@@ -291,33 +287,31 @@ def env_with_proxy() -> dict[str, str]:
     return env
 
 
-# ====================== 命令执行工具函数 ======================
+# ====================== command execution ======================
 def run_command(
     cmd: list[str], cwd: Path | None = None, check: bool = True, show_output: bool = False
 ) -> tuple[int, str, str]:
     """
-    执行 shell 命令并返回结果
+    Run a shell command and return the result.
 
-    参数:
-        cmd: 命令及参数列表
-        cwd: 工作目录
-        check: 是否检查返回码，为 True 时非零返回码会抛出异常
-        show_output: 是否实时显示命令输出
+    Args:
+        cmd: command and argument list
+        cwd: working directory
+        check: when True, a non-zero exit code raises
+        show_output: stream the command's output live
 
-    返回:
-        (返回码, 标准输出, 标准错误)
+    Returns:
+        (return code, stdout, stderr)
     """
     log_info(f"执行命令: {' '.join(cmd)}")
 
     if show_output:
-        # 实时显示输出
         result = subprocess.run(cmd, cwd=cwd, text=True)
         if check and result.returncode != 0:
             log_error(f"命令执行失败，返回码: {result.returncode}")
             raise subprocess.CalledProcessError(result.returncode, cmd)
         return result.returncode, result.stdout or "", result.stderr or ""
     else:
-        # 捕获输出
         result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if check and result.returncode != 0:
             log_error(f"命令执行失败: {result.stderr}")
@@ -331,18 +325,18 @@ def check_subprocess_result(res: subprocess.CompletedProcess, error_message: str
         raise RuntimeError(f"{error_message}: {res.stderr.decode('utf-8') if res.stderr else 'No error message'}")
 
 
-# ====================== 本地命令执行工具函数 ======================
+# ====================== local command execution ======================
 def run_local(cmd: str, check: bool = True, show_output: bool = False) -> tuple[int, str, str]:
     """
-    在本地执行 shell 命令
+    Run a shell command locally.
 
-    参数:
-        cmd: 要执行的命令
-        check: 是否检查返回码
-        show_output: 是否实时显示输出
+    Args:
+        cmd: command to run
+        check: when True, a non-zero exit code raises
+        show_output: stream the command's output live
 
-    返回:
-        (返回码, 标准输出, 标准错误)
+    Returns:
+        (return code, stdout, stderr)
     """
     log_info(f"在本地执行: {cmd}")
     return run_command(["bash", "-c", cmd], check=check, show_output=show_output)
@@ -350,14 +344,14 @@ def run_local(cmd: str, check: bool = True, show_output: bool = False) -> tuple[
 
 def copy_local(src: str, dst: Path) -> bool:
     """
-    在本地复制文件
+    Copy a file locally.
 
-    参数:
-        src: 源文件路径
-        dst: 目标文件路径
+    Args:
+        src: source file path
+        dst: destination file path
 
-    返回:
-        True - 成功, False - 失败
+    Returns:
+        True on success, False on failure
     """
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -369,27 +363,26 @@ def copy_local(src: str, dst: Path) -> bool:
         return False
 
 
-# ====================== 代码拉取函数 ======================
+# ====================== code pull ======================
 def pull_latest_code() -> bool:
     """
-    在本地从远程仓库拉取最新代码
+    Pull the latest code from the remote repo locally.
 
-    执行步骤:
-    1. 删除项目根目录并克隆远程仓库
-    2. 可选 checkout 到指定 commit/branch/tag
+    Steps:
+    1. remove the project root and clone the remote repo
+    2. optionally check out a given commit/branch/tag
 
-    返回:
-        True - 拉取成功
-        False - 拉取失败
+    Returns:
+        True on success, False on failure
     """
     log_info("开始拉取最新代码...")
 
     REPO_URL = os.environ.get("XLITE_REPO_URL", "https://atomgit.com/openeuler/GVirt.git")
     REPO_BRANCH = os.environ.get("XLITE_REPO_BRANCH", "master")
-    # 可选: 拉取后 checkout 到指定 commit/branch/tag; 默认使用最新 master
+    # Optional post-pull checkout of a commit/branch/tag; defaults to latest master.
     REPO_COMMIT = os.environ.get("XLITE_REPO_COMMIT", "")
 
-    # 根据环境类型决定是否 source env.sh
+    # Source env.sh only in the yellow env.
     env_prefix = get_proxy_source_cmd()
 
     try:
@@ -406,28 +399,26 @@ def pull_latest_code() -> bool:
         return False
 
 
-# ====================== 项目编译函数 ======================
+# ====================== project build ======================
 def get_python_version() -> str:
     """
-    获取当前 Python 版本
+    Get the current Python version.
 
-    返回:
-        Python 版本字符串 (如 '3.11.13')
+    Returns:
+        Version string (e.g. '3.11.13')
     """
     return f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
 
 def get_xlite_lib_path() -> Path:
     """
-    获取 xlite 库路径
+    Locate the xlite library path.
 
-    返回:
-        xlite 库路径
+    Returns:
+        The xlite library path
     """
-    # 初始化 xlite 路径为 None
     xlite_path = None
 
-    # 动态遍历 sys.path 查找 xlite
     for path in sys.path:
         if "site-packages" in path:
             current_path = Path(path) / "xlite"
@@ -436,7 +427,6 @@ def get_xlite_lib_path() -> Path:
                 log_success(f"成功找到 xlite 路径: {xlite_path}")
                 break
 
-    # 如果没找到，给出提示 + 拼接最可能的默认路径
     if not xlite_path:
         log_warning("未在 sys.path 中找到 xlite 库")
         full_ver = get_python_version()
@@ -444,7 +434,7 @@ def get_xlite_lib_path() -> Path:
         xlite_path = Path(f"/usr/local/python{full_ver}/lib/python{ver}/site-packages/xlite")
         log_warning(f"使用默认备用路径: {xlite_path}")
 
-    # 最终把 xlite_path 加入系统路径（解决导入错误）
+    # Add the parent to sys.path so xlite imports resolve.
     if xlite_path.exists():
         sys.path.append(str(xlite_path.parent))
     else:
@@ -455,27 +445,26 @@ def get_xlite_lib_path() -> Path:
 
 def build_project(report_dir: Path) -> tuple[bool, Path | None]:
     """
-    在本地编译 xlite 项目，并将 wheel 包复制到报告目录
+    Build the xlite project locally and copy the wheel into the report dir.
 
-    执行步骤:
-    1. 清理项目目录中的 Python 缓存
-    2. 卸载旧版本
-    3. 使用独立目录构建 wheel 包
-    4. 清理编译缓存
-    5. 将 wheel 包复制到报告目录
+    Steps:
+    1. clean Python caches from the project dir
+    2. uninstall the old version
+    3. build the wheel in a standalone dir
+    4. clean build caches
+    5. copy the wheel into the report dir
 
-    参数:
-        report_dir: 报告目录 (用于存储 wheel 包)
+    Args:
+        report_dir: report directory (stores the wheel)
 
-    返回:
-        (成功标志, wheel包路径)
+    Returns:
+        (success flag, wheel path)
     """
     log_info("开始编译项目...")
     try:
-        # 根据环境类型决定是否 source env.sh
+        # Source env.sh only in the yellow env.
         env_prefix = get_proxy_source_cmd()
 
-        # 清理项目目录中的 Python 缓存
         log_info("清理项目目录中的 Python 缓存...")
         run_local(
             f"find {XLITE_DIR} -type d -name '__pycache__' -exec rm -rf {{}} + 2>/dev/null || true",
@@ -487,16 +476,13 @@ def build_project(report_dir: Path) -> tuple[bool, Path | None]:
             check=False,
         )
 
-        # 卸载旧版本
         run_local("pip uninstall --yes xlite", check=False)
 
-        # 使用独立构建目录构建 wheel 包
         build_dir = "/tmp/xlite_build"
 
         log_info(f"使用独立构建目录: {build_dir}")
         run_local(f"rm -rf {build_dir} && mkdir -p {build_dir}", check=False)
 
-        # 构建 wheel 包
         ascend_lib_path = "/usr/local/Ascend/ascend-toolkit/8.3.RC2/fwkacllib/lib64:/usr/local/Ascend/ascend-toolkit/8.3.RC2/atc/lib64:/usr/local/Ascend/ascend-toolkit/8.3.RC2/aarch64-linux/lib64:/usr/local/Ascend/ascend-toolkit/8.3.RC2/runtime/lib64:/usr/local/Ascend/ascend-toolkit/8.3.RC2/aarch64-linux/devlib"
         ascend_bin_path = "/usr/local/Ascend/ascend-toolkit/8.3.RC2/atc/bin:/usr/local/Ascend/ascend-toolkit/8.3.RC2/aarch64-linux/bin:/usr/local/Ascend/ascend-toolkit/8.3.RC2/compiler/bin:/usr/local/Ascend/ascend-toolkit/8.3.RC2/aarch64-linux/ccec_compiler/bin"
         run_local(
@@ -504,7 +490,6 @@ def build_project(report_dir: Path) -> tuple[bool, Path | None]:
             show_output=True,
         )
 
-        # 查找生成的 wheel 文件
         exitcode, stdout, _ = run_local(f"ls {build_dir}/dist/xlite-*.whl 2>/dev/null || echo 'NOT_FOUND'")
 
         if "NOT_FOUND" in stdout or not stdout.strip():
@@ -514,13 +499,11 @@ def build_project(report_dir: Path) -> tuple[bool, Path | None]:
         wheel_name = stdout.strip().split("/")[-1]
         wheel_src_path = f"{build_dir}/dist/{wheel_name}"
 
-        # 复制 wheel 包到报告目录
         local_wheel_path = Path(report_dir) / "wheels" / wheel_name
         if not copy_local(wheel_src_path, local_wheel_path):
             log_error("复制 wheel 包失败")
             return False, None
 
-        # 清理临时构建目录
         run_local(f"rm -rf {build_dir}", check=False)
 
         log_success(f"项目编译成功! wheel 包: {local_wheel_path}")
@@ -532,20 +515,18 @@ def build_project(report_dir: Path) -> tuple[bool, Path | None]:
 
 def install_wheel(wheel_path: Path) -> bool:
     """
-    在本地安装 wheel 包
+    Install a wheel package locally.
 
-    参数:
-        wheel_path: wheel 包路径
+    Args:
+        wheel_path: wheel package path
 
-    返回:
-        True - 成功, False - 失败
+    Returns:
+        True on success, False on failure
     """
     log_info(f"安装 {wheel_path.name}...")
     try:
-        # 卸载旧版本
         run_command(["pip", "uninstall", "--yes", "xlite"], check=False)
 
-        # 安装新版本
         run_command(["pip", "install", str(wheel_path)])
 
         log_success("wheel 包安装成功!")
@@ -555,22 +536,19 @@ def install_wheel(wheel_path: Path) -> bool:
         return False
 
 
-# ====================== 版本信息函数 ======================
+# ====================== version info ======================
 def get_xlite_version() -> str:
     """
-    获取当前 xlite 版本号
+    Get the current xlite version.
 
-    返回:
-        版本号字符串 (如 '0.1.0rc4')
+    Returns:
+        Version string (e.g. '0.1.0rc4')
     """
-    # 尝试从 xlite 包获取版本号
     try:
-        # 动态添加 xlite 路径
         xlite_lib_path = get_xlite_lib_path()
         if xlite_lib_path.exists():
             sys.path.insert(0, str(xlite_lib_path.parent))
 
-        # 尝试导入 xlite 并获取版本
         try:
             import xlite
 
@@ -579,7 +557,6 @@ def get_xlite_version() -> str:
         except ImportError:
             pass
 
-        # 尝试从 setup.py 获取版本
         setup_py = XLITE_DIR / "setup.py"
         if setup_py.exists():
             content = setup_py.read_text(encoding="utf-8")
@@ -594,10 +571,10 @@ def get_xlite_version() -> str:
 
 def get_xlite_commit() -> str:
     """
-    获取当前 xlite commit hash
+    Get the current xlite commit hash.
 
-    返回:
-        commit hash 字符串
+    Returns:
+        Commit hash string
     """
     try:
         result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=XLITE_DIR, capture_output=True, text=True)
@@ -610,23 +587,26 @@ def get_xlite_commit() -> str:
 
 def get_last_release_tag() -> str:
     """
-    获取最近一个已发布 tag (即基线版本号)
+    Get the latest released tag (i.e. the baseline version).
 
-    用 `git describe --tags --abbrev=0` 取离 HEAD 最近、且可达的 tag，去掉
-    distance/node 后缀，得到纯发布版本号 (如 '0.2.0rc0')。该值在两个 tag
-    之间的所有 dev commit 上保持稳定，故适合作为基线目录的 key——两次 tag
-    之间的每日构建都对比同一份基线。
+    Uses `git describe --tags --abbrev=0`: the nearest reachable tag without the
+    distance/node suffix, a pure release version (e.g. '0.2.0rc0'). It stays stable
+    across all dev commits between two tags, which makes it the right key for the
+    baseline directory -- every daily build between two tags compares against the
+    same baseline.
 
-    与 get_xlite_version() 的区别:
-        get_xlite_version()    返回 dev 串 (如 0.2.0rc1.dev146+g...)，每次提交都变，
-                                  用于给本次运行的报告目录命名 (保证不重名)。
-        get_last_release_tag()    返回最近 tag (如 0.2.0rc0)，稳定，用于查找/命名基线目录。
+    Difference vs get_xlite_version():
+        get_xlite_version()      returns the dev string (e.g. 0.2.0rc1.dev146+g...),
+                                 changing on every commit; used to name this run's
+                                 report dir (guarantees uniqueness).
+        get_last_release_tag()   returns the latest tag (e.g. 0.2.0rc0), stable; used
+                                 to find/name the baseline dir.
 
-    无可达 tag (如浅克隆) 时退化为 get_xlite_version()，使基线查找优雅降级
-    而非返回 "unknown"。
+    With no reachable tag (e.g. shallow clone) it degrades to get_xlite_version() so
+    baseline lookup degrades gracefully instead of returning "unknown".
 
-    返回:
-        最近发布 tag 字符串
+    Returns:
+        Latest release tag string
     """
     try:
         result = subprocess.run(
@@ -640,16 +620,17 @@ def get_last_release_tag() -> str:
             return result.stdout.strip()
     except Exception as e:
         log_warning(f"获取最近发布 tag 失败: {e}")
-    # 无可达 tag: 退化为当前版本串，使基线查找仍能优雅降级。
+    # No reachable tag (e.g. shallow clone): fall back to the current version so baseline
+    # lookup degrades gracefully.
     return get_xlite_version()
 
 
 def get_vllm_ascend_version() -> str:
     """
-    获取 vllm-ascend 版本号
+    Get the vllm-ascend version.
 
-    返回:
-        版本号字符串，获取失败返回 "N/A"
+    Returns:
+        Version string, "N/A" on failure
     """
     try:
         result = subprocess.run(["pip", "show", "vllm_ascend"], capture_output=True, text=True, timeout=10)
@@ -663,23 +644,21 @@ def get_vllm_ascend_version() -> str:
         return "N/A"
 
 
-# ====================== 环境检测函数 ======================
+# ====================== environment detection ======================
 def detect_model_device() -> str | None:
     """
-    检测环境中模型所在的设备名称
+    Detect the device name hosting the models.
 
-    返回:
-        设备名称 (如 'nvme0n1', 'sdb')，未找到返回 None
+    Returns:
+        Device name (e.g. 'nvme0n1', 'sdb'), None when not found
     """
     log_info("检测模型存储设备...")
 
-    # 常见的模型存储设备名称
     possible_devices = ["nvme0n1", "nvme1n1", "sdb", "sdc", "sdd"]
 
     for device in possible_devices:
         mount_path = Path(f"/mnt/{device}/models")
         if mount_path.exists():
-            # 检查是否有模型文件
             if any(mount_path.iterdir()):
                 log_success(f"检测到模型设备: {device}")
                 return device
@@ -690,15 +669,15 @@ def detect_model_device() -> str | None:
 
 def get_npu_smi_version() -> str | None:
     """
-    获取 NPU-SMI 版本号
+    Get the NPU-SMI version.
 
-    返回:
-        版本号字符串 (如 '25.2.1')，获取失败返回 None
+    Returns:
+        Version string (e.g. '25.2.1'), None on failure
     """
     try:
         result = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10)
         if result.returncode == 0:
-            # 解析版本号: Version: 25.2.1
+            # Parse 'Version: 25.2.1'.
             match = re.search(r"Version:\s*([\d.]+)", result.stdout)
             if match:
                 return match.group(1)
@@ -709,16 +688,15 @@ def get_npu_smi_version() -> str | None:
 
 def should_disable_xccl() -> bool:
     """
-    根据 NPU-SMI 版本判断是否禁用 XCCL
+    Decide whether to disable XCCL based on the NPU-SMI version.
 
-    规则:
-    - Version >= 25.3: 不禁用 (新版本已修复相关问题)
-    - Version < 25.3: 禁用 (旧版本需要禁用 XCCL)
-    - 无法获取版本: 默认禁用
+    Rules:
+    - Version >= 25.3: keep enabled (fixed in newer versions)
+    - Version < 25.3: disable (old versions need XCCL off)
+    - Version unknown: disable by default
 
-    返回:
-        True - 需要设置 XLITE_DISABLE_XCCL=True
-        False - 不需要设置
+    Returns:
+        True -> set XLITE_DISABLE_XCCL=True; False -> leave unset
     """
     version = get_npu_smi_version()
 
@@ -728,7 +706,6 @@ def should_disable_xccl() -> bool:
 
     log_info(f"NPU-SMI 版本: {version}")
 
-    # 解析主版本号和次版本号
     parts = version.split(".")
     if len(parts) >= 2:
         try:
@@ -749,14 +726,14 @@ def should_disable_xccl() -> bool:
     return True
 
 
-# ====================== 数据存储函数 ======================
+# ====================== metrics storage ======================
 def save_metrics_json(metrics: dict, json_path: Path):
     """
-    将指标数据保存为 JSON 文件
+    Save metrics data as a JSON file.
 
-    参数:
-        metrics: 指标数据字典
-        json_path: JSON 文件路径
+    Args:
+        metrics: metrics dict
+        json_path: JSON file path
     """
     try:
         json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -769,13 +746,13 @@ def save_metrics_json(metrics: dict, json_path: Path):
 
 def load_metrics_json(json_path: Path) -> dict:
     """
-    从 JSON 文件加载指标数据
+    Load metrics data from a JSON file.
 
-    参数:
-        json_path: JSON 文件路径
+    Args:
+        json_path: JSON file path
 
-    返回:
-        指标数据字典
+    Returns:
+        Metrics dict
     """
     try:
         with open(json_path, encoding="utf-8") as f:
@@ -785,29 +762,31 @@ def load_metrics_json(json_path: Path) -> dict:
         return {}
 
 
-# ====================== 通知发送函数 ======================
-# 场景标题行: 在线 "N. input=..., output=..." / 离线 "N. ... in=... out=... bs=..."
-# 用作场景块的边界标记 (header 行如 📊/【/⚠️/↳/<font 都不以此开头)。
+# ====================== notification ======================
+# Scenario title lines ('N. input=..., output=...' online / 'N. ... in=... out=... bs=...'
+# offline) mark scenario-block boundaries; header lines never start with this pattern.
 _SCENARIO_TITLE_RE = re.compile(r"^\d+\. ")
 
 
 def _wire_bytes(s: str) -> int:
-    """s 经 "\\n"->"</br>" 替换后的 UTF-8 字节数 (平台实际收到的 content 字节数)。"""
+    """UTF-8 byte length of s after the \n-></br> replacement (the content bytes the platform sees)."""
     return len(s.replace("\n", "</br>").encode("utf-8"))
 
 
 def _split_into_atomic_units(message: str) -> list[str]:
-    """把消息切成不可分割的原子单元。
+    """
+    Split a message into indivisible atomic units.
 
-    性能报告 (在线/离线) 有场景结构: 每个场景以 "N. " 开头, 含标题+表头+数据行+
-    前一天子块。此时按场景边界切, 保证一个完整场景不会被劈到两条消息里。
-    无场景结构的消息 (如 failure report) 退回按行切分。
+    Performance reports (online/offline) have scenario structure: each scenario starts
+    with "N. " and holds title + table header + data rows + the prev-day sub-block.
+    Splitting at scenario boundaries keeps a scenario whole within one message. Messages
+    without scenario structure (e.g. failure reports) fall back to line-level splitting.
     """
     lines = message.split("\n")
     has_scenarios = any(_SCENARIO_TITLE_RE.match(line) for line in lines)
     if not has_scenarios:
-        return lines  # 行级原子单元
-    # 场景级: header (第一个场景标题之前的全部行) + 每个场景各成一个块
+        return lines  # line-level atomic units
+    # Scenario-level: header (everything before the first title) + one block per scenario.
     blocks: list[list[str]] = []
     cur: list[str] = []
     for line in lines:
@@ -822,10 +801,12 @@ def _split_into_atomic_units(message: str) -> list[str]:
 
 
 def _truncate_to_wire(text: str, budget: int) -> str:
-    """把 text 截断到 wire 字节数 <= budget, 末尾追加 "…(已截断)" 占位。
+    """
+    Truncate text to wire bytes <= budget, appending an ellipsis marker at the end.
 
-    用于单行仍超预算的终极兜底: 保证任何内容都能塞进一条消息送达,
-    宁可丢尾部也不让整条消息被平台静默丢弃。截断按 UTF-8 字符边界进行, 不会切碎多字节字符。
+    Last-resort fallback for a single line still over budget: deliver something rather
+    than let the platform silently drop the whole message. Truncation respects UTF-8
+    character boundaries, never splitting a multi-byte character.
     """
     suffix = "…(已截断)"
     suffix_bytes = _wire_bytes(suffix)
@@ -833,34 +814,36 @@ def _truncate_to_wire(text: str, budget: int) -> str:
         return text
     target = budget - suffix_bytes
     if target <= 0:
-        return suffix[:budget]  # 极端情况: budget 连后缀都放不下
+        return suffix[:budget]  # budget can't even fit the suffix
     encoded = text.replace("\n", "</br>").encode("utf-8")
-    # 按字节截到 <= target, 再回退到完整 UTF-8 字符边界 (避免半个多字节字符)
     cut = encoded[:target]
-    # 解码时 errors="ignore" 丢掉可能被截断的末尾多字节字符
+    # errors=ignore drops a trailing multi-byte char cut in half
     truncated = cut.decode("utf-8", errors="ignore")
     return truncated + suffix
 
 
 def _split_oversized_unit(unit: str, budget: int) -> list[str]:
-    """单个原子单元 (一个场景块) 超 budget 时的降级切分, 保证每段 <= budget。
+    """
+    Degraded splitting for a single atomic unit (one scenario block) over budget; each
+    emitted part stays <= budget.
 
-    降级顺序:
-      1. 单元内按行 (\n) 再切, 累积到 budget 即断段;
-      2. 单行仍超 budget 时, 对该行硬截断 + "…(已截断)" 后缀。
+    Degradation order:
+      1. re-split the unit by lines (\n), breaking when the budget is reached;
+      2. a single line still over budget gets hard-truncated with an ellipsis suffix.
 
-    这是分片路径的终极兜底: 宁可拆场景/截断内容, 也不让超限消息被平台
-    "返回成功但静默丢弃"。日常场景块 ~1.5KB 离 4300B 余量充足, 此路径几乎不触发,
-    仅在单场景块异常膨胀时保底送达。
+    This is the splitting path's last resort: better to break a scenario or truncate
+    content than have an oversized message silently dropped. Typical scenario blocks are
+    ~1.5KB against the 4300B budget, so this path almost never triggers; it only guards
+    delivery when a single block abnormally inflates.
     """
     parts: list[str] = []
     cur: list[str] = []
     cur_bytes = 0
     for line in unit.split("\n"):
         line_bytes = _wire_bytes(line)
-        # cur 非空时加该行需 5B </br> 连接符
+        # joining costs a 5B </br> separator when cur is non-empty
         add = line_bytes + (5 if cur else 0)
-        # 单行本身就超 budget: 先把 cur 冲掉, 再对该行硬截断独占一段
+        # An oversized line flushes cur and becomes its own hard-truncated segment.
         if line_bytes > budget:
             if cur:
                 parts.append("\n".join(cur))
@@ -881,14 +864,16 @@ def _split_oversized_unit(unit: str, budget: int) -> list[str]:
 
 
 def _split_message_for_wire(message: str, max_wire_bytes: int) -> list[str]:
-    """把 message 按原子单元边界切成多段, 使每段 (含段标记) 经 "\\n"->"</br>" 替换后的
-    UTF-8 字节数不超过 max_wire_bytes。
-
-    原子单元 = 一个完整场景 (性能报告) 或一行 (无场景结构的报告), 切分点不落在
-    场景内部, 故一个场景不会被劈到两条消息里。单个原子单元超预算时, 降级为单元内按行
-    再切 (仍超则硬截断加省略号), 保证任何内容都能送达, 不出现静默丢弃。
     """
-    # 段标记 "(第i/N段)</br>" 的 wire 开销预留 (两位段号约 15B), 留余量
+    Split a message into segments at atomic-unit boundaries so each segment (marker
+    included) stays within max_wire_bytes after the \n-></br> replacement.
+
+    An atomic unit is one whole scenario (performance reports) or one line (other
+    reports); split points never fall inside a scenario, so no scenario straddles two
+    messages. A single unit over budget degrades to line-level re-splitting (then hard
+    truncation), so content always arrives instead of being silently dropped.
+    """
+    # Reserve wire budget for the '(part i/N)</br>' marker (~15B for two-digit numbering)
     marker_reserve = 20
     budget = max_wire_bytes - marker_reserve
     units = _split_into_atomic_units(message)
@@ -897,7 +882,7 @@ def _split_message_for_wire(message: str, max_wire_bytes: int) -> list[str]:
     cur_bytes = 0
     for unit in units:
         unit_bytes = _wire_bytes(unit)
-        # 单个原子单元本身超预算: 降级切分 (按行/硬截断), 不整段照发以免被静默丢弃
+        # An oversized unit degrades to line/hard splits; sending it whole would be silently dropped
         if unit_bytes > budget:
             if cur:
                 segments.append("\n".join(cur))
@@ -906,7 +891,7 @@ def _split_message_for_wire(message: str, max_wire_bytes: int) -> list[str]:
             log_warning(f"单个原子单元 wire 字节数 {unit_bytes}B 超预算 {budget}B, 降级按行切分")
             segments.extend(_split_oversized_unit(unit, budget))
             continue
-        # 若 cur 非空, 加入该单元还需 5B 的 </br> 连接符
+        # joining costs a 5B </br> separator when cur is non-empty
         add = unit_bytes + (5 if cur else 0)
         if cur and cur_bytes + add > budget:
             segments.append("\n".join(cur))
@@ -922,15 +907,18 @@ def _split_message_for_wire(message: str, max_wire_bytes: int) -> list[str]:
 
 def send_notification(message: str, receiver_id: str | None = None):
     """
-    发送通知到 (超长时自动按场景边界切分为多条)
+    Send a notification (splitting into multiple messages at scenario boundaries when
+    oversized).
 
-    平台对单条消息有字节上限: 超长时返回成功但静默丢弃。故发送前若实际 wire 字节数
-    (\\n-></br> 替换后的 UTF-8 字节数) 超过 MAX_MESSAGE_BYTES, 按场景边界切分为多条
-    逐条发送, 每条加 "(第i/N段)" 标记; 无场景结构的消息退回按行切分。
+    The platform caps the bytes of a single message: oversized sends report success but
+    are silently dropped. So when the actual wire bytes (UTF-8 after the \n-></br>
+    replacement) exceed MAX_MESSAGE_BYTES, the message is split at scenario boundaries
+    and sent piece by piece, each with a "(part i/N)" marker; messages without scenario
+    structure fall back to line-level splitting.
 
-    参数:
-        message: 通知消息内容（支持HTML格式）
-        receiver_id: 接收者ID
+    Args:
+        message: notification content (HTML supported)
+        receiver_id: receiver ID
     """
     log_info("发送通知到...")
 
@@ -942,13 +930,12 @@ def send_notification(message: str, receiver_id: str | None = None):
     try:
         import urllib.request
 
-        # 构建不使用代理的 opener，避免永久修改 os.environ
+        # A no-proxy opener avoids mutating os.environ permanently.
         proxy_handler = urllib.request.ProxyHandler({})
         opener = urllib.request.build_opener(proxy_handler)
 
         wire_bytes = _wire_bytes(message)
 
-        # 单条发送内容 (超长时切分)
         if wire_bytes <= MAX_MESSAGE_BYTES:
             contents = [message.replace("\n", "</br>")]
         else:
@@ -968,7 +955,7 @@ def send_notification(message: str, receiver_id: str | None = None):
             req = urllib.request.Request(WEBHOOK_URL, data=data, headers={"Content-Type": "application/json"})
             opener.open(req, timeout=60)
             if i < total:
-                time.sleep(0.3)  # 避免限流
+                time.sleep(0.3)  # avoid rate limiting
         if total > 1:
             log_success(f"通知发送成功! (共 {total} 段)")
         else:

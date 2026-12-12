@@ -18,9 +18,8 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     // TOKEN_TILE=4096 overflows UB at 384 experts (routing bitmap alone = 192KB = UB_SIZE →
-    // vector-core 507035). Fit the tile to UB for the actual expert count, capped at TOKEN_TILE
-    // so small-expert models (e.g. V4, 256) keep the original 4096 tile. The EPLB load staging
-    // buffer below reserves another n_routed_experts u32 region, so budget for both.
+    // vector-core 507035). Fit the tile to the actual expert count, capped at TOKEN_TILE for
+    // small-expert models, and budget the EPLB load staging (n_routed_experts u32) too.
     uint32_t per_token_bytes = n_routed_experts / 8 + sizeof(uint32_t);
     uint32_t max_token_tile = (UB_SIZE - 2 * n_routed_experts * sizeof(uint32_t)) / per_token_bytes;
     max_token_tile =
@@ -30,11 +29,10 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     if (max_token_tile == 0)
         max_token_tile = 1;
 
-    // c / load / routing / routing_count keep raw __ubuf__ pointers for the scalar
-    // (S-pipe) loop bodies and bitmapTest; the LocalTensors bind the same
-    // addresses for the MTE / vector calls (same-address dual binding).
-    // load (EPLB): low 32B-aligned staging for the expert_load slice RMW; the slice
-    // copies below use DataCopyPad, which tolerates the 4B-aligned slice bases.
+    // c / load / routing / routing_count keep raw __ubuf__ pointers for the scalar (S-pipe)
+    // loops and bitmapTest; the LocalTensors bind the same addresses for the MTE / vector
+    // calls (same-address dual binding). load (EPLB) is the 32B-aligned staging for the
+    // expert_load slice RMW; its DataCopyPad copies tolerate the 4B-aligned slice bases.
     uint32_t loadOff = n_routed_experts * sizeof(uint32_t);
     uint32_t routingOff = 2 * n_routed_experts * sizeof(uint32_t);
     uint32_t routingTileBytes = ROUND_UP(max_token_tile * n_routed_experts / 8, BLOCK_SIZE);
@@ -74,12 +72,10 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     // is loaded (and overwrites this region) after the zeroing.
     uint32_t cRepeat = DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
     // Level-0 under the full ambient mask pinned at entry (set_mask_norm +
-    // set_vector_mask(-1, -1) above; no vector op re-programs it in between).
-    // The count form's cRepeat * VECTOR_MAX_BYTESIZE / sizeof(uint32_t) =
-    // cRepeat * 64 u32 elements is an exact repeat envelope (64 u32 per 256B
-    // repeat), so cRepeat full-mask repeats with the same contiguous strides
-    // (blk 1, rep 8 - the pre-swap CCE vector_dup tuple) zero the identical
-    // span; isSetMask=false drops the per-call count-mask dance.
+    // set_vector_mask(-1, -1); no vector op re-programs it). cRepeat * 64 u32 (64 u32
+    // per 256B repeat) is an exact repeat envelope, so cRepeat full-mask repeats with
+    // contiguous strides (blk 1, rep 8) zero the identical span without the per-call
+    // count-mask dance.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     Duplicate<uint32_t, false>(cUb, (uint32_t)0, fullMask, (uint8_t)cRepeat, (uint16_t)1,
                                (uint8_t)8);
@@ -135,9 +131,8 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
         DataCopyPad(GmView(countsGm + local_start), cUb,
                     DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0));
         // EPLB expert-load record: expert_load[local_start..local_end) += counts * record_flag.
-        // Blocks own disjoint expert slices; the flag is read on device, so captured launches
-        // gate the record per step. One byte covers bool/int8 natively and int32 0/1 (vLLM
-        // #37234 made should_record_tensor a bool scalar; the frontend binds an int8 view).
+        // Blocks own disjoint expert slices; the flag is read on device so captured launches
+        // gate the record per step. One byte covers bool/int8 natively and int32 0/1.
         if (expert_load != nullptr) {
             DataCopyPad(loadUb, GmView(expertLoadGm + local_start),
                         DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0),
@@ -229,12 +224,10 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     int first_iter;
     int curr = 0;
 
-    // s keeps a raw pointer for the scalar reads and routing[] keeps raw
-    // pointers for bitmapTest; the token-loop ping-pong arrays (routingUb /
-    // rowUb / scaleSlotUb) are raw pointers too - a6d49217 form, views are
-    // pinned at each use site (UbView) so the tensor position stays
-    // compile-time. sUb keeps the same-address LocalTensor for its MTE call
-    // (same-address dual binding).
+    // s and routing[] keep raw pointers for the scalar reads / bitmapTest; the token-loop
+    // ping-pong arrays (routingUb / rowUb / scaleSlotUb) are raw pointers too, with views
+    // pinned at each use site (UbView) so the tensor position stays compile-time. sUb keeps
+    // the same-address LocalTensor for its MTE call (dual binding).
     uint32_t routingBytes = ROUND_UP(n_routed_experts / 8, BLOCK_SIZE);
     uint32_t rowBytes = ROUND_UP(dim * elem_bytes, BLOCK_SIZE);
     uint32_t routing1Off = n_routed_experts * sizeof(uint32_t);

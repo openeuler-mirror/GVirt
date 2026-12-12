@@ -9,8 +9,8 @@
 """C8 Indexer prepare and Top-K tests.
 
 The prepare and top-K helpers intentionally build their random inputs on the
-host (the legacy scripts did too) and copy them to the NPU per launch, so each
-test body opens an explicit CPU device context. Collected by the default pytest
+host and copy them to the NPU per launch, so each test body opens an explicit
+CPU device context. Collected by the default pytest
 run; also directly executable: ``python tests/kernels/test_indexer_c8.py``.
 """
 
@@ -61,12 +61,11 @@ TEST_CASES = [
     ([4096], [1], 128, 2048),
 ]
 
-# Compressed-block cases: key lengths (tokens), query lengths, block size, topK, ratio.
-# One cache row per `ratio` tokens; the trailing incomplete block is causally excluded
-# (p0 = (P+1)//ratio - 1), mirroring the float-path ratio coverage in test_indexer_topk.py:
-# no complete first block (all p0 = -1), in-kernel p0 = -1 rows beside sparse rows,
-# cached lengths not divisible by the ratio, and long prefills. Case 3 doubles as the
-# tie case (its q8 is zeroed, like ratio-1 case 3).
+# Compressed-block cases: key lengths, query lengths, block size, topK, ratio. One cache
+# row per `ratio` tokens; the trailing incomplete block is causally excluded (p0 =
+# (P+1)//ratio - 1), mirroring the float-path ratio coverage in test_indexer_topk.py: no
+# complete first block (all p0 = -1), p0 = -1 rows beside sparse rows, cached lengths not
+# divisible by the ratio, and long prefills. Case 3 doubles as the tie case (q8 zeroed).
 TEST_CASES_COMPRESSED = [
     ([3], [3], 16, 32, 4),
     ([7, 8257], [7, 9], 16, 512, 4),
@@ -247,10 +246,9 @@ def run_topk_case(
     )
     num_blocks = (int(slots.max()) + block_size) // block_size if slots.numel() else 1
     if packed:
-        # vllm's native DSV4 pool: each page packs the int8 K region
-        # (blockSize*HEAD_DIM bytes) followed by the fp16 scale region
-        # (blockSize*2 bytes), so both views are block-strided over one
-        # allocation. Writes go through the flat raw buffer (1-D indexing);
+        # vllm's native DSV4 pool: each page packs the int8 K region (blockSize*HEAD_DIM
+        # bytes) then the fp16 scale region (blockSize*2 bytes), so both views are block-
+        # strided over one allocation. Writes go through the flat raw buffer (1-D indexing);
         # .to(device) would flatten the pitched views.
         page = block_size * (HEAD_DIM + 2)
         raw = torch.full((num_blocks * page,), K_CACHE_FILL & 0xFF, dtype=torch.uint8, device=device)
@@ -288,12 +286,11 @@ def run_topk_case(
     cached_lens = torch.tensor(key_lengths, dtype=torch.int32) - lens
     query_start_loc = torch.tensor([0] + query_lengths, dtype=torch.int32).cumsum(0)[:-1].int()
 
-    # Both partitioning modes and every host tile tier must give identical
-    # results on every shape; the output is refilled per run so unwritten rows
-    # cannot pass on stale data. q_tile 0 = the compile-time default (no
-    # override), 1 = extreme small tile, 17/22 = the host tiers, 24 = the
-    # macro ceiling; the c8 query lens are all below 17, so the large tiles
-    # exercise the single-tail-block path and 1 the multi-tile walk.
+    # Both partitioning modes and every host tile tier must give identical results; the
+    # output is refilled per run so unwritten rows cannot pass on stale data. q_tile 0 =
+    # compile-time default, 1 = extreme small tile, 17/22 = host tiers, 24 = macro
+    # ceiling; the c8 query lens are all below 17, so large tiles exercise the single-
+    # tail-block path and 1 the multi-tile walk.
     for kv_split in (0, 1):
         for q_tile in (0, 1, 17, 22, 24):
             output = torch.full((len(q8), topk), TOPK_FILL, dtype=torch.int32, device=device)

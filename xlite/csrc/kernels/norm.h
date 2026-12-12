@@ -9,25 +9,20 @@
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 // reduce_sum / duplicate_item keep their raw __ubuf__* signatures:
-// indexer_prepare*, mla_prepare_c8 call them with raw pointers. The
-// cross-repeat tree reduction stays on kernel_macro.h's ReduceSum helper (the
-// AscendC high-level reduce is not 1:1 with its divide-and-conquer
-// lane order).
+// indexer_prepare* / mla_prepare_c8 call them with raw pointers. The
+// cross-repeat tree reduction stays on ReduceSum (the AscendC high-level
+// reduce is not 1:1 with its divide-and-conquer lane order).
 
 __aicore__ inline void reduce_sum(__ubuf__ float *buf, uint32_t cnt_per_token, uint32_t norm_dim)
 {
-    // Re-bind the raw window offset through the 3-arg ctor (cast to
-    // uint64 first, then narrowed: a direct uint32 reinterpret does not
-    // compile).
+    // 3-arg ctor: direct uint32 reinterpret of the window offset does not compile.
     LocalTensor<float> bufL(TPosition::VECCALC, (uint32_t)reinterpret_cast<uint64_t>(buf),
                             cnt_per_token * norm_dim);
     if (norm_dim == 128) {
         uint64_t fullMask[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
         // half[i] += half[i+1] per 128-float segment (rep stride 16 = 512B).
-        // isSetMask=false reads the caller's full ambient mask - the same
-        // contract duplicate_item relies on below (every caller arrives with
-        // the register in (norm, full) state) - and leaves it unchanged,
-        // instead of re-emitting the window per call.
+        // isSetMask=false reads/keeps the caller's ambient (norm, full) mask --
+        // the state duplicate_item below relies on; avoids re-emitting per call.
         Add<float, false>(bufL, bufL, bufL[64], fullMask, (uint8_t)cnt_per_token,
                           BinaryRepeatParams(1, 1, 1, 16, 16, 16));
         PipeBarrier<PIPE_V>();
@@ -58,10 +53,9 @@ __aicore__ inline void duplicate_item(__ubuf__ float *buf, uint32_t cnt_per_toke
         float dupnum = *(reinterpret_cast<__ubuf__ float *>(calc_norm.GetPhyAddr()));
         SetFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::S_V>(EVENT_ID0);
-        // Duplicate envelope: repeat repeats x 64 fp32 lanes each (the
-        // hardware dup ignores the src-side stride). isSetMask=false reads the
-        // caller's full ambient mask; the Level-2 count form would re-emit the
-        // mask dance on every norm segment.
+        // Duplicate envelope: repeat repeats x 64 fp32 lanes each (the hardware
+        // dup ignores the src-side stride). isSetMask=false reads the caller's
+        // full ambient mask instead of the Level-2 count dance per segment.
         Duplicate<float, false>(calc_norm, dupnum, fullMask, (uint8_t)repeat, (uint16_t)1,
                                 (uint8_t)8);
     }
@@ -86,11 +80,10 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
     uint64_t laneMask[2] = {0x1, 0x0};
     // Two-pass scan over tileDim chunks (re-reads GM in pass 2; one row ~32KB).
-    // IO ping-pong (in/out dual slot) + single compute buffer: x and x^2/√ never
-    // coexist across the two passes, so one calc suffices (unlike single-pass
-    // norm<>(), which needs calc0=x and calc1=√ alive together for vdiv).
-    // ~96KB UB. flag protocol (IN->CALC->OUT) modeled on hc_post.h; PipeBarrier
-    // does not wait GM<->UB DMA, hence the MTE2/MTE3 flags.
+    // IO ping-pong + single compute buffer: x and x^2/rsqrt never coexist across
+    // the passes, so one calc suffices (unlike single-pass norm<>(), which needs
+    // calc0=x and calc1=rsqrt alive together for vdiv). ~96KB UB. PipeBarrier
+    // does not wait GM<->UB DMA, hence the MTE2/MTE3 flag protocol.
     const uint32_t tileDim = 8192;
     const uint32_t nTile = DIV_ROUND_UP(norm_dim, tileDim);
 
@@ -138,11 +131,9 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
 
     const float inv_n = (float)1.0 / norm_dim;
 
-    // GM bases: one view per actual element type of the output buffer (the
-    // same GM base under two dtypes needs two element types); rows are
-    // addressed as raw __gm__ pointers and pinned at each use site (GmView).
-    // outFp32 writes fp32 (4B) rows, so the float-typed pointer lands on the
-    // right row for the same element offset.
+    // GM bases: one view per actual element type of the output buffer (the same
+    // GM base under two dtypes needs two element types); outFp32 writes fp32
+    // (4B) rows, so the float-typed pointer lands on the right row.
 
     // Prime: ID0/ID1 -> in slots 0/1; ID2/ID3 -> out slots 0/1.
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -152,10 +143,9 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
 
     for (uint32_t tok = block_idx; tok < token_num; tok += (uint32_t)block_num) {
         const uint64_t inElemOff = (uint64_t)tok * in_step;
-        // out_step is an element count passed by the host (op.cpp sends
-        // out.shape[1]). The cast path addresses through the Dtype-typed
-        // tensor; outFp32 writes fp32 (4B) to an fp32 GM buffer, so the same
-        // element offset via the float-typed tensor lands on the right row.
+        // out_step is an element count from the host (out.shape[1]); outFp32
+        // writes fp32 (4B) to an fp32 GM buffer, so the same element offset via
+        // the float-typed tensor lands on the right row.
         const uint64_t outElemOff = (uint64_t)tok * out_step;
 
         // Pass 1: accumulate sum(x^2) over tiles.
@@ -194,13 +184,11 @@ __aicore__ inline void rmsnorm_noaffine_tiled(__gm__ Dtype *input, __gm__ Dtype 
             curr = 1 - curr;
         }
 
-        // rsqrt(sum_sq/n + eps). sqrtf is unavailable in AIV; broadcast via
-        // Duplicate, Sqrt one element, read back through S pipe. vrec is
-        // low-precision, so invert as scalar 1.0f/x. count=1 keeps the single
-        // fp32 write within the 32B scalar slot.
-        // Lane-0 window (SetMask(1)) pinned once for the pair instead of the
-        // Level-2 per-call count-mask dance; ResetMask restores the full
-        // ambient window the pass-2 vector calls below read.
+        // rsqrt(sum_sq/n + eps): sqrtf is unavailable in AIV -- broadcast via
+        // Duplicate, Sqrt one element, read back through S pipe; vrec is
+        // low-precision, so invert as scalar 1.0f/x (count=1 keeps the write
+        // within the 32B scalar slot). Lane-0 window (SetMask(1)) pinned once
+        // for the pair; ResetMask restores full for the pass-2 vector calls.
         SetMask(1);
         Duplicate<float, false>(UbView(scalar, scalarElems), sum_sq * inv_n + norm_eps, laneMask,
                                 (uint8_t)1, (uint16_t)1, (uint8_t)8);
@@ -318,10 +306,9 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     uint64_t len_burst_float_per_norm = DIV_ROUND_UP(norm_dim * sizeof(float), BLOCK_SIZE);
     uint64_t len_burst_float = DIV_ROUND_UP(total_dim * sizeof(float), BLOCK_SIZE);
     uint64_t repeat_stride = DIV_ROUND_UP(norm_dim * sizeof(float), BLOCK_SIZE);
-    // The Level-0 full-mask repeats below carry the repeat envelopes (repeat
-    // x calcPad lanes): envelope tails beyond the exact length refresh the
-    // same stale UB lanes on every pass. copy_count is the element form of the
-    // len_burst single 32B-block burst.
+    // The Level-0 full-mask repeats below carry the repeat envelopes (repeat x
+    // calcPad lanes); envelope tails refresh stale UB lanes on every pass.
+    // copy_count is the element form of the len_burst single 32B-block burst.
     uint32_t copy_count = (uint32_t)(len_burst * BLOCK_SIZE / sizeof(Dtype));
     uint32_t copy_count_per_norm = (uint32_t)(len_burst_per_norm * BLOCK_SIZE / sizeof(Dtype));
     // Level-0 forms below read this full ambient mask (entry pin) instead of
@@ -330,8 +317,7 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
 
     // Each UB slot binds a raw __ubuf__ pointer at its byte offset; views are
     // pinned at each use site (UbView) so the tensor position stays
-    // compile-time. calc1 feeds the raw-pointer reduce_sum / duplicate_item
-    // helpers directly.
+    // compile-time. calc1 feeds the raw-pointer reduce_sum/duplicate_item.
     uint64_t off = 0;
     __ubuf__ Dtype *in0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += inout_blocksize;
@@ -347,7 +333,7 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     uint32_t outFloatElems = 0;
     uint32_t inVarElems = 0;
 
-    // When useNorm is set to false, only variance is calculated, so no need for bias or weight
+    // useNorm=false: only variance is computed, so weight/bias must be null.
     assert(useNorm || (!weight && !bias));
     // addInOut is only passed by AddAndRmsNorm, which launches with outFp32=false (EachXDtype
     // forces in==out dtype there). The addInOut residue path below uses the Dtype out buffer,
@@ -484,9 +470,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
         // fp32 input is already the calc dtype: stage it with a plain copy
-        // (ConvertInput emits nothing for float — calc0 would stay stale). in and
-        // calc0 are both 32B-rounded to the same length (inout_blocksize /
-        // calc_blocksize), so the one-burst copy covers them exactly.
+        // (ConvertInput emits nothing for float — calc0 would stay stale); in
+        // and calc0 are 32B-rounded to the same length, so one burst suffices.
         if constexpr (std::is_same_v<Dtype, float>) {
             DataCopy(UbView(calc0, calcElems), UbView(in[inCurr], inElems),
                      DataCopyParams(1, (uint16_t)len_burst, 0, 0));
@@ -588,10 +573,9 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         if (useNorm) {
             // Level-0 bit-mask calls (mask[0]=lo=0x1, mask[1]=hi=0): lane 0 of
             // every norm segment only. The lane-0 window is pinned once for the
-            // Adds/Sqrt pair; the set_vector_mask below restores the full
-            // ambient mask for the isSetMask=false Duplicate/Div chain that
-            // follows (duplicate_item reads the register), so the kernel exits
-            // with the mask in (norm, full) state.
+            // Adds/Sqrt pair; the set_vector_mask below restores the full ambient
+            // mask for the isSetMask=false chain that follows, so the kernel
+            // exits with the mask in (norm, full) state.
             uint64_t lane0Mask[2] = {0x1, 0x0};
             set_vector_mask(lane0Mask[1], lane0Mask[0]);
             // sum(x ^ 2) + eps
@@ -607,9 +591,8 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
                 (uint8_t)cnt_per_token,
                 UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
             PipeBarrier<PIPE_V>();
-            // Restore the full ambient mask for the isSetMask=false chain below
-            // (the count forms used to do it as a hidden side effect of their
-            // per-call mask dance).
+            // Restore the full ambient mask for the isSetMask=false chain below;
+            // duplicate_item reads the register.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
             SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -648,10 +631,9 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
                 DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
                          DataCopyParams(1, (uint16_t)len_burst_float, 0, 0));
             } else if constexpr (std::is_same_v<Dtype, float>) {
-                // fp32 output needs no downcast: stage calc1 into the fp32 out
-                // buffer (ConvertOutput emits nothing for float — out would stay
-                // stale and the GM store below would write UB residue). out and
-                // calc1 are 32B-rounded to the same length.
+                // fp32 output needs no downcast: stage calc1 into the out buffer
+                // (ConvertOutput emits nothing for float — out would stay stale and
+                // the GM store would write UB residue); both are 32B-rounded alike.
                 DataCopy(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
                          DataCopyParams(1, (uint16_t)len_burst, 0, 0));
             } else {

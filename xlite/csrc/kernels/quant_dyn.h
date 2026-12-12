@@ -26,13 +26,9 @@ public:
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
     }
 
-    // Since the quant operator needs to process entire rows and its tiling
-    // strategy does not align well with that of matmul, it is preferable to
-    // complete the fusion operator in a single submission, with each AIV
-    // processing multiple consecutive rows.
-    // Notice: In the Mix operator, block_num is determined by the number
-    // of AICs. Therefore, taskRatio is required to supplement the actual
-    // number of AIVs. This is not required for the AIV operator.
+    // Entire rows per AIV in a single submission: the quant tiling does not
+    // align with matmul's. In the Mix operator, block_num counts AICs, so
+    // taskRatio supplies the actual AIV count (not needed for the AIV operator).
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR x, GM_ADDR scales, GM_ADDR z,
                                             GM_ADDR pnumTokens, uint64_t m, uint64_t k,
                                             uint64_t taskRatio = 1)
@@ -107,28 +103,23 @@ public:
     }
 
 private:
-    // ---- multi-row path (existing logic, unchanged) ----
+    // ---- multi-row path ----
 
     __aicore__ inline void TaskTilesInitMultiRow()
     {
         // rowMax must cover rowAbs (rows * 8 floats = 32*R bytes) and
         // scaleStage (2*R floats = 8*R bytes), totalling 40*R bytes.
         uint32_t rowMax = MAX(1, (UB_SIZE - 4 * this->kPad) / (12 * this->kPad + 40));
-        // repeatMax means the max rows AIV can process in one repeat
+        // repeatMax: max rows one AIV can process in a single repeat
         uint32_t repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / this->kPad;
         this->rows = MIN(MIN(rowMax, repeatMax), (uint32_t)this->tileRows);
 
-        // ** UB layout ** (raw __ubuf__ pointers from byte offset 0; use sites
-        // rebind constant-position views via UbView, kernel_macro.h — no
-        // TPipe).
-        // Per-row items: 12 * rows * kPad
-        //   x1,x2 [rows,kPad] dtype, xf32 [rows,kPad] float,
-        //   z1,z2 [rows,kPad] int8, xf16 [rows,kPad] half
-        // Fixed items: 4 * kPad + 40 * rows
-        //   xAbs [kPad] float, rowAbs [rows,8] float (32B slot per row),
-        //   scaleStage [2*rows] float
-        // The Max instruction requires the rowAbs buffer 32B aligned; every
-        // segment start is a kPad-multiple (>= 256B for 2-byte dtypes).
+        // UB layout: raw __ubuf__ pointers from byte offset 0, re-bound as
+        // constant-position views at each use site (UbView; no TPipe).
+        // Per-row (12*rows*kPad): x1/x2 dtype, xf32 float, z1/z2 int8, xf16
+        // half, all [rows,kPad]; fixed: xAbs [kPad], rowAbs [rows,8] (32B slot
+        // per row, Max requires 32B alignment; every segment start is a kPad
+        // multiple), scaleStage [2*rows].
         uintptr_t off = 0;
         this->x1 = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->rows * this->kPad * sizeof(dtype);
@@ -152,12 +143,9 @@ private:
         this->rowBufElems = this->rows * this->kPad;
     }
 
-    // After TaskTilesInit initializes a batch of loads, each idx processes one tile.
-    // The caller is responsible for calling SetFlags and WaitFlags.
-    // Processing method: If k is large, the data is processed in kLoop times.
-    // If k is small, multiple rows can be processed at a time.
-    // The stride of MTE2/MTE3 requires that k be 32-byte aligned, so that data
-    // can be efficiently transferred.
+    // One tile per idx; the caller owns SetFlags/WaitFlags. Large k splits into
+    // kLoop chunks; small k batches multiple rows per pass. MTE2/MTE3 strides
+    // require 32B-aligned k.
     __aicore__ inline void RunTileByIdxMultiRow(int64_t idx)
     {
         uint64_t rowStart = static_cast<uint64_t>(idx) * this->tileRows;
@@ -167,8 +155,7 @@ private:
         const uint32_t start = static_cast<uint32_t>(rowStart);
         const uint32_t rowCount = static_cast<uint32_t>(MIN(this->m - rowStart, this->tileRows));
 
-        // Host rejects ragged k. The stride of MTE2/MTE3 requires that k
-        // be 32-byte aligned, so that data can be efficiently transferred.
+        // Host rejects ragged k (MTE2/MTE3 strides need 32B-aligned k).
         assert(this->k % 32 == 0);
 
         const uint32_t k = (uint32_t)this->k;
@@ -201,13 +188,10 @@ private:
             for (uint32_t loop = 0; loop < kLoop; loop++) {
                 uint32_t kOffset = loop * kPad;
                 uint32_t kSize = MIN(kPad, k - kOffset);
-                // compute width is kPad, not ROUND_UP(kSize): the whole-group
-                // converts below fold [r, kPad] into one contiguous run, which
-                // only matches the row-strided layout when every chunk uses
-                // the same kPad width (a kSizePad != kPad tail chunk shifts
-                // row 1+ by the difference and reads stale tails). The stale
-                // lanes beyond kSize never reach ReduceMax (real kSize) or
-                // the stores (real kSize bytes).
+                // Compute width is kPad, not ROUND_UP(kSize): the whole-group
+                // converts below fold [r, kPad] into one contiguous run, matching
+                // the row-strided layout only with a uniform width (a narrower
+                // tail shifts row 1+); stale lanes never reach ReduceMax/stores.
                 uint32_t kRepeats = kPad / VECTOR_MAX_NUM_OF_FP32;
 
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);  // xBufs[xId] free from prev convert
@@ -231,20 +215,15 @@ private:
                 xId = 1 - xId;
 
                 for (uint32_t i = 0; i < r; i++) {
-                    // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the
-                    // exact repeat envelope): reads the full-mask env instead of
-                    // re-emitting set_mask_count + a dynamic set_vector_mask + a
-                    // full-mask restore.
+                    // Level-0 isSetMask=false (kRepeats x 64 lanes is the exact
+                    // envelope): reads the full-mask env instead of the count dance.
                     Abs<float, false>(UbView(xAbs, kPad), UbView(xf32, rowElems)[i * kPad],
                                       fullMask, (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                     ReduceMax(xAbs, xAbs, kSize);
-                    // move the scalar result to rowAbs[i]: ReduceMax's dst needs a k-sized
-                    // scratch, so reduce in place; chunk 0 copies lane 0 into the slot
-                    // with a lane-0-only Max, later chunks merge into it. Explicit
-                    // 1-lane mask window (bit-mask register, normal mode) around a
-                    // Level-0 isSetMask=false Max; ResetMask restores the full-mask
-                    // env the neighbouring isSetMask=false calls read.
+                    // Reduce in place (ReduceMax's dst needs a k-sized scratch):
+                    // chunk 0 copies lane 0 into the slot via a lane-0-only Max,
+                    // later chunks merge in; ResetMask restores the full-mask env.
                     SetMask(1);
                     if (loop == 0) {
                         Max<float, false>(UbView(rowAbs, rowAbsElems)[i * 8], UbView(xAbs, kPad),
@@ -267,16 +246,14 @@ private:
             // [rows, rows+r) = 127/absmax for phase 2 re-scale
             for (uint32_t i = 0; i < r; i++) {
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
-                // per-read pipe handling; the V_S pair above orders the rowAbs
-                // Max results.
+                // per-read pipe handling; the V_S pair above orders rowAbs.
                 float absmax = *(this->rowAbs + i * 8);
                 *(this->scaleStage + i) = absmax / float(127);
                 *(this->scaleStage + this->rows + i) = float(127) / absmax;
             }
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            // r * sizeof(float) bytes in one b32-granularity burst (Ext params
-            // keep the uint32 byte length of the legacy align_b32 call).
+            // r * sizeof(float) bytes in one b32-granularity burst.
             DataCopyPad(GmView(this->scalesGm + base), UbView(this->scaleStage, scaleStageElems),
                         DataCopyExtParams(1, r * sizeof(float), 0, 0, 0));
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -312,14 +289,12 @@ private:
                 // per-row re-scale from the (resident or reloaded) xf32 chunk, then
                 // fp32→fp16(ODD)→int8(RINT) cast chain
                 for (uint32_t i = 0; i < r; i++) {
-                    // Raw UB deref: scaleStage was written by same-pipe (S)
-                    // scalar stores and the MTE3_S wait above, so in-order S
-                    // pipe covers this read; GetValue's __inout_pipe__(S)
-                    // overhead drops out.
+                    // Raw UB deref: scaleStage was written by same-pipe (S) stores
+                    // and the MTE3_S wait above, so the in-order S pipe covers it;
+                    // GetValue's __inout_pipe__(S) overhead drops out.
                     float scaleRec = *(this->scaleStage + this->rows + i);
-                    // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the
-                    // exact repeat envelope): reads the full-mask env instead of
-                    // the Level-2 count form's per-call mask dance.
+                    // Level-0 isSetMask=false (kRepeats x 64 lanes is the exact
+                    // envelope): reads the full-mask env instead of the count dance.
                     Muls<float, false>(UbView(xf32, rowElems)[i * kPad],
                                        UbView(xf32, rowElems)[i * kPad], scaleRec, fullMask,
                                        (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
@@ -375,12 +350,9 @@ private:
 
     __aicore__ inline void TaskTilesInitSingleRow()
     {
-        // UB layout (single buffer, no ping-pong, no multi-row arrays):
-        //   s_x [kPad] dtype, s_xf32 [kPad] float, s_z [kPad] int8,
-        //   s_xf16 [kPad] half, s_xAbs [kPad] float, s_scaleUbuf [8] float (32B aligned)
-        // Total = (2+4+1+2+4)*kPad + 32  <  multi-row minimum
-        // Raw __ubuf__ pointers from byte offset 0, rebound at each use site
-        // via UbView (kernel_macro.h). No TPipe.
+        // UB layout: s_x dtype, s_xf32 float, s_z int8, s_xf16 half, s_xAbs
+        // float (all [kPad]) + s_scaleUbuf [8]; single buffers, no ping-pong.
+        // Raw __ubuf__ pointers from byte offset 0, re-bound via UbView.
         uintptr_t off = 0;
         this->s_x = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->kPad * sizeof(dtype);
@@ -436,18 +408,15 @@ private:
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
-            // Abs → ReduceMax (result in s_xAbs[0]) → merge into s_scaleUbuf[0]
-            // Level-0 isSetMask=false (count = kRepeats x 64 lanes is the exact
-            // repeat envelope): reads the full-mask env instead of re-emitting
-            // set_mask_count + a dynamic set_vector_mask + a full-mask restore.
+            // Abs → ReduceMax (result in s_xAbs[0]) → merge into s_scaleUbuf[0].
+            // Level-0 isSetMask=false (kRepeats x 64 lanes is the exact envelope):
+            // reads the full-mask env instead of the count dance.
             Abs<float, false>(UbView(this->s_xAbs, kPad), UbView(this->s_xf32, kPad), fullMask,
                               (uint8_t)kRepeats, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
             ReduceMax(this->s_xAbs, this->s_xAbs, kSize);
-            // lane-0-only Max (scalar merge into the slot): explicit 1-lane mask
-            // window around a Level-0 isSetMask=false Max, then ResetMask
-            // restores the full-mask env the neighbouring isSetMask=false
-            // calls read.
+            // lane-0-only Max (scalar merge into the slot): 1-lane window around
+            // the isSetMask=false Max; ResetMask restores the full-mask env.
             SetMask(1);
             if (loop == 0) {
                 Max<float, false>(UbView(this->s_scaleUbuf, 8), UbView(this->s_xAbs, kPad),
@@ -467,11 +436,8 @@ private:
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
         // ---- S pipe: compute scale and scaleRec as scalars ----
-        // scale = absmax / 127 → overwrite s_scaleUbuf[0] for MTE3 DMA to GM
-        // (PIPE_S direct GM write is unreliable on 910B for small data).
-        // scaleRec = 127 / absmax → kept as S-pipe scalar, passed to Muls.
-        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read pipe
-        // handling; the V_S pair above orders the s_scaleUbuf Max result.
+        // scale (absmax/127) overwrites s_scaleUbuf[0] for MTE3 DMA (PIPE_S direct
+        // GM write is unreliable on 910B for small data); scaleRec stays an S-pipe scalar.
         float absmax = *(this->s_scaleUbuf);
         float scale = absmax / float(127);
         this->s_scaleRec = float(127) / absmax;
@@ -557,11 +523,9 @@ private:
     // Per-launch group plan + UB layout, derived once in TaskTilesInit.
     uint32_t kLoop = 1;
     uint32_t kPad = 1;
-    // GM row addressing goes through GmView views over the raw __gm__ members;
-    // the UB members below are raw __ubuf__ pointers bound in TaskTilesInit*Row
-    // and rebound at each use site via UbView, so every tensor position stays
-    // compile-time (member tensor objects would turn the position into a
-    // runtime load and arm --cce-auto-sync around the copy/convert wrappers).
+    // GM addressing goes through GmView views over the raw __gm__ members; the
+    // UB members below are raw __ubuf__ pointers re-bound via UbView so tensor
+    // positions stay compile-time (member tensors would arm --cce-auto-sync).
     __gm__ dtype *xGm = nullptr;
     __gm__ int8_t *zGm = nullptr;
     __gm__ float *scalesGm = nullptr;

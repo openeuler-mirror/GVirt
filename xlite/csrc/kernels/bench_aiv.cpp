@@ -3,12 +3,9 @@
  */
 #include "microbench.h"
 
-// Merged AIV micro-benchmark kernel (one kernel per TU - see microbench.h
-// "Translation unit layout"). Valid ops: EMPTY + six scalar chains (both
-// builds); MICROBENCH_TIMED adds the scalar timed twins, the four MTE memory
-// probes and the six vector-op probes. MTE/VEC bodies are double-flavoured
-// (real under __DAV_C220_VEC__, empty stub otherwise) so this common file
-// compiles in both channels.
+// Merged AIV micro-benchmark kernel (one kernel per TU; see microbench.h "Translation unit
+// layout"). Valid ops: EMPTY + six scalar chains (both builds); MICROBENCH_TIMED adds the
+// timed twins, MTE probes and vector-op probes. MTE/VEC bodies stub out off-target builds.
 extern "C" __global__ __aicore__ void bench_aiv(GM_ADDR p0, GM_ADDR p1, GM_ADDR p2, GM_ADDR p3,
                                                 GM_ADDR ticks, uint32_t seed, uint64_t sz0,
                                                 uint64_t sz1, uint64_t sz2, uint32_t iters,

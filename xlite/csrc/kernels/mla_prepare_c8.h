@@ -7,17 +7,12 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // Capacity envelope (kernel_param.h MLA_PREPARE_C8_MAX_LATENT_DIM /
-// MLA_C8_MAX_ROPE_DIM): the corner of the envelope must fit the ping-pong
-// layout below, or the host guard would admit a shape the device rejects
-// (the layout grows monotonically in both dims, so the corner bounds the
-// whole rectangle). The expression mirrors the off accumulation in
-// mla_prepare_c8 exactly — 2 x (inputs/normalized/packed/trig), the x row
-// (the max of the fp32 norm calc row and the RoPE row), the tmp/weight/bias
-// fp32 rows, the 8 RoPE de-interleave windows, the amax/factor repeats and
-// the groupSize half staging row — against UB_SIZE - UB_GATHERMASK_GUARD
-// (top-of-UB headroom, kernel_macro.h). Evaluated per arch (the C220 192KB
-// UB is the binding side; the entry is BF16-only, so sizeof(bfloat16_t) is
-// the dtype size).
+// MLA_C8_MAX_ROPE_DIM): the corner must fit the ping-pong layout below — the
+// layout grows monotonically in both dims, so the corner bounds the rectangle
+// and the host guard would otherwise admit a shape the device rejects. The
+// expression mirrors the off accumulation (2x ping-pong rows, the x row, the
+// tmp/weight/bias rows, the 8 RoPE windows, amax/factor, the half staging row)
+// against UB_SIZE - UB_GATHERMASK_GUARD (C220 192KB binds; BF16-only entry).
 static_assert(
     2 * (ROUND_UP((MLA_PREPARE_C8_MAX_LATENT_DIM + MLA_C8_MAX_ROPE_DIM) * sizeof(bfloat16_t),
                   VECTOR_REPEAT_BYTESIZE) +
@@ -80,13 +75,11 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     __gm__ Dtype *peCacheGm = (__gm__ Dtype *)peCache;
     __gm__ float *scaleCacheGm = (__gm__ float *)scaleCache;
 
-    // Ping-pong UB windows (byte offsets from the window start) held as raw
-    // __ubuf__ pointers; the LocalTensor views over them are pinned at each use
-    // site (UbView) so the tensor positions stay compile-time. The raw pointers
-    // also feed the retained raw-signature helpers (UbView for the dav_c220
-    // GatherMask views, raw pointers for the dav_c310 DINTLV de-interleave,
-    // norm.h reduce_sum/duplicate_item). packed holds [latent int8 | pe Dtype |
-    // scale float]; pe/scale bind its interior slots.
+    // Ping-pong UB windows (byte offsets from 0) held as raw __ubuf__ pointers;
+    // LocalTensor views are pinned at each use site (UbView) so the positions
+    // stay compile-time. The raw pointers also feed the retained raw-signature
+    // helpers (dav_c220 GatherMask, dav_c310 DINTLV, norm.h reduce_sum/
+    // duplicate_item). packed holds [latent int8 | pe Dtype | scale float].
     uint32_t inputBytes = ROUND_UP((latentDim + ropeDim) * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t normalizedBytes = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t packedBytes = ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
@@ -265,10 +258,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
-            // Downcast round mode follows dtype: fp16 runs CAST_NONE, bf16 runs
-            // CAST_RINT. Not a numerical split (CAST_NONE == CAST_RINT semantics per
-            // the CANN RoundMode doc) but a dav_c220 implementation gap: f32->bf16
-            // has no CAST_NONE case. Repeat envelope.
+            // Downcast round mode follows dtype: fp16 CAST_NONE, bf16 CAST_RINT
+            // — same round-to-nearest-even semantics, but dav_c220 has no
+            // f32->bf16 CAST_NONE case.
             if constexpr (std::is_same_v<Dtype, float16_t>) {
                 Cast<Dtype, float, false>(UbView(normalized[curr], normalizedElems), tmpUb,
                                           RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
@@ -292,12 +284,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                 UnaryRepeatParams(1, 1, 8,
                                   (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE)));
             PipeBarrier<PIPE_V>();
-            // Pattern 1 (0x5555) selects the even lanes, pattern 2 (0xaaaa)
-            // the odd lanes - the RoPE de-interleave under the pinned full-mask
-            // ambient. Both fork paths exit with the full mask pinned and
-            // write the dense prefix; the count-API Muls below read only
-            // [0, ropeDim/2) (arch rationale in kernel_macro.h:
-            // KmGatherMask / KmGatherMaskDintlv).
+            // Pattern 1 (0x5555) selects even lanes, pattern 2 (0xaaaa) odd — the
+            // RoPE de-interleave under the pinned full-mask ambient; both fork
+            // paths exit full, and the count-API Muls below read [0, ropeDim/2).
 #if defined(__DAV_C220_VEC__)
             KmGatherMask(ropeEvenKm, xKm, (uint8_t)1,
                          GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
@@ -316,12 +305,10 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                                            (__ubuf__ uint32_t *)trig[curr], (uint16_t)ropeRepeat);
 #endif
             PipeBarrier<PIPE_V>();
-            // Only [0, ropeDim/2) lanes participate. A pinned bit window can
-            // express the count window only while ropeDim/2 <= 64 (one repeat,
-            // low register — the DSV geometry rope_dim=64 keeps it at 32): the
-            // fp32 bit mask applies per repeat from the low register, so a
-            // wider window needs multiple partial repeats, which bit mode
-            // cannot express — those keep the Level-2 count forms.
+            // Only [0, ropeDim/2) lanes participate: a pinned bit window can
+            // express the count window only while ropeDim/2 <= 64 — the fp32 bit
+            // mask applies per repeat from the low register, and wider windows
+            // (multiple partial repeats) keep the Level-2 count forms.
             int32_t ropeCount = (int32_t)(ropeDim / 2);
             if (ropeCount <= (int32_t)VECTOR_MAX_NUM_OF_FP32) {
                 uint64_t ropeMask[2] = {ropeCount == (int32_t)VECTOR_MAX_NUM_OF_FP32
@@ -353,11 +340,9 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                 Add(xUb[ropeDim / 2], evenSin, oddCos, ropeCount);
             }
             PipeBarrier<PIPE_V>();
-            // Same dtype round-mode split as the norm downcast above (dav_c220
-            // has no f32->bf16 CAST_NONE case). The [0, ropeDim) window folds
-            // to a pinned bit mask only when one repeat covers it (ropeDim <=
-            // 64) or the envelope is whole repeats (ropeDim % 64 == 0); other
-            // widths keep the count form.
+            // Same dtype round-mode split as the norm downcast above; the
+            // [0, ropeDim) window folds to a pinned bit mask only when one repeat
+            // covers it or the envelope is whole repeats; else keep count form.
             if (ropeDim < VECTOR_MAX_NUM_OF_FP32 || ropeDim % VECTOR_MAX_NUM_OF_FP32 == 0) {
                 uint64_t ropeCastMask[2] = {ropeDim >= VECTOR_MAX_NUM_OF_FP32
                                                 ? (uint64_t)-1
@@ -411,9 +396,8 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
         }
         if (slot >= 0) {
             // latentDim (int8) and ropeDim * sizeof(Dtype) are 32B multiples
-            // (host-checked latentDim % 128 == 0 and ropeDim * 2 % 32 == 0) -> plain
-            // DataCopy; groupNum * sizeof(float) is byte-granular -> DataCopyPad with
-            // blockLen in BYTES.
+            // (host-checked) -> plain DataCopy; groupNum * sizeof(float) is
+            // byte-granular -> DataCopyPad with blockLen in BYTES.
             DataCopy(GmView(cacheGm + (uint64_t)slot * latentDim),
                      UbView(packed[curr], packedElems), latentDim);
             DataCopy(GmView(peCacheGm + (uint64_t)slot * ropeDim), UbView(pe[curr], ropeDim),

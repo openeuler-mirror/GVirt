@@ -30,15 +30,15 @@ CASES = [
 
 def npu_quant_matmul_cpu(
     x: torch.Tensor,  # INT8 [M, K]
-    weight: torch.Tensor,  # INT8 [N, K] (注意 NPU 通常存储为 [N, K])
-    deq_scale: torch.Tensor,  # FP32, shape 可广播到 [M, N]
-    bias: torch.Tensor,  # INT32 量化偏置 [N]
+    weight: torch.Tensor,  # INT8 [N, K] (NPU typically stores it as [N, K])
+    deq_scale: torch.Tensor,  # FP32, broadcastable to [M, N]
+    bias: torch.Tensor,  # INT32 quantized bias [N]
     output_dtype: torch.dtype = torch.float16,
     debug: bool = False,
 ) -> torch.Tensor:
     """
-    模拟 torch_npu.npu_quant_matmul
-    公式: output = (matmul(x, weight^T) + bias) * deq_scale
+    CPU emulation of torch_npu.npu_quant_matmul.
+    Formula: output = (matmul(x, weight^T) + bias) * deq_scale
     """
     x_i32 = x.to(torch.int32)
     w_i32 = weight.to(torch.int32)
@@ -85,13 +85,13 @@ def test_matmul_int8(runtime, m, n, k, transpose, weight_nz):
             pytest.skip("FRACTAL_NZ weight cast unavailable")
 
     bias = torch.randn(n, dtype=torch.int32)
-    # deqscale 从 bf16 到 tf32 可以无损转换，因此可以确保 bf16 随机数的 cpu 计算的结果与 npu 一致
+    # bf16 -> tf32 deqscale conversion is lossless, so the CPU reference of bf16 randoms matches the NPU.
     deqScale = torch.randn(n, dtype=torch.bfloat16).to(torch.float32)
     z = torch.zeros(m, n, dtype=torch.float16)
 
     standard = npu_quant_matmul_cpu(x.to("cpu"), y.to("cpu"), deqScale.to("cpu"), bias.to("cpu"), torch.float16)
 
-    # fixpipe硬件要求：以uint64_t存储fp32，高位为0，低位为fp32格式的二进制值
+    # fixpipe hardware contract: fp32 stored as uint64, high 32 bits zero, low bits the fp32 value.
     scale = torch.zeros(n * 2, dtype=torch.float32)
     scale[0::2] = deqScale[0::1]
     scale[1::2] = 0

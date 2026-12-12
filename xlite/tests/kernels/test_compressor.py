@@ -47,25 +47,16 @@ STRICT_ATOL = 1e-5
 STRICT_RTOL = 1e-3
 ATOL = 1e-2
 RTOL = 1e-2
-# fp32 rows carry no dtype round-trip: only accumulation-order ULP noise vs the
-# torch reference remains, so check_close tightens to these (see its body).
+# fp32 rows carry no dtype round-trip (accumulation-order ULP noise only); check_close tightens to these.
 FP32_ATOL = 1e-4
 FP32_RTOL = 1e-3
 
-# ---------------------------------------------------------------------------
-# models × work cross-product (mirrors tests/kernels/test_attention.py):
-#   `MODELS` = the orthogonal model config (ratio, overlap, dtype) — 3 ratios
-#   × 3 dtypes. `WORK` = the workload, each item tagged by category {prefill,
-#   mix, decode} with a ratio-relative spec_builder so the SAME item runs under
-#   r=2/4/128, plus an optional flags dict (rotate / norope / no-ape /
-#   first-window). The cross-product is expanded into pytest parameters below.
-# ---------------------------------------------------------------------------
+# MODELS = the orthogonal model config (ratio, overlap, dtype); WORK = per-category
+# workload, ratio-relative so the SAME item runs under every ratio.
 
-# (name, ratio, overlap, dtype). ratio2/128 overlap=0; ratio4 overlap=1.
+# (name, ratio, overlap, dtype).
 # fp32 rows run the compressor_float instantiation end-to-end (issue #42):
-# weighted_sum/compress_kv/norm all fp32 — the write side converts and writes
-# back head_dim*4B rows on the fp32 rows (the pre-fix host pinned weighted_sum
-# to 2B while dispatching the fp32 instance: 4B elements crossed the 2B rows).
+# weighted_sum/compress_kv/norm all fp32, writing head_dim*4B rows.
 MODELS = [
     ("ratio2", 2, 0, torch.bfloat16),
     ("ratio2", 2, 0, torch.float16),
@@ -78,12 +69,9 @@ MODELS = [
     ("ratio128", 128, 0, torch.float32),
 ]
 
-# (category, suffix, spec_builder, flags).
-#   spec_builder: (ratio) -> list[(qlen, cached)]. run_batch classifies each
-#   returned (qlen, cached) pair: qlen>1,cached==0 -> fresh prefill;
-#   qlen>1,cached>0 -> single-launch continuation chunk (front window from
-#   state, tail from gmKv); qlen==1,cached>0 -> decode compress (cached=decode_pos).
-#   decode_pos uses ratio*k-1 so (pos+1)%ratio==0 (compress with history).
+# (category, suffix, spec_builder, flags). spec_builder: (ratio) -> list[(qlen, cached)];
+# run_batch classifies: qlen>1,cached==0 -> fresh prefill; qlen>1,cached>0 -> cont
+# chunk; qlen==1,cached>0 -> decode (cached=decode_pos=ratio*k-1, so (pos+1)%ratio==0).
 WORK = [
     # ── PREFILL (single launch) ──
     ("prefill", "single_block", lambda r: [(r, 0)], {}),
@@ -91,21 +79,16 @@ WORK = [
     ("prefill", "two_blocks", lambda r: [(2 * r, 0)], {"c8_quant": True}),
     ("prefill", "mid8", lambda r: [(8 * r, 0)], {}),
     ("prefill", "long16", lambda r: [(16 * r, 0)], {}),
-    # longer block-count progressions (ratio-relative: N blocks for EVERY ratio;
-    # ratio128 -> N*128 tokens, stressing the tiled col-slice path).
+    # ratio-relative: N blocks for every ratio (ratio128 stresses the tiled col-slice path).
     ("prefill", "long32", lambda r: [(32 * r, 0)], {}),
     ("prefill", "long64", lambda r: [(64 * r, 0)], {}),
-    # absolute-token long sequences (ratio-INdependent: N tokens for every ratio;
-    # gives genuine long-token coverage for small ratios -- ratio2/ratio4 get many
-    # blocks, ratio128 stays modest). qlen>=ratio holds for all models (max r=128).
+    # absolute-token sequences (ratio-independent); qlen>=ratio holds for all models (max r=128).
     ("prefill", "tok1024", lambda r: [(1024, 0)], {"c8_quant": True}),
     ("prefill", "tok2048", lambda r: [(2048, 0)], {}),
     ("prefill", "tok4096", lambda r: [(4096, 0)], {}),
     ("prefill", "tok8192", lambda r: [(8192, 0)], {}),
-    # short prefill segments (qlen<ratio): nTotalBlocks=0 path — only spill to state,
-    # no compress block. ratio128: 64/96<128 -> nTotalBlocks=0 (情形 B: chunked-prefill
-    # tail / short prompt). ratio2/4: 64/96>=ratio -> normal prefill (still valid, not
-    # the nTotalBlocks=0 case but exercises the same code path).
+    # short segments (qlen<ratio): nTotalBlocks=0 — spill only, no compress block
+    # (ratio128 hits it; ratio2/4 run normal prefill through the same path).
     ("prefill", "tok64", lambda r: [(64, 0)], {}),
     ("prefill", "tok96", lambda r: [(96, 0)], {"c8_quant": True}),
     ("prefill", "remainder3", lambda r: [(8 * r + 3, 0)], {}),
@@ -113,19 +96,17 @@ WORK = [
     ("prefill", "batch2_mixdiv", lambda r: [(8 * r, 0), (8 * r + 2, 0)], {}),
     ("prefill", "batch3_varrem", lambda r: [(8 * r, 0), (8 * r + 2, 0), (8 * r + 4, 0)], {}),
     # single-launch continuation chunk (cached>0); C∈{r,r+2,4r} all ≥ratio.
-    ("prefill", "chunk_div", lambda r: [(r, r)], {"c8_quant": True}),  # head=0 (case b)
-    ("prefill", "chunk_nondiv", lambda r: [(r, r + 2)], {}),  # head=2 (case c)
+    ("prefill", "chunk_div", lambda r: [(r, r)], {"c8_quant": True}),  # head=0
+    ("prefill", "chunk_nondiv", lambda r: [(r, r + 2)], {}),  # head=2
     ("prefill", "chunk_long", lambda r: [(2 * r, 4 * r)], {}),
-    ("prefill", "chunk_long8", lambda r: [(8 * r, 4 * r)], {}),  # 8 cont blocks from 4*r state
-    # longer continuation chunks (mirror prefill long16/long32; cached>=ratio holds).
-    ("prefill", "chunk_long16", lambda r: [(16 * r, 8 * r)], {}),  # 16 cont blocks from 8*r state
-    ("prefill", "chunk_long32", lambda r: [(32 * r, 16 * r)], {}),  # 32 cont blocks from 16*r state
-    # cont-chunk tail segment: cached=4r (>=ratio), qlen<ratio -> no completed ratio window
-    # -> nTotalBlocks=0 (情形 B: chunked-prefill last segment). ratio128: 64<128 -> nTotalBlocks=0,
-    # only spill tail+pred-window to state. ratio2/4: 64>=ratio -> normal cont-chunk.
+    ("prefill", "chunk_long8", lambda r: [(8 * r, 4 * r)], {}),
+    # longer continuation chunks (cached>=ratio holds).
+    ("prefill", "chunk_long16", lambda r: [(16 * r, 8 * r)], {}),
+    ("prefill", "chunk_long32", lambda r: [(32 * r, 16 * r)], {}),
+    # cont-chunk tail: qlen<ratio -> no completed ratio window -> nTotalBlocks=0
+    # (ratio128 hits it; ratio2/4 run a normal cont-chunk).
     ("prefill", "chunk_tail64", lambda r: [(64, 4 * r)], {}),
     ("prefill", "chunk_plus_pure", lambda r: [(r, r), (2 * r, 0)], {}),
-    # flag variants (rotate / norope / no-ape).
     ("prefill", "rotate", lambda r: [(8 * r, 0)], {"do_rotate": True}),
     ("prefill", "norope", lambda r: [(8 * r, 0)], {"freqs_none": True}),
     ("prefill", "norope_noape", lambda r: [(8 * r, 0)], {"freqs_none": True, "ape_enabled": False}),
@@ -137,15 +118,13 @@ WORK = [
     ("mix", "short_pf_dec2", lambda r: [(r, 0), (1, 4 * r - 1), (1, 6 * r - 1)], {}),
     ("mix", "chunk_pure_dec", lambda r: [(r, r), (2 * r, 0), (1, 6 * r - 1)], {}),
     ("mix", "chunk_dec", lambda r: [(r, r), (1, 6 * r - 1)], {}),
-    # longer mix sequences (long prefill / long cont-chunk + decode step).
-    ("mix", "long_pf_dec1", lambda r: [(64 * r, 0), (1, 6 * r - 1)], {}),  # long prefill + 1 decode
-    ("mix", "long_pf_dec2", lambda r: [(64 * r, 0), (1, 6 * r - 1), (1, 8 * r - 1)], {}),  # + 2nd decode
-    ("mix", "chunk_long_dec", lambda r: [(8 * r, 4 * r), (1, 6 * r - 1)], {}),  # long cont-chunk + decode
-    ("mix", "tok2048_dec", lambda r: [(2048, 0), (1, 6 * r - 1)], {}),  # absolute long prefill + decode
+    ("mix", "long_pf_dec1", lambda r: [(64 * r, 0), (1, 6 * r - 1)], {}),
+    ("mix", "long_pf_dec2", lambda r: [(64 * r, 0), (1, 6 * r - 1), (1, 8 * r - 1)], {}),
+    ("mix", "chunk_long_dec", lambda r: [(8 * r, 4 * r), (1, 6 * r - 1)], {}),
+    ("mix", "tok2048_dec", lambda r: [(2048, 0), (1, 6 * r - 1)], {}),
     ("mix", "tok4096_dec", lambda r: [(4096, 0), (1, 6 * r - 1)], {}),
     ("mix", "tok8192_dec", lambda r: [(8192, 0), (1, 6 * r - 1)], {}),
-    # short prefill (qlen<ratio -> nTotalBlocks=0 for the prefill req) + decode step.
-    # ratio128: prefill 64<128 -> nTotalBlocks=0 (spill only) + decode compress step.
+    # short prefill (qlen<ratio -> nTotalBlocks=0) + decode step.
     ("mix", "short_pf_dec", lambda r: [(64, 0), (1, 6 * r - 1)], {}),
     ("mix", "noape", lambda r: [(4 * r, 0), (1, 6 * r - 1)], {"ape_enabled": False}),
     # ── DECODE (multi-launch state machine -> run_decode_test) ──
@@ -269,7 +248,6 @@ def reference_one_request(
             tail_sc = tail_sc + ape[:remainder]
         state_rows[offset : offset + remainder, :full_dim] = tail_kv
         state_rows[offset : offset + remainder, full_dim:] = tail_sc
-    # compress the cutoff prefix into n_blocks.
     kv = kv_req[:cutoff].unsqueeze(0).unflatten(1, (-1, ratio))
     score = score_req[:cutoff].unsqueeze(0).unflatten(1, (-1, ratio))
     if ape is not None:
@@ -278,8 +256,7 @@ def reference_one_request(
         kv = overlap_transform(kv, ratio, head_dim, 0)
         score = overlap_transform(score, ratio, head_dim, float("-inf"))
     kv = (kv * score.softmax(dim=2)).sum(dim=2)  # [1, nBlocks, head_dim]
-    # Mirror the kernel's bf16 round of the weighted sum before norm (else the
-    # norm sees extra-precision input and outputs drift by 1-2 ulp).
+    # Mirror the kernel's bf16 round before norm (else norm sees extra precision, drifting 1-2 ulp).
     kv = kv.to(test_dtype).float()
     var = kv.pow(2).mean(-1, keepdim=True)
     kv = kv * torch.rsqrt(var + norm_eps)
@@ -295,7 +272,6 @@ def reference_one_request(
     )  # [n_blocks, rope_head_dim//2]
     rope_out = apply_rotary_emb(rope_in.float(), freqs.unsqueeze(0))
     kv = torch.cat([kv[..., :-rope_head_dim].float(), rope_out], dim=-1).to(test_dtype)
-    # rotate (x * 1/sqrt(head_dim)) after rope, before return.
     if do_rotate:
         kv = kv * (head_dim**-0.5)
     return kv.squeeze(0), state_rows  # [n_blocks, head_dim], [2*ratio, 2*full_dim]
@@ -396,8 +372,8 @@ def check_close(name, ref, out, conf, atol=None, rtol=None):
 
 
 def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=None):
-    """Unified single-launch body for the models×work cross-product (mirrors
-    test_attention.py's single body). Classifies each request spec (qlen, cached):
+    """Unified single-launch body for the models×work cross-product. Classifies
+    each request spec (qlen, cached):
       qlen>1, cached==0  -> fresh prefill        (reference_one_request)
       qlen>1, cached>0   -> single-launch continuation chunk (front window from
                             pre-filled state + tail from gmKv; ref over
@@ -429,10 +405,8 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
     cached_lens = [c for _, _, c in ordered]
     for orig, ql, c in ordered:
         if ql > 1:  # prefill / continuation chunk
-            # overlap==1 requires ql>=ratio (bStart-ratio front window underflows otherwise).
-            # overlap==0 allows ql<ratio: a short prefill segment with no completed ratio
-            # window yields nTotalBlocks=0 (only spill to state; kernel guards the empty
-            # norm+rope tail). This covers chunked-prefill tail segments / short prompts.
+            # overlap==1 requires ql>=ratio (the bStart-ratio front window would underflow);
+            # overlap==0 allows ql<ratio: nTotalBlocks=0, spill-only (chunked-prefill tails).
             if overlap:
                 assert ql >= ratio, f"overlap query len {ql} must be >= ratio {ratio}"
             if c > 0:
@@ -440,8 +414,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
         # decode (ql==1) is unconstrained by ratio (single-token compress step).
 
     # 2. build gmKv/score stream + per-request reference inputs.
-    #    fresh: ql tokens. cont: clen=ql chunk tokens AND pred_kv/pred_score of
-    #    length c (kept for the reference's concatenated input). decode: 1 token.
+    #    fresh: ql tokens; cont: ql tokens + c pred rows (ref concatenates); decode: 1.
     torch.set_default_dtype(test_dtype)
     torch.manual_seed(11)
     chunk_kv, chunk_score, pred_kv, pred_score = [], [], [], []
@@ -512,10 +485,8 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
         batch, state_blocks_per_req
     )
     weightedSum = torch.zeros(n_total_blocks, HEAD_DIM, dtype=test_dtype)
-    # freqs table must span the largest rope position = the largest
-    # compress_position (= (c//ratio+j)*ratio for prefill/cont, c+1-ratio for
-    # decode) + a margin. max(c+ql) bounds the prefill positions; max(cached)+2
-    # bounds the decode positions; batched_tokens covers fresh prefill.
+    # freqs must span the largest compress_position: max(c+ql) bounds prefill/cont,
+    # max(cached)+2 bounds decode, batched_tokens covers fresh prefill.
     freqs_end = max(batched_tokens, max(c + ql for _, ql, c in ordered), max(cached_lens) + 2)
     freqs_cis = precompute_freqs_cis(ROPE_HEAD_DIM, freqs_end, ROPE_THETA)
 
@@ -525,8 +496,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
 
     state_flat = state.view(-1, 2 * full_dim)
 
-    # 5. state pre-fill (host, default stream) for continuation chunks + decode reqs.
-    #    Fresh prefill needs none (kernel writes via ssm).
+    # 5. state pre-fill for cont chunks + decode reqs (fresh prefill spills via ssm).
     cont_ref_blocks = {}  # oi -> ref_blocks over cat([pred,chunk])
     for oi, (orig, ql, c) in enumerate(ordered):
         if ql > 1 and c > 0:  # continuation chunk
@@ -547,15 +517,9 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
                 do_rotate=False,
             )
             cont_ref_blocks[oi] = rb
-            # Pre-fill the state window this chunk's blocks will READ (not the spill
-            # st_rows, which is the LAST-window tail written for the NEXT chunk). A
-            # cont-chunk block j has bStart=(c//ratio+j)*ratio; its overlap window
-            # spans abs [bStart-ratio, bStart+ratio) (overlap) or [bStart, bStart+ratio)
-            # (non-overlap). Every abs < c in that window is read from state, so fill
-            # ALL of [fill_lo, c) with the predecessor's RAW per-token [kv | score+ape].
-            # NB: score+ape (not raw score) — the kernel's hasStateRows path assumes
-            # state rows already carry ape (spill baked it in), so gmKv rows are
-            # pre-added and softmax runs with ape=null.
+            # Pre-fill the READ window, not the spill rows (those go to the NEXT chunk):
+            # fill [fill_lo, c) with the predecessor's RAW per-token [kv | score+ape] —
+            # the kernel's hasStateRows path assumes state rows already carry ape.
             bStart_first = (c // ratio) * ratio
             fill_lo = max(0, bStart_first - ratio) if overlap else bStart_first
             for ap in range(fill_lo, c):
@@ -582,10 +546,8 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
                 row[:full_dim] = tk
                 row[full_dim:] = ts
 
-    # 6. state_slot_mapping (indexed by gmKv row, value = request-local abs pos).
-    #    MUST be an NPU tensor: a CPU tensor here caused a 507057 vector-core
-    #    exception at the compressor() launch. The suite's default_device fixture
-    #    makes these factories land on npu:0.
+    # 6. state_slot_mapping (gmKv row -> request-local abs pos). MUST be an NPU tensor:
+    #    a CPU tensor faults (507057) at the compressor() launch.
     state_slot_mapping = torch.zeros(batched_tokens, dtype=torch.int32)
     off = 0
     for oi, (orig, ql, c) in enumerate(ordered):
@@ -600,7 +562,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
                 state_slot_mapping[off + cutoff : off + cutoff + remainder] = torch.arange(
                     cutoff, cutoff + remainder, dtype=torch.int32
                 )
-        elif ql > 1 and c > 0:  # cont chunk spill (mirror L705-716)
+        elif ql > 1 and c > 0:  # cont chunk spill
             abs_end = c + ql
             cutoff = abs_end // ratio * ratio
             spill_begin = cutoff
@@ -616,12 +578,9 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
             state_slot_mapping[off] = c
         off += ql
 
-    # 7. the ONE compressor() launch. Sync first (ssm/state built on default
-    #    stream, compressor reads on runtime.stream — see [[compressor-spill-test-stream-race]]).
-    #    The kernel writes compress_kv through a dim-0 pitched view (one guard row
-    #    of padding per block); the state stride derives from the state cache's
-    #    own dim-0 stride. The comparisons below gather the needed rows directly
-    #    from the pitched kernel buffer.
+    # 7. the ONE compressor() launch. Sync first: ssm/state are built on the default
+    #    stream, compressor reads on runtime.stream. compress_kv is a dim-0 pitched view
+    #    (one guard row per block); comparisons below gather rows from it directly.
     compress_kv_pitch = BLOCK_SIZE * HEAD_DIM + HEAD_DIM
     compress_kv_kernel = torch.zeros(max_blocks * compress_kv_pitch, dtype=test_dtype).as_strided(
         (max_blocks, BLOCK_SIZE, 1, HEAD_DIM), (compress_kv_pitch, HEAD_DIM, HEAD_DIM, 1)
@@ -659,13 +618,8 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
     torch.npu.synchronize()
 
     # 8. per-request reference + compare.
-    # the kernel resolves each slot as a FLAT row id (block * BLOCK_SIZE +
-    # offsetInBlock — see rope_complex_and_cache.h): physical row
-    # (slot//BLOCK_SIZE)*(BLOCK_SIZE+1) + slot%BLOCK_SIZE of the flat 2D view of
-    # the pitched buffer (the dense copy+view gather the baseline used resolves
-    # the same logical (b, t) cell). slot_rows is computed on the host list —
-    # NPU int arithmetic here triggers a torch_npu internal-format UserWarning
-    # the baseline never emits.
+    # slot = flat row id (block*BLOCK_SIZE + offsetInBlock): physical row (slot//BLOCK_SIZE)*(BLOCK_SIZE+1)
+    # + slot%BLOCK_SIZE in the pitched flat view. Host-built (NPU int arithmetic emits a warning).
     slot_rows = torch.tensor(
         [(s // BLOCK_SIZE) * (BLOCK_SIZE + 1) + s % BLOCK_SIZE for s in compress_slot_mapping_l],
         dtype=torch.int64,
@@ -745,8 +699,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
             )
         else:  # decode
             p = c
-            # host-built index (NPU int arithmetic on the index tensor triggers a
-            # torch_npu internal-format UserWarning the baseline never emits)
+            # host-built index (NPU int arithmetic emits a torch_npu warning)
             phys = torch.tensor([state_phys(oi, pp) for pp in range(p + 1)], dtype=torch.int64)
             sr = state_flat[phys]
             ref = reference_decode_compress(
@@ -754,8 +707,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
             )
             if n_b >= 1:  # compress position: 1 block written
                 out = out_all[block_base].to(ref.dtype)  # [head_dim], 1-D (matches ref)
-                # ref is always .float() here (see grid_tolerances) — resolve
-                # the bounds by the grid dtype, not the upcast output's.
+                # ref is always .float() here (see grid_tolerances) — resolve bounds by grid dtype.
                 dec_atol, dec_rtol = grid_tolerances(test_dtype)
                 check_close(
                     f"compress_kv_decode ({name})",
@@ -768,21 +720,17 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
         block_base += n_b
         off += ql
 
-    # Optional debug dump: named by XLITE_DUMP_CKV for post-mortem comparison of
-    # the pitched cache buffer with the reference. Kept unconditional (pytest
-    # reports mismatches itself, so there is no failure-only branch here).
+    # Optional debug dump (XLITE_DUMP_CKV) for post-mortem comparison; unconditional
+    # because pytest reports mismatches itself.
     ckv_dump = os.environ.get("XLITE_DUMP_CKV")
     if ckv_dump:
         compress_kv = torch.zeros(max_blocks, BLOCK_SIZE, 1, HEAD_DIM, dtype=test_dtype)
         compress_kv.copy_(compress_kv_kernel)
         torch.save({"compress_kv": compress_kv.cpu(), "state": state.cpu(), "weightedSum": weightedSum.cpu()}, ckv_dump)
 
-    # 9. C8-mode equivalence (bf16 only): re-run with compress_kv=None — the rope
-    #    tail writes weightedSum in place — then quant_cache_c8 the rows into the
-    #    int8 + fp16 caches. The in-place rows must equal the paged launch's cache
-    #    rows bit-exactly (identical rope math; do_rotate items are excluded
-    #    because the c8 branch deliberately drops the rotate scale), and the
-    #    quantized caches must match reference quantization of those rows.
+    # 9. C8-mode equivalence (bf16 only): re-run with compress_kv=None (the rope tail
+    #    writes weightedSum in place) + quant_cache_c8 into int8/fp16 caches. In-place
+    #    rows must equal the paged rows bit-exactly; do_rotate excluded (c8 drops the scale).
     if flags.get("c8_quant") and test_dtype == torch.bfloat16 and not do_rotate and not freqs_none:
         capacity = max(n_total_blocks, 1)
         ws_c8 = torch.zeros(n_total_blocks, HEAD_DIM, dtype=torch.bfloat16)
@@ -821,8 +769,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
         quant_cache_c8(runtime, ws_c8, compress_slot_mapping, k8_pool, k16_pool, capacity)
         torch.npu.synchronize()
 
-        # The c8 launch re-runs the spill with identical inputs, so state stays
-        # unchanged and the second launch sees the same data as the first.
+        # The c8 launch re-runs the spill with identical inputs, so state is unchanged.
         torch.testing.assert_close(
             ws_c8,
             out_all,
@@ -831,8 +778,7 @@ def run_batch(runtime, name, ratio, overlap, test_dtype, request_specs, flags=No
             msg=f"c8 weightedSum ({name}): in-place rope rows == paged rows",
         )
 
-        # CPU-side index for all reference comparisons below (pools are pulled to
-        # CPU before indexing; NPU indices are not valid on CPU tensors).
+        # CPU-side index (pools are pulled to CPU; NPU indices are invalid on CPU tensors).
         written = compress_slot_mapping.cpu().to(torch.int64)
         k8_pool_cpu = k8_pool.cpu()
         k16_pool_cpu = k16_pool.cpu()
@@ -884,17 +830,9 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
     batch = n_decode_reqs
     torch.set_default_dtype(test_dtype)
     torch.manual_seed(7)
-    # Each decode request has its OWN prefill stream of length ql_b, packed
-    # contiguously into the batched token buffer (query_lens = [ql_b]).
-    # ql_b is a MULTIPLE of ratio (ratio*(4+b)) so the overlap prefill spill
-    # window [ql_b-ratio, ql_b) aligns exactly with the first decode compress's
-    # front half — and so that prefill runs cleanly with cached_lens=0 (the
-    # kernel's prefill overlap path reads prevStart = blockTokStart - ratio
-    # and underflows when cachedLens%ratio!=0, i.e. head!=0; the decode path
-    # handles nonzero cachedLens by reading from state, not gmKv). Different
-    # magnitudes give distinct compress_kv slots; all requests compress in the
-    # same step (concurrent), stressing the cross-core barrier. n_compress>1
-    # runs repeated window slides + repeated compress_kv writes per request.
+    # ql_b = ratio*(4+b): a multiple of ratio, so the overlap spill window [ql_b-ratio,
+    # ql_b) aligns with the first decode compress's front half and prefill runs clean
+    # with cached_lens=0 (prefill overlap underflows when cachedLens%ratio!=0).
     ql_b = [ratio * (4 + b) for b in range(batch)]
     n_pf_blocks = sum(q // ratio for q in ql_b)  # prefill compressed blocks
     kv_list = [(torch.randn(q, full_dim, dtype=torch.float32) / 10).contiguous() for q in ql_b]
@@ -903,8 +841,7 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
     score = torch.cat(score_list, dim=0)
     ape = (torch.randn(ratio, full_dim, dtype=torch.float32) / 10) if ape_enabled else None
     norm_w = torch.randn(HEAD_DIM, dtype=test_dtype) / 10
-    # cached_lens=0 for prefill (see NOTE above); decode steps advance it per
-    # request via cl_d = cur_cached (nonzero — decode path handles it).
+    # cached_lens=0 for prefill; decode steps advance it via cl_d (nonzero, handled).
     cached_lens = torch.zeros(batch, dtype=torch.int32)
     query_start_loc = torch.zeros(batch, dtype=torch.int32)
     acc = 0
@@ -928,12 +865,9 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
     max_ql = max(ql_b)
     freqs_cis = precompute_freqs_cis(ROPE_HEAD_DIM, max_ql + n_steps + ratio, ROPE_THETA)
     weightedSum = torch.zeros(n_pf_blocks, HEAD_DIM, dtype=test_dtype)
-    # state cache: rows indexed by ABSOLUTE token position; each request owns
-    # its own block-table columns covering [0, max_ql + n_steps). Block 0 is
-    # reserved (sentinel). build_paged_state fills the prefill spill mapping
-    # (per-request: overlap last window [ql_b-ratio,ql_b) + tail remainder),
-    # keyed by absolute position — only the PREFILL requests (ql_b) are passed;
-    # decode-step token rows are addressed by absolute pos, not slot mapping.
+    # state rows are indexed by ABSOLUTE token position; block 0 is reserved (sentinel).
+    # build_paged_state fills the prefill spill mapping (prefill reqs only); decode-step
+    # token rows are addressed by absolute pos, not slot mapping.
     max_pos = max_ql + n_steps + ratio
     state_blocks_per_req = max(1, (max_pos + STATE_BLOCK_SIZE - 1) // STATE_BLOCK_SIZE)
     state, state_block_table, state_slot_mapping = build_paged_state(
@@ -978,11 +912,8 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
         blk = 1 + req * state_blocks_per_req + p // STATE_BLOCK_SIZE
         return blk * STATE_BLOCK_SIZE + p % STATE_BLOCK_SIZE
 
-    # per-request running cached_len (advances one per step) and compress
-    # row counter (next compress_kv slot for this request). Each request b owns
-    # a DISTINCT compress_kv slot range [n_pf_blocks + b*n_compress, ...) so
-    # concurrent compresses in one launch (the cross-core barrier case) land
-    # in separate slots — matches the kernel's per-block compress_slot_mapping.
+    # each request owns a DISTINCT compress_kv slot range so concurrent compresses in
+    # one launch (cross-core barrier) land in separate slots.
     cur_cached = list(ql_b)  # post-prefill: cached = ql_b
     next_compress_row = [n_pf_blocks + b * n_compress for b in range(batch)]
     # Each step writes every request's token row at its (request-local) pos;
@@ -990,12 +921,9 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
     for step in range(n_steps):
         tok_kv = (torch.randn(1, full_dim, dtype=torch.float32) / 10).contiguous()
         tok_sc = (torch.randn(1, full_dim, dtype=torch.float32) / 10).contiguous()
-        # shared token stream across requests (each request advances its own
-        # abs position; correctness is per-request by abs position).
-        # pos = the absolute position this step WRITES (= cachedLens passed
-        # to the kernel; kernel writes the token at state row `pos` and
-        # compresses when (pos+1)%ratio==0). cur_cached tracks the next
-        # position to write, starting at ql_b after prefill.
+        # pos = the absolute position this step WRITES (= cachedLens passed to the
+        # kernel; kernel writes the token at state row `pos`, compresses when
+        # (pos+1)%ratio==0). Shared token stream: correctness is per-request.
         pos_list = [cur_cached[b] for b in range(batch)]
         compress_flags = [(p + 1) % ratio == 0 for p in pos_list]
         n_compress_this = sum(compress_flags)
@@ -1070,15 +998,10 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
                     rtol=STRICT_RTOL,
                 )
             else:
-                # reference via reference_decode_compress — the same helper
-                # run_decode_first_window_test uses (handles has_history
-                # true/false). ql_b stays ratio-aligned so prefill runs cleanly
-                # with cached_lens=0; the bStart=0 decode first-window case is
-                # covered by run_decode_first_window_test.
+                # reference_decode_compress handles has_history both ways; the bStart=0
+                # first-window case is covered by run_decode_first_window_test.
                 st_now = state.view(-1, 2 * full_dim)
-                # host-built index (NPU int arithmetic on the index tensor
-                # triggers a torch_npu internal-format UserWarning the
-                # baseline never emits)
+                # host-built index (NPU int arithmetic emits a torch_npu warning)
                 phys = torch.tensor([dstate_row(b, pp) for pp in range(pos + 1)], dtype=torch.int64)
                 sr = st_now[phys]
                 ref = reference_decode_compress(
@@ -1086,9 +1009,7 @@ def run_decode_test(runtime, name, ratio, overlap, test_dtype, ape_enabled=True,
                 )
                 slot = next_compress_row[b]
                 got = compress_kv.view(-1, HEAD_DIM)[slot].float()
-                # ref is always .float() here (see grid_tolerances); the
-                # accumulation order differs from torch's, so 2B rows keep
-                # the loose one-ulp bounds.
+                # ref is always .float() (see grid_tolerances); 2B rows keep the loose bounds.
                 dec_atol, dec_rtol = grid_tolerances(test_dtype)
                 check_close(
                     f"decode compress ({name}) req={b} pos={pos}",
@@ -1157,10 +1078,9 @@ def run_decode_first_window_test(runtime, name, ratio, overlap, test_dtype, ape_
     `ratio-1` tokens to state. Then decode steps run in sequence:
 
     1. pos = ratio-1   — first compress point (bStart = 0, noPredecessor = true,
-       cachedLen = ratio-1 ∈ (0, ratio)). The pre-fix bug: load skipped the front
-       half (noPredecessor) but the pad guard was ``cachedLen == 0`` (false here),
-       leaving the front half as UB residue fed into softmax. Reference uses
-       reference_decode_compress (has_history=false → front padded 0/-inf).
+       cachedLen = ratio-1 ∈ (0, ratio)): the front half is padded, not loaded.
+       Reference uses reference_decode_compress (has_history=false → front
+       padded 0/-inf).
     2. pos = ratio, ratio+1, ..., 2*ratio-2 — non-compress decode steps that fill
        the SECOND compress window's back half [ratio, 2*ratio) with real tokens.
        (A gap here leaves zero state rows in the window — an unrealistic scenario
@@ -1193,18 +1113,16 @@ def run_decode_first_window_test(runtime, name, ratio, overlap, test_dtype, ape_
     compress_positions = torch.zeros(0, dtype=torch.int64)  # prefill: 0 blocks
     freqs_cis = precompute_freqs_cis(ROPE_HEAD_DIM, 2 * ratio, ROPE_THETA)
     weightedSum = torch.zeros(0, HEAD_DIM, dtype=test_dtype)
-    # state + 1-based table + prefill spill mapping. ql_b=ratio-1 < ratio so
-    # cutoff=0: overlap's last-window spill does not apply, only the remainder
-    # [0, ql_b) spills to abs pos 0..ql_b-1 — build_paged_state reproduces this.
+    # ql_b=ratio-1 < ratio so cutoff=0: only the remainder [0, ql_b) spills to abs pos
+    # 0..ql_b-1 — build_paged_state reproduces this.
     max_pos = 2 * ratio
     state_blocks_per_req = max(1, (max_pos + STATE_BLOCK_SIZE - 1) // STATE_BLOCK_SIZE)
     state, state_block_table, state_slot_mapping = build_paged_state(
         full_dim, batch, max_pos, ql_b, [ql_b], ratio, overlap
     )
-    # state_slot_mapping (and the other int control tensors above) are built on
-    # the default NPU stream, but compressor launches on runtime.stream. Without a
-    # sync the kernel reads a stale/unmapped mapping: rows collapse to slot 0
-    # (last-writer-wins, a false "spill bug") or the vector core faults (507035).
+    # control tensors are built on the default NPU stream; compressor launches on
+    # runtime.stream. Without a sync the kernel reads stale/unmapped rows (collapse to
+    # slot 0, a false "spill bug") or the vector core faults (507035).
     torch.npu.synchronize()
     compressor(
         runtime,
@@ -1306,8 +1224,7 @@ def run_decode_first_window_test(runtime, name, ratio, overlap, test_dtype, ape_
         check_token_state(pos, tok_kv, tok_sc)
         if not compress:
             return
-        # reference over state (now includes the decode token at pos, written
-        # by compressor_decode_token_state in this launch).
+        # state now includes the decode token at pos (written in this launch).
         sr = torch.stack([st[dstate_row(0, p)] for p in range(pos + 1)])
         ref = reference_decode_compress(
             sr, norm_w, freqs_cis, ratio, overlap, HEAD_DIM, ROPE_HEAD_DIM, NORM_EPS, test_dtype, pos
@@ -1327,9 +1244,8 @@ def run_decode_first_window_test(runtime, name, ratio, overlap, test_dtype, ape_
             rtol=fw_rtol,
         )
 
-    # ---- #1: verify prefill spill BEFORE any decode (state[0..ql_b-1] ==
-    # [kv|score+ape]). Done first so a wrong spill cannot make ref and got
-    # agree on garbage (false PASS) downstream. ----
+    # verify the prefill spill BEFORE any decode: a wrong spill would make ref and got
+    # agree on garbage downstream (false PASS).
     for k in range(ql_b):
         exp_kv = kv[k]
         exp_sc = score[k] + (ape[k] if ape is not None else 0)
@@ -1353,9 +1269,7 @@ def run_decode_first_window_test(runtime, name, ratio, overlap, test_dtype, ape_
 
     # ---- step 1: first compress, pos=ratio-1 (bStart=0, noPredecessor) ----
     decode_step(ratio - 1, compress=True, slot=0)
-    # ---- step 2: non-compress steps fill the second compress window's back
-    # half [ratio, 2*ratio) with real tokens (pos=ratio..2*ratio-2), so the
-    # second compress reads a fully-populated window (no zero/gap rows). ----
+    # ---- step 2: fill the second window's back half [ratio, 2*ratio) with real tokens ----
     for fill_pos in range(ratio, 2 * ratio - 1):
         decode_step(fill_pos, compress=False, slot=0)
     # ---- step 3: second compress, pos=2*ratio-1 (bStart=ratio, has_history) ----
@@ -1366,8 +1280,8 @@ def run_ring_state_wrap_test(runtime, name, ratio, overlap, test_dtype):
     """Ring state cache (maxStateBlocks==1, one page per request) + decode at
     pos >= STATE_BLOCK_SIZE: covers the state_block_id wraparound fix.
 
-    With a single page per request, the old slot/stateBlockSize column would
-    index past this request's page into the next request's (OOB). batch=2 makes
+    With a single page per request, a slot/stateBlockSize column past the page
+    end indexes into the next request's (OOB). batch=2 makes
     a cross-request write detectable: pre-fill each page with a distinct
     sentinel, decode both requests at pos=128 (the block-size boundary), and
     assert each token lands in its OWN page (row 0) — not the neighbor's.
@@ -1454,9 +1368,8 @@ def run_ring_state_wrap_test(runtime, name, ratio, overlap, test_dtype):
     assert not torch.allclose(st[b2r0], exp0, atol=STRICT_ATOL, rtol=STRICT_RTOL), (
         f"ring-wrap ({name}) cross-contamination: req0 token clobbered req1's page"
     )
-    # sentinel row 1 unchanged — only row 0 was written. Sentinels are fp32
-    # (state is always fp32), distinct per page so a cross-page miswrite is
-    # detectable here too.
+    # sentinel row 1 unchanged (only row 0 written); distinct per page, so cross-page
+    # miswrites are detectable here too.
     torch.testing.assert_close(
         st[b1r0 + 1].cpu(),
         torch.full((2 * full_dim,), 1001.0, dtype=torch.float32, device="cpu"),
@@ -1478,21 +1391,15 @@ def test_compressor_compresskv_fp32_contract(runtime):
 
     The kernel instantiation follows compress_kv.dtype and its write side
     (dtype conversion + the head_dim*sizeof(Dtype) row write-back) treats BOTH
-    weighted_sum and compress_kv as that dtype. Before the fix the host pinned
-    weighted_sum to bf16/fp16 while still dispatching the fp32 instantiation:
-    the 4B-element write-back crossed the 2B weighted_sum rows (total footprint
-    2x the allocation), and the float conversion stages emitted nothing. Now
-    fp32 pairs with an fp32 weighted_sum.
+    weighted_sum and compress_kv as that dtype; a 4B write-back crossing 2B
+    weighted_sum rows silently corrupts them, so mismatched pairings must be
+    rejected at the host.
 
-    Case 1 (positive, the original-defect shape): one ratio-2 fresh-prefill
-    block — n_total_blocks=1, the single row whose write-back crossed its own
-    boundary pre-fix — run fully in fp32 and compare the compress_kv row
-    against the torch reference (weighted-sum + RMSNorm + rotary).
-    Case 2 (negative): the mismatched pairings must be rejected at the host
-    before any launch (no device touch; the stream stays usable): fp32
-    compress_kv + bf16 weighted_sum — the original defect combo — and the
-    cross-2B pairing fp16 compress_kv + bf16 weighted_sum, which the old
-    check let through while the kernel silently misread the rows.
+    Case 1 (positive): one ratio-2 fresh-prefill block (n_total_blocks=1) run
+    fully in fp32, compared against the torch reference (weighted-sum + RMSNorm
+    + rotary).
+    Case 2 (negative): fp32 or fp16 compress_kv + bf16 weighted_sum rejected
+    before any launch (no device touch; the stream stays usable).
     """
     ratio, overlap = 2, 0
     full_dim = (1 + overlap) * HEAD_DIM
@@ -1505,9 +1412,8 @@ def test_compressor_compresskv_fp32_contract(runtime):
         weighted_sum = torch.zeros(1, HEAD_DIM, dtype=torch.float32)
         query_start_loc = torch.zeros(1, dtype=torch.int32)
         query_lens = torch.tensor([ratio], dtype=torch.int32)
-        # cached_lens must be a real tensor (zeros = fresh prefill): the kernel's
-        # compress pass reads cachedLens[b] unconditionally, so a None faults
-        # (scalar GM read at address 0) — pre-existing, unrelated to this path.
+        # cached_lens must be a real tensor (zeros = fresh prefill): the compress pass
+        # reads cachedLens[b] unconditionally, so None faults (GM read at address 0).
         cached_lens = torch.zeros(1, dtype=torch.int32)
         compress_positions = torch.zeros(1, dtype=torch.int64)
         compress_slot_mapping = torch.zeros(1, dtype=torch.int32)
@@ -1569,9 +1475,7 @@ def test_compressor_compresskv_fp32_contract(runtime):
 
     # Case 2: mismatched pairings must be rejected at the host (no launch).
     for bad in (
-        # fp32 compress_kv + bf16 weighted_sum: the original defect combo.
         dict(compress_kv=compress_kv_fp32, weighted_sum=weighted_sum_bf16),
-        # fp16 compress_kv + bf16 weighted_sum: silently misread pre-fix.
         dict(compress_kv=compress_kv_fp16, weighted_sum=weighted_sum_bf16),
     ):
         with pytest.raises(
@@ -1580,8 +1484,7 @@ def test_compressor_compresskv_fp32_contract(runtime):
         ):
             compressor(runtime, kv, score, ape=ape, norm=norm_w, freqs=freqs_cis, **{**common, **bad})
 
-    # Stream health after the contract guards: the positive launch still
-    # matches (the guards throw host-side, before any launch).
+    # Stream health after the contract guards (they throw host-side, before any launch).
     compressor(
         runtime,
         kv,

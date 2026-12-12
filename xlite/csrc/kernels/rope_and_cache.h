@@ -10,11 +10,10 @@
 #define HEAD_SIZE_64 64
 #define HEAD_SIZE_128 128
 
-// Kernel contributed by the Xiaoyi team; see "XY-Serve: End-to-End Versatile
-// Production Serving for Dynamic LLM Workloads" [ASPLOS 2026].
-// Rotate x (staged in local_buf as Dtype) against the fp32 cos/sin buffers and
-// leave the fp32 result in local_fp32_buf. COSSIN_FP32=true leaves the single
-// final fp32->Dtype rounding to the caller (after its fp32 scale step);
+// See "XY-Serve" [ASPLOS 2026] for the original kernel design. Rotate x
+// (staged in local_buf as Dtype) against the fp32 cos/sin buffers and
+// leave the fp32 result in local_fp32_buf. COSSIN_FP32=true leaves the
+// single final fp32->Dtype rounding to the caller (after its fp32 scale step);
 // COSSIN_FP32=false [LEGACY, bf16 only] emulates torch_npu per-op bf16 rounding
 // via an intermediate round-trip and rounds the result to local_buf.
 template <typename Dtype, bool COSSIN_FP32>
@@ -30,10 +29,9 @@ __aicore__ inline void calc_cossin_cast(
 {
     uint64_t calc_size = n_head * head_size;
     uint64_t head_stride = DIV_ROUND_UP(head_size * sizeof(float), BLOCK_SIZE);
-    // Repeat envelope: each Cast below covers full VECTOR_MAX_NUM_OF_FP32-lane
-    // repeats, so the Level-2 counts take repeat * lanes (block-rounded, not
-    // the exact element count); envelope tails refresh stale UB lanes by
-    // design.
+    // Repeat envelope: each Cast below covers full 64-lane repeats
+    // (block-rounded, not the exact count); envelope tails refresh stale UB
+    // lanes by design.
     uint32_t calc_count = (uint32_t)DIV_ROUND_UP(calc_size * sizeof(float), VECTOR_MAX_BYTESIZE) *
                           VECTOR_MAX_NUM_OF_FP32;
     // Doc value of the entry-pinned full register for the Level-0
@@ -44,11 +42,10 @@ __aicore__ inline void calc_cossin_cast(
     SetFlag<HardEvent::MTE2_V>(event_id);
     WaitFlag<HardEvent::MTE2_V>(event_id);
 
-    // Inlined ConvertInput semantics: fp16/bf16 are both no-rounding upcasts
-    // with canonical strides, so a single CAST_NONE call covers both. Level-0
-    // isSetMask=false: calc_count is an exact repeat envelope, so the pinned
-    // full mask + repeat covers the identical lanes without the count form's
-    // per-call mask dance.
+    // Inlined ConvertInput semantics: fp16/bf16 are both no-rounding
+    // upcasts, so a single CAST_NONE call covers both; calc_count is an
+    // exact repeat envelope, so Level-0 isSetMask=false with the pinned
+    // full mask + repeat covers the identical lanes.
     Cast<float, Dtype, false>(local_fp32_buf, local_buf, RoundMode::CAST_NONE, fullMask,
                               (uint8_t)(calc_count / VECTOR_MAX_NUM_OF_FP32),
                               UnaryRepeatParams(1, 1, 8, 4));
@@ -56,10 +53,8 @@ __aicore__ inline void calc_cossin_cast(
 
     if (pos_dim > 1) {
         // The mrope lane masks are sparse bit patterns that cannot fold into
-        // Level-2 counts: Level-0 forms (mask[0] = lo, mask[1] = hi). Each mask
-        // group runs isSetMask=false under one pin of its window (the value the
-        // mask argument still documents) instead of every call re-emitting
-        // set_vector_mask(mask[1], mask[0]).
+        // Level-2 counts: each mask group runs isSetMask=false under one pin of
+        // its window (mask[0]=lo, mask[1]=hi).
         uint64_t maskHw[2] = {mrope_mask_h + mrope_mask_w, 0};
         uint64_t maskH[2] = {mrope_mask_h, 0};
         uint64_t maskW[2] = {mrope_mask_w, 0};
@@ -82,10 +77,9 @@ __aicore__ inline void calc_cossin_cast(
                           BinaryRepeatParams{1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
 
-        // The UB->UB DataCopy lowers to copy_ubuf_to_ubuf on the vector pipe,
-        // which reads the mask register: restore the full window before the
-        // shift copies (the CCE original pinned full around them) so no lane
-        // is dropped, and leave it full for the pair-math chain below.
+        // UB->UB DataCopy lowers to copy_ubuf_to_ubuf on the vector pipe, which
+        // reads the mask register: restore the full window before the shift
+        // copies so no lane is dropped, and leave it full for the pair math.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         DataCopy(sin_fp32_buf[embed_dim], sin_fp32_buf,
                  DataCopyParams(1, DIV_ROUND_UP(embed_dim * sizeof(float), BLOCK_SIZE), 1, 1));
@@ -94,14 +88,10 @@ __aicore__ inline void calc_cossin_cast(
         PipeBarrier<PIPE_V>();
     }
     if (rot_dim == HEAD_SIZE_128) {
-        // q * sin (q : numHeads * headDim  sin: 1 * headDim (headDim = 128)).
-        // In fp32 the sin operand is headDim(128) * 4 B = 512 B, twice
-        // VECTOR_MAX_BYTESIZE (256 B), so the product runs as two consecutive
-        // instructions; both write the same dst, with a dst block stride of
-        // 512 / 32 (one datablock = 32 B) = 16.
-        // The head_stride row pitch and the src1RepStride=0 table broadcast are
-        // not expressible with Level-2 canonical strides: Level-0 forms reading
-        // the full window pinned above.
+        // q * sin. In fp32 the sin operand is 512 B, twice VECTOR_MAX_BYTESIZE: the product
+        // runs as two instructions writing the same dst (dst block stride 16). head_stride
+        // pitch and src1RepStride=0 broadcast need Level-0 (not expressible with Level-2
+        // canonical strides).
         Mul<float, false>(
             calc_fp32_buf, local_fp32_buf, sin_fp32_buf, fullMask, (uint8_t)n_head,
             BinaryRepeatParams{1, 1, 1, (uint8_t)head_stride, (uint8_t)head_stride, 0});
@@ -243,11 +233,10 @@ __aicore__ inline void calc_cossin(
         PipeBarrier<PIPE_V>();
     }
 
-    // Masks: the products cover the full row for rot_dim 128 (128 fp16 lanes)
-    // and the low 64 lanes for rot_dim 64; the half-rotation writes only the
-    // first embed_dim lanes. Folded into the Level-0 masks below; each mask
-    // group is pinned once and read isSetMask=false, with the trailing restore
-    // returning the full window for the caller's next vector op.
+    // Masks: the products cover the full row (rot 128) or the low 64
+    // lanes (rot 64); the half-rotation writes only the first embed_dim
+    // lanes. Each mask group is pinned once and read isSetMask=false; the
+    // trailing restore returns the full window.
     uint64_t mulMask[2] = {(uint64_t)-1, rot_dim == HEAD_SIZE_128 ? (uint64_t)-1 : 0};
     uint64_t rotMask[2] = {rot_dim == HEAD_SIZE_128 ? (uint64_t)-1 : 0x00000000FFFFFFFFull, 0};
 
@@ -278,11 +267,10 @@ __aicore__ inline void calc_cossin(
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 }
 
-// COSSIN_FP32: the cossin cache is fp32 (checked from the tensor on host);
-// cos/sin are staged GM->UB directly with no cast, rotation runs in fp32 and
-// takes a single final rounding back to Dtype. COSSIN_FP32=false is the
-// legacy model-dtype cache path (bf16 round-trip emulation / fp16 direct
-// math). TODO(deprecate-isFp32): remove the false paths.
+// COSSIN_FP32: the cossin cache is fp32 (checked from the tensor on host); cos/sin are
+// staged GM->UB directly with no cast, rotation runs in fp32 and takes a single final
+// rounding back to Dtype. COSSIN_FP32=false is the legacy model-dtype cache path (bf16
+// round-trip emulation / fp16 direct math). TODO(deprecate-isFp32): remove the false paths.
 template <typename Dtype, bool COSSIN_FP32>
 __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR key, GM_ADDR value,
                                       GM_ADDR cos_sin_cache, GM_ADDR key_cache, GM_ADDR value_cache,
@@ -295,12 +283,10 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                                       uint64_t mrope_mask_w)
 {
     SetAtomicNone();
-    // The raw mask init pins the mask mode to norm up front so the Level-0
-    // calls below (whose SetMask only writes the mask value) can never
-    // inherit a residual count mode left by an earlier kernel on the same
-    // core. Every other vector op is a Level-0/Level-2 API that sets and
-    // restores its own mask; the in-loop mask programming is folded into the
-    // Level-0 mask arguments.
+    // Pin norm mode up front: the Level-0 calls below (whose SetMask
+    // writes only the mask value) must not inherit a residual count mode
+    // from an earlier kernel on this core; every other vector op sets and
+    // restores its own mask.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     // Doc value of the entry-pinned full register for the Level-0
@@ -394,10 +380,9 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
 
     uint32_t calcbuf_start = ROUND_UP(cossin_start, BLOCK_SIZE);
     if constexpr (COSSIN_FP32 || std::is_same_v<Dtype, bfloat16_t>) {
-        // fp32 rotation pipeline: legacy bf16 round-trip emulation, or any
-        // Dtype with a fp32 cossin cache. The fp32 cos/sin rows are the direct
-        // GM staging targets in fp32 mode, else the vconv targets of the
-        // staged Dtype rows.
+        // fp32 rotation pipeline: legacy bf16 round-trip emulation, or any Dtype
+        // with a fp32 cossin cache. The fp32 cos/sin rows are the direct GM
+        // staging targets in fp32 mode, else the vconv targets.
         uint32_t q_fp32_blocksize = ROUND_UP(q_size * sizeof(float), BLOCK_SIZE);
         uint32_t kv_fp32_blocksize = ROUND_UP(kv_size * sizeof(float), BLOCK_SIZE);
         uint32_t cossin_fp32_blocksize = ROUND_UP(rot_dim * sizeof(float), BLOCK_SIZE);
@@ -424,8 +409,9 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
             calcbuf_start += ubuf_num * kv_fp32_blocksize;
         }
 
-        // T-row cos/sin; ubuf_num continues into the mrope rows below (do NOT reset it there — that
-        // would alias mrope onto cos/sin and the merge would zero the h/w lanes)
+        // T-row cos/sin; ubuf_num continues into the mrope rows below (do NOT
+        // reset it there — that would alias mrope onto cos/sin and the merge
+        // would zero the h/w lanes)
         {
             int ubuf_num = 0;
             cosFp32Ub[0] = reinterpret_cast<__ubuf__ float *>(calcbuf_start +
@@ -712,13 +698,10 @@ __aicore__ inline void rope_and_cache(GM_ADDR positions, GM_ADDR query, GM_ADDR 
                     UbView(cosFp32MropeWUb[event_id], cossinF32Elems), embed_dim, rot_dim, event_id,
                     num_kv_heads, head_size, pos_dim, mrope_mask_h, mrope_mask_w, kvParams);
                 if constexpr (COSSIN_FP32) {
-                    // Single final rounding of the rotated key, ConvertOutput
-                    // semantics kept inline: fp32->fp16 CAST_NONE, fp32->bf16
-                    // CAST_RINT - the same round-to-nearest-even (CANN RoundMode
-                    // doc); the spelling split exists because dav_c220 implements
-                    // CAST_NONE only for the f32->fp16 pair. Level-0 repeats keep
-                    // the envelope under the pinned full mask (calc_cossin_cast
-                    // restores it on exit).
+                    // Single final rounding of the rotated key: fp32->fp16 CAST_NONE,
+                    // fp32->bf16 CAST_RINT (same round-to-nearest-even; dav_c220 implements
+                    // CAST_NONE only for f32->fp16); Level-0 repeats keep the envelope
+                    // under the pinned full mask.
                     if constexpr (std::is_same_v<Dtype, float16_t>) {
                         Cast<Dtype, float, false>(
                             UbView(keyDtypeUb[event_id], kvElems),

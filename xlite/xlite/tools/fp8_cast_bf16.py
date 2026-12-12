@@ -33,27 +33,20 @@ def weight_dequant_preblock(weight: torch.Tensor, scale: torch.Tensor, block_siz
     Raises:
         AssertionError: If `scale` dimensions do not align with `weight` shape after scaling.
     """
-    # Get the original dimensions of weight
     M, N = weight.shape
 
-    # Compute the effective block dimensions for scale
     scale_m, scale_n = scale.shape
     assert scale_m == (M + block_size - 1) // block_size, "Mismatch in scale rows and weight rows."
     assert scale_n == (N + block_size - 1) // block_size, "Mismatch in scale columns and weight columns."
 
-    # Convert weight to float32 for calculations
     weight = weight.to(torch.float32)
 
-    # Expand scale to match the weight tensor's shape
     scale_expanded = scale.repeat_interleave(block_size, dim=0).repeat_interleave(block_size, dim=1)
 
-    # Trim scale_expanded to match weight's shape if necessary
     scale_expanded = scale_expanded[:M, :N]
 
-    # Perform element-wise multiplication
     dequantized_weight = weight * scale_expanded
 
-    # Convert the output to the default dtype
     dequantized_weight = dequantized_weight.to(torch.get_default_dtype())
 
     return dequantized_weight
@@ -90,7 +83,6 @@ def main(fp8_path, bf16_path):
     loaded_files = {}
     fp8_weight_names = []
 
-    # Helper function to get tensor from the correct file
     def get_tensor(tensor_name):
         """
         Retrieves a tensor from the cached safetensor files or loads it from disk if not cached.
@@ -124,7 +116,6 @@ def main(fp8_path, bf16_path):
             elif weight.element_size() == 1:  # FP8 weight
                 scale_inv_name = f"{weight_name}_scale_inv"
                 try:
-                    # Get scale_inv from the correct file
                     scale_inv = get_tensor(scale_inv_name)
                     fp8_weight_names.append(weight_name)
                     new_state_dict[weight_name] = weight_dequant_preblock(weight, scale_inv)
@@ -146,7 +137,6 @@ def main(fp8_path, bf16_path):
         new_file_path = os.path.join(bf16_path, os.path.basename(file_path))
         shutil.copyfile(file_path, new_file_path)
 
-    # Update model index
     new_model_index_file = os.path.join(bf16_path, "model.safetensors.index.json")
     for weight_name in fp8_weight_names:
         scale_inv_name = f"{weight_name}_scale_inv"

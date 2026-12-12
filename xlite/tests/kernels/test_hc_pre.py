@@ -104,7 +104,7 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
 
     # ---- xlite host-op chain (same order as ForwardHcPre) ----
     x_flat = x_3d.reshape(n, hc_dim).contiguous()  # bf16
-    x_norm = torch.empty(n, hc_dim, dtype=torch.float32)  # fp32, now that norm.h supports it
+    x_norm = torch.empty(n, hc_dim, dtype=torch.float32)  # fp32 (rmsnorm bf16-in -> fp32-out)
     mixes = torch.empty(n, MIX_HC, dtype=torch.float32)
     post = torch.empty(n, HC_MULT, dtype=torch.float32)
     comb = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)

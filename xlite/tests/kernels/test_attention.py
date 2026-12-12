@@ -60,20 +60,14 @@ WORK = [
 
 # Per-dtype (atol, rtol) for the assert_close below.
 #
-# QK/SV GEMMs accumulate in fp32 but round scores, probabilities, and the
-# output to the test dtype, so xlite's MMAD accumulation order and torch's
-# matmul can round a dominant QK score to adjacent dtype values. One such
-# flip rescales that token's softmax weights by up to exp(1 ULP of the
-# score) (~1.28 for a bf16 score in [32, 64), where unscaled RMS-normed
-# inputs put the top scores of long contexts), moving the whole token row
-# by O(0.1). Measured against an fp64 reference, the two implementations
-# are statistically indistinguishable: identical max-abs / max-ULP error
-# per config, and at the rare large-diff elements either side can be the
-# more accurate one. Elementwise bit-agreement is therefore not a
-# well-posed expectation; size the tolerance to the dtype's score-rounding
-# noise instead (observed mutual diffs stay below ~0.12 for bf16 and ~0.002
-# for fp16, i.e. under half of these bounds; decode workloads match
-# bitwise).
+# QK/SV GEMMs accumulate in fp32 but round scores, probabilities, and the output to the
+# test dtype, so xlite's MMAD accumulation order and torch's matmul can round a dominant
+# QK score to adjacent values; one flip rescales that token's softmax weights by up to
+# exp(1 ULP of the score) (~1.28 for a bf16 score in [32, 64), where unscaled RMS-normed
+# inputs put long-context top scores), moving the whole row by O(0.1). Against an fp64
+# reference the two implementations are statistically indistinguishable, so elementwise
+# bit-agreement is not well-posed; size the tolerance to the score-rounding noise
+# (measured mutual diffs stay below ~0.12 bf16 / ~0.002 fp16; decode matches bitwise).
 ATTENTION_TOLERANCE = {
     torch.float16: (1e-2, 1e-2),
     torch.bfloat16: (0.25, 0.25),
@@ -81,9 +75,7 @@ ATTENTION_TOLERANCE = {
 
 
 def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE: int) -> int:
-    """
-    计算 (query_lens[i] + cached_lens[i]) 列表中最大元素，向上整除 BLOCK_SIZE 后的块数。
-    """
+    """Number of BLOCK_SIZE blocks covering max(query_lens[i] + cached_lens[i])."""
     query_lens = list(query_lens)
     cached_lens = list(cached_lens)
     max_sum = max(a + b for a, b in zip(query_lens, cached_lens))
@@ -91,7 +83,6 @@ def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE
 
 
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    # normalize over the last dimension by root-mean-square
     rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
     return x / rms
 
@@ -116,7 +107,7 @@ def check_attention(
     k_cache = torch.randn(batch, max_seq_len, n_kv_heads, head_dim, dtype=test_dtype)
     v_cache = torch.randn(batch, max_seq_len, n_kv_heads, head_dim, dtype=test_dtype)
 
-    # apply RMS-norm over head_dim for k and v caches
+    # RMS-norm all inputs so score magnitudes stay in the range the tolerances assume
     qkv_standard = rms_norm_last_dim(qkv_standard).view(total_query_len, out_features)
     k_cache = rms_norm_last_dim(k_cache)
     v_cache = rms_norm_last_dim(v_cache)
@@ -125,7 +116,7 @@ def check_attention(
     for i in range(batch):
         query_len = query_len_list[i]
         cached_len = cached_lens_list[i]
-        # 生成目标掩码：当列索引 >= cached_len + 行索引 时为 -inf，其余为 0
+        # causal mask: -inf where col > cached_len + row, else 0
         cols = torch.arange(query_len + cached_len).unsqueeze(0)
         rows = torch.arange(query_len).unsqueeze(1)
         mask = torch.where(cols > cached_len + rows, float("-inf"), 0.0).to(test_dtype)
@@ -157,25 +148,20 @@ def check_attention(
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # slice this sample's flat qkv from concatenated qkv_standard
         qkv_chunk = qkv_standard[offset : offset + qlen]
         offset += qlen
 
-        # split features (q,k,v) along feature dim
         q_chunk, k_chunk, v_chunk = qkv_chunk.split(
             [n_heads * head_dim, n_kv_heads * head_dim, n_kv_heads * head_dim], dim=1
         )
 
-        # reshape to per-sample tensors
         q_chunk = q_chunk.view(1, qlen, n_heads, head_dim)
         k_chunk = k_chunk.view(1, qlen, n_kv_heads, head_dim)
         v_chunk = v_chunk.view(1, qlen, n_kv_heads, head_dim)
 
-        # write into cache at the sample's cached_len offset
         k_cache[i : i + 1, clen : clen + qlen] = k_chunk
         v_cache[i : i + 1, clen : clen + qlen] = v_chunk
 
-        # read keys/values for this sample (cached + current)
         keys = k_cache[i : i + 1, : clen + qlen]
         values = v_cache[i : i + 1, : clen + qlen]
 
@@ -185,7 +171,6 @@ def check_attention(
         # compute scores [1, n_heads, qlen, qlen+clen]
         scores = torch.matmul(q_chunk.transpose(1, 2), keys.permute(0, 2, 3, 1))
 
-        # add per-sample mask if present
         if masks is not None:
             scores = scores + masks[i].unsqueeze(0).unsqueeze(1)
 
@@ -203,16 +188,14 @@ def check_attention(
     )
 
     for i in range(batch):
-        # per-sample start and lengths
         start = sum(query_len_list[:i])
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # extract this sample's k/v and reshape
         current_k = k_xlite_all[start : start + qlen].view(1, qlen, n_kv_heads, head_dim)
         current_v = v_xlite_all[start : start + qlen].view(1, qlen, n_kv_heads, head_dim)
 
-        # also copy existing cached KV (from k_cache/v_cache) before current tokens
+        # stage the cached prefix too, so the paged copy covers [0, clen + qlen)
         cached_k_part = (
             k_cache[i : i + 1, :clen] if clen > 0 else torch.empty(1, 0, n_kv_heads, head_dim, dtype=test_dtype)
         )

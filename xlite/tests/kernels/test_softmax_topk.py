@@ -24,23 +24,14 @@ from xlite._C import softmax_topk
 TOPK = 8
 N_TOKENS = 8
 
-# SelectTopK pads the candidate count up to 4 * SORT_BLOCK_SIZE (128) and always runs
-# vmrgsort4's fixed 4-way merge, so n_routed_experts below 128 exercises the padded path
-# (InitSortTail + PadCalcTail). 64 is the critical case: CalcSoftmax() runs only
-# DIV_ROUND_UP(64, VECTOR_MAX_NUM_OF_FP32=64) = 1 repeat, i.e. it writes lanes [0,64) and
-# never touches the [64,128) padding, so those lanes MUST be re-pinned to FLOAT_MIN per
-# token or vmrgsort4 merges uninitialised garbage into the top-K. (96 would cover its own
-# padding -- DIV_ROUND_UP(96,64) = 2 repeats writes all 128 lanes -- but it is not
-# expressible here: the routing bitmap is carried as int64, while the kernel strides GM by
-# n_routed_experts/32 uint32 = 12 bytes per token. See test_sqrtsoftplus_hash_topk.py, which
-# uses an int32 carrier and therefore does cover 96.)
-#
-# Above 128 candidates SelectTopK() must also fold the leftover sort blocks into the
-# merge: vmrgsort4 handles at most 4 * SORT_BLOCK_SIZE candidates per call. 192 exercises
-# a two-block tail, 256 a four-block one; without the tail loop the top-K is picked from
-# the first 128 candidates only, which silently mis-routes most tokens of a 256-expert
-# softmax model (measured: 32/32 tokens wrong at 256, 31/32 at 192). 512 covers the
-# Qwen3.8-Max generation (512 experts, same qwen3_5_moe path).
+# SelectTopK pads candidates up to 4*SORT_BLOCK_SIZE (128) and always runs vmrgsort4's
+# fixed 4-way merge. 64 is the critical sub-128 case: CalcSoftmax() writes only lanes
+# [0,64) (1 repeat), so the [64,128) padding MUST be re-pinned to FLOAT_MIN per token or
+# the merge picks up garbage. 96 is not expressible here (int64 bitmap carrier vs the
+# kernel's n_routed_experts/32 uint32 stride; test_sqrtsoftplus_hash_topk.py covers it).
+# Above 128, the leftover sort blocks must fold into the merge (vmrgsort4 handles at most
+# 4*SORT_BLOCK_SIZE per call): 192 = two-block tail, 256 = four-block (without the tail
+# loop, top-K comes from the first 128 candidates only). 512 = Qwen3.8-Max.
 EXPERT_COUNTS = [64, 128, 192, 256, 512]
 
 
@@ -51,10 +42,9 @@ def dtype_id(dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=dtype_id)
 @pytest.mark.parametrize("n_routed_experts", EXPERT_COUNTS, ids=lambda x: f"experts{x}")
 def test_softmax_topk(runtime, n_routed_experts, dtype):
-    # BIT1 routing bitmap, carried on the torch side as int64: one bit per expert,
-    # 64 experts per word. The kernel strides GM by n_routed_experts/32 uint32 and DMAs
-    # exactly n_routed_experts/8 bytes per token, which is a whole number of int64 words
-    # precisely when n_routed_experts is a multiple of 64 -- hence EXPERT_COUNTS above.
+    # BIT1 routing bitmap, carried on the torch side as int64 (64 experts per word). The
+    # kernel strides GM by n_routed_experts/32 uint32 and DMAs n_routed_experts/8 bytes
+    # per token — a whole number of int64 words only when n_routed_experts % 64 == 0.
     n_indices_map = int(n_routed_experts / 64)
 
     scores = torch.randn(N_TOKENS, n_routed_experts, dtype=dtype)
@@ -88,10 +78,9 @@ def test_softmax_topk(runtime, n_routed_experts, dtype):
     softmax_topk(runtime, scores, indices, xlite_weights_out, xlite_indices_out, TOPK, True)
     torch.npu.synchronize()
 
-    # The kernel computes softmax entirely in fp32 and only rounds at the output DMA,
-    # whereas the reference above rounds through `dtype` at every step. For bf16 that
-    # leaves ~2 ulp of legitimate divergence on normalised weights (~0.125 each), so a
-    # single 1e-5 tolerance would flag pre-existing rounding rather than a real defect.
+    # The kernel computes softmax in fp32 and rounds once at the output DMA; the
+    # reference rounds through `dtype` at every step, so bf16 legitimately diverges
+    # ~2 ulp on normalised weights — 1e-5 there would flag rounding, not a defect.
     w_atol = 1e-5 if dtype == torch.float32 else 4e-3
     tag = f"experts={n_routed_experts}, dtype={dtype}"
     torch.testing.assert_close(standard_indices_out, xlite_indices_out, atol=0, rtol=0, msg=f"indices mismatch ({tag})")

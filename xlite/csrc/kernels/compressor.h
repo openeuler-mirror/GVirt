@@ -6,21 +6,19 @@
  * FITNESS FOR A PARTICULAR PURPOSE.
  * ===============================================================================
  *
- * DeepSeek-V4 KV Compressor fused kernel (multi-batch). Mirrors deepseek_v4.py
- * Compressor.forward after wkv/wgate GEMMs: overlap_transform + softmax-gated
- * weighted sum + RMSNorm + rotary + compressed KV cache write. Cores stride the
- * global compressed-block index (totalBlockIdx % block_num == block_idx); each
- * core also runs norm/rope on its rows — no cross-core sync.
+ * DeepSeek-V4 KV Compressor fused kernel (multi-batch; mirrors deepseek_v4.py
+ * Compressor.forward after the wkv/wgate GEMMs): softmax-gated weighted sum +
+ * RMSNorm + rotary + compressed KV cache write. Cores stride the global
+ * compressed-block index; each core runs norm/rope on its rows — no cross-core
+ * sync.
  *
- * Args (see signature for GM_ADDR types):
- *   kv/score    : [batchedTokens, coff*head_dim] fp32
- *   ape         : [ratio, coff*head_dim]  (null => raw score, no +ape)
- *   norm        : [head_dim]              (null => skip norm)
- *   freqs       : [max_seq_len, rope_head_dim/2] complex64 (null => skip rope+cache)
- *   weightedSum : [nTotalBlocks, head_dim] scratch GM
- *   compressPositions/compressSlotMapping : [nTotalBlocks] — COMPRESSED-token space
- *   state       : [blocks, block_size, 1, 2*coff*head_dim] fp32 (decode state)
- *   stateSlotMapping/stateBlockTable : paged state-cache addressing (spill/decode)
+ * Args: kv/score [batchedTokens, coff*head_dim] fp32; ape [ratio, coff*head_dim]
+ * (null => raw score, no +ape); norm [head_dim] (null => skip); freqs
+ * [max_seq_len, rope_head_dim/2] complex64 (null => skip rope+cache);
+ * weightedSum [nTotalBlocks, head_dim] scratch GM; compressPositions/
+ * compressSlotMapping [nTotalBlocks] (COMPRESSED-token space); state [blocks,
+ * block_size, 1, 2*coff*head_dim] fp32; stateSlotMapping/stateBlockTable paged
+ * state-cache addressing.
  */
 #pragma once
 #include "kernel_operator.h"
@@ -34,24 +32,18 @@ using namespace AscendC;
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #define SPILL_ROWS 4  // max rows per batched run
-// Spill prefill tokens into `state`: state[slot] = [kv | score+ape]. Per request
-// spill the tail [cutoff,absEnd) (never compressed); under overlap also the last
-// full window [cutoff-ratio,cutoff). Score stored WITH ape (decode reads as-is).
-// Cores stride over requests. Runs of consecutive slots (capped at SPILL_ROWS):
-// MTE2 loads, V computes score+ape, MTE3 stores; split at state-block boundaries
-// (2D copies need continuity); PING-PONG halves (fill k+1 while computing k).
-//
-// State slot = FLAT id = blockId*stateBlockSize + rowInBlock via stateBlockTable.
-// Multi-row copies split at block boundaries (rows may span non-adjacent blocks).
-// Table entry 0 = UNALLOCATED sentinel: writes skipped, reads unguarded (stale).
+// Spill prefill tokens to state: state[slot] = [kv | score+ape] (decode reads as-is) -- the
+// tail [cutoff,absEnd) plus, under overlap, the last full window [cutoff-ratio,cutoff).
+// Consecutive-slot runs: MTE2 load -> V compute -> MTE3 store, split at state-block
+// boundaries (2D copies need continuity). State slot = FLAT id via stateBlockTable; entry 0
+// = UNALLOCATED sentinel (writes skipped, reads unguarded/stale).
 __aicore__ inline uint32_t state_block_id(__gm__ const uint32_t *stateBlockTable,
                                           uint32_t maxStateBlocks, uint32_t stateBlockSize,
                                           uint32_t b, uint32_t slot)
 {
-    // maxStateBlocks==1 (ring state, V4.1): single page per request, force col=0;
-    // slot/stateBlockSize would OOB into adjacent requests' pages. maxStateBlocks>1
-    // (paged, V4): keep the multi-block column lookup. Row wrap (slot%stateBlockSize)
-    // is the caller's rowInBlock.
+    // Ring state (maxStateBlocks==1): single page per request, col forced to 0 --
+    // slot/stateBlockSize would OOB into adjacent requests' pages. Paged (>1):
+    // multi-block column lookup; row wrap is the caller's rowInBlock.
     uint32_t col = (maxStateBlocks == 1) ? 0u : (slot / stateBlockSize);
     GlobalTensor<uint32_t> table;
     table.SetGlobalBuffer((__gm__ uint32_t *)stateBlockTable);
@@ -77,15 +69,11 @@ __aicore__ inline uint32_t state_rows_in_block(uint32_t slot, uint32_t stateBloc
     return inBlock < limit ? inBlock : limit;
 }
 
-// Spill a prefill request's tail window to streaming state (kv raw, score+ape) so the
-// next chunk's load_window (abs<cached) finds it. Spill range [spillBeginAbs, absEnd):
-//   * overlap & cutoff>=ratio+cached: last full window [cutoff-ratio, cutoff) + tail
-//     remainder [cutoff, absEnd) (window-row scores already +ape at spill time).
-//   * non-overlap: tail remainder [cutoff, absEnd) (== whole qlen when cutoff==cached,
-//     a short prefill segment with no completed ratio window, nTotalBlocks=0).
-// Rows addressed by stateSlotMapping (host-built, prefill only). Decode (qLen==1) is
-// skipped: its spill range is empty and the decode token's state write goes through
-// compressor_decode_token_state (by absolute pos).
+// Spill a prefill request's tail window to streaming state (kv raw, score+ape) so the next
+// chunk's load_window (abs<cached) finds it. With overlap & cutoff >= ratio+cached, also the
+// last full window (rows already +ape at spill time); non-overlap tail == whole qlen when no
+// ratio window completed. stateSlotMapping (host-built, prefill only) addresses the rows;
+// decode (qLen==1) is skipped -- compressor_decode_token_state writes it by pos.
 __aicore__ inline void compressor_spill_prefill_to_state(
     __gm__ float *gmKv, __gm__ float *gmScore, __gm__ const float *ape, __gm__ float *state,
     __gm__ const uint32_t *stateSlotMapping, __gm__ const int32_t *queryStartLoc,
@@ -102,11 +90,9 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
 
     const uint32_t rowStride = ROUND_UP(rowFloats, calcPad);
-    // Ping-pong halves stay raw __ubuf__ pointers (a6d shape): a LocalTensor
-    // array element picked by the runtime `curr` washes its position, which
-    // keeps the DataCopy position dispatch alive and arms --cce-auto-sync
-    // around every copy. Use sites re-bind constant-position views (UbView,
-    // kernel_macro.h).
+    // Raw __ubuf__ ping-pong pointers: a LocalTensor array element picked by
+    // runtime `curr` keeps the DataCopy position dispatch alive (arms
+    // --cce-auto-sync); use sites re-bind constant-position UbViews.
     const uint32_t bufElems = SPILL_ROWS * rowStride;
     uint64_t off = 0;
     __ubuf__ float *kvUb0 = reinterpret_cast<__ubuf__ float *>(off);
@@ -138,16 +124,14 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     const uint32_t gmTokStride = full_dim * sizeof(float) / BLOCK_SIZE - kvBlk;
     const uint32_t ubHalfStride = rowStride * sizeof(float) / BLOCK_SIZE - kvBlk;
     const uint32_t gmStateGap = stateRowFloats * sizeof(float) / BLOCK_SIZE - kvBlk;
-    // Level-0 env for the run-loop Add below: the tiled compress pass may have
-    // left a partial slice window in the register, so pin the full mask here
-    // (the count form this Add replaces washed it per call).
+    // Level-0 full-mask pin: the tiled compress pass may leave a partial slice
+    // window in the register (the count-form Add below washed it per call).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
-    // GM bases: one SetGlobalBuffer each; state rows re-bind per store (the
-    // block-table lookup makes their addresses dynamic). ape may be a null base —
-    // it is only dereferenced under the matching null guard.
+    // GM bases: one SetGlobalBuffer each; state rows re-bind per store (dynamic
+    // block-table addresses). ape may be null -- only dereferenced under guard.
     GlobalTensor<float> kvGm;
     kvGm.SetGlobalBuffer(gmKv);
     GlobalTensor<float> scoreGm;
@@ -183,16 +167,14 @@ __aicore__ inline void compressor_spill_prefill_to_state(
         if (spillBeginAbs < cachedLen) {
             spillBeginAbs = cachedLen;  // clip to this request
         }
-        // Skip decode (qLen==1): spill range is empty on a compress step (cutoff==absEnd),
-        // and the host zeros stateSlotMapping for decode rows (0 = unallocated sentinel) —
-        // touching it here is UB. The decode token's state write is done by
-        // compressor_decode_token_state (by ABSOLUTE pos, see below).
+        // Skip decode (qLen==1): spill range is empty on a compress step and the
+        // host zeroes stateSlotMapping for decode rows (sentinel 0) -- touching it
+        // is UB; decode writes go via compressor_decode_token_state.
         if (qLen == 1) {
             continue;
         }
         uint32_t spillBegin = qStart + (spillBeginAbs - cachedLen);
         uint32_t spillEnd = qStart + qLen;
-        // Runs of consecutive slots capped at SPILL_ROWS and block boundaries.
         for (uint32_t tok = spillBegin; tok < spillEnd;) {
             uint32_t firstSlot = ssmGm.GetValue(tok);
             uint32_t rows = 1;
@@ -284,11 +266,9 @@ __aicore__ inline void compressor_spill_prefill_to_state(
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
-// Writes each decode request's single token (qLen==1) to state at its ABSOLUTE
-// pos (cachedLens[b]) — kv raw, score+ape — so the next step's window read
-// (load_window, abs<cached) finds it. Addressed by pos (not stateSlotMapping),
-// matching the host's per-token convention. Skips prefill (qLen>1) — spill_remainder
-// handles those.
+// Writes each decode request's single token to state at its ABSOLUTE pos
+// (cachedLens[b]), kv raw / score+ape, so the next step's window read finds it;
+// addressed by pos, not stateSlotMapping (the host's per-token convention).
 __aicore__ inline void compressor_decode_token_state(
     __gm__ float *gmKv, __gm__ float *gmScore, __gm__ const float *ape, __gm__ float *state,
     __gm__ const int32_t *queryStartLoc, __gm__ const int32_t *queryLens,
@@ -302,9 +282,8 @@ __aicore__ inline void compressor_decode_token_state(
     constexpr int calcPad = VECTOR_MAX_BYTESIZE / sizeof(float);
     const uint32_t repeat = DIV_ROUND_UP(full_dim, calcPad);
     const uint32_t tokBlk = full_dim * sizeof(float) / BLOCK_SIZE;
-    // Level-0 env for the request-loop Add below: the tiled compress pass may
-    // have left a partial slice window in the register, so pin the full mask
-    // here (the count form this Add replaces washed it per call).
+    // Level-0 full-mask pin: the tiled compress pass may leave a partial slice
+    // window in the register (the count-form Add below washed it per call).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -424,15 +403,10 @@ __aicore__ inline void compressor_decode_token_state(
 }
 
 // out = sum_k softmax(score[k] (+ ape[k])) * kv[k] over mergeSize rows of
-// rowStride; ape may be null (no +ape term). May alias kv (Mul consumes kv
-// before out is written). dCur > 0 (tiled): only the first dCur channels are
-// live; 0 = all lanes. maskArr only documents the expected window (for fp32,
-// masks take the low 64 bits, applied per repeat): every call below is
-// isSetMask=false and reads the register. Entry contract: the caller pins the
-// window before calling (the tiled caller programs its per-slice dcurMask;
-// the dCur==0 caller runs under the ambient full window), so an internal
-// re-pin would only duplicate the caller's programming. There is no trailing
-// mask restore: the register keeps the caller's window on exit.
+// rowStride; ape may be null; may alias kv (Mul consumes kv before out is
+// written); dCur>0 (tiled) = first dCur channels live, 0 = all. All calls
+// are isSetMask=false reading the caller-pinned window (tiled: dcurMask,
+// else ambient full) -- no re-pin or restore; the window survives.
 __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<float> &score,
                                             LocalTensor<float> *ape, LocalTensor<float> &out,
                                             LocalTensor<float> &tmp, LocalTensor<float> &mx,
@@ -500,16 +474,11 @@ __aicore__ inline void softmax_weighted_sum(LocalTensor<float> &kv, LocalTensor<
     }
 }
 
-// Unified window loader. Loads `ratio` rows of a `rowWidth`-float column slice into
-// kvUb/scoreUb at [ubStartOff, ubStartOff + ratio*ubRowStride). Per row, source is by
-// abs vs cached: abs<cached -> paged state row (score already +ape), abs>=cached ->
-// gmKv row (raw score). Contiguous same-source rows batch into one 2D DMA, split at
-// state/gmKv boundaries. Two call shapes:
-//   * non-tiled half-window: rowWidth=head_dim, ubRowStride=paddedHeadDim, gmColOff =
-//     0 front / head_dim back — loads one half (front [:head_dim] / back [head_dim:]).
-//   * tiled column-slice (ratio=128, overlap=0): rowWidth=dCur, ubRowStride=slice,
-//     gmColOff=c0 — loads column slice [c0, c0+dCur) of [:head_dim].
-// noPredecessor front padding is the caller's job (skip the rows, Duplicate them).
+// Unified window loader: `ratio` rows of a `rowWidth`-float column slice into kvUb/scoreUb
+// at [ubStartOff, +ratio*ubRowStride); per row: abs<cached -> paged state row (score already
+// +ape), else gmKv row (raw score), contiguous runs batched into one 2D DMA. Non-tiled
+// call: rowWidth=head_dim, ubRowStride=paddedHeadDim, gmColOff 0/head_dim (front/back
+// halves); tiled call: dCur/slice/c0. Front padding is the caller's job.
 __aicore__ inline void load_window(const LocalTensor<float> &kvUb,
                                    const LocalTensor<float> &scoreUb, uint32_t ubStartOff,
                                    __gm__ float *gmKv, __gm__ float *gmScore, __gm__ float *state,
@@ -526,16 +495,14 @@ __aicore__ inline void load_window(const LocalTensor<float> &kvUb,
     const uint32_t dstGap = (ubRowStride - rowWidth) * sizeof(float) / BLOCK_SIZE;
 
     // State rows resolve to dynamic GM addresses (paged block table), so every
-    // 2D burst re-binds srcGm at its row pointer: SetGlobalBuffer only writes
-    // address_, making per-run re-binding free.
+    // 2D burst re-binds srcGm: SetGlobalBuffer only writes address_, so it is free.
     GlobalTensor<float> srcGm;
     uint32_t k = 0;
     while (k < ratio) {
         uint32_t absPos = baseAbs + k;
         if (absPos < cached) {
-            // state run: contiguous rows within ONE paged block (row stride
-            // stateRowFloats). Cap at the block boundary (state_rows_in_block) and at
-            // the state/gmKv boundary (cached) so the 2D copy stays contiguous+state.
+            // state run: contiguous rows within ONE paged block; cap at the block
+            // and state/gmKv boundaries so the 2D copy stays contiguous.
             uint32_t run = state_rows_in_block(absPos, stateBlockSize, ratio - k);
             if (absPos + run > cached) {
                 run = cached - absPos;
@@ -575,12 +542,10 @@ __aicore__ inline void load_window(const LocalTensor<float> &kvUb,
 
 // Per (batchIdx, localBlockIdx) -> totalBlockIdx: assemble a mergeSize-row
 // kv/score block, compute (kv * score.softmax(dim=2)).sum(dim=2) ->
-// weightedSum[totalBlockIdx]. Cores stride totalBlockIdx (disjoint rows).
-//
-// Window alignment is ABSOLUTE per request: head = (ratio - cachedLen%ratio) % ratio
-// leading tokens are skipped as block starts; overlap reads their rows from `state`
-// (prev chunk's spill) via load_window. Chunked prefill (cachedLen>0): the first
-// overlap block's front half assembles from state (prev) + gmKv (this chunk's head).
+// weightedSum[totalBlockIdx]; cores stride totalBlockIdx (disjoint rows).
+// Windows are ABSOLUTE-aligned per request: head = (ratio-cachedLen%ratio)
+// % ratio leading tokens are skipped as block starts; overlap reads them
+// from `state` (prev spill) via load_window.
 template <typename Dtype>
 __aicore__ inline void compressor_blocks_weighted_sum(
     __gm__ float *gmKv, __gm__ float *gmScore, __gm__ const float *ape, __gm__ Dtype *weightedSum,
@@ -596,13 +561,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
     const uint32_t paddedHeadDim = ROUND_UP(head_dim, calcPad);
     const uint32_t blockNum = block_num;
     const uint32_t blockIdx = block_idx;
-    // Non-tiled (ratio=2/4) vs tiled (ratio=128) UB layout, chosen by size.
-    // UB footprint of the non-tiled branch below, matched 1:1 to its `off` bumps:
-    //   8 × (mergeSize * paddedHeadDim * sizeof(float))  -- kvUb[0/1], scoreUb[0/1],
-    //                                                    kvCalcUb, scoreCalcUb, tmpUb, apeUb
-    //   4 × (paddedHeadDim * sizeof(float))             -- kvOutUb[0/1] (Dtype; rounded up
-    //                                                    to float as a safe upper bound),
-    //                                                    mxUb, smUb
+    // Non-tiled (ratio=2/4) vs tiled (ratio=128) UB layout, chosen by size; the
+    // non-tiled budget: 8 x mergeSize*paddedHeadDim floats + 4 x paddedHeadDim
+    // (kvOut[0/1] as float upper bound, mx, sm).
     bool useTiled = (8 * mergeSize + 4) * paddedHeadDim * sizeof(float) > (uint64_t)UB_SIZE;
 
     if (!useTiled) {
@@ -646,13 +607,10 @@ __aicore__ inline void compressor_blocks_weighted_sum(
         const uint32_t blkPerRow = head_dim * sizeof(float) / BLOCK_SIZE;            // 32B units
         const uint32_t srcGap = (full_dim - head_dim) * sizeof(float) / BLOCK_SIZE;  // overlap only
         const uint32_t dstGap = (paddedHeadDim - head_dim) * sizeof(float) / BLOCK_SIZE;
-        // Level-0 env for the block-loop Adds below: the ambient full window
-        // (Run's entry pin — the dCur==0 softmax_weighted_sum calls read it and
-        // leave it unchanged), which these full-envelope Adds and the trailing
-        // ConvertOutput both read.
+        // Level-0 ambient full window (Run's entry pin; the dCur==0 softmax calls
+        // read and leave it unchanged) for the Adds and trailing ConvertOutput.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
-        // GM bases: ape/kv/score/weightedSum are base+element-offset addressable;
         // ape may be a null base — only dereferenced under its null guard.
         GlobalTensor<float> apeGm;
         apeGm.SetGlobalBuffer((__gm__ float *)ape);
@@ -705,16 +663,14 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 // bStart = absolute pos of block j's first token (ratio-aligned).
                 uint32_t bStart = (cachedLen / ratio + localBlockIdx) * ratio;
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
-                // hasStateRows: window holds any state row (abs<cached). With ape!=null those
-                // rows already carry ape (spill baked it in), so gmKv rows are pre-added and
-                // softmax runs with ape=null (no double-add). overlap's front window extends the
-                // check to bStart<cachedLen+ratio.
+                // State rows (abs<cached) already carry ape (spill baked it in), so ape is
+                // pre-added to gmKv rows only and softmax runs ape=null (no double-add);
+                // overlap's front window extends the check to bStart<cachedLen+ratio.
                 bool hasStateRows =
                     overlap ? (bStart < (uint64_t)cachedLen + ratio) : (bStart < cachedLen);
-                // noPredecessor: first-ever window (overlap only, bStart==0). Front half
-                // [bStart-ratio,bStart) underflows, so load skips it and pad fills 0/-inf — load
-                // and pad MUST share this predicate (bStart==0 occurs with cachedLen in
-                // (0,ratio), not just cachedLen==0).
+                // noPredecessor (overlap, bStart==0): front half [bStart-ratio,bStart)
+                // underflows -- load skips it, pad fills 0/-inf; the two MUST share this
+                // predicate (bStart==0 also occurs with cachedLen in (0,ratio)).
                 const bool noPredecessor = overlap && (bStart < ratio);
                 if (overlap) {
                     // back [ratio,2*ratio) = cur [head_dim:]; front [0,ratio) = prev [:head_dim].
@@ -757,9 +713,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                 if (noPredecessor) {
-                    // Pad front half 0 (kv) / -inf (score) — load skipped it (same predicate).
-                    // Full envelope (ratio*repeat*64 fp32 lanes) under the ambient full
-                    // window (entry pin or the previous softmax_weighted_sum exit, dCur==0).
+                    // Pad front 0 (kv) / -inf (score); load skipped it (same predicate).
+                    // Full envelope under the ambient full window.
                     Duplicate<float, false>(kvCalcUb, 0.0f, fullMask, (uint8_t)(ratio * repeat),
                                             (uint16_t)1, (uint8_t)8);
                     Duplicate<float, false>(scoreCalcUb, negInf, fullMask,
@@ -767,11 +722,11 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     PipeBarrier<PIPE_V>();
                 }
                 if (hasStateRows && ape != nullptr) {
-                    // Pre-add ape to raw gmKv rows (abs>=cached) so all rows carry score+ape,
-                    // then softmax with ape=null (state rows already carry ape). gmKv rows form a
-                    // CONTIGUOUS SUFFIX within each half-window (abs increases with k, crossing
-                    // cachedLen at most once per half), so each half's gmKv rows are one Add over
-                    // [firstGm, halfEnd) instead of a per-row loop. repeat*rows <= 8*4=32 <= 255.
+                    // Pre-add ape to raw gmKv rows (abs>=cached) so softmax runs ape=null
+                    // (state rows already carry it). gmKv rows form a CONTIGUOUS SUFFIX
+                    // within each half-window (abs rises with k, crossing cachedLen at most
+                    // once per half), so one Add covers [firstGm, halfEnd) instead of a
+                    // per-row loop. repeat*rows <= 8*4=32 <= 255.
                     if (overlap) {
                         // Back half [ratio, 2*ratio): row k -> abs = bStart + (k - ratio).
                         uint32_t firstGmBack = cachedLen > bStart ? (cachedLen - bStart) : 0;
@@ -783,8 +738,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                             PipeBarrier<PIPE_V>();
                         }
-                        // Front half [0, ratio): row k -> abs = frontBase + k. noPredecessor skips
-                        // it entirely (padded -inf; also avoids frontBase uint underflow).
+                        // Front half [0, ratio): row k -> abs = frontBase + k. noPredecessor
+                        // skips it entirely (padded -inf; avoids frontBase uint underflow).
                         if (!noPredecessor) {
                             uint32_t frontBase = bStart - ratio;
                             uint32_t firstGmFront =
@@ -815,12 +770,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                 softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvCalcUb, tmpUb, mxUb, smUb,
                                      mergeSize, paddedHeadDim, repeat, 0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                // fp32 needs no conversion but still a staged copy: ConvertOutput
-                // only emits a Cast for the 2B dtypes (a no-op for float would
-                // leave kvOutUb stale and the write-back below would store UB
-                // residue). The 2D form copies softmax's row 0 (paddedHeadDim
-                // fp32, contiguous) into the fp32 kvOutUb row; the barrier
-                // mirrors the copy_ubuf_to_ubuf visibility contract above.
+                // fp32 still stages a copy: ConvertOutput emits no Cast for float,
+                // so skipping it would store stale kvOutUb residue. The barrier
+                // mirrors the ubuf-to-ubuf visibility contract.
                 if constexpr (std::is_same_v<Dtype, float>) {
                     DataCopy(UbView(kvOutUb[curr], outElems), kvCalcUb,
                              DataCopyParams(
@@ -828,8 +780,7 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     PipeBarrier<PIPE_V>();
                 } else {
                     // The helper's isSetMask=false Cast reads the mask register,
-                    // which stays at the ambient full window here (the dCur==0
-                    // path never programs it).
+                    // which stays at the ambient full window (dCur==0 never programs it).
                     ConvertOutput(UbView(kvOutUb[curr], outElems), kvCalcUb, (uint16_t)repeat);
                 }
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
@@ -900,12 +851,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
             uint32_t blkPerRowSlice = dCur * sizeof(float) / BLOCK_SIZE;
             uint32_t srcGapSlice = (full_dim - dCur) * sizeof(float) / BLOCK_SIZE;
             uint32_t dstGapSlice = (slice - dCur) * sizeof(float) / BLOCK_SIZE;
-            // Only the low dCur lanes of each 32-float slice row are live (tail
-            // slice of head_dim); fp32 masks take the low 64 bits, applied per
-            // repeat. Pin the window once per slice: the Level-0
-            // isSetMask=false Add below and softmax_weighted_sum's internal
-            // calls read it instead of re-emitting it per call (the helper
-            // never programs the register itself).
+            // Low dCur lanes of each 32-float slice row are live (tail slice); pin
+            // once per slice -- the isSetMask=false Add below and softmax's calls
+            // read the register (the helper never programs it).
             uint64_t dcurMask[2] = {((uint64_t)1 << dCur) - 1, 0};
             set_vector_mask(dcurMask[1], dcurMask[0]);
             if (ape != nullptr) {
@@ -956,11 +904,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     PipeBarrier<PIPE_V>();
                     SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
                     if (hasStateRows && ape != nullptr) {
-                        // Pre-add ape to the gmKv rows (abs>=cached; state rows already carry
-                        // ape). gmKv rows form a contiguous suffix (abs rises with k), so one Add
-                        // over [firstGm, mergeSize) replaces the per-row loop. The dcurMask masks
-                        // each repeat unit; stride=slice/8 blocks (=slice floats) jumps the
-                        // dstGapSlice between rows without clobbering.
+                        // Pre-add ape to the gmKv suffix (state rows already carry it):
+                        // one Add over [firstGm, mergeSize). dcurMask masks each repeat;
+                        // stride=slice/8 blocks jumps dstGapSlice between rows.
                         uint32_t firstGm = cachedLen > bStart ? (cachedLen - bStart) : 0;
                         if (firstGm < mergeSize) {  // has gmKv rows (suffix)
                             uint32_t off = firstGm * slice;
@@ -980,12 +926,9 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     softmax_weighted_sum(kvCalcUb, scoreCalcUb, apeArg, kvOutF32Ub, tmpUb, mxUb,
                                          smUb, mergeSize, slice, 1, dCur);
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                    // The 32-float slice fits one repeat: program the dCur-lane
-                    // window the helper's isSetMask=false Cast reads. A full-mask
-                    // call would overrun the 32-element slice tensors. fp32 keeps
-                    // the same window (register-state parity with the Cast path)
-                    // and stages the slice with a plain copy instead — ConvertOutput
-                    // emits nothing for float, which would store stale kvOutUb.
+                    // Program the dCur-lane window the helper's isSetMask=false Cast
+                    // reads: a full mask would overrun the 32-element slice tensors;
+                    // fp32 keeps the window and stages a plain copy (no Cast for float).
                     SetMask(dCur);
                     if constexpr (std::is_same_v<Dtype, float>) {
                         DataCopy(
@@ -1016,10 +959,8 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                                           overlap, head_dim, full_dim, stateBlockTable,
                                           maxStateBlocks, stateBlockSize, stateCacheStrideDim0);
     }
-    // Decode-token state writes: spill skips decode (qLen==1), so this pass writes each
-    // decode token to state at its ABSOLUTE pos (cachedLens[b], not stateSlotMapping) —
-    // matching the host's per-token state convention. Runs every step (compress or not)
-    // so the next window read finds the token.
+    // Spill skips decode, so this pass writes each decode token at its ABSOLUTE pos
+    // every step (compress or not) -- the next window read must find it.
     if (state != nullptr) {
         compressor_decode_token_state(gmKv, gmScore, ape, state, queryStartLoc, queryLens,
                                       cachedLens, batch, ratio, overlap, head_dim, full_dim,
@@ -1029,13 +970,10 @@ __aicore__ inline void compressor_blocks_weighted_sum(
     PipeBarrier<PIPE_ALL>();
 }
 
-// Top-level dispatch — UNIFIED. One compressor_blocks_weighted_sum pass handles
-// prefill, chunked-prefill, AND decode: block count ((cached+qLen)/ratio -
-// cached/ratio) is 1 for a decode compress step, 0 for a non-compress step, so
-// decode needs no separate path. Blocks dispatch via totalBlockIdx % blockNum ==
-// blockIdx, and the norm/rope tail strides the same range, so each core reads the
-// weightedSum[R] it wrote — no cross-core GM barrier. Decode-token state writes
-// (skipped by spill, which only does prefill tails) go via compressor_decode_token_state.
+// Top-level dispatch -- UNIFIED: one compressor_blocks_weighted_sum pass handles prefill,
+// chunked-prefill AND decode (block count is 1 for a decode compress step, 0 otherwise).
+// The norm/rope tail strides the same totalBlockIdx range, so each core reads the
+// weightedSum it wrote -- no cross-core GM barrier.
 template <typename Dtype>
 __aicore__ void compressor(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normWeight,
                            GM_ADDR freqs, GM_ADDR weightedSum, GM_ADDR queryStartLoc,
@@ -1051,10 +989,9 @@ __aicore__ void compressor(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normW
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     SetAtomicNone();
-    // Conservative mask-mode pin (retention
-    // criterion): the Level-0 bit-mask calls below only write the mask register
-    // value, not the mode; a previous kernel on this core may have left count
-    // mode, which would reinterpret those bit masks as counts.
+    // Pin mask mode: the Level-0 bit-mask calls below write only the register
+    // value, not the mode; a previous kernel's count mode would reinterpret
+    // bit masks as counts.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -1075,18 +1012,13 @@ __aicore__ void compressor(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normW
                                           ratio, overlap, head_dim, gmState, gmStateSlotMapping,
                                           gmStateBlockTable, maxStateBlocks, stateBlockSize,
                                           stateCacheStrideDim0);
-    // nTotalBlocks==0 on a decode NON-compress step (qlen=1, cached%ratio!=ratio-1):
-    // the pass above still wrote the decode token + spill to state, but no compress
-    // block was produced, so the norm+rope tail below (over [0,nTotalBlocks)) has an
-    // empty range — skip it. This is the hot path in decode streams (ratio-1 of every
-    // ratio launches here); only the compress step (cached%ratio==ratio-1) yields 1
-    // block. Also occurs for a short prefill segment with no completed ratio window.
+    // nTotalBlocks==0 on a decode NON-compress step: state was still written, but
+    // the norm+rope tail over [0,nTotalBlocks) is empty -- skip it (hot path in
+    // decode streams; also a short prefill segment with no completed window).
     if (nTotalBlocks == 0) {
         return;
     }
-    // 2) single norm + rope tail over the full [0, nTotalBlocks) range. Cores
-    //    stride the same totalBlockIdx space as the compress pass, so each row
-    //    is read by the core that wrote it (no cross-core sync needed).
+    // 2) norm + rope tail over [0, nTotalBlocks) (same stride as the compress pass).
     if (hasNorm) {
         auto kind = static_cast<std::underlying_type_t<NormKind>>(NormKind::Rms);
         norm<Dtype>(weightedSum, nullptr, normWeight, nullptr, weightedSum, nTotalBlocks, head_dim,
@@ -1095,11 +1027,9 @@ __aicore__ void compressor(GM_ADDR kv, GM_ADDR score, GM_ADDR ape, GM_ADDR normW
     }
     if (hasRope) {
         if (compressKv == nullptr) {
-            // C8 mode: rope in place on weightedSum; the caller then quantizes the
-            // rows into the int8 key cache + fp16 scale cache (quant_cache_c8).
-            // doRotate stays off: the rotate is a uniform per-row scale, which the
-            // per-row quant scale absorbs (int8 values and rankings unchanged), and
-            // the non-cache path would only scale the rope region anyway.
+            // C8 mode: rope in place; the caller quantizes into the int8 key cache +
+            // fp16 scale cache. doRotate stays off: a uniform per-row scale is
+            // absorbed by the per-row quant scale (values/rankings unchanged).
             rope_complex_and_cache<Dtype>(nTotalBlocks, 1, head_dim, rope_head_dim,
                                           head_dim - rope_head_dim, head_dim, weightedSum,
                                           weightedSum, head_dim, head_dim - rope_head_dim, freqs,

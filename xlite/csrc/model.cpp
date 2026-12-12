@@ -162,7 +162,6 @@ void XModel::Init(void)
 
     if (_c.nDenseLayers != _c.nLayers || _c.attnType == XMODEL_ATTN_DSA ||
         _c.attnType == XMODEL_ATTN_CXA || _c.attnType == XMODEL_ATTN_HYBRID_KDA) {
-        // generate the identity index table 0.1.2...max(maxSeqLen,topK)-1
         uint64_t maxSeqLen = ROUND_UP(_c.maxSeqLen, _c.blockSizes[0]);
         maxSeqLen = INIT_MIN_SEQ_POS > maxSeqLen ? INIT_MIN_SEQ_POS : maxSeqLen;
         uint64_t maxIndices = maxSeqLen > _c.nRoutedExperts ? maxSeqLen : _c.nRoutedExperts;
@@ -235,11 +234,9 @@ void XModel::Init(void)
     }
 
     size = totalPhysicalExperts * XDtypeBit(INT64) / 8;
-    // EPLB binding validation: remap is active iff the table is bound (not iff
-    // numRedundantExperts > 0 — upstream EPLB permutes experts even with zero redundancy).
-    // The table must cover every MoE layer (a partial binding would silently leave some layers
-    // routing logical ids against a permuted physical layout); recording binds independently of
-    // the table but needs load views + the shared flag together.
+    // EPLB binding validation: remap is active iff the table is bound, not iff
+    // numRedundantExperts > 0 — upstream EPLB permutes experts even with zero redundancy.
+    // A partial binding would leave some layers routing against a permuted layout.
     bool anyTable = false, anyLoad = false;
     for (uint32_t i = _c.nDenseLayers; i < _c.nLayers; i++) {
         const XTensor &table = expertReplicaRoutingTable[i];
@@ -795,12 +792,9 @@ void XModel::ForwardAttnMLAV2DsaCp(XRuntime &rt, uint32_t layer,
                                  c8 ? FP32 : dtype, DBG_LOC);
                 auto &lastTopk =
                     rt.GetTensor({localTokenCapacity, 2 * _c.indexTopK}, INT32, DBG_LOC);
-                // Partitioning mode from PrepareAttn (global lens). Intentionally
-                // not re-decided per rank: CP runs prefill-width tiles, where
-                // S0/S1 is governed by the KV chunk-chain length (measured:
-                // split loses 16-43% at cl=64k, wins 8-12% at cl=16k), not by
-                // this rank's post-slicing tile count - the blockNum/2 flip is
-                // a decode thin-tile result and does not transfer here.
+                // Partitioning mode from PrepareAttn (global lens), intentionally not
+                // re-decided per rank: S0/S1 is governed by the KV chunk-chain length
+                // (split loses 16-43% at cl=64k, wins 8-12% at cl=16k), not the tile count.
                 XliteOpIndexerTopK(rt, c8 ? *indexQ8 : indexQ, kvCache[layer][2],
                                    c8 ? *indexScaledWeights : indexKW, scores, lastTopk,
                                    _dsaSeqPositions, rt._dsaTopkBuffer, localQueryStartLoc,
@@ -1060,73 +1054,42 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
                                     hiddenState.dtype, DBG_LOC);
 
     const uint32_t kvCapacity = maxNumBlocks * _c.blockSizes[0];
-    // Fused-eligibility fold for the branch below: small prefill (decode/MTP)
-    // enters the gather family unconditionally (XliteOpGatherMLA degrades to
-    // its serial two-op route internally); large prefill enters when the
-    // fused kernel is eligible and the route pays (fusedPays below) --
-    // otherwise it stays with the mla family (flash): the serial route's
-    // [m, topkWidth, dim] workspace does not fit the pool at
-    // chunked-prefill scale. topkWidth is NOT provably <=
-    // MAX_TOPK_NUM (the GLM5 kpool runtime packs topk rows to 2176 slots,
-    // runtime.cpp), so the explicit ceiling stays. The full eligibility set
-    // (incl. blockSize % 32 and the 32B channel alignment) lives in
-    // GatherMlaV2FusedEligible and mirrors the op's throw set, so a violating
-    // config degrades to the flash route instead of throwing inside the op.
+    // Fused-eligibility fold: small prefill (decode/MTP) always enters the gather family
+    // (the op degrades to serial internally); large prefill only when the fused kernel pays,
+    // else flash — the serial route's [m, topkWidth, dim] workspace does not fit the pool at
+    // chunked-prefill scale. topkWidth is NOT provably <= MAX_TOPK_NUM (the GLM5 kpool packs
+    // topk rows to 2176 slots), so the explicit ceiling stays; the throw-set mirror turns
+    // violations into degradation, not throws.
     bool fusedTopkOk = !c8 && GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
                                                        _c.ropeHeadDim, _c.blockSizes[0]);
     // Fused-route economics for large prefill (auto_tuner): the cost model and
     // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
-    // (GatherMlaLargePrefillFusedPays; the per-part ratio is selected by
-    // rt.socName, read once in XRuntime::Init).
+    // (GatherMlaLargePrefillFusedPays; per-part ratio from rt.socName, read in XRuntime::Init).
     const bool fusedPays = GatherMlaLargePrefillFusedPays(rt.socName, rt._maxQueryLen,
                                                           rt._maxCachedLen, topkWidth, nLocalHeads);
-    // Route DSA to the dense (sparse gather) path only when it pays off. Below ~280
-    // tokens/seq the gather overhead dominates and the dense path regresses by up to 9%
-    // on short-prompt + large-batch cases (see paged vs dense perf sweep).
-    // Cond 1 (cached KV > tile): long-seq fallback where dense is consistently faster;
-    //   any query length -- a large prefill here rides the fused-eligibility fold
-    //   above (fused when eligible and the modeled walk clears the fused
-    //   break-even; flash otherwise).
-    // Cond 2 (per-seq cached KV > 280 * batch): perf-derived threshold that steers
-    //   degenerate short-prompt + large-batch cases back to paged to avoid regression;
-    //   small prefill only: a chunked prefill still inside the tile window stays with
-    //   the paged mla family -- its early chunks have a small cached base, where the
-    //   topk materialization cannot pay off (the pre-refactor chain routed the same
-    //   window paged: blocks <= tile was intercepted before the large-prefill route).
-    // Decode always qualifies; a non-decode (MTP / small prefill) step also qualifies
-    // when its max query length is small enough that the per-query-token dense cache
-    // (forced queryTileSize=1) still beats the paged path on long sequences.
-    // DSA-only: the dense-gather chain (gather_sparse + dense MLAV2) assumes a
-    // full-width topk row with no -1 padding. GLM5's kpool topk pads unused
-    // columns (incl. short PKI tail) with -1 by native contract, which would be
-    // consumed as raw token positions here — OOB / hang. GLM5 keeps the paged /
-    // flash MLAV2 path, where topkIndices feeds the softmax mask and -1 is
-    // filtered natively.
+    // Route DSA to dense only when it pays: dense regresses below ~280 tokens/seq, so
+    // short-prompt+large-batch and in-tile chunked prefill stay paged; kvCapacity > tile is
+    // the long-seq fallback (large prefill rides the fused-eligibility fold above). Decode and
+    // small non-decode steps always qualify. DSA-only: GLM5's kpool pads unused topk columns
+    // with -1, consumed here as raw positions (OOB/hang) — GLM5 keeps paged/flash (mask
+    // filters -1).
     if (_c.attnType == XMODEL_ATTN_DSA && topkIndices != nullptr &&
         ((kvCapacity > rt._tileSizeOfCachedKV &&
           (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD || (fusedTopkOk && fusedPays))) ||
          (rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD &&
           kvCapacity > XLITE_MLA_DENSE_THRESHOLD * rt._batch))) {
-        // The gather family: DSA sparse-gather attention in one call. Large
-        // chunked prefill (flash's QK/SV walk the whole paged KV, device time
-        // linear in the cached length -- measured 19->55 ms chunk1->5 on
-        // GLM-5.2-w8a8, 60k, chunk 8192) routes to the fused kernel, which
-        // keeps per-chunk time flat (2.0x mean / 3.4x chunk7, tile workspace
-        // independent of the query length). XliteOpGatherMLA picks fused vs
-        // the serial two-op sequence internally (batch economics + workspace
-        // contracts documented there).
+        // The gather family: DSA sparse-gather attention in one call. Large chunked prefill
+        // routes to the fused kernel — flash's QK/SV walk is linear in the cached length
+        // (measured 19->55 ms chunk1->5 on GLM-5.2-w8a8, 60k, chunk 8192).
         XliteOpGatherMLA(rt, qAbsorb, qPe, kCache, peCache, *topkIndices, rt._attnBlockTables[0],
                          rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, oAbsorb,
                          hiddenState.shape[0], rt._batch, topkWidth, nLocalHeads, _c.ropeHeadDim,
                          _c.kvLoraRank, _c.nKvHeads, _c.blockSizes[0], rt._maxQueryLen,
                          _c.softmaxScale, kScaleCache);
     } else {
-        // The mla family: paged when the whole cached KV fits one tile, flash
-        // (online softmax) otherwise -- XliteOpMLA picks by the tile fit.
-        // topkIndices stays a sparse mask on both routes (-1 filtered
-        // natively). Large-DSA chunked prefill lands here when the fused
-        // kernel is ineligible or the route does not pay (see the fold
-        // above).
+        // The mla family: paged when the whole cached KV fits one tile, flash (online
+        // softmax) otherwise. topkIndices stays a sparse mask on both routes (-1 filtered
+        // natively); large-DSA chunked prefill lands here when fused does not pay.
         XliteOpMLA(rt, qAbsorb, qPe, kCache, peCache, oAbsorb, _sync, rt._attnQueryStartLoc,
                    rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], topkWidth,
                    topkIndices == nullptr ? XTensor() : *topkIndices, nLocalHeads, _c.ropeHeadDim,
@@ -1296,9 +1259,8 @@ void XModel::ForwardAttnLinear(XRuntime &rt, uint32_t layer,
             "ForwardAttnLinear: host lens not populated; PrepareAttn must run first");
     }
     // Pure decode = every request has one query token and cached state (host-side
-    // _linearDecodeStep). Multi-token steps, including speculative verification, take the
-    // packed prefill path; the check below only rejects decode metadata whose token count
-    // is not one per request.
+    // _linearDecodeStep). Multi-token steps (incl. speculative verification) take the
+    // packed prefill path.
     bool prefill = !rt._linearDecodeStep;
     if (!rt.IsDummyRuntime() && !prefill && m != batch) {
         throw std::runtime_error("multi-token native GDN requires prefill metadata");
@@ -1314,13 +1276,9 @@ void XModel::ForwardAttnLinear(XRuntime &rt, uint32_t layer,
     uint32_t bDim = nLocalVHeads;
     uint32_t aDim = nLocalVHeads;
 
-    // Step 1: Direct per-weight ND projections (no runtime weight concat).
-    // The old path Concat'd W_qkv/W_z/W_b/W_a into a 169MB temp W every step
-    // (48 layers x 169MB D2D per step) before one fused matmul + SplitCol.
-    // Weights are ND here (NZ weights cannot be Concat'd; tiny NZ matmul
-    // tiles over-read), so each projection can consume its own weight
-    // directly: zero D2D, no temp W, no SplitCol. Numerically identical:
-    // same matmul split along N, no summation reordering.
+    // Step 1: direct per-weight ND projections (no runtime weight concat): NZ weights
+    // cannot be Concat'd and tiny NZ matmul tiles over-read, so each projection consumes
+    // its own weight — numerically identical, same matmul split along N.
     XTensor &mixQkv = rt.GetTensor({m, qkvDim}, hiddenState.dtype, DBG_LOC);
     XTensor &z = rt.GetTensor({m, zDim}, hiddenState.dtype, DBG_LOC);
     XTensor &b = rt.GetTensor({m, bDim}, hiddenState.dtype, DBG_LOC);
@@ -1414,10 +1372,9 @@ void XModel::ForwardAttnLinear(XRuntime &rt, uint32_t layer,
     }
 }
 
-// CXA per-layer table access: the layer's own row when populated, else the
-// flat default (V1 / DummyRun). An empty (numel==0) row plane is EXACT data
-// for this step — it must NOT fall back to flat (which would serve another
-// ratio's layout).
+// CXA per-layer table access: the layer's own row when populated, else the flat
+// default (V1 / DummyRun). An empty (numel==0) row plane is EXACT data for this
+// step — it must NOT fall back to flat (which would serve another ratio's layout).
 static inline XTensor &LayerPlane(std::vector<std::vector<XTensor>> &rows,
                                   std::vector<XTensor> &flat, uint32_t layer, size_t plane)
 {
@@ -1429,9 +1386,9 @@ static inline XTensor &LayerPlane(std::vector<std::vector<XTensor>> &rows,
 
 // Paged cache planes carry a per-layer storage block size
 // (block_size // tokens_per_state). V4's storage equals _c.blockSizes[plane];
-// V4.1's is per-ratio (block_size // compress_ratio), so read the actual
-// value from the pool tensor's shape[1]; fall back to the config value when
-// the plane is empty (consumer-only / synthetic 1-D pools).
+// V4.1's is per-ratio (block_size // compress_ratio), so read the actual value from the
+// pool tensor's shape[1]; fall back to config when the plane is empty (consumer-only /
+// synthetic 1-D pools).
 static inline uint32_t StorageBlockSize(const XTensor &cache, uint32_t fallback)
 {
     return (cache.ptr != nullptr && cache.shape.size() > 1) ? static_cast<uint32_t>(cache.shape[1])
@@ -1462,13 +1419,9 @@ static inline XTensor &CompressorPositionsRef(XRuntime &rt, uint32_t ratio)
     return rt._compressorPosBufs[std::distance(rt._distinctCompressRatios.begin(), it)];
 }
 
-// GLM-5.3-Flash KDA linear-attention layer (paged native mamba pool, 2-tuple
-// [convPool, ssmPool]). Differences from the Qwen3.5 ForwardAttnLinear: eight separate
-// projections with f_a->f_b / g_a->g_b two-stage chains; no BetaDecay / external L2Norm /
-// RMSNormGated+SiluGateMul -the KDA safe-gate kernel takes RAW b/g1 plus fp32 A_log/dt_bias
-// and applies sigmoid/gate/decay/L2-norm/scale in-kernel; output goes through o_norm +
-// sigmoid(g2) then wo. conv reuses the Qwen paged conv kernels: the merged native pool page
-// [K-1, 3*localProj] is viewed per stream via pointer offset + row-pitch stride.
+// GLM-5.3-Flash KDA linear attention (paged native mamba pools). The safe-gate kernel takes
+// RAW b/g1 + fp32 A_log/dt_bias and applies sigmoid/gate/decay/L2-norm in-kernel; conv reuses
+// the Qwen paged kernels via per-stream views of the merged [K-1, 3*localProj] page.
 void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
                                   std::vector<std::vector<XTensor>> &kvCache, XTensor &freqsCis,
                                   XTensor &hiddenState)
@@ -1527,10 +1480,9 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
     rt.PutTensor(fa);
     rt.PutTensor(ga);
 
-    // Step 2: causal conv1d + SiLU. The native SD pool page interleaves q|k|v per
-    // timestep row ([K-1, 3*localProj] row-major); each stream passes the full page
-    // with stateLayout=2 and a channel offset (kernel: r*stateRowStride + c).
-    // b/g1 stay RAW -the recurrent kernel applies beta/decay internally.
+    // Step 2: causal conv1d + SiLU. The native SD pool page interleaves q|k|v per timestep
+    // row ([K-1, 3*localProj]); each stream passes the full page with stateLayout=2 and a
+    // channel offset. b/g1 stay RAW — the recurrent kernel applies beta/decay internally.
     XTensor &convQ = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
     XTensor &convK = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
     XTensor &convV = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
@@ -1608,12 +1560,9 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
     }
 }
 
-// GLM5 sparse-MLA indexer (kpool-compressed, no RoPE). k path: wk(x) -> k_norm (LayerNorm,
-// fp32); gate path: kpool_compress_gate(x) fp32; weights = weights_proj(x) scaled by
-// n_heads**-0.5; q = wq_b(qc). On kpool layers the 4-token sliding-window softmax compress
-// writes the paged indexer cache + tail-ring spill, then pool-granularity topk fills
-// rt.dsaPerLayerTopk with width indexTopK + kpool - 1 (PKI causal tail packed). Short
-// sequences take the full-attention path (no sparse selection).
+// GLM5 sparse-MLA indexer (kpool, no RoPE). Kpool layers: 4-token sliding softmax fills the
+// paged indexer cache + tail ring spill; pool-granularity topk fills rt.dsaPerLayerTopk
+// (width indexTopK + kpool - 1, PKI tail); short seqs take the full-attention path.
 void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hiddenState,
                                      XTensor &attnNormQc, std::vector<XTensor> &layerCache)
 {
@@ -1630,10 +1579,8 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     // Indexer q = wq_b(qr); wq_b is replicated (full nHeads), so no TP shard on heads.
     XTensor &q = rt.GetTensor({m, _c.indexNHeads * _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
     ForwardLinear(rt, layer, attnNormQc, indexQB, q);
-    // k path: wk(x) -> k_norm -> k. Indexer weights are bound fp32 (native
-    // process_weights_after_loading casts wk/weights_proj/gate to fp32), so the
-    // matmul takes the bf16-in/fp32-weight path with fp32 accumulation;
-    // k_norm is a bf16-in/fp32-out LayerNorm (native computes k in fp32).
+    // k path: wk(x) -> k_norm -> k. Indexer weights are bound fp32, so the matmul takes
+    // the bf16-in/fp32-weight path with fp32 accumulation; k_norm is bf16-in/fp32-out.
     XTensor &wkOut = rt.GetTensor({m, _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
     // Indexer weights are bound fp32/ND (native casts wk/gate/weights_proj to fp32);
     // do NOT forward global weightNZ — it faults on ND fp32 (see ForwardAttnCXACommon).
@@ -1651,11 +1598,9 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     XliteOpMatmul(rt, hiddenState, indexWeightsProj[layer], weights);
     XliteOpMuls(rt, weights, 1.0f / std::sqrt(static_cast<float>(_c.indexNHeads)), weights);
 
-    // 4-token sliding-window softmax compress into the paged pool cache + tail
-    // ring spill. The kernels derive all bookkeeping from standard metadata:
-    // pooled write slot = mainSlot/kpool (slotMapping[0] is the main-KV token
-    // slot table), spill slot = tailBlock[req]*cap + pos%cap, seqLen from
-    // cachedLens + lens (queryStartLoc[l]/lens[l] = layer's request start/length).
+    // 4-token sliding-window softmax compress into the paged pool cache + tail ring spill.
+    // The kernels derive all bookkeeping from standard metadata: pooled write slot =
+    // mainSlot/kpool, spill slot = tailBlock[req]*cap + pos%cap, seqLen from cachedLens+lens.
     if (hasTail) {
         XliteOpKpoolTailCompressAndSpill(
             rt, *tailCache, indexKCache, k, gate, indexKpoolApe[layer], rt._attnPosition,
@@ -1665,12 +1610,9 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     rt.PutTensor(k);
     rt.PutTensor(gate);
 
-    // Sparse selection via the shared IndexerTopK in compressed-block (pool) space:
-    // kCache rows are kpool-token pooled entries, topK is in pool units, packTail
-    // expands each selected pool to its kpool tokens + the PKI causal tail
-    // (width = topK + kpool - 1, native glm5_next_lightning_indexer contract).
-    // Gate on the actual KV length (cachedLens + lens), not the block table
-    // capacity; short sequences take the full-attention path.
+    // Shared IndexerTopK in pool space: kCache rows are pooled entries, topK is in pool
+    // units, packTail expands pools to tokens + PKI tail. Gate on actual KV length
+    // (cachedLens + lens), not block-table capacity.
     uint32_t maxKvLen = 0;
     if (rt._hostLens.size() != rt._batch || rt._cachedLensHost.size() != rt._batch) {
         throw std::runtime_error(
@@ -1705,10 +1647,9 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     rt.PutTensor(weights);
 }
 
-// V4.1 role predicates: empty v41Roles ⇒ V4 ratio-driven path (byte-identical).
-// When populated, LayerHasIndexer follows is_index_source, LayerHasCompress
-// follows is_kv_source; overlap is always 0 (V4.1 has no second compressor).
-// Read-path sites stay ratio-driven: every ratio>0 layer reads compress_kv.
+// V4.1 role predicates: empty v41Roles ⇒ V4 ratio-driven path (byte-identical). When
+// populated, LayerHasIndexer follows is_index_source, LayerHasCompress follows is_kv_source;
+// overlap is always 0 (V4.1 has no second compressor). Read paths stay ratio-driven.
 bool XModel::IsV41() const
 {
     return !_c.v41Roles.empty();
@@ -1778,11 +1719,9 @@ std::tuple<XTensor &, XTensor &, XTensor *> XModel::ForwardAttnCXACommon(
             LayerPlane(rt._attnSlotMappingPerLayer, rt._attnSlotMapping, layer, CXA_COMPRESS_KV);
 
         if (ratio == 1) {
-            // V4.1 ratio==1 bypass (compressor-as-identity): norm(wkv(x)) →
-            // rope → write cache, no wgate/state. Reuses Matmul + RmsNorm +
-            // RopeComplexAndCache (the same paged write as the SWA path above);
-            // doRotate=false (no QuaRot scaling). Thread the latent out before
-            // the in-place rope scatter (rope never writes back its input).
+            // V4.1 ratio==1 bypass (compressor-as-identity): norm(wkv(x)) → rope → write
+            // cache, no wgate/state; doRotate=false (no QuaRot scaling). Thread the latent
+            // out before the in-place rope scatter (rope never writes back its input).
             latent = &rt.GetTensor({batchedTokens, _c.headDim}, BF16, DBG_LOC);
             XliteOpMatmul(rt, hiddenState, compWKv[layer], *latent);
             XliteOpRmsNorm(rt, *latent, compNorm[layer], *latent, _c.normEps, _c.headDim);
@@ -1865,9 +1804,8 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
     const bool c8 = !_c.indexC8Mask.empty() && _c.indexC8Mask[layer];
 
     // ---- index-K write ----
-    // V4: K from a dedicated second idxComp compressor on the raw hiddenState.
-    // V4.1: k_norm(wk(latent)) → partial RoPE → int8+scale; a consumer
-    // index-source layer aliases the source's k_cache and skips the write.
+    // V4: dedicated second idxComp compressor; V4.1: k_norm(wk(latent)) → partial RoPE →
+    // int8+scale. Consumer index-source layers alias the source's k_cache and skip the write.
     const bool isV41 = IsV41();
     if (isV41) {
         if (latent != nullptr) {
@@ -1899,7 +1837,6 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
         uint32_t coff = 1 + overlap;
         uint32_t fullDim = coff * indexerHeadDim;
 
-        // wkv / wgate GEMMs
         XTensor &idxCompKv = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
         XTensor &idxCompScore = rt.GetTensor({batchedTokens, fullDim}, FP32, DBG_LOC);
         // FP32 ND weights — weightNZ must be false (see ForwardAttnCXACommon).
@@ -1947,10 +1884,9 @@ XTensor *XModel::ForwardAttnCXAIndexer(XRuntime &rt, uint32_t layer, XTensor &hi
         StorageBlockSize(kvCache[CXA_INDEXER_K], _c.blockSizes[CXA_INDEXER_K]);
     const bool isLong = static_cast<uint64_t>(maxNumBlocks) * indexerBs > _c.indexTopK;
     if (!isLong) {
-        // Short seq: nullptr → XliteOpCXA dense branch. Indexer K was still
-        // written above (V4) / by the kv-source layer (V4.1).
-        // Reset the cross-layer topk carry so short-context consumers fall
-        // back to dense instead of reusing a stale carried topk.
+        // Short seq: nullptr → XliteOpCXA dense branch. Indexer K was still written
+        // above (V4) / by the kv-source layer (V4.1). Reset the cross-layer topk carry
+        // so short-context consumers fall back to dense, not a stale carried topk.
         rt.dsaPerLayerTopk = nullptr;
         return nullptr;
     }
@@ -2134,10 +2070,9 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
                    pTopkIndices == nullptr ? XTensor() : *pTopkIndices, false);
         rt.PutTensor(scores);
     } else {
-        // Flash (online-softmax) CXA, sparse (paged) only. Score row =
-        // [SWA | compress], swaSegWidth + tileSizeOfCachedKV wide; sv is
-        // headDim-wide; max/sum = per-tile stats, lastMax/lastSum the
-        // cross-tile merge. Carried + freshly-computed topk both pass through.
+        // Flash (online-softmax) CXA, sparse (paged) only. Score row = [SWA | compress],
+        // swaSegWidth + tileSizeOfCachedKV wide; sv is headDim-wide; max/sum are per-tile
+        // stats, lastMax/lastSum the cross-tile merge. Carried + fresh topk both pass.
         const uint32_t flashQkStride = swaSegWidth + rt._tileSizeOfCachedKV;
         XTensor &qk =
             rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, flashQkStride}, hiddenState.dtype, DBG_LOC);
@@ -2713,12 +2648,9 @@ void XModel::ForwardMoEMSD(XRuntime &rt, uint32_t layer, XTensor &expertsSorted,
                            std::vector<XTensor> &weights, std::vector<XTensor> &deqScales,
                            std::vector<XTensor> &scaleBias, XTensor &output, bool weightNz)
 {
-    // MSD W4A8 routed-expert three-stage pipeline, group form:
-    //   1. QuantDyn  : bf16 activation → xINT8 + perTokenScale[m] (FP32)
-    //   2. Unpack    : xINT8 [m, k] → xINT8 [2m, k/2] interleaved (token r → row 2r low, 2r+1 high)
-    //   3. GroupMatmul xInt4 [2m, k/2] × w_int4 [k/2, n] (single pass, grouped by 2×counts)
-    //      → yMerged [2m, n] FP16, where rows (2r, 2r+1) hold the low/high result pair for token r
-    //   4. MergeDequant: (yMerged [2m, n] + scaleBias[m, n]) * perTokenScale[m] → [m, n] BF16
+    // MSD W4A8 group pipeline: Unpack [m,k] → [2m,k/2] interleaved (token r → rows 2r/2r+1
+    // low/high); GroupMatmul × w_int4 → FP16 yMerged; MergeDequant (yMerged + scaleBias) ×
+    // perTokenScale → BF16 [m,n].
     uint32_t m = expertsSorted.shape[0];
     uint32_t k = expertsSorted.shape[1];
 
@@ -2765,11 +2697,9 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         throw std::runtime_error("EPLB + MoE AllToAll is not yet supported");
     }
 
-    // AllToAll + TP>1 is run in commOptimize mode with row-sliced tokens and no
-    // end-of-FFN TP reduction (ConfigRtCommOptimize forces it). Shared experts must
-    // then be computed by every TP rank for its own rows, which only full
-    // (TP-replicated) shared expert weights allow; TP-sharded shared weights produce
-    // partial sums that the skipped TP reduction can no longer combine.
+    // AllToAll + TP>1 runs in commOptimize mode with row-sliced tokens and no end-of-FFN
+    // TP reduction, so every TP rank must compute shared experts for its own rows — only
+    // full (TP-replicated) weights allow that; TP-shared ones give uncombinable partial sums.
     if (rt.enableMoEAllToAll && _c.defTpSize > 1 && _c.nSharedExperts != 0 &&
         !_isSharedExpertWeightFull) {
         throw std::runtime_error(
@@ -2822,12 +2752,8 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
     XTensor num = rt.enableMoEAllToAll ? XTensor() : XTensor({1}, INT32, unpIdx.ptr);
     bool quantHoisted = (expertsSorted.dtype == INT8) && (expertsScalePtr != nullptr);
 
-    // Host-side expectation of routed rows on this rank, for the fused-vs-serial
-    // benefit dispatch in XliteOpGroupMatmulDeQuant: every token (across DP)
-    // emits nActExperts routing entries spread over moeEpSize ranks, so the
-    // balanced-routing mean of sum(counts[start:end)) is tokens*nAct/ep. The exact
-    // sum is device-side only; expertsSorted.shape[0] is the (much larger)
-    // worst-case buffer capacity and must not be used as m.
+    // Balanced-routing mean rows = tokens*nAct/ep for the benefit dispatch; the exact sum is
+    // device-side only, and expertsSorted.shape[0] is worst-case capacity — not m.
     uint64_t expectedRows = static_cast<uint64_t>(m) * _c.defDpSize * _c.nActExperts / _c.moeEpSize;
 
     // routed experts
@@ -2842,15 +2768,9 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
                       _moeREUpGateScaleBias, h13, moeREUpGate[layer][start].nz);
         h13Ptr = &h13;
     } else if (moeReDtype == INT8) {
-        // quant(x) -> group_matmul(xQuanted * w13 * w13Scale) * perTokenScale -> h13;
-        // XliteOpGroupMatmulDeQuant dispatches to the fused (group_matmul +
-        // dequant) MIX kernel when its benefit function says the fused kernel
-        // wins for (expectedRows, n, k), else to the serial 2-launch chain.
-        // Two producers of the INT8 input, mutually exclusive:
-        //  - hoisted: ForwardMoEDispatch already quantized during the
-        //    permutation (expertsSorted is INT8, per-token scale in
-        //    *expertsScalePtr).
-        //  - not hoisted: BF16 expertsSorted -> QuantDyn first.
+        // The op dispatches fused vs serial via its benefit function. The INT8 input has
+        // exactly two producers: hoisted (quantized during permutation, scale in
+        // *expertsScalePtr) or QuantDyn on BF16 expertsSorted.
         if (quantHoisted) {
             XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
                                         hiddenState.dtype, DBG_LOC);
@@ -2930,15 +2850,9 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         outPtr = &out;
     }
 
-    // Check if shared experts should be processed on this rank:
-    // 1. Shared experts are enabled (nSharedExperts != 0)
-    // 2. Either the weight is not full (all ranks process their partial sum, combined by the
-    //    end-of-FFN TP reduction), or the weight is full and:
-    //    - MoE AllToAll: all ranks process — tokens are row-sliced across TP
-    //      (commOptimize mode) and no TP reduction follows, so each rank must compute
-    //      the shared expert for its own rows with the replicated weights.
-    //    - otherwise: only rank 0 of each TP group processes (all TP ranks hold
-    //      identical rows); the end-of-FFN TP reduction spreads the result.
+    // Shared experts run when partial (end-of-FFN TP reduction combines) or, if full: under
+    // AllToAll every rank computes its own rows (no TP reduction follows), else only
+    // TP-rank-0 computes and the reduction spreads the result.
     if (_c.nSharedExperts != 0 &&
         (!_isSharedExpertWeightFull || rt.enableMoEAllToAll || (rt.rankId() % rt.tpSize()) == 0)) {
         XTensor &h = rt.GetTensor(hiddenState.shape, hiddenState.dtype, DBG_LOC);
@@ -2948,12 +2862,9 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         } else {  // hiddenState of shape (maxTokensDp, hiddenSize)
             ForwardMOECombine(rt, h, weights, routing, unpIdx, *outPtr, expertsCounts);
         }
-        // share experts: y = routed + sigmoid(se_gate(x)) * shared(x)
-        // ForwardMLP overwrites hiddenState, so compute the scalar gate from x first.
-        // Row count of hiddenState: AllToAll mode always feeds exactly this rank's
-        // rows (currTokens in the naive layout, the TP row slice in commOptimize
-        // mode); otherwise hiddenState is padded to maxTokensDp and must be viewed
-        // down to currTokens.
+        // share experts: y = routed + sigmoid(se_gate(x)) * shared(x). ForwardMLP overwrites
+        // hiddenState, so compute the gate from x first. AllToAll feeds exactly this rank's
+        // rows; otherwise view the padded hiddenState down to currTokens.
         size_t mShared = rt.enableMoEAllToAll ? hiddenState.shape[0] : m;
         XTensor *seGateLogits = nullptr;
         if (moeSEGate[layer].ptr != nullptr) {
@@ -3403,11 +3314,9 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
                                     std::vector<std::vector<XTensor>> &kvCache,
                                     std::vector<XTensor> &freqsCis, XTensor &output)
 {
-    // V4.1 main block loop: per layer, optional engram gate+inject on the
-    // residual (before attn hc_pre), then pipelined mHC attn/ffn with preMix
-    // threading (this layer's ffn_pre = next layer's attn preMix; identity at
-    // layer 0). Output = hc_collapse(residual, preMix) — no hc_head. preMix is
-    // an in-function inter-layer state; engram lookups/mask come from the task.
+    // V4.1 block loop: optional engram gate+inject on the residual (before attn hc_pre), then
+    // pipelined mHC attn/ffn with preMix threading (this layer's ffn_pre = next layer's attn
+    // preMix; identity at layer 0); output = hc_collapse, no hc_head.
     const uint32_t hcMult = _c.hcMult;
     const uint32_t hiddenSize = _c.hiddenSize;
     const uint32_t hcDim = hcMult * hiddenSize;
@@ -3419,10 +3328,9 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
         rt.GetTensor({rt.maxTokensDp, hiddenSize}, embed.dtype, DBG_LOC).View(rt.currTokens);
     XTensor &post = rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
     XTensor &comb = rt.GetTensor({tokens, hcMult * hcMult}, FP32, DBG_LOC);
-    // preMix/attnPre/ffnPre are pool-backed buffers whose roles rotate each
-    // layer. Hold them as pointers and swap the pointers, never the pool
-    // objects: swapping XTensor fields desyncs the pool's ascending-address
-    // _used order, and a later GetTensor places a new tensor over a live one.
+    // preMix/attnPre/ffnPre are pool-backed buffers whose roles rotate each layer; swap the
+    // pointers, never the pool objects — swapping XTensor fields desyncs the pool's
+    // ascending-address _used order, and a later GetTensor overwrites a live tensor.
     XTensor *preMix = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
     XTensor *attnPre = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
     XTensor *ffnPre = &rt.GetTensor({tokens, hcMult}, FP32, DBG_LOC);
@@ -3433,10 +3341,9 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
     if (x.shape.size() == 2) {
         XliteOpConcatCol(rt, std::vector<XTensor>(hcMult, x), residual);
     }
-    // preMix starts as identity routing (slot 0 = 1.0, rest 0); stage the tiny
-    // [T, hcMult] fp32 identity on the host and copy, once per step.
-    // Skip the H2D copy in DummyRun: the dummy pool's device pointers are not
-    // real NPU memory — an unconditional memcpy segfaults.
+    // preMix starts as identity routing (slot 0 = 1.0, rest 0), staged once per step.
+    // Skip the H2D copy in DummyRun: the dummy pool's device pointers are not real NPU
+    // memory — an unconditional memcpy segfaults.
     if (!rt.IsDummyRuntime()) {
         std::vector<float> hostPreMix(tokens * hcMult, 0.0f);
         for (uint32_t t = 0; t < tokens; ++t) {
@@ -3867,11 +3774,8 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
             }
         }
     } else if (IsHybridKda(_c.attnType)) {
-        // GLM-5.3-Flash: per-layer tuples. KDA layers carry the native mamba pool
-        // (conv [S, K-1, 3*localProj] + ssm [S, H, headDim, headDim] fp32,
-        // glm5next/kda.py); MLA layers carry sparse-MLA + kpool indexer caches
-        // (kCache/peCache/indexKCache plus an optional tail ring). See buildKvCache
-        // for the C++-internal counterpart.
+        // GLM-5.3-Flash per-layer tuples: KDA layers carry the native mamba pool; MLA layers
+        // carry sparse-MLA + kpool caches plus an optional tail ring (see buildKvCache).
         uint32_t expectedKvHeads = std::max(_c.nKvHeads / _c.defTpSize, static_cast<uint32_t>(1));
         uint32_t nLocalHeads = _c.linearNumKHeads / _c.defTpSize;
         if (_c.linearNumKHeads % _c.defTpSize != 0 || nLocalHeads == 0 ||
@@ -4024,10 +3928,9 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
             }
         }
     } else if (_c.attnType == XMODEL_ATTN_CXA) {
-        // Per-layer tuple (see CxaCacheIndex): indexer_*/compress_kv/state
-        // presence is role-driven (V4.1) or ratio-driven (V4); the 6th scale
-        // slot is LI-C8 layers only. V4 validates one representative layer;
-        // V4.1 validates every layer against its role.
+        // Per-layer tuple (see CxaCacheIndex): indexer_*/compress_kv/state presence is
+        // role-driven (V4.1) or ratio-driven (V4); the 6th scale slot is LI-C8 only.
+        // V4 validates one representative layer; V4.1 validates every layer.
         auto isEmpty = [](XTensor &t) { return t.numel == 0 || t.shape.empty(); };
         auto checkShape = [](XTensor &t, uint32_t blockSize, uint32_t headNum, size_t dim,
                              const char *what) {
@@ -4051,15 +3954,12 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
         }
 
         if (IsV41()) {
-            // V4.1 per-layer role validation: indexer_state always empty (no
-            // idxComp). indexer_k written on owns-k kv-source layers, aliased
-            // on index-source consumers, empty otherwise. compress_kv written
-            // only on kv-source layers but READ by every ratio>0 layer (readers
-            // carry the adapter-bound source plane). state is consumed only by
-            // the compressor write path — non-empty on ratio-2 kv-source only.
-            // candidateSourceLayer is otherwise unread by the engine (the mode
-            // derivation consults the role flags); cross-check it here so the
-            // adapter-bound field carries real semantics.
+            // V4.1 role validation: indexer_state always empty (no idxComp); indexer_k
+            // written on owns-k kv-sources, aliased on index-source consumers; compress_kv
+            // written on kv-sources but read by every ratio>0 layer; state only on ratio-2
+            // kv-sources. candidateSourceLayer is otherwise unread by the engine (the mode
+            // derivation consults the role flags); cross-check it here so the adapter-bound
+            // field carries real semantics.
             if (_c.candidateSourceLayer >= 0) {
                 if (static_cast<uint32_t>(_c.candidateSourceLayer) >= _c.v41Roles.size() ||
                     !_c.v41Roles[_c.candidateSourceLayer].isCandidateSource) {
@@ -4157,11 +4057,9 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                             ": CXA V4.1 state must be empty on ratio-1 kv source");
                     }
                 } else {
-                    // Reader layers carry the adapter-bound source
-                    // compress_kv; the bind (extract_kv_cache) has not run
-                    // during the DummyRun sizing pass, so gate the reader
-                    // compress presence check on !IsDummyRuntime. The
-                    // state-empty and ratio==0 checks are phase-invariant.
+                    // Reader layers carry the adapter-bound compress_kv; the bind has not run
+                    // during the DummyRun sizing pass, so gate this check on !IsDummyRuntime
+                    // (the state/ratio checks below are phase-invariant).
                     if (!isEmpty(state)) {
                         throw std::runtime_error(
                             std::string(__FILE__) + ":" + std::to_string(__LINE__) +
@@ -4315,10 +4213,9 @@ size_t XModel::DummyRun()
 
     _c.maxBatchedTokens = ROUND_UP(_c.maxBatchedTokens, _c.defTpSize);
 
-    // Non-null sentinel rows so the engram block executes and its pool
-    // tensors get measured. External memory, never pool-allocated (would
-    // inflate maxUsedSize) and never dereferenced by dummy ops.
-    // Shape[0] = maxBatchedTokens (prefill ceiling); mask stays empty.
+    // Non-null sentinel rows so the engram block executes and its pool tensors get
+    // measured. External memory, never pool-allocated (would inflate maxUsedSize) and
+    // never dereferenced by dummy ops. Shape[0] = maxBatchedTokens (prefill ceiling).
     if (!_c.engramLayerIds.empty() && !engramWkv.empty()) {
         rt._engramRowsVec.assign(_c.engramLayerIds.size(), XTensor());
         for (size_t e = 0; e < _c.engramLayerIds.size() && e < engramWkv.size(); ++e) {
@@ -4508,11 +4405,9 @@ size_t XModel::DummyRun()
         return kvCache;
     };
 
-    // v2 attnMeta for DummyRun: device tensors only need shape to pass CheckAttnMetaV2
-    // (dummy runtime never dereferences their nullptr payloads). Family slots: one main-KV
-    // block table + single slot mapping, plus a mamba state-index table for hybrid models.
-    // Query lens fill the token budget as the scheduler would: queryLen per seq with a
-    // clamped tail; zero-length seqs are dropped, so the batch may shrink.
+    // v2 attnMeta for DummyRun: tensors only need shape to pass CheckAttnMetaV2 (nullptr
+    // payloads are never dereferenced). Query lens fill the token budget as the scheduler
+    // would — queryLen per seq with a clamped tail; zero-length seqs are dropped.
     auto buildV2AttnMeta = [&](uint32_t batchSize, uint32_t queryLen, uint32_t cachedLen,
                                uint64_t tokenBudget = 0, uint32_t minFirstQueryLen = 0) {
         tokenBudget = tokenBudget == 0 ? _c.maxBatchedTokens : tokenBudget;
@@ -4563,10 +4458,9 @@ size_t XModel::DummyRun()
         for (size_t s = 0; s < nSlotMappings; s++) {
             attnMeta.slotMapping.emplace_back(std::vector<size_t>{batchedTokens}, INT32, nullptr);
         }
-        // CXA DummyRun (shapes only): override Indexer-K — the generic loop
-        // sizes it per-token, but it's a per-block cache. Size it at the
-        // first indexer layer's ratio so pool sizing matches real forward
-        // (V4: the ratio==4 layer; V4.1: the first is_index_source layer).
+        // CXA DummyRun (shapes only): Indexer-K is a per-block cache but the generic loop
+        // sizes it per-token; size it at the first indexer layer's ratio (V4: 4; V4.1: first
+        // is_index_source) so pool sizing matches real forward.
         if (_c.attnType == XMODEL_ATTN_CXA) {
             uint32_t indexerRatio = 0;
             if (IsV41()) {
@@ -4600,11 +4494,9 @@ size_t XModel::DummyRun()
     uint32_t spanMax =
         static_cast<uint32_t>(DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[0]) * _c.blockSizes[0]);
 
-    // Prefill pool sizing: the scheduler packs up to maxBatch concurrent
-    // requests into one forward until MNT is filled, so the pool peak
-    // depends on both patterns: (1) one MNT-sized single-seq prompt and
-    // (2) maxBatch concurrent short prompts (ceil(MNT/maxBatch) each,
-    // per-seq tensors coexisting). Measure both and take the max.
+    // Prefill pool sizing: the scheduler packs up to maxBatch concurrent requests into
+    // one forward until MNT is filled, so the pool peak depends on both patterns — one
+    // MNT-sized single-seq prompt and maxBatch concurrent short prompts. Measure both.
     auto runPrefillAs = [&](uint32_t batchSize, uint32_t queryLen,
                             uint32_t minFirstQueryLen = 0) -> size_t {
         uint32_t cachedLen = _c.maxSeqLen > queryLen ? _c.maxSeqLen - queryLen : 0;

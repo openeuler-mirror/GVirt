@@ -7,10 +7,9 @@
 #include "acl/acl.h"
 #include "hccl/hccl.h"
 
-/* ACL_SUCCESS and ACL_ERROR_NONE are both 0; newer toolkits deprecate the
- * latter with a compiler-level attribute, which -Werror rejects. CMake probes
- * the header and passes XLITE_ACL_OK; the fallback below keeps manual or
- * standalone compiles working when the probe result is absent. */
+// ACL_SUCCESS and ACL_ERROR_NONE are both 0; newer toolkits deprecate the latter with a
+// compiler-level attribute, which -Werror rejects. CMake probes the header and passes
+// XLITE_ACL_OK; the fallback keeps manual or standalone compiles working when it is absent.
 #ifndef XLITE_ACL_OK
 #define XLITE_ACL_OK ACL_SUCCESS
 #endif

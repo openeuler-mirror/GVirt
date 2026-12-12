@@ -23,13 +23,12 @@ int32_t MsprofReportAdditionalInfo(uint32_t nonPersistantFlag, void *data, uint3
 namespace msprofshape
 {
 
-// The aclrtlaunch_* stubs stamp their node record with a timestamp only they
-// know (StartAscendProf's). The parser merges additional records into that
-// node only when they carry the exact same (opName, timestamp, threadId);
-// anything else becomes a second host-task descriptor and drops the task from
-// op_summary. scripts/patch_host_stub.py injects a weak hook into the stubs
-// that hands us the timestamp: stage tensors before the launch, and the hook
-// reports them stamped to merge into the stub's single node record.
+// The aclrtlaunch_* stubs stamp their node record with a timestamp only they know
+// (StartAscendProf's), and the parser merges additional records into that node only on an
+// exact (opName, timestamp, threadId) match — anything else splits into a second
+// host-task descriptor and drops the task from op_summary. scripts/patch_host_stub.py
+// injects a weak hook handing us that timestamp: stage tensors before the launch, and the
+// hook reports them stamped so they merge into the stub's single node record.
 
 constexpr uint16_t kMagicNumber = 0x5a5a;
 constexpr uint16_t kNodeLevel = 10000;      // MSPROF_REPORT_NODE_LEVEL
@@ -110,11 +109,10 @@ inline uint32_t XDtypeToAcl(enum XDtype dtype)
     }
 }
 
-// Stage the shapes of the next launch of `kernelName` on this thread. Must be
-// called BEFORE the launch, from the same thread that launches; consumed by
-// XLiteMsprofShapeHook inside the launch stub (discarded at the next staging
-// if the hook never fires, e.g. profiling off). kernelName must be the exact
-// string the stub passes to StartAscendProf (e.g. "matmul_float16_t").
+// Stage the shapes of the next launch of `kernelName` on this thread. Must be called
+// BEFORE the launch, from the same thread; consumed by XLiteMsprofShapeHook inside the
+// launch stub (discarded at the next staging if the hook never fires). kernelName must
+// be the exact string the stub passes to StartAscendProf (e.g. "matmul_float16_t").
 void StageLaunchShapes(const char *kernelName, const TensorDesc *inputs, uint32_t numInputs,
                        const TensorDesc *outputs, uint32_t numOutputs);
 

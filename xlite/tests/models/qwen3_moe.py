@@ -803,7 +803,7 @@ class Qwen3MoE(nn.Module):
             param.copy_(loaded_weight)
             torch.npu.empty_cache()
 
-        # transpose
+        # transpose experts weights for xlite
         if forward_backend == "xlite":
             for layer_id, layer in enumerate(self.layers):
                 for i in range(layer.mlp.experts_start_idx, layer.mlp.experts_end_idx):

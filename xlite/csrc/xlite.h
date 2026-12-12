@@ -71,17 +71,12 @@ inline bool IsNpuNzFormat(const torch::Tensor &t)
     }
 }
 
-/**
- * Effects: Initializes out to wrap in (shape, dtype, data pointer). A torch-contiguous or
- *   empty in yields a contiguous out; any other in needs allowPitched, which forwards
- *   torch's strides for a dim-0 row pitch check.
- * Throws: std::invalid_argument if allowPitched is false and in is non-contiguous, or the
- *   strides are not a valid dim-0 pitch; std::runtime_error on a negative size/stride or
- *   an unknown dtype. All messages are prefixed with loc.
- * Remarks: in's storage must outlive out. The FRACTAL_NZ storage format (if
- *   any) is auto-detected into out.nz. See doc/developer_guide/xtensor.md for the
- *   layout policy and its consumers.
- */
+// Wraps in (shape, dtype, ptr) in out: a torch-contiguous or empty in yields a contiguous
+// out; any other in needs allowPitched, which forwards torch's strides for a dim-0 row
+// pitch check. Throws std::invalid_argument on non-contiguous in without allowPitched or
+// an invalid dim-0 pitch, std::runtime_error on a negative size/stride or unknown dtype
+// (messages prefixed with loc). in's storage must outlive out; a FRACTAL_NZ storage
+// format is auto-detected into out.nz (layout policy: doc/developer_guide/xtensor.md).
 inline void InitXTensor(XTensor &out, const torch::Tensor &in, DebugSrcLoc loc = UNKNOWN_DBG_LOC,
                         bool allowPitched = false)
 {

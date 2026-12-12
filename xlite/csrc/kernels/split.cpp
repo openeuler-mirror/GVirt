@@ -42,23 +42,19 @@ __aicore__ inline void split_kernel(GM_ADDR in, GM_ADDR out0, GM_ADDR out1, GM_A
         outGm[i] = reinterpret_cast<__gm__ uint8_t *>(outputs[i]);
     }
 
-    // Ping-pong UB staging: two halves. Each sub-segment is read into one half
-    // at UB offset 0 (MTE3 reads UB sources block-aligned, so we always start a
-    // segment at offset 0 of its half), then written out from that half while
-    // the next segment is read into the other half. The halves stay raw
-    // __ubuf__ pointers (a6d49217 form) with the tensor view bound at each use
-    // site (UbView) so the position stays compile-time.
+    // Ping-pong UB staging, two halves: MTE3 reads UB sources block-aligned, so every
+    // sub-segment starts at offset 0 of its half; a segment is written out from its half
+    // while the next loads into the other. The halves stay raw __ubuf__ pointers with the
+    // view bound at each use site (UbView) so the position stays compile-time.
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
     __ubuf__ uint8_t *dataBuf[PINGPONG] = {(__ubuf__ uint8_t *)(uintptr_t)0,
                                            (__ubuf__ uint8_t *)(uintptr_t)halfBuf};
     uint32_t segBufSize = halfBuf;  // max bytes per sub-segment
 
-    // Total bytes across all packets = numPackets * totalSize. Block-stride the
-    // flat [0, totalBytes) range so all blocks share the work evenly (regardless
-    // of how few packets / outputs there are). This avoids the old
-    // totalJobs = numPackets * nOutputs distribution that left cores idle when
-    // numPackets == 1 (e.g. 3 jobs on 48 cores).
+    // Total bytes across all packets = numPackets * totalSize. Block-stride the flat
+    // [0, totalBytes) range so all blocks share the work evenly regardless of how few
+    // packets/outputs there are (a job-per-packet split leaves cores idle at numPackets == 1).
     uint64_t totalBytes = (uint64_t)numPackets * totalSize;
 
     // Seed both MTE3->MTE2 flags so the first wait of each buffer can consume.

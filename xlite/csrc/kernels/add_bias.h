@@ -39,8 +39,7 @@ public:
         // Compute() read this window instead of re-emitting mask state per
         // call; the one-time count-form Cast below restores it after its
         // dance. This header compiles on the AIC channel too, so the vector
-        // intrinsic goes through the same ASCEND_IS_NOT_AIC guard CANN's own
-        // impls use.
+        // intrinsic goes through the ASCEND_IS_NOT_AIC guard CANN's impls use.
         set_mask_norm();
         if ASCEND_IS_NOT_AIC {
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
@@ -79,12 +78,11 @@ private:
 
         // Level-0 isSetMask=false forms under the pinned full mask: yNumel
         // splits into full 64-lane repeats plus an optional sub-64 tail. One
-        // call per pass with repeat = fullRep (repeatTimes is a uint8_t
-        // instruction field: the assert fails loudly if a future shape ever
-        // exceeds VECTOR_MAX_REPEAT repeats instead of silently truncating);
-        // the tail keeps the count form (exact tail lanes; its dance restores
-        // the full mask), so no lane is written past yNumel into the
-        // neighboring queue slots even when yNumel is not 64-aligned.
+        // call per pass with repeat = fullRep (repeatTimes is a uint8_t field;
+        // the assert fails loudly if a shape exceeds VECTOR_MAX_REPEAT instead
+        // of silently truncating); the tail keeps the count form (exact tail
+        // lanes), so no lane is written past yNumel into the neighboring queue
+        // slots even when yNumel is not 64-aligned.
         const uint32_t fullRep = yNumel / VECTOR_MAX_NUM_OF_FP32;
         const uint32_t tail = yNumel % VECTOR_MAX_NUM_OF_FP32;
         const uint32_t tailOff = fullRep * VECTOR_MAX_NUM_OF_FP32;

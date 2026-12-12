@@ -73,13 +73,12 @@ print(
     flush=True,
 )
 
-# Consecutive-collective stress: identical shapes recycle the pool staging
-# address across back-to-back calls, and per-iteration distinct payloads make
-# cross-call data bleed fail loudly. Ranks other than rank 0 crawl with tiny
-# copy chunks (copy_size knob) — the deterministic stand-in for a contended
-# device — so rank 0's next staging copy lands while they are still fetching:
-# without the trailing exit barrier this fails every round; with it, rank 0's
-# collective cannot complete before the crawlers finish fetching.
+# Consecutive-collective stress: identical shapes recycle the pool staging address
+# across back-to-back calls, and per-iteration distinct payloads make cross-call
+# data bleed fail loudly. Ranks other than 0 crawl with tiny copy chunks (the
+# deterministic stand-in for a contended device), so rank 0's next staging copy
+# lands while they still fetch: the trailing exit barrier makes rank 0's
+# collective wait for the crawlers to finish fetching.
 stress_iters = int(os.getenv("CCL_STRESS_ITERS", "50"))
 dim1, dim2 = 512, 7168
 copy_size = 32 if rank != 0 else 32768

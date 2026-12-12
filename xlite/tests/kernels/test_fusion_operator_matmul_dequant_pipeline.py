@@ -28,12 +28,9 @@ TEST_SIZES = [
     [512, 1024, 1024],
 ]
 
-# Long-sequence prefill shapes exercise the default tiling branch (m0=128,
-# n0=256, mLoop > 1) where the AIC tile count exceeds the AIC core count, i.e.
-# the cross-core flag pairing runs for multiple rounds per core. Keep the
-# cross-product axes small to bound the runtime; the full cross product is
-# covered by the small sizes above. Shapes up to 100K tokens cover the
-# single-batch long-prefill scale (per-AIV flag rounds reach ~1000+).
+# Long-sequence prefill shapes exercise the default tiling branch (m0=128, n0=256,
+# mLoop > 1) where the AIC tile count exceeds the core count (multi-round cross-core
+# flag pairing); axes stay small — the full cross product is covered above.
 LONG_SEQ_SIZES = [
     # (m, n, k, weight_nz, transpose, has_out_scale)
     [2048, 4096, 4096, False, False, False],
@@ -77,10 +74,10 @@ def run_case(runtime, m, n, k, weight_nz, transpose, has_out_scale):
             pytest.skip("FRACTAL_NZ weight cast unavailable")
 
     bias = torch.randint(-64, 64, (n,), dtype=torch.int32)
-    # deqscale 从 bf16 转换来的 fp32 可被 fixpipe 无损消费
+    # fp32 converted from bf16 is consumed losslessly by fixpipe.
     deq_scale = torch.rand(n, dtype=torch.float32) * 0.015 + 0.001
     deq_scale = deq_scale.to(torch.bfloat16).to(torch.float32)
-    # fixpipe硬件要求：以uint64_t存储fp32，高位为0，低位为fp32格式的二进制值
+    # fixpipe hardware contract: fp32 stored as uint64, high 32 bits zero, low bits the fp32 value.
     scale = torch.zeros(n * 2, dtype=torch.float32)
     scale[0::2] = deq_scale
 
@@ -90,7 +87,7 @@ def run_case(runtime, m, n, k, weight_nz, transpose, has_out_scale):
         out_scale = torch.empty(0, dtype=torch.float32)
     num = torch.empty(0, dtype=torch.int32)
 
-    # reference: 串行路径 matmul_dequant(FP16) + dequant(BF16)
+    # reference: serial path matmul_dequant (FP16) + dequant (BF16)
     serial_tmp = torch.empty(m, n, dtype=torch.float16)
     standard = torch.empty(m, n, dtype=torch.bfloat16)
     fused_out = torch.empty(m, n, dtype=torch.bfloat16)

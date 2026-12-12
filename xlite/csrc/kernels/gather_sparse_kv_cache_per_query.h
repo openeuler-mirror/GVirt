@@ -137,11 +137,9 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
             }
         } else if (chunkLen > 0) {
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // acquire `topkIndicesUb[curr]`
-            // The GM source is only 4B-aligned in general (an int32 element
-            // offset), so keep the byte-granular DataCopyPad: the shared helper
-            // would pick the 32B-block DataCopy by size alone, which requires a
-            // 32B-aligned source. The uint32 binding lands on the b32 primitive,
-            // which accepts that 4B alignment.
+            // The GM source is only 4B-aligned in general (an int32 element offset),
+            // so keep the byte-granular DataCopyPad: the shared helper would pick the
+            // 32B-block DataCopy by size alone; the b32 primitive takes 4B alignment.
             DataCopyPad(UbView(topkIndicesUb[curr], topkIndicesElems),
                         GmView(topkIndicesGm + (topK * query + offsetInTopk)),
                         DataCopyExtParams(1, chunkLen * sizeof(int32_t), 0, 0, 0),
@@ -165,26 +163,20 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         // which is fine — consumers treat the gathered cache as a set. No UB -> UB copies.
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);  // acquire chunk buffers
         if (chunkLen < CNT_ONE_LOOP) {
-            // SV may read aligned padding. Keep it finite without clearing
-            // the full expanded KV buffer before every group. The Level-2 count
-            // covers the whole padded buffer in elements (perKBytes is a 32B
-            // multiple, so the envelope is exact). The clear below runs as
-            // Level-0 isSetMask=false full repeats under the entry-pinned
-            // mask, chunked to <= VECTOR_MAX_REPEAT per call (the whole span
-            // reaches past 255 repeats once kvLoraRank >= 512 in fp32); the
-            // 32B-multiple perKBytes/perPeBytes make each element count an
-            // exact number of full repeats, so the covered lanes match the
-            // old count form bit-for-bit.
+            // SV may read aligned padding, so keep it finite without clearing the
+            // full expanded KV buffer before every group: zero the whole padded
+            // chunk buffers here (perKBytes/perPeBytes are 32B multiples, so the
+            // counts are exact full-repeat envelopes), chunked to <=
+            // VECTOR_MAX_REPEAT (fp32 kvLoraRank >= 512 exceeds 255 repeats).
             SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
             constexpr uint32_t lanePad = VECTOR_MAX_BYTESIZE / sizeof(Dtype);
             const uint32_t kElems = kHeadBytesPad / sizeof(Dtype);
             const uint32_t peElems = peHeadBytesPad / sizeof(Dtype);
-            // One repeat-bounded Duplicate zeroes each padded head row: the
-            // padded headDim keeps repeat far below VECTOR_MAX_REPEAT (the
-            // assert fails loudly if that bound ever changes instead of
-            // silently truncating).
+            // One repeat-bounded Duplicate zeroes each padded head row: the padded
+            // headDim keeps repeat far below VECTOR_MAX_REPEAT (the assert fails
+            // loudly instead of silently truncating).
             assert(kElems / lanePad <= VECTOR_MAX_REPEAT && peElems / lanePad <= VECTOR_MAX_REPEAT);
             Duplicate<Dtype, false>(UbView(kBufs[curr], kElems), Dtype(0), fullMask,
                                     (uint8_t)(kElems / lanePad), (uint16_t)1, (uint8_t)8);

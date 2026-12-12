@@ -37,14 +37,12 @@ import torch_npu  # noqa: F401
 from xlite._C import bench_empty, experts_counts_sum
 
 # Cross-block shapes (ep_size below the block count): the production
-# single-node regime carried over from the legacy loop script, plus the
-# reviewer's 384-expert ep16 scenario.
+# single-node regime, plus a 384-expert ep16 scenario.
 CROSS_BLOCK_SHAPES = [(160, 8), (160, 16), (256, 8), (256, 16), (384, 16)]
 
-# The shape envelope XliteOpExpertsCountsSum enforces at the host (issue
-# #45): component bounds from csrc/kernels/kernel_param.h, mirrored here
-# because the constants live in C++ (the envelope_reject cases pin them
-# too).
+# The shape envelope XliteOpExpertsCountsSum enforces at the host (issue #45):
+# component bounds from csrc/kernels/kernel_param.h, duplicated here because the
+# constants live in C++ (the envelope_reject cases pin them too).
 ENVELOPE_MAX_EXPERTS = 384
 ENVELOPE_MAX_EP_SIZE = 120
 

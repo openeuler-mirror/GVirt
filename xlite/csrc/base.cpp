@@ -88,11 +88,11 @@ XTensor &XTensor::Init(std::vector<size_t> shape, enum XDtype dtype, void *ptr,
     this->origContiguity = contig;
 
     size_t numel = shape[0] * contigStride[0];
-    this->origNumel = numel;                                      // store original numel
-    this->origBytes = DIV_ROUND_UP(numel * XDtypeBit(dtype), 8);  // store original bytes
-    this->origShape = shape;                                      // store original shape
-    this->origStride = this->stride;                              // store original stride
-    this->origDtype = dtype;                                      // store original dtype
+    this->origNumel = numel;
+    this->origBytes = DIV_ROUND_UP(numel * XDtypeBit(dtype), 8);
+    this->origShape = shape;
+    this->origStride = this->stride;
+    this->origDtype = dtype;
     this->numel = numel;
     this->bytes = DIV_ROUND_UP(numel * XDtypeBit(dtype), 8);
     this->shape = shape;
@@ -570,7 +570,7 @@ XTensor &XTensor::Memset(int32_t value, aclrtStream stream, size_t offset, bool 
 {
     CheckContiguous(__func__);
     if (!ptr || offset >= numel) {
-        return *this;  // No operation needed if ptr is null or offset is out of bounds
+        return *this;
     }
     if (!roundUp) {
         offset = offset * XDtypeBit(dtype) / 8;
@@ -578,7 +578,7 @@ XTensor &XTensor::Memset(int32_t value, aclrtStream stream, size_t offset, bool 
         offset = DIV_ROUND_UP(offset * XDtypeBit(dtype), 8);
     }
     if (bytes <= offset) {
-        return *this;  // No operation needed since offset is beyond the allocated bytes
+        return *this;
     }
     size_t setBytes = bytes - offset;
     if (stream == nullptr) {
@@ -729,7 +729,7 @@ XTensor &XTensor::View(size_t newDim, uint32_t dim)
     }
 
     if (newDim == shape[dim]) {
-        return *this;  // No change needed
+        return *this;
     }
 
     size_t newNumel = newDim;

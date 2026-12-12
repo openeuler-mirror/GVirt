@@ -490,7 +490,6 @@ class LinearAttn(nn.Module):
         core_attn_out = torch.zeros_like(value)
         mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
 
-        # for each chunk
         for i in range(0, total_sequence_length // chunk_size):
             q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
             attn = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill_(mask, 0)
@@ -826,11 +825,9 @@ class Qwen3_5MoE(nn.Module):
         global world_size, rank, global_rank, global_world_size
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if dist.is_initialized() else 0
-        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively
-        # in C++ (passed via self.global_rank/tp_size/dp_size); torch_npu does NOT
-        # support DP (asserted in generate.py). Dense runs pure-TP.
-        # global_rank/global_world_size stay at pre-rebind full-world values for
-        # MoE EP placement (Block builds attn+MoE together, so can't reorder).
+        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively in
+        # C++; torch_npu does NOT support DP. global_* keep pre-rebind full-world values
+        # for MoE EP placement (Block builds attn+MoE together, so can't reorder).
         global_rank = rank
         global_world_size = world_size
         self.global_rank = rank

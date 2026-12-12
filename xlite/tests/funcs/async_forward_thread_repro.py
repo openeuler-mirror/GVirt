@@ -8,8 +8,7 @@
 # ===============================================================================
 """Regression test for the async forward-thread error and teardown paths.
 
-Covers the scenarios fixed by "xlite: bugfix: signal forward-task completion on
-failure and drain before teardown":
+Covers three scenarios:
 
   b  a forward task that throws must still signal the output notify the caller
      queued before submitting; otherwise that stream waits forever.
@@ -35,14 +34,13 @@ import subprocess
 import sys
 import textwrap
 
-# Per-scenario timeout. A hang is the expected pre-fix behaviour, so it is
-# reported as a failure instead of blocking the caller.
+# Per-scenario timeout: a hang would otherwise block the caller forever, so it
+# is reported as a failure instead.
 CASE_TIMEOUT_S = 120
 
-# <repo>/xlite/tests/funcs/<this file> -> <repo>/xlite. Launching as a script
-# puts the script directory (not the cwd) on sys.path, and the wheel excludes
-# the tests package, so both `tests.models` and the source-tree `xlite` need
-# this root explicitly.
+# <repo>/xlite/tests/funcs/<this file> -> <repo>/xlite. Script launch puts the
+# script dir (not the cwd) on sys.path and the wheel excludes the tests
+# package, so `tests.models` and the source-tree `xlite` need this root.
 REPO_XLITE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_XLITE not in sys.path:
     sys.path.insert(0, REPO_XLITE)

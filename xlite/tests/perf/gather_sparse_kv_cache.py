@@ -35,10 +35,9 @@ MODELS = {
     "glm5": (512, 64),
 }
 
-# default work configurations: (batch, cached_lens, query_lens); decode => the
-# default query_len=1 per batch. cached_lens[b] < topK rows exercise the
-# dense-template gather path. Kept small so all cases fit in device memory at
-# once (built before the delay).
+# Default work configs: (batch, cached_lens, query_lens); decode => query_len=1
+# per batch. cached_lens[b] < topK rows exercise the dense-template path. Kept
+# small so all cases fit in device memory at once (built before the delay).
 DEFAULT_WORK = [
     (1, [16384], [1]),
     (3, [32751] * 3, [1] * 3),
@@ -236,10 +235,8 @@ def build_case(
         query_lens_np = np.array(query_lens_list)
         query_start_loc = torch.tensor((np.cumsum(query_lens_np) - query_lens_np).tolist(), dtype=torch.int32).flatten()
 
-    # Keyword form matching the convention in _C.pyi (`*` marker): the
-    # positional zone ends at rope_head_dim; kv_heads/compress_ratio/
-    # burst_copy_size are passed by keyword (pybind actually declares them
-    # positional-or-keyword, we just keep the keyword convention).
+    # Keyword form matches the _C.pyi convention: the positional zone ends at
+    # rope_head_dim; the remaining arguments are passed by keyword.
     return dict(
         k_cache=k_cache,
         pe_cache=pe_cache,

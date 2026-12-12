@@ -11,8 +11,8 @@
 // SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (kernel_param.h).
 #define MAX_HIDDENSIZE_PER_PIECE SILU_AND_MUL_MAX_HIDDENSIZE_BYTES
 
-// Contributed by the Xiaoyi team; see "XY-Serve: End-to-End Versatile Production
-// Serving for Dynamic LLM Workloads" [ASPLOS 2026].
+// See "XY-Serve: End-to-End Versatile Production Serving for Dynamic LLM
+// Workloads" [ASPLOS 2026].
 template <typename SrcType, typename CalType>
 __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t num_tokens,
                              uint32_t dim, float swiglu_limit = 0.0f)
@@ -48,11 +48,10 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     int32_t x_offset = tokens_copied * dim * 2;
     int32_t y_offset = tokens_copied * dim;
 
-    // Double buffer, each needs 2 sub-buffer and needs 5 buffer in total. UB
-    // five-segment layout at byte offsets 0/1x/2x/3x/4x MAX_HIDDENSIZE_PER_PIECE;
-    // the segments stay raw __ubuf__ pointers and views are bound at each use site
-    // via UbView (kernel_macro.h) so the tensor position stays compile-time (the GM
-    // operands keep their raw __gm__ pointers with GmView addressing).
+    // Double buffer, each needs 2 sub-buffers — 5 segments in total. UB
+    // five-segment layout at byte offsets 0..4x MAX_HIDDENSIZE_PER_PIECE;
+    // segments stay raw __ubuf__ pointers with UbView bindings at each use site
+    // (GM operands keep raw __gm__ pointers with GmView addressing).
     uint32_t slot_elems = MAX_HIDDENSIZE_PER_PIECE / sizeof(CalType);
     __ubuf__ CalType *ubuf0 = reinterpret_cast<__ubuf__ CalType *>((uintptr_t)0);
     __ubuf__ CalType *ubuf1 =
@@ -72,11 +71,9 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     // so they must hold refreshed values.
     uint32_t lanes_per_repeat = VECTOR_MAX_BYTESIZE / sizeof(CalType);
     uint64_t repeat_dtype = DIV_ROUND_UP(tokens_per_tile * dim, lanes_per_repeat);
-    // Level-0 isSetMask=false forms (the tile element count is padded up to
-    // an exact number of full repeats, so the full mask + repeat is
-    // bit-equivalent to the count form): the count forms re-emit
-    // set_mask_count + a dynamic set_vector_mask plus a full-mask restore
-    // on every call; these read the pinned full mask instead.
+    // Level-0 isSetMask=false forms: the tile element count is padded to an
+    // exact number of full repeats, so the full mask + repeat is bit-equivalent
+    // to the count form; these read the pinned full mask instead.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
 
     // Config for copy operation
@@ -125,18 +122,15 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
             PipeBarrier<PIPE_V>();
         }
 
-        // -x
         Muls<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(x_ubuf, slot_elems),
                              (CalType)-1.0, fullMask, (uint8_t)repeat_dtype,
                              UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // e^-x
         Exp<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(cal_ubuf, slot_elems), fullMask,
                             (uint8_t)repeat_dtype, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // 1 + e^-x
         Adds<CalType, false>(UbView(cal_ubuf, slot_elems), UbView(cal_ubuf, slot_elems),
                              (CalType)1.0, fullMask, (uint8_t)repeat_dtype,
                              UnaryRepeatParams(1, 1, 8, 8));

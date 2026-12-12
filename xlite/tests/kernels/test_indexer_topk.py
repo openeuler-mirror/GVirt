@@ -61,10 +61,9 @@ WORK_FP16 = [
 TOPK_VALUES = [2048]
 TOPK_VALUES_COMPRESSED = [512]
 
-# Max percentage of differing indices tolerated per row. Computation order
-# and precision can swap near-tie indices, so we compare as sets (position
-# within a row doesn't matter) and allow a small fraction to differ. Set to
-# 0.0 to require exact set-equality.
+# Max percentage of differing indices tolerated per row: computation order and precision
+# can swap near-tie indices, so compare as sets (order within a row doesn't matter) and
+# allow a small fraction to differ (0.0 = exact set-equality).
 DIFF_PCT_THRESHOLD = 3.0  # percent
 
 
@@ -122,11 +121,9 @@ def run_case(
 
     topk_indices_xlite = torch.empty(total_query_len, topK, dtype=torch.int32)
 
-    # standard indexer_scores forward: process each sample. The reference score
-    # tensor [qlen, seq_len, n_heads] is fp32 and grows ~qlen*seq_len*n_heads;
-    # for large prefill (qlen up to 13542) that is tens of GiB, which OOMs the
-    # device. Compute it on the host instead, chunked over query rows so peak
-    # host memory stays ~chunk*seq_len*n_heads*4B (a few hundred MiB).
+    # The reference score tensor [qlen, seq_len, n_heads] fp32 grows ~qlen*seq_len*n_heads
+    # (tens of GiB for large prefill — device OOM), so compute it on the host, chunked over
+    # query rows to keep peak host memory ~chunk*seq_len*n_heads*4B (a few hundred MiB).
     q_std_cpu = q_standard.cpu().float()
     k_cache_cpu = k_cache.cpu().float()
     weight_std_cpu = weight_standard.cpu().float()
@@ -165,11 +162,9 @@ def run_case(
         dst = k_cache_xlite[start : start + num_blocks_needed].view(-1, head_dim)
         dst[:total_len] = k_cache[i, :total_len]
 
-    # standard topk: select topK from the causal range [0, p0] for each query
-    # row (p0 = clen + q). Sparse rows (p0 >= topK) get a real topk; dense rows
-    # (p0 < topK) use the default template 0..topK-1 and are compared exactly.
-    # Vectorized: pad to a common width, apply a per-row causal mask, one
-    # batched torch.topk. Dense-row results are unused (template-compared).
+    # standard topk over the causal range [0, p0] (p0 = clen + q): sparse rows (p0 >= topK)
+    # get a real topk; dense rows use the default template 0..topK-1 and are compared
+    # exactly (dense-row results unused). Vectorized: pad, per-row causal mask, one topk.
     score_dim = max(max_seq_len, topK)
     padded_scores = []
     p0_per_row = []
@@ -195,12 +190,9 @@ def run_case(
     _, standard_topk = torch.topk(all_scores, k=topK, dim=-1)
     standard_topk = standard_topk.to(dtype=torch.int32)
 
-    # Both partitioning modes and every host tile tier must give identical
-    # results on every shape. q_tile 0 = the compile-time default (no
-    # override); 1 = extreme small tile (many tail blocks); 17/22 = the
-    # chunked-prefill / mixed-batch host tiers; 24 = the macro ceiling. The
-    # work set's query lens are mostly non-multiples of 17/22/24, so the
-    # per-tile tail blocks are exercised throughout.
+    # Both partitioning modes and every host tile tier must agree: q_tile 0 = compile-time
+    # default, 1 = extreme small tile, 17/22 = chunked-prefill / mixed-batch tiers, 24 =
+    # macro ceiling; the work lens are mostly non-multiples of 17/22/24 (tail blocks hit).
     for kv_split in (0, 1):
         for q_tile in (0, 1, 17, 22, 24):
             # Poison the output to catch rows the kernel fails to write; sync so

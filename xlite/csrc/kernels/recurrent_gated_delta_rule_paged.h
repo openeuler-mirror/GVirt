@@ -33,13 +33,9 @@ public:
         }
     }
 
-    // Thin adapters over the kernel_macro.h shared ConvertInput/ConvertOutput:
-    // this kernel passes element counts, the shared helpers take the
-    // fullRepeat/tailLen split and write exactly `count` lanes (full repeats
-    // under isSetMask=false plus a masked, self-cleaning SetMask tail — no
-    // envelope spill past count). Upcasts support CAST_NONE only; float is a
-    // no-op. The full repeats read the ambient window, which Init's entry pin
-    // and MatVec's exit contract keep full at every call site.
+    // Adapters: element counts -> the shared helpers' fullRepeat/tailLen split;
+    // they write exactly `count` lanes (no envelope spill past count). The full
+    // repeats read the ambient window, which Init's pin and MatVec's exit keep full.
     __aicore__ inline void ConvertInput(const LocalTensor<float> &dst,
                                         const LocalTensor<Dtype> &src, uint32_t count)
     {
@@ -63,9 +59,8 @@ public:
                                 uint32_t gateFp32 = 0)
     {
         SetAtomicNone();
-        // Pin norm mode + full mask at entry: a previous kernel on this core
-        // may leave a count-mode/partial mask residue (mask state never
-        // self-restores).
+        // Pin norm mode + full mask at entry: a previous kernel's mask residue
+        // never self-restores.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         qGm = (__gm__ Dtype *)query;
@@ -100,10 +95,9 @@ public:
         this->aligned = aligned;
         this->gateFp32 = gateFp32;
 
-        // 64 V rows keep even K=128 well below the A2 192 KiB UB limit. UB
-        // slots are raw __ubuf__ pointers at cumulative byte offsets; use
-        // sites pin constant-position views (UbView) so the tensor position
-        // stays compile-time.
+        // 64 V rows keep even K=128 well below the A2 192 KiB UB limit. UB slots
+        // are raw __ubuf__ pointers at cumulative byte offsets; use sites pin
+        // constant-position UbViews so the tensor position stays compile-time.
         uint64_t off = 0;
         ioTmp = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
         off += 512;
@@ -198,7 +192,6 @@ public:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
-    // Load g and beta for one decode head into decayRow[0]/betaRow[0]
     __aicore__ inline void LoadDecayBetaStage(uint64_t index)
     {
         if constexpr (std::is_same<Dtype, float>::value) {
@@ -266,9 +259,8 @@ public:
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
-        // Full-mask repeat envelope: DIV_ROUND_UP(count, 64) repeats x 64 fp32
-        // lanes; Level-0 under the ambient full window instead of the count
-        // form's per-call mask dance.
+        // Full-mask repeat envelope (DIV_ROUND_UP(count, 64) x 64 lanes) under
+        // the ambient full window; avoids the count form's per-call mask dance.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Exp<float, false>(UbView(decayRow, GATE_CAP), UbView(decayRow, GATE_CAP), fullMask,
                           (uint8_t)DIV_ROUND_UP(count, 64), UnaryRepeatParams(1, 1, 8, 8));
@@ -370,7 +362,6 @@ public:
         FinishStore();
     }
 
-    // Issue the state DMA for `buf`
     __aicore__ inline void LoadStateIssue(uint64_t offset, uint32_t buf)
     {
         uint32_t count = 64 * kDim;
@@ -433,14 +424,10 @@ public:
         uint32_t rowStride = kDim / 8;
         LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
         LocalTensor<float> reduceTailUb = UbView(reduceTail, ROW_ELEMS);
-        // One {full, 0} pin covers the col loop and, for kDim == 128, the fold
-        // Add and ReduceSum below; the calls read it (isSetMask=false) instead
-        // of each re-emitting set_vector_mask. Every entry path programs the
-        // register before its first read (fullEnd pin / tail pin / reduce
-        // head pin), so callers may arrive with any window. The end-of-call
-        // restore returns the full window on every exit path: the shared
-        // ConvertInput/ConvertOutput adapters and the post-MatVec Level-0
-        // readers all read a full ambient.
+        // One {full, 0} pin covers the col loop and (kDim == 128) the fold below;
+        // the calls read it instead of re-emitting set_vector_mask. Entry paths
+        // pin before the first read; the exit restore returns the full window for
+        // the cast adapters and the post-MatVec Level-0 readers.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         uint64_t maskArr[2] = {(uint64_t)-1, 0};
         uint32_t fullEnd = kDim & ~(64u - 1);
@@ -574,8 +561,7 @@ public:
             Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
             PipeBarrier<PIPE_V>();
             uint32_t rowStride = kDim / 8;
-            // One {full, 0} pin covers every full 64-col chunk; the calls read
-            // it instead of each re-emitting set_vector_mask. An odd-kDim tail
+            // One {full, 0} pin covers the full 64-col chunks; an odd-kDim tail
             // chunk pins its own window and restores the full window after.
             uint64_t maskArr[2] = {(uint64_t)-1, 0};
             uint32_t fullEnd = kDim & ~(64u - 1);
@@ -612,13 +598,10 @@ public:
         StoreVector(GmView(outGm + vo), outUb, vDim);
     }
 
-    // One task owns a sequence/head/V tile throughout the query. FP32 scratch
-    // remains in UB; each token's snapshot follows the widened page table:
-    // token t of span [start, end) writes column 1+(t-start) while that lies
-    // within [1, C-4] (0 = skip). On the span-final token, a null target (0)
-    // or a target beyond the snapshot columns falls back to the col-0 live
-    // page; non-spec rows therefore always persist their final state.
-    // Column C-3 is reserved for the conv page and is never a snapshot target.
+    // One task owns a sequence/head/V tile; FP32 scratch stays in UB. Token t of
+    // span [start, end) snapshots to column 1+(t-start) while within [1, C-4]
+    // (0 = skip; C-3 = conv page). The span-final token falls back to col 0 when
+    // its target is null/out-of-range, so non-spec rows persist their final state.
     __aicore__ inline void ProcessPrefill(GM_ADDR starts, GM_ADDR initial, uint32_t tokens)
     {
         GlobalTensor<int32_t> boundsGm;
@@ -720,10 +703,8 @@ public:
                     PipeBarrier<PIPE_V>();
                     Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
                     PipeBarrier<PIPE_V>();
-                    // One {full, 0} pin covers every full 64-col chunk; the calls
-                    // read it instead of each re-emitting set_vector_mask. An
-                    // odd-kDim tail chunk pins its own window and restores the
-                    // full window after.
+                    // One {full, 0} pin covers the full 64-col chunks; an
+                    // odd-kDim tail chunk pins its own window and restores full.
                     uint64_t maskArr[2] = {(uint64_t)-1, 0};
                     uint32_t fullEnd = kDim & ~(64u - 1);
                     if (fullEnd > 0) {
@@ -755,12 +736,8 @@ public:
                     }
                     MatVec(stateUb, qUb, outUb);
                     StoreVector(GmView(outGm + vo), outUb, 64);
-                    // MTP widened table: token t of span [start, end) snapshots
-                    // to column 1+(t-start) while within [1, C-4]. A zero page
-                    // skips, except on the span-final token: it falls back to
-                    // col 0 so a non-spec row (only col 1 names the live page)
-                    // always persists its final state. A final token beyond the
-                    // snapshot columns keeps the legacy col-0 commit.
+                    // MTP widened table: snapshot to col 1+(t-start) within [1, C-4];
+                    // span-final fallback to col 0 (contract: ProcessPrefill header).
                     uint64_t rowBase = (uint64_t)b * tableRowStride;
                     uint32_t col = (uint32_t)(t - start) + 1;
                     int32_t writePage = 0;

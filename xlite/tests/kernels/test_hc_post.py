@@ -46,23 +46,17 @@ CASES = [
     (8, 1024, 4096),
     (1, 1, 256),  # m=1: decode single-token path
     (1, 1, 4096),  # m=1 real-scale
-    # hidden < 2048 with hidden % 64 != 0 (rows still 32B-aligned): the UB plan
-    # rounds each buffer to 32B only, so a 64-lane repeat envelope would spill
-    # past the residualFp32 tail row into xFp32's head and corrupt lanes
-    # [0,31) of every output stream; the exact-dCur count forms stay in-bounds
-    # (mask-emit review round 2 regression).
+    # hidden < 2048 with hidden % 64 != 0 (rows still 32B-aligned): the UB plan rounds each
+    # buffer to 32B only, so a 64-lane repeat envelope spills past the residualFp32 tail row
+    # into xFp32's head, corrupting lanes [0,31) of every output stream.
     (2, 2, 96),
     (2, 2, 160),
     (2, 2, 224),
 ]
 
-# Negative cases: with hidden < 2048 the kernel stages the H residual
-# streams as UB rows at a dTile = hidden element stride, so a row stride
-# that is not a 32B multiple (bf16 rows: hidden % 16 != 0) leaves the UB
-# row base misaligned and the device aborts with 507035 (issue #53). The
-# host enforces the 32B row contract uniformly (hidden >= 2048 included,
-# where no abort has been observed), so these cases must be rejected
-# before any launch and submit no device work.
+# Negative cases: hidden < 2048 stages the H residual streams as UB rows at a dTile = hidden
+# element stride, so a non-32B row stride (bf16: hidden % 16 != 0) misaligns the UB row base
+# and aborts with 507035 (issue #53); the host rejects uniformly before any launch.
 NEGATIVE_CASES = [
     (2, 2, 100),  # issue #53 reproducer: 200B bf16 rows
     (2, 2, 104),  # 208B rows: hidden % 8 == 0 still violates the 32B row contract
@@ -95,10 +89,9 @@ def run_case(runtime, b, s, hidden):
         comb = comb / (comb.sum(dim=-1, keepdim=True) + HC_EPS)
         comb = comb / (comb.sum(dim=-2, keepdim=True) + HC_EPS)
 
-    # PyTorch reference (fp32 throughout). Evaluated on CPU: the broadcast
-    # product [b, s, H, H, D] fp32 alone is 2 GiB for the real-scale case,
-    # which OOMs on shared cards (CPU fp32 evaluation is bit-identical to the
-    # NPU one on every smaller case shape).
+    # PyTorch reference (fp32), evaluated on CPU: the broadcast product [b,s,H,H,D]
+    # fp32 alone is 2 GiB for the real-scale case, which OOMs on shared cards (CPU
+    # fp32 is bit-identical to the NPU one on every smaller case shape).
     x_ref, resid_ref = x.cpu().float(), residual_ref.cpu().float()
     y_ref = post.cpu().unsqueeze(-1) * x_ref.unsqueeze(-2)
     y_ref = y_ref + torch.sum(comb.cpu().unsqueeze(-1) * resid_ref.unsqueeze(-2), dim=2)
@@ -117,13 +110,11 @@ def run_case(runtime, b, s, hidden):
     torch.npu.synchronize()
 
     tag = f"b={b} s={s} hidden={hidden}"
-    # The kernel folds term1 first and accumulates the h-streams with
-    # vmuls/vaxpy, while torch reduces the h-sum before adding term1.
-    # Both are correctly-rounded fp32 orders, so a tiny fraction of
-    # elements (~1e-5) lands on adjacent bf16 values: 1 output ULP =
-    # 2^-8..2^-7 relative (e.g. 0.03125 at |y|~4). The bounds must cover
-    # that 1-ULP flip; tighter ones can never hold for two independently
-    # rounded fp32->bf16 paths.
+    # The kernel folds term1 first and accumulates the h-streams with vmuls/vaxpy, while
+    # torch reduces the h-sum before adding term1. Both are correctly-rounded fp32 orders,
+    # so a tiny fraction of elements (~1e-5) lands on adjacent bf16 values: 1 output ULP =
+    # 2^-8..2^-7 relative (e.g. 0.03125 at |y|~4). The bounds must cover that 1-ULP flip;
+    # tighter ones can never hold for two independently rounded fp32->bf16 paths.
     torch.testing.assert_close(
         y_ref.cpu(),
         residual_inplace.view(b, s, HC_MULT, hidden).cpu(),

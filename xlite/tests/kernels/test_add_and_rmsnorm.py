@@ -33,12 +33,11 @@ NORM_EPS = 1e-6
 ADD_ATOL = 1e-5
 ADD_RTOL = 1e-3
 
-# Per-dtype rmsnorm tolerances. Same single-ULP story as
-# tests/kernels/test_rmsnorm.py: the kernel adds and normalizes in fp32 and
-# rounds the output once, but the fp32 op order still differs from the torch
-# reference (variance reduction, rsqrt vs div), flipping the final rounding
-# on a few elements. A 1-ULP fp16 error fits rtol=1e-3; a 1-ULP bf16 error
-# reaches 2^-7 = 0.78% relative, so bf16 needs an ULP-aware rtol.
+# Per-dtype rmsnorm tolerances (same single-ULP story as test_rmsnorm.py): the
+# kernel adds and normalizes in fp32 and rounds once, but its op order (variance
+# reduction, rsqrt vs div) still differs from the torch reference, flipping the
+# final rounding on a few elements. A 1-ULP fp16 error fits rtol=1e-3; a 1-ULP
+# bf16 error reaches 2^-7 = 0.78% relative, needing an ULP-aware rtol.
 RMS_ATOL_RTOL = {
     torch.float16: (1e-5, 1e-3),
     torch.bfloat16: (1e-5, 1e-2),

@@ -67,28 +67,19 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
     const uint64_t dtypeLen = ROUND_UP(dim * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
     const uint64_t f32Len = ROUND_UP(dim * sizeof(float), UB_BUF_ALIGN_SIZE);
     // The host validates dim % 64 == 0 (XliteOpEngramGate), so the repeat envelope
-    // is exact: the Level-0 repeats below touch exactly the row's lanes
-    // (repeat x 64 fp32 lanes == dim).
-    // Level-0 Cast repeat strides: the fp32 side advances 8 x 32B blocks per
-    // repeat, the Dtype side calcPad * sizeof(Dtype) / 32 blocks.
+    // is exact: the Level-0 repeats touch exactly the row's lanes (repeat x 64
+    // fp32 lanes == dim). Cast repeat strides: fp32 side 8 x 32B blocks per
+    // repeat, Dtype side calcPad * sizeof(Dtype) / 32 blocks.
     constexpr uint8_t dtypeRepStride =
         (uint8_t)(VECTOR_MAX_NUM_OF_FP32 * sizeof(Dtype) / BLOCK_SIZE);
 
-    // UB layout (DIM=5120: bf16 row=10KB, fp32=20KB; ~190KB < 196KB A3).
-    // Ping-pong in/out buffers separated so MTE2 load and MTE3 store never
-    // target the same slot:
-    //   hIn{0,1}    bf16 h row (gate-math basis)
-    //   keyIn{0,1}  bf16 key row
-    //   valIn{0,1}  bf16 value row (read once, in the FMA)
-    //   resIn{0,1}  bf16 residual row (FMA inject base — always loaded)
-    //   outIn{0,1}  bf16 out staging
-    //   qwIn, kwIn  bf16 per-branch constants (ID4, shared slot)
-    // Single full-dim buffers:
-    //   qwF            fp32 (qw·kw precomputed)
-    //   calcH/calcKey  fp32 scratch (reused across gate-math and FMA)
-    //   scalar*        scalar landing (rstdH/K/mag/gate)
-    // kwF is folded into calcKey (kw converts into calcKey, then qwF=qwF·kw
-    // before calcKey is needed for the key convert).
+    // UB layout (DIM=5120: bf16 row=10KB, fp32=20KB; ~190KB < 196KB A3). In/out
+    // ping-pong pairs are separated so MTE2 load and MTE3 store never target the
+    // same slot: hIn/keyIn/valIn/resIn/outIn pairs (bf16 rows; valIn read once in
+    // the FMA, resIn the inject base), qwIn/kwIn per-branch constants (ID4 shared
+    // slot), and single full-dim fp32 buffers: qwF (qw·kw), calcH/calcKey scratch
+    // (reused across gate-math and FMA), scalar* landing words. kwF folds into
+    // calcKey (kw converts into calcKey, then qwF=qwF·kw before the key convert).
     uint64_t off = 0;
     __ubuf__ Dtype *hIn0 = reinterpret_cast<__ubuf__ Dtype *>(off);
     off += dtypeLen;
@@ -291,9 +282,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
 
         // --- Derive gate (scalar math). ---
-        // The lane-0 chain (count=1 forms): pin the lane-0 window once per work
-        // item instead of each call re-running the count-mask dance; the full
-        // window is restored before the FMA vector section below.
+        // The lane-0 chain pins the lane-0 window once per work item instead of
+        // per-call count-mask dances; the full window is restored before the FMA.
         SetMask(1);
         Duplicate<float, false>(UbView(scalarRstdH, scalarSlot), hh * invDim + eps, laneMask,
                                 (uint8_t)1, (uint16_t)1, (uint8_t)8);
@@ -368,9 +358,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for the
         // lossy f32->f16/bf16 conversions; the per-dtype pick exists because
-        // dav_c220 implements the CAST_NONE spelling only for f32->f16 (the
-        // f32->bf16 CAST_NONE case hits an unsupported-mode assert and emits no
-        // instruction). repeat = fullRepeat envelope (dim % 64 == 0).
+        // dav_c220 implements CAST_NONE only for f32->f16.
         constexpr RoundMode kRound =
             std::is_same_v<Dtype, float16_t> ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
         Cast<Dtype, float, false>(UbView(outIn[curr], dtypeElems), UbView(calcH, f32Elems), kRound,

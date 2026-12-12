@@ -23,14 +23,11 @@ from xlite._C import dequant, fused_group_matmul_dequant, group_matmul, quant_dy
 # allow weight_nz: 29 is ACL_FORMAT_FRACTAL_NZ (tag checked by the kernel host entry).
 ACL_FORMAT_FRACTAL_NZ = 29
 
-# (m, out_dim, in_dim, group_num, has_scale, weight_nz) — GLM MoE-ish shapes
-# plus m0/128 boundaries (kM < m0, kM crossing m0, multi-round tile dispatch,
-# zero-count experts) and matmul k-tiling paths (k above the single-tile k
-# budget forces kLoop >= 2 inside the Matmul sub-op). The quant stage runs
-# OUTSIDE the fused kernel: both arms consume the same quant_dynamic output
-# (int8 x + per-token scale); has_scale=False passes an empty scale to both
-# arms, exercising the dequant mirror's no-scale path. Ragged k (k % 32 != 0)
-# is rejected by the quant producer's host entry, so it is not covered here.
+# (m, out_dim, in_dim, group_num, has_scale, weight_nz) — GLM MoE-ish shapes plus
+# m0/128 boundaries (kM < m0, crossing m0, multi-round tiles, zero-count experts) and
+# matmul k-tiling (k above the single-tile budget forces kLoop >= 2). Quant runs
+# OUTSIDE the fused kernel: both arms share the quant_dynamic output; has_scale=False
+# passes an empty scale to both arms. Ragged k is rejected by the quant producer.
 TEST_SIZES = [
     [20, 256, 512, 4, True, False],
     [20, 256, 512, 4, False, False],
@@ -43,10 +40,9 @@ TEST_SIZES = [
     # matmul k-tiling paths: k > k0 forces kLoop >= 2 in the Matmul sub-op
     [64, 256, 16384, 2, True, False],
     [64, 256, 4096, 2, False, False],
-    # AIC-ahead-of-AIV race: mLoop=1 with a large nLoop lets the single AIC
-    # finish all tiles and return while the paired AIVs are still in their
-    # last dequant tiles (MIX retirement contract: the kernel completes only
-    # when every core finishes)
+    # AIC-ahead-of-AIV race: mLoop=1 with a large nLoop lets the single AIC finish
+    # all tiles and return while the paired AIVs are still in their last dequant
+    # tiles (MIX retirement contract: completes only when every core finishes)
     [128, 6144, 768, 1, True, False],
     # tiny routed batches (m < g, most or all experts zero-count) in the
     # deployment layout — decode tail below the dispatch floor

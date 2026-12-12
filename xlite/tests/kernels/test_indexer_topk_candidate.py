@@ -50,80 +50,56 @@ NEG_HUGE = -1e30
 K_CACHE_FILL = -101  # int8 fill of the unseen pool rows
 SCALE_CACHE_FILL = -17.0  # fp16 fill of the unseen pool scales
 
-# Active rows (gTotal > W) rank W real groups; pooled maxima are ulp-stable per
-# group but adjacent groups near the W-cutoff can flip between the NPU head
-# sum and the host einsum reference (the same pairing the indexer_c8 test
-# tolerates through its score-boundary gap check).
+# Active rows (gTotal > W) rank W real groups; pooled maxima are ulp-stable per group but
+# adjacent groups near the W-cutoff can flip between the NPU head sum and the host einsum
+# reference (the same pairing the indexer_c8 test tolerates via its boundary-gap check).
 MEMBERSHIP_TOLERANCE = 4  # groups per row
 DIFF_PCT_THRESHOLD = 3.0  # percent of topk indices per row
 
-# name, batch, cached_lens, query_lens. One shape per regime:
-#   mixed_small        -- dense rows (emit template) + passive sparse rows
-#   boundary           -- gTotal == W exactly (zero -1 pads) straddling active
-#   sparse_passive     -- 3-KV-tile relay chain in the keep-everything regime
-#   active_cross_chunks-- real selection across 5 KV tiles (gTotal up to 2423)
+# name, batch, cached_lens, query_lens. One shape per regime: mixed_small = dense rows
+# (emit template) + passive sparse; boundary = gTotal == W exactly (zero -1 pads);
+# sparse_passive = 3-tile relay, keep-everything; active_cross_chunks = selection over 5 tiles.
 work = [
     ("mixed_small", 1, [0], [800]),
     ("boundary", 1, [16376], [16]),  # p0=16376..16391: gTotal 2048, 2048, 2049..
     ("sparse_passive", 1, [9000], [1000]),
     ("active_cross_chunks", 1, [16384], [3000]),
-    # chunked-prefill serving shape: a mid-chunk continuation (cached 16360 +
-    # 64-token chunk) batched with an unaligned decode request (cached 5003 +
-    # 1 token). Mid-chunk rows keep the strict per-row causal clip [0, p0]
-    # the serving path always applies (mask_mode=3), and the qlen crosses
-    # the W*candidateBlockSize threshold mid-qlen: rows 0..23 passive (incl.
-    # gTotal == W, zero -1 pads), rows 24..63 active. batch > 1 exercises the
-    # per-sample block-table slots and tokenRowBase row mapping, and the
-    # mixed query lens drive the cube's prefill-tile and decode-task query
-    # shapes in one launch.
+    # chunked-prefill serving shape: mid-chunk continuation + unaligned decode in one batch
+    # (batch > 1 exercises per-sample block-table slots). Mid-chunk rows keep the strict
+    # causal clip [0, p0] (mask_mode=3); qlen crosses the W*blockSize threshold mid-qlen.
     ("chunked_mixed_batch", 2, [16360, 5003], [64, 1]),
-    # realistic mixed serving batch, one request per regime: a fresh
-    # first-chunk prompt (dense rows), an odd-aligned mid-chunk continuation
-    # (137 % 8 == 1: partial last group), two decode tokens -- one passive,
-    # one active (gTotal 2376: real selection on a decode row at batch > 1)
-    # -- the threshold-crossing continuation and a long active prefill. One
-    # launch spans dense/sparse/passive/active rows, VEC-written dense
-    # candidate templates at nonzero row offsets, and both query-task shapes
-    # (tiles never cross requests, so each decode request is its own
-    # queryTaskLen == 1 task).
+    # realistic mixed serving batch, one request per regime: fresh prompt, odd-aligned
+    # continuation (137 % 8 == 1: partial last group), passive + active decode tokens, a
+    # threshold-crossing continuation, and a long active prefill — all row regimes at once.
     ("multi_len_batch", 6, [0, 137, 5003, 19000, 16360, 20000], [40, 17, 1, 1, 64, 100]),
-    # continuous-batching decode step: 16 requests, one token each, sweeping
-    # the per-row state boundaries as 16 separate decode tasks --
-    # p0=511 (last dense row) vs 512 (first sparse), 4095 (odd group tail:
-    # last group holds one valid position) vs 4096 (aligned), 16383 (gTotal
-    # == W, zero -1 pads) vs 16384 (first active), 19000 (2376 groups).
+    # continuous-batching decode step: 16 requests, one token each, sweeping per-row state
+    # boundaries as 16 decode tasks (511/512 dense-sparse, 4095/4096 odd-vs-aligned group,
+    # 16383/16384 gTotal==W vs first-active, 19000).
     (
         "decode_heavy_batch",
         16,
         [0, 3, 137, 511, 512, 513, 1000, 2000, 4095, 4096, 8191, 9000, 12000, 16383, 16384, 19000],
         [1] * 16,
     ),
-    # smallest prefill tiles: request A is the sharpest regime pair (row 0 the
-    # last zero-pad passive row at gTotal == W, row 1 the first active row),
-    # request B an all-active 3-row tile. qlen 2/3 drive the prefill tile at
-    # the minimum query count (K-reuse across just 2-3 queries) -- every
-    # earlier prefill fixture had qlen >= 17.
+    # smallest prefill tiles: request A pairs the last zero-pad passive row (gTotal == W)
+    # with the first active row; request B is an all-active 3-row tile. qlen 2/3 drive the
+    # prefill tile at the minimum query count (K-reuse across just 2-3 queries).
     ("tiny_prefill", 2, [16383, 20000], [2, 3]),
-    # exact qTile fits at the default tile size: 24 = one full tile, 48 = two
-    # (passive and active regimes); no earlier fixture lands on a tile
-    # boundary.
+    # exact qTile fits at the default tile size: 24 = one full tile, 48 = two (passive and active regimes).
     ("tile_exact_fit", 2, [9000, 20000], [24, 48]),
-    # the W-crossing stretched across ~13 tiles (chunked_mixed_batch's
-    # 64-token chunk spans only 3): rows 0..83 passive, the crossing deep
+    # the W-crossing stretched across ~13 tiles: rows 0..83 passive, the crossing deep
     # inside tile 3, then a 216-row active tail into the final chunk.
     ("crossing_deep_prefill", 1, [16300], [300]),
     # two active decode tasks in one launch (multi_len_batch carries only one).
     ("dual_active_decode", 2, [17000, 25000], [1, 1]),
-    # deepest context in the suite: a 25-chunk relay chain, gTotal 12501 --
-    # stresses the mode-1 serial relay merge and the mode-2 mask far beyond
-    # active_cross_chunks' 5 chunks.
+    # deepest context in the suite: a 25-chunk relay chain, gTotal 12501 — stresses the
+    # mode-1 serial relay merge and the mode-2 mask far beyond 5 chunks.
     ("deep_context_decode", 1, [100000], [1]),
 ]
 
-# mode 1 always relays serially: the op forces kvSplit=0 for source mode (the
-# cross-core sync-flag ring isn't extended to a second relay payload), so the
-# kv_split=1 point merely re-covers (0, 0), pinning that force. The sweep
-# varies the host q-tile tiers (tokenRowBase mapping).
+# mode 1 always relays serially: the op forces kvSplit=0 for source mode (the sync-flag
+# ring isn't extended to a second relay payload), so kv_split=1 merely re-covers (0, 0),
+# pinning that force. The sweep varies the host q-tile tiers (tokenRowBase mapping).
 MODE1_SWEEP = ((0, 0), (0, 1), (0, 17), (1, 0))
 # mode 2 is chunk-local, so it must hold under both partitioning modes and
 # under host tiling (row-indexed candidate reads)
@@ -597,8 +573,7 @@ def run_validation_errors(rt):
         idx_d = torch.empty(28, TOPK, dtype=torch.int32)
         cand_d = torch.empty(28, CAND_TOPK_BLOCKS, dtype=torch.int32)
         relay_d = torch.empty(28, 2 * CAND_TOPK_BLOCKS, dtype=torch.int32)
-    # metadata tensors stayed host in the legacy script; keep that exact
-    # contract (the op's validation path accepted them there)
+    # metadata tensors stay host: the op's validation path accepts them there
     with torch.device("cpu"):
         lens_d = torch.tensor([28], dtype=torch.int32)
         cached_d = torch.tensor([100], dtype=torch.int32)
@@ -670,14 +645,9 @@ def test_config_validation(runtime):
     run_validation_errors(runtime)
 
 
-# The production V4.1 path (model.cpp ForwardAttnCXAIndexer) feeds q flattened
-# to [T*nHeads, headDim] — the C8 layout the op's row checks must derive T from
-# (T = q.shape[0]/nHeads), not the pybind [T, nHeads*headDim] shape every other
-# test here uses. This locks that branch: a compliant flat-q mode-1 launch is
-# accepted and matches the oracle, and short candidates/relay are still rejected
-# under prefill (qlen > 1, where batch < T) and decode (qlen == 1). Flipping the
-# c8Layout condition (e.g. comparing against batch) re-breaks the prefill
-# rejection, turning this test red.
+# The production V4.1 path (model.cpp ForwardAttnCXAIndexer) feeds q flattened to [T*nHeads,
+# headDim]; the op's row checks must derive T = q.shape[0]/nHeads, not the batch (under
+# prefill batch < T, a batch-based check would let short buffers through).
 @pytest.mark.parametrize("qlen", [8, 1], ids=["prefill", "decode"])
 def test_mode1_c8_flat_layout(runtime, qlen):
     batch, clen = 1, 21000  # span > W blocks: real candidate regime
@@ -689,11 +659,9 @@ def test_mode1_c8_flat_layout(runtime, qlen):
 
     run_mode1(runtime, f"flat-c8-qlen{qlen}", b)
 
-    # Short buffers (total-1 rows) must still be rejected: the row check derives
-    # T = q.shape[0]/nHeads and compares against it, not against batch (=1). Under
-    # prefill batch < T, so a batch-based check would let these through (the
-    # regression ddfbcc04 fixed); decode has batch == T == 1, so it also rejects
-    # here only via the T derivation path.
+    # Short buffers must still be rejected: the row check compares against T =
+    # q.shape[0]/nHeads, not batch (batch < T under prefill; decode rejects
+    # only via the T path).
     short_candidates = torch.empty(total - 1, CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
     short_relay = torch.empty(total - 1, 2 * CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
     for label, cand, relay, needle in [

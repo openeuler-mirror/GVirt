@@ -15,11 +15,10 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    // Five 256B-aligned UB segments (in1/in2/calc/out1/out2, each segment length
-    // rounded up to 256B); in/out rotate as double buffers across iterations. The
-    // segments stay raw __ubuf__ pointers and the GM operands keep their __gm__
-    // parameter pointers; views are bound at each use site via UbView/GmView
-    // (kernel_macro.h) so the tensor position stays compile-time.
+    // Five 256B-aligned UB segments (in1/in2/calc/out1/out2, each length rounded
+    // up to 256B); in/out rotate as double buffers across iterations. Segments
+    // stay raw __ubuf__ pointers, GM operands keep __gm__ pointers; views bind
+    // at each use site via UbView/GmView so positions stay compile-time.
     int actualLen = calcNum * sizeof(Dtype);
     uint64_t len = ROUND_UP(actualLen, VECTOR_MAX_BYTESIZE);
     uint64_t off = 0;
@@ -66,9 +65,8 @@ __aicore__ void muls(__gm__ Dtype *input, float scale, __gm__ Dtype *output, uin
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
         // Level-0 isSetMask=false forms under the entry-pinned full mask:
-        // every segment is 256B-rounded (see the layout above), so the
-        // ceil(calcNum/64)-repeat envelope stays inside its own segment and
-        // covers the count-form lanes.
+        // every segment is 256B-rounded (layout above), so the ceil(calcNum/64)
+        // repeat envelope stays inside its own segment and covers the lanes.
         const uint32_t calcRep = DIV_ROUND_UP(calcNum, VECTOR_MAX_NUM_OF_FP32);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast<float, Dtype, false>(UbView(calc, calcElems), UbView(in[curr], inElems),

@@ -6,21 +6,16 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
-// UB capacity contract of the bf16 variant (issue #39): the six staging
-// buffers hold 5 fp32 views (x32 double buffer 2x2, tmp 1) plus 5 bf16 views
-// (output 1, bf16 double buffer 2x2) per column, and every offset/size in the
-// in-function layout is a multiple of padded_dim = ROUND_UP(dim_split,
+// UB capacity contract of the bf16 variant: the six staging buffers hold 5 fp32 views
+// (x32 double buffer 2x2, tmp 1) plus 5 bf16 views (output 1, bf16 double buffer 2x2) per
+// column, and every offset/size is a multiple of padded_dim = ROUND_UP(dim_split,
 // SILU_AND_MUL_BF16_CALC_PAD) columns, so the layout is exactly
-// SILU_AND_MUL_BF16_BYTES_PER_COL * padded_dim bytes. dim_split must satisfy
-// 30 * ROUND_UP(dim_split, 64) <= UB_SIZE; the raw-column budget
-// DIV_ROUND_UP(UB_SIZE, 30) = 6554 ignores the ROUND_UP padding and let
-// dim_split in (6528, 6554] build a 30 * 6592 = 197760B layout, 1152B past
-// the 196608B UB (C220; 3510 overflows the same way). The bound below is the
-// tightest dim_split whose padded layout still fits; wider rows just halve
-// into more segments, so bf16 keeps its no-host-bound wide-row support.
-//
-// Segment alignment contract (issue #55): all segment widths must be
-// 16-element multiples for the per-segment GM copies to be exact 32B blocks.
+// SILU_AND_MUL_BF16_BYTES_PER_COL * padded_dim bytes. The raw-column budget
+// DIV_ROUND_UP(UB_SIZE, 30) = 6554 ignores the ROUND_UP padding and lets dim_split in
+// (6528, 6554] build a 30 * 6592 = 197760B layout, 1152B past the 196608B UB (C220; 3510
+// likewise). The bound below is the tightest dim_split whose padded layout still fits —
+// wider rows just halve into more segments. Segment widths must be 16-element multiples
+// for the per-segment GM copies to be exact 32B blocks.
 constexpr int SILU_AND_MUL_BF16_BYTES_PER_COL = 5 * sizeof(float) + 5 * sizeof(bfloat16_t);
 constexpr int SILU_AND_MUL_BF16_CALC_PAD = VECTOR_MAX_BYTESIZE / sizeof(float);
 constexpr int SILU_AND_MUL_BF16_MAX_SPLIT_DIM =
@@ -54,18 +49,16 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
     while (dim_split > max_dim) {
         dim_split = dim_split / 2;
     }
-    // Segment widths must be 16-element multiples for exact 32B block copies
-    // (issue #55); split covers the whole row, so the last segment is shorter.
+    // Segment widths must be 16-element multiples for exact 32B block copies; split
+    // covers the whole row, so the last segment is shorter.
     dim_split = ROUND_DOWN(dim_split, 16);
     int split = DIV_ROUND_UP(dim, dim_split);
     int padded_dim = ROUND_UP(dim_split, calc_pad);
 
-    // UB layout (byte offsets, fp32 element units): x32 double buffer @0 /
-    // 8*padded_dim, tmp @16*padded_dim, output_ub (bf16) @20*padded_dim, bf16
-    // double buffer @22*padded_dim / 26*padded_dim. The segments stay raw __ubuf__
-    // pointers and views are bound at each use site via UbView (kernel_macro.h) so
-    // the tensor position stays compile-time; the GM operands keep their raw __gm__
-    // pointers with GmView addressing.
+    // UB layout (byte offsets, fp32 element units): x32 double buffer @0 / 8*padded_dim,
+    // tmp @16*padded_dim, output_ub (bf16) @20*padded_dim, bf16 double buffer @22*padded_dim /
+    // 26*padded_dim. The segments stay raw __ubuf__ pointers with views bound at each use
+    // site (UbView) so the tensor position stays compile-time; GM operands keep raw __gm__.
     __ubuf__ float *x32_ub0 = reinterpret_cast<__ubuf__ float *>((uintptr_t)0);
     __ubuf__ float *x32_ub1 = reinterpret_cast<__ubuf__ float *>(x32_ub0 + 2 * padded_dim);
     __ubuf__ float *tmp = reinterpret_cast<__ubuf__ float *>(x32_ub0 + 4 * padded_dim);
@@ -133,18 +126,15 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
             PipeBarrier<PIPE_V>();
         }
 
-        // -x
         Muls<float, false>(UbView(tmp, tmpElems), UbView(x32_ub, x32Elems),
                            float(-1.0000000000000000e+00f), fullMask, (uint8_t)repeat_cal,
                            UnaryRepeatParams(1, 1, 8, 8));  // gate half
         PipeBarrier<PIPE_V>();
 
-        // exp(-x)
         Exp<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems), fullMask,
                           (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // 1 + exp(-x)
         Adds<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems), float(1.0), fullMask,
                            (uint8_t)repeat_cal, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -154,7 +144,6 @@ extern "C" __global__ __aicore__ void silu_and_mul_bfloat16_t(GM_ADDR x, GM_ADDR
                           fullMask, (uint8_t)repeat_cal, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
 
-        // mul
         Mul<float, false>(UbView(tmp, tmpElems), UbView(tmp, tmpElems),
                           UbView(x32_ub, x32Elems)[padded_dim], fullMask, (uint8_t)repeat_cal,
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));

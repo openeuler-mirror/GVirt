@@ -16,9 +16,8 @@
 //   RunAicSV: oAbsorb = QK * kCache(T).
 //
 // This helper owns the 12 L1/L0 pingpong buffers and their address layout
-// (bound in Init()), plus scalar geometry. GM KV tensors (kCache/peCache) are
-// already bound by the kernel's own Init() and are passed into RunAicQK/RunAicSV
-// as parameters. Instantiated as a member (composition, like RingSync).
+// (bound in Init()), plus scalar geometry; GM KV tensors are already bound by
+// the kernel's own Init() and passed into RunAicQK/RunAicSV as parameters.
 template <typename Dtype>
 class MlaAicHelper
 {
@@ -154,22 +153,10 @@ public:
         return svk0;
     }
 
-    /*
-     * C = Absorb * K
-     *     Absorb: (queryTokens * nHeads, kvLoraRank)
-     *     K: (cachedTokens, kvLoraRank)
-     *     C: (queryTokens * nHeads, cachedTokens)
-     *     m0: XLITE_MAX_M0, n0: qkn0, k0: qkk0
-     * R = QR * KR
-     *     QR: (queryTokens * nHeads, ropeHeadDim)
-     *     K: (cachedTokens, ropeHeadDim)
-     *     R: (queryTokens * nHeads, cachedTokens)
-     *     m0: XLITE_MAX_M0, n0: qkn0, k0: qkk0
-     * QK = C + R
-     *
-     * kvOffset/kvLen express a KV tile; mla_v2 passes kvOffset=0, kvLen=calcLen
-     * for the full-range case, which is exactly the legacy mla_v2 behavior.
-     */
+    // C = Absorb * K (Absorb: [queryTokens*nHeads, kvLoraRank]; K: [cachedTokens,
+    // kvLoraRank]; C: [queryTokens*nHeads, cachedTokens]; m0/n0/k0 =
+    // XLITE_MAX_M0/qkn0/qkk0). R = QR * KR (same m/n, k = ropeHeadDim). QK = C + R.
+    // kvOffset/kvLen express a KV tile; mla_v2 passes kvOffset=0, kvLen=calcLen.
     __aicore__ inline void RunAicQK(GlobalTensor<Dtype> qAbsorb, GlobalTensor<Dtype> qr,
                                     GlobalTensor<Dtype> kCache, GlobalTensor<Dtype> peCache,
                                     uint32_t queryTaskLen, __gm__ uint32_t *blockTable,
@@ -327,16 +314,9 @@ public:
         WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
     }
 
-    /*
-     * Absorb = QK * K(T)
-     *     QK: (queryTokens * nHeads, cachedTokens)
-     *     K: (cachedTokens, kvLoraRank)
-     *     Absorb: (queryTokens * nHeads, kvLoraRank)
-     *     m0: XLITE_MAX_M0, n0: svn0, k0: svk0
-     *
-     * kvOffset/kvLen express a KV tile; mla_v2 passes kvOffset=0, kvLen=calcLen.
-     * `out` is the output GM tensor (already offset by the caller).
-     */
+    // Absorb = QK * K(T) (QK: [queryTokens*nHeads, cachedTokens]; K: [cachedTokens,
+    // kvLoraRank]; m0/n0/k0 = XLITE_MAX_M0/svn0/svk0). kvOffset/kvLen express a
+    // KV tile; `out` is the output GM tensor (already offset by the caller).
     __aicore__ inline void RunAicSV(GlobalTensor<Dtype> qk, GlobalTensor<Dtype> kCache,
                                     uint32_t queryTaskLen, __gm__ uint32_t *blockTable,
                                     uint32_t kvOffset, uint32_t kvLen, GlobalTensor<Dtype> out)
@@ -461,7 +441,7 @@ public:
                 SetFlag<HardEvent::MTE1_M>(EVENT_ID0 + curr);
                 WaitFlag<HardEvent::MTE1_M>(EVENT_ID0 + curr);
 
-                // mmad Absorb (queryTokens, nSize) = QK * K（T）
+                // mmad Absorb (queryTokens, nSize) = QK * K(T)
                 CalMmad(svl0cBuf, svl0aBuf[curr], svl0bBuf[curr], mBlockPad, nBlockPad, kBlockPad,
                         kIdx == 0);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + curr);

@@ -36,9 +36,8 @@ TEST_SIZES = [
     # ragged k via the dyn engine's per-row 1D DMA branch (the static
     # stage rejects it on the host); odd k across the K_TILE boundary
     [64, 256, 8192, False, False, False],
-    # AIC-ahead-of-AIV race: mLoop=1 with a large nLoop makes one AIC run all
-    # n-tiles and retire while the paired AIVs are still in their last
-    # dequant tiles (regression guard for the AIC early-exit path: no
+    # AIC-ahead-of-AIV race: mLoop=1 with a large nLoop lets one AIC run all n-tiles and
+    # retire while its AIVs are still in their last dequant tiles (AIC early-exit: no
     # completion receipt, AIVs must only read C2V-flagged, landed GM data)
     [128, 6144, 768, False, False, True],
     [128, 3072, 768, False, False, True],
@@ -47,10 +46,9 @@ TEST_SIZES = [
     [200, 256, 1024, False, False, False],
 ]
 
-# Long-sequence prefill shapes exercise mLoop >> aicNum (multiple midx-first
-# rounds per AIC/AIV pair, cross-core flag pairing runs many rounds).
-# Capped at m=32768: this host's HBM is mostly occupied by other processes
-# (bf16 x + fp16 serial tmp + bf16 out x2 + int8 workspaces ≈ 1.3 GB).
+# Long-sequence prefill shapes exercise mLoop >> aicNum (multiple midx-first rounds per
+# AIC/AIV pair, many cross-core flag-pairing rounds). Capped at m=32768: this host's HBM
+# is mostly occupied (bf16 x + fp16 serial tmp + bf16 out x2 + int8 workspaces ≈ 1.3 GB).
 LONG_SEQ_SIZES = [
     [2048, 4096, 4096, False, False, True],
     [2048, 4096, 4096, False, False, False],
@@ -59,19 +57,15 @@ LONG_SEQ_SIZES = [
     [4096, 4096, 4096, False, True, True],
     [4096, 7168, 7168, False, False, False],
     [32768, 4096, 4096, False, False, True],
-    # odd long m: many mLoop rounds plus a partial tail tile (long-sequence
-    # shapes above are all multiples of 128, so the tail tile is never
-    # exercised together with multi-round flag pairing)
+    # odd long m: many mLoop rounds plus a partial tail tile (the other long shapes are
+    # 128-multiples, so the tail tile never meets multi-round flag pairing)
     [2057, 1024, 2048, False, False, True],
 ]
 
-# Optional-feature cross: absent bias / absent fixpipe deq_scale / num
-# row-shrink.  k=256 keeps the no-deq_scale fp16 intermediate finite
-# (|acc| <= 127 * 2 * 256 = 65024 < fp16 max; the int32 accumulator lands in
-# fp16 unscaled when deq_scale is absent).  num shrinks only the dequant
-# stage: the AIC matmul still writes all m rows as fp16, so only rows
-# [0, min(num, m)) are dequantized in place and comparable against the
-# serial chain.
+# Optional-feature cross: absent bias / absent fixpipe deq_scale / num row-shrink. k=256
+# keeps the no-deq_scale fp16 intermediate finite (|acc| <= 127*2*256 < fp16 max; the int32
+# accumulator lands in fp16 unscaled when deq_scale is absent). num shrinks only the
+# dequant stage: only rows [0, min(num, m)) are dequantized in place and comparable.
 # (m, n, k, weight_nz, transpose, dyn_quant, has_bias, has_deq_scale, num)
 OPT_SIZES = [
     [64, 512, 256, False, False, True, True, False, None],
@@ -85,10 +79,9 @@ OPT_SIZES = [
     [512, 1024, 2048, False, False, True, True, True, 0],
     # small n: nActual < n0 boundary inside the fused matmul/dequant tiles
     [64, 64, 1024, False, False, True, True, True, None],
-    # L1-residency regression (see tests/kernels/test_matmul_with_bias.py): m and
-    # n above the tile size engage cross-tile residency on one core; k=256
-    # (kLoop=2 <= 4) keeps one B load per tile. deqScale staging through L1
-    # aliases the head of l1bBuf[0] and must invalidate buf0's resident B.
+    # L1-residency regression: m and n above the tile size engage cross-tile residency on
+    # one core; k=256 (kLoop=2 <= 4) keeps one B load per tile. deqScale staging through
+    # L1 aliases the head of l1bBuf[0] and must invalidate buf0's resident B.
     [640, 512, 256, False, False, True, True, True, None],
     [2048, 1024, 256, False, False, True, True, True, None],
 ]
@@ -191,9 +184,8 @@ def run_case(runtime, m, n, k, weight_nz, transpose, dyn_quant, has_bias=True, h
     )
     torch.npu.synchronize()
 
-    # num shrinks only the dequant stage (rows [0, min(num, m)) are written);
-    # num == 0 skips the comparison entirely - the case only guards that the
-    # launch and cross-core flag pairing stay balanced with an empty range
+    # num shrinks only the dequant stage (rows [0, min(num, m)) written); num == 0 skips
+    # the comparison — the case only guards launch / cross-core flag balance on an empty range
     rows = m if num is None else min(num, m)
     if rows == 0:
         return

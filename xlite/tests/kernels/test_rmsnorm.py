@@ -27,12 +27,11 @@ DTYPES = [torch.float16, torch.bfloat16]
 BATCH = 64
 NORM_EPS = 1e-6
 
-# Per-dtype comparison tolerances. The kernel computes RMSNorm (+ bias) fully
-# in fp32 and rounds once, but the fp32 op order still differs from the
-# reference (variance reduction, rsqrt vs div), flipping the final rounding
-# on a few elements — always a single output ULP. A 1-ULP fp16 error is at
-# most 2^-10 relative, which rtol=1e-3 already absorbs; a 1-ULP bf16 error
-# reaches 2^-7 = 0.78% relative, so bf16 needs an ULP-aware rtol.
+# Per-dtype comparison tolerances. The kernel computes RMSNorm (+ bias) fully in
+# fp32 and rounds once, but its op order still differs from the reference (variance
+# reduction, rsqrt vs div), flipping the final rounding on a few elements — always
+# a single output ULP. A 1-ULP fp16 error is at most 2^-10 relative (rtol=1e-3
+# absorbs it); a 1-ULP bf16 error reaches 2^-7 = 0.78%, so bf16 needs ULP-aware rtol.
 ATOL_RTOL = {
     torch.float16: (1e-5, 1e-3),
     torch.bfloat16: (1e-5, 1e-2),
@@ -47,10 +46,10 @@ def stand_rmsnorm(x, weight, bias=None, eps=NORM_EPS):
     x = x * torch.rsqrt(variance + eps)
     x = weight.float() * x
     if bias is not None:
-        # The kernel adds the bias in fp32 and casts to the input dtype once
-        # (single rounding, see doc/developer_guide/kernels/norm.md). Casting
-        # the norm result to the input dtype before adding the bias would
-        # double-round and differ from the kernel by 1 ULP on ~23% of elements.
+        # The kernel adds the bias in fp32 and casts to the input dtype once (single
+        # rounding, see doc/developer_guide/kernels/norm.md); casting the norm result
+        # before adding the bias would double-round and differ by 1 ULP on ~23% of
+        # elements.
         x = x + bias.float()
     return x.to(input_dtype)
 

@@ -76,7 +76,7 @@ def test_group_matmul_int8(runtime, weight_nz, transpose):
             continue
         deq_scale = torch.randn(n, dtype=torch.bfloat16)
         deq_scale = deq_scale.to(torch.float32).contiguous().clone()
-        # fixpipe硬件要求：以uint64_t存储fp32，高位为0，低位为fp32格式的二进制值
+        # fixpipe hardware contract: fp32 stored as uint64, high 32 bits zero, low bits the fp32 value.
         scale = torch.zeros(n * 2, dtype=torch.float32)
         scale[0::2] = deq_scale[0::1]
         scale[1::2] = 0

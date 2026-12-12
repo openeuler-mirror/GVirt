@@ -88,9 +88,8 @@ if _bdist_wheel is not None:
         `bdist_wheel` needs no flag.
         """
 
-        # The abi3 floor. A module built with `USE_SABI 3.11` (Py_LIMITED_API
-        # 0x030B0000) loads on any CPython >= 3.11. Bump here only if the
-        # CMake USE_SABI version is raised.
+        # The abi3 floor: built with `USE_SABI 3.11` (Py_LIMITED_API 0x030B0000),
+        # loads on any CPython >= 3.11; bump only if CMake's USE_SABI version rises.
         _ABI3_PYTAG = "cp311"
         _ABI3_ABITAG = "abi3"
 
@@ -103,8 +102,7 @@ if _bdist_wheel is not None:
         @staticmethod
         def _retag_wheel(whl: Path) -> Path:
             name = whl.name
-            # Filename stem rewrite:
-            #   <pkg>-<ver>-<pytag>-<abitag>-linux_<arch>.whl
+            # Stem rewrite: <pkg>-<ver>-<pytag>-<abitag>-linux_<arch>.whl
             # -> <pkg>-<ver>-cp311-abi3-manylinux2014_<arch>.whl
             parts = name[: -len(".whl")].split("-")
             # expected: [pkg, ver, pytag, abitag, plat]
@@ -185,8 +183,7 @@ class CMakeBuild(build_ext):
     def build_extension(self, ext):
         is_editable = self.inplace or any(x in sys.argv for x in ("develop", "editable_wheel"))
         # Editable builds may reuse a stable cmake tree across runs (XLITE_BUILD_TEMP,
-        # e.g. ~/.cache/xlite/build) so pip install -e . stays incremental; wheel
-        # builds always get a fresh tree.
+        # e.g. ~/.cache/xlite/build) to stay incremental; wheel builds build fresh.
         reuse_tree = os.environ.get("XLITE_BUILD_TEMP") if is_editable else None
         build_temp = Path(
             os.path.expanduser(reuse_tree) if reuse_tree else (self.build_temp or (ROOT_DIR / "cmake_build"))
@@ -210,9 +207,8 @@ class CMakeBuild(build_ext):
         ]
         configure_cmd.append(f"-DXLITE_VERSION={_read_version()}")
 
-        # XLITE_BENCH_TIMED env var -> cmake -DXLITE_BENCH_TIMED=ON, enabling the
-        # timed micro-benchmark kernels (bench_timed/bench_mte/bench_vec/bench_cube).
-        # The CMake option defaults to OFF; only flip it when the env var is set.
+        # XLITE_BENCH_TIMED env -> cmake -DXLITE_BENCH_TIMED=ON: timed micro-bench
+        # kernels (bench_timed/mte/vec/cube); the CMake option defaults to OFF.
         if os.environ.get("XLITE_BENCH_TIMED", "").upper() in ("ON", "1", "TRUE", "YES"):
             configure_cmd.append("-DXLITE_BENCH_TIMED=ON")
 
@@ -230,9 +226,8 @@ class CMakeBuild(build_ext):
             cmake_env.pop("XLITE_DEBUG_ON", None)
             print("CMakeBuild: stripped XLITE_DEBUG_ON from env for non-editable build")
 
-        # Overflow-status buffer caching is applied by
-        # scripts/patch_host_stub.py inside the CMake build (always on), so
-        # the CANN installation is no longer touched from here.
+        # Overflow-status stub patching lives in scripts/patch_host_stub.py inside
+        # the CMake build (always on), so setup.py does not touch the CANN install.
         subprocess.check_call(configure_cmd, env=cmake_env)
         subprocess.check_call(build_cmd, env=cmake_env)
         subprocess.check_call(install_cmd, env=cmake_env)
@@ -279,11 +274,10 @@ class CMakeBuild(build_ext):
 
 
 setup(
-    # version is dynamic in pyproject.toml; not passed here so the
-    # setuptools_scm plugin infers it (and recovers from scm_version.json).
+    # version is dynamic in pyproject.toml; not passed so setuptools_scm infers it (scm_version.json fallback).
     # Stub extension that only triggers the CMake build; the name must match the
-    # artifact CMake installs (xlite/xlite_sabi.abi3.so) so setuptools' inplace
-    # copy step finds it. py_limited_api makes the expected suffix .abi3.so.
+    # artifact CMake installs (xlite/xlite_sabi.abi3.so) so the inplace copy step
+    # finds it; py_limited_api makes the expected suffix .abi3.so.
     ext_modules=[Extension(name="xlite.xlite_sabi", sources=[], py_limited_api=True)],
     cmdclass={
         "build_ext": CMakeBuild,

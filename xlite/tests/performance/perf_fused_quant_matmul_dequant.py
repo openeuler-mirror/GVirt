@@ -60,7 +60,7 @@ OP_ORDER = [
     "fused_quant_matmul_dequant",
 ]
 
-# m 扫描覆盖 decode(128)/prefill chunk(1024,4096); 共占设备 HBM 紧张时减小 m
+# m sweep covers decode (128) / prefill chunks (1024, 4096); shrink m when HBM is tight
 M_VALUES = [128, 1024, 4096]
 
 # ---- A. GLM-5.1 TP16 per-rank real sizes ----
@@ -78,7 +78,7 @@ MODEL_SIZES = [
 ]
 CONFIGS = MODEL_SIZES
 
-AIC_NUM = 25  # 本机 910B, 与 csrc 运行时 aclGetDeviceCapability 取值一致
+AIC_NUM = 25  # local 910B; must match csrc's aclGetDeviceCapability value
 
 
 def pick_matmul_tiling(m, n, k):
@@ -123,22 +123,22 @@ def fused_safe(m, n, k):
 def run_config(label, m, n, k, is_dyn, has_bias):
     x = torch.randn(m, k, dtype=torch.bfloat16, device=f"npu:{dev_id}") * 2.0
     weight_ref = torch.randint(-8, 8, (n, k), dtype=torch.int8, device=f"npu:{dev_id}")
-    # 与模型部署一致: transpose=True + NZ 布局
+    # matches deployment: transpose=True + NZ layout
     y_in = matrix_nd2nz(weight_ref.t().contiguous())
 
     if has_bias:
         bias = torch.randint(-64, 64, (n,), dtype=torch.int32, device=f"npu:{dev_id}")
     else:
         bias = torch.empty(0, dtype=torch.int32, device=f"npu:{dev_id}")
-    # deqscale 从 bf16 转换来的 fp32 可被 fixpipe 无损消费
+    # fp32 converted from bf16 is losslessly consumable by fixpipe
     deq_scale = torch.rand(n, dtype=torch.float32, device=f"npu:{dev_id}") * 0.015 + 0.001
     deq_scale = deq_scale.to(torch.bfloat16).to(torch.float32)
-    # fixpipe 布局: uint64 槽位低 32 位存 fp32
+    # fixpipe layout: the low 32 bits of each uint64 slot hold fp32
     scale = torch.zeros(n * 2, dtype=torch.float32, device=f"npu:{dev_id}")
     scale[0::2] = deq_scale
     num = torch.empty(0, dtype=torch.int32, device=f"npu:{dev_id}")
 
-    # 静态 W8A8 (attn): per-channel scale/offset; 动态: per-token out_scale
+    # static W8A8 (attn): per-channel scale/offset; dynamic: per-token out_scale
     if is_dyn:
         srec = torch.empty(0, dtype=torch.bfloat16, device=f"npu:{dev_id}")
         soff = torch.empty(0, dtype=torch.bfloat16, device=f"npu:{dev_id}")
@@ -158,7 +158,7 @@ def run_config(label, m, n, k, is_dyn, has_bias):
 
     safe = True  # force run all configs to test functionality
 
-    # 新三段融合的可选参数按需传入, 其余省略 (接口侧默认 None)
+    # optional args of the new 3-segment fusion are passed only when used (None defaults)
     fused3_opt = {}
     if is_dyn:
         fused3_opt["out_scale"] = out_scale_ws
@@ -171,7 +171,7 @@ def run_config(label, m, n, k, is_dyn, has_bias):
     torch.npu.synchronize()
     try:
         for rep in range(WARMUP_ROUNDS + REPS):
-            # 串行3 基线: quant(_dynamic) -> matmul_dequant -> dequant
+            # serial-3 baseline: quant(_dynamic) -> matmul_dequant -> dequant
             if is_dyn:
                 quant_dynamic(rt, x, out_scale, xq)
             else:
@@ -182,7 +182,7 @@ def run_config(label, m, n, k, is_dyn, has_bias):
             dequant(rt, serial_tmp, out_scale, standard, is_dyn)
             time.sleep(0.001)
             if safe:
-                # quant + 现有两段融合 (XLITE_FUSED_DENSE_W8A8 开启的当前生产路径)
+                # quant + existing 2-segment fusion (current production path with XLITE_FUSED_DENSE_W8A8 on)
                 if is_dyn:
                     quant_dynamic(rt, x, out_scale, xq)
                 else:
@@ -192,7 +192,7 @@ def run_config(label, m, n, k, is_dyn, has_bias):
                     rt, xq, y_in, fused2_out, bias, scale, weight_nz=True, transpose=True, out_scale=out_scale, num=num
                 )
                 time.sleep(0.001)
-                # 新三段融合 (可选参数按需省略)
+                # new 3-segment fusion (optional args omitted when unused)
                 fused_quant_matmul_dequant(
                     rt,
                     x,

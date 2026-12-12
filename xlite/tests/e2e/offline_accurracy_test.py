@@ -3,12 +3,11 @@ import sys
 from vllm import LLM, SamplingParams
 from vllm_ascend.batch_invariant import init_batch_invariance
 
-# 开启xlite/开启量化
 # example: python offline_accurracy_test.py --xlite --quant
 has_xlite = "--xlite" in sys.argv
 has_quant = "--quant" in sys.argv
 
-# 开启 batch 不变性，消除 batch 间数值不确定性
+# Batch invariance removes cross-batch numeric nondeterminism.
 init_batch_invariance()
 
 base_model_path = "/mnt/nvme0n1/models/"
@@ -19,7 +18,7 @@ models = [
     ["qwen3-moe", f"{base_model_path}/Qwen3-30B-A3B-Instruct-2507", 8],
 ]
 
-# 部分模型仅量化后可使用单机运行
+# Some models only fit on a single machine once quantized.
 quant_models = [
     ["qwen3-0.6B", f"{base_model_path}/Qwen3-0.6B-W8A8", 1],
     ["qwen3-32B", f"{base_model_path}/Qwen3-32B-w8a8-nopdmix", 8],
@@ -45,10 +44,8 @@ prompts = [
     "请只回答是或否：地球是圆的吗？",
 ]
 
-# 采样设置
 sampling_params = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=100)
 
-# 模型遍历
 target_models = quant_models if has_quant else models
 for name, model, tp_size in target_models:
     llm = LLM(

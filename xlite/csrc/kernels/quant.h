@@ -25,13 +25,9 @@ public:
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
     }
 
-    // Since the quant operator needs to process entire rows and its tiling
-    // strategy does not align well with that of matmul, it is preferable to
-    // complete the fusion operator in a single submission, with each AIV
-    // processing multiple consecutive rows.
-    // Notice: In the Mix operator, block_num is determined by the number
-    // of AICs. Therefore, taskRatio is required to supplement the actual
-    // number of AIVs. This is not required for the AIV operator.
+    // Row tiling (not matmul-aligned) in one submission: each AIV takes multiple
+    // consecutive rows. In the Mix operator block_num counts AICs, so taskRatio
+    // supplies the actual AIV count (unused for AIV operators).
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR in, GM_ADDR scaleReciprocal, GM_ADDR offset,
                                             GM_ADDR out, uint64_t m, uint64_t k,
                                             uint64_t taskRatio = 1)
@@ -47,7 +43,6 @@ public:
         this->isSingleRow = (this->tileRows == 1);
 
         constexpr uint32_t align = VECTOR_REPEAT_BYTESIZE / sizeof(dtype);
-        // rowMax = (UB_SIZE - 12*kPad) / (12*kPad)
         constexpr uint32_t maxOneRowKTile =
             ROUND_DOWN(UB_SIZE / 24, VECTOR_REPEAT_BYTESIZE / sizeof(dtype));
         this->kLoop = DIV_ROUND_UP((uint32_t)k, maxOneRowKTile);
@@ -100,7 +95,7 @@ public:
     }
 
 private:
-    // ---- multi-row path (existing logic, unchanged) ----
+    // ---- multi-row path ----
 
     __aicore__ inline void TaskTilesInitMultiRow()
     {
@@ -110,21 +105,9 @@ private:
         uint32_t repeatMax = VECTOR_MAX_REPEAT * VECTOR_MAX_NUM_OF_FP32 / this->kPad;
         this->rows = MIN(MIN(rMax, repeatMax), (uint32_t)this->tileRows);
 
-        // ** UB layout **
-        // all buffers sized by the *actual* kPad (not a worst-case constant),
-        // so small k gets more rows.
-        // Per-row items: 12 * Rows * kPad
-        //   x1,x2 [rows,kPad] dtype, xf32 [rows,kPad] float,
-        //   xf16 [rows,kPad] half, z1,z2 [rows,kPad] int8
-        // Fixed (one-shot) items: 12 * kPad
-        //   scale,offset [kPad] dtype
-        //   scale_f32,offset_f32 [kPad] float
-        // Total = 12*(R+1)*kPad, and rMax guarantees this <= UB_SIZE.
-        // xf16 is placed before z1 so that vconv hardware overread has
-        // padding (z1/z2 and fixed buffers follow it).
-        // The running offsets below store raw __ubuf__ pointers (UB addresses
-        // start at 0); use sites rebind constant-position views via UbView
-        // (kernel_macro.h). No TPipe.
+        // UB layout: buffers sized by the actual kPad (not worst-case), so small
+        // k gets more rows; total = 12*(R+1)*kPad <= UB_SIZE by rMax. xf16 before
+        // z1 pads the vconv hardware overread; raw __ubuf__ offsets -> UbViews.
         uintptr_t off = 0;
         this->x1 = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->rows * this->kPad * sizeof(dtype);
@@ -150,23 +133,18 @@ private:
         this->rowBufElems = this->rows * this->kPad;
     }
 
-    // After TaskTilesInit initializes a batch of loads, each idx processes one tile.
-    // The caller is responsible for calling SetFlags and WaitFlags.
-    // Processing method: If k is large, the data is processed in kLoop times.
-    // If k is small, multiple rows can be processed at a time.
-    // The stride of MTE2/MTE3 requires that k be 32-byte aligned, so that data
-    // can be efficiently transferred.
+    // Caller owns SetFlags/WaitFlags around the tile loop. MTE2/MTE3 strides
+    // require k to be 32-byte aligned for efficient transfer.
     __aicore__ inline void RunTileByIdxMultiRow(int64_t idx)
     {
         uint64_t rowStart = static_cast<uint64_t>(idx) * this->tileRows;
-        if (rowStart >= this->m) {  // skip when tile out of range
+        if (rowStart >= this->m) {
             return;
         }
         const uint32_t start = static_cast<uint32_t>(rowStart);
         const uint32_t rowCount = static_cast<uint32_t>(MIN(this->m - rowStart, this->tileRows));
 
-        // Host rejects ragged k. The stride of MTE2/MTE3 requires that k
-        // be 32-byte aligned, so that data can be efficiently transferred.
+        // Host rejects ragged k (MTE2/MTE3 stride alignment, see above).
         assert(this->k % 32 == 0);
         const uint32_t k = (uint32_t)this->k;
         const uint32_t rows = this->rows;
@@ -186,18 +164,16 @@ private:
         const uint32_t end = start + rowCount;
         int eventId = 0;
         int xId = 0;
-        // When k is pretty large, k will be divided into kLoop segments
         for (uint32_t loop = 0; loop < kLoop; loop++) {
             uint32_t kOffset = loop * kPad;
             uint32_t kSize = MIN(kPad, k - kOffset);
             uint32_t kRepeats = kPad / VECTOR_MAX_NUM_OF_FP32;
 
-            // All rows share the same scale and offset, so we assume these buffers
-            // don't need ping-pong buffer to overlap datacopy and calculation
+            // All rows share scale/offset, so they need no ping-pong.
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             DataCopy(UbView(scale, kPad), GmView(this->scaleReciprocalGm + kOffset),
                      DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
-            // Notice: offset of most models is all zeros, maybe we can skip
+            // TODO: skip this copy — offset is all zeros for most models
             DataCopy(UbView(offset, kPad), GmView(this->offsetGm + kOffset),
                      DataCopyParams(1, kSize * sizeof(dtype) / BLOCK_SIZE, 0, 0));
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
@@ -210,8 +186,7 @@ private:
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
 
-            // Due to the limitation of the UB size, only rows of data
-            // can be loaded at a time.
+            // UB size limits each load to `rows` rows at a time.
             for (uint32_t base = start; base < end; base += rows) {
                 uint32_t r = MIN(rows, end - base);
                 uint32_t rRepeats = r * kRepeats;
@@ -237,10 +212,8 @@ private:
 
                 for (uint32_t i = 0; i < r; i++) {
                     LocalTensor<float> row = UbView(xf32, rowElems)[i * kPad];
-                    // Level-0 isSetMask=false: the Level-2 count form re-emits
-                    // set_mask_count + a dynamic set_vector_mask plus a full-mask
-                    // restore per call; these read Init's full-mask env instead
-                    // (count = kRepeats x 64 lanes is the exact repeat envelope).
+                    // Level-0 false reads Init's full-mask env instead of the
+                    // Level-2 count form's per-call mask dance.
                     Mul<float, false>(row, row, UbView(scale_f32, kPad), (uint64_t)-1,
                                       (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
@@ -249,14 +222,9 @@ private:
                     PipeBarrier<PIPE_V>();
                 }
 
-                // fp32→fp16(ODD)→int8(RINT) cast chain.
-                // ODD rounding keeps the fp16 value on the same side of k.5 as x
-                // (k.5 has even mantissa LSB; ODD avoids even LSB), so
-                // RINT(ODD(x)) == RINT(x) == RINT(int16(x)) for all int8-range x.
-                // This is numerically equivalent to the former three-step chain
-                // fp32→int16(RINT)→fp16(ROUND)→int8(RINT) with one fewer vconv.
-                // Level-0 isSetMask=false forms (count = exact repeat envelope):
-                // rRepeats repeats x 64 lanes = r * kPad elements.
+                // fp32→fp16(ODD)→int8(RINT): ODD keeps the fp16 value on the same
+                // side of k.5 as x, so RINT(ODD(x)) == RINT(x) for int8-range x
+                // (one fewer vconv than an int16 round-trip); envelope r * kPad.
                 Cast<half, float, false>(UbView(xf16, rowElems), UbView(xf32, rowElems),
                                          RoundMode::CAST_ODD, (uint64_t)-1, (uint8_t)rRepeats,
                                          UnaryRepeatParams(1, 1, 4, 8));
@@ -306,13 +274,9 @@ private:
 
     __aicore__ inline void TaskTilesInitSingleRow()
     {
-        // UB layout (single buffer, no ping-pong, no multi-row arrays):
-        //   s_x [kPad] dtype, s_xf32 [kPad] float, s_z [kPad] int8,
-        //   s_xf16 [kPad] half, s_scale [kPad] dtype, s_offset [kPad] dtype,
-        //   s_scale_f32 [kPad] float, s_offset_f32 [kPad] float
-        // Total = (2+4+1+2+2+2+4+4)*kPad = 21*kPad < multi-row minimum 24*kPad
-        // Raw __ubuf__ pointers from byte offset 0, rebound at each use site
-        // via UbView (kernel_macro.h). No TPipe.
+        // Single buffers, no ping-pong: total = 21*kPad < the multi-row minimum
+        // 24*kPad. Raw __ubuf__ pointers from offset 0, rebound via UbView at
+        // each use site. No TPipe.
         uintptr_t off = 0;
         this->s_x = reinterpret_cast<__ubuf__ dtype *>(off);
         off += this->kPad * sizeof(dtype);
@@ -380,9 +344,8 @@ private:
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
 
-            // vmul scale, vadd offset (single row, no per-row loop); Level-0
-            // isSetMask=false (count = kRepeats x 64 lanes is the exact repeat
-            // envelope) reading Init's full-mask env, like the multi-row path.
+            // Level-0 false (count = exact repeat envelope) reads Init's
+            // full-mask env, like the multi-row path.
             Mul<float, false>(UbView(this->s_xf32, kPad), UbView(this->s_xf32, kPad),
                               UbView(this->s_scale_f32, kPad), (uint64_t)-1, (uint8_t)kRepeats,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
@@ -438,11 +401,9 @@ private:
     // Per-launch group plan + UB layout, derived once in TaskTilesInit.
     uint32_t kLoop = 1;
     uint32_t kPad = 1;
-    // GM row addressing goes through GmView views over the raw __gm__ members;
-    // the UB members below are raw __ubuf__ pointers bound in TaskTilesInit*Row
-    // and rebound at each use site via UbView, so every tensor position stays
-    // compile-time (member tensor objects would turn the position into a
-    // runtime load and arm --cce-auto-sync around the copy/convert wrappers).
+    // UB members are raw __ubuf__ pointers rebound as constant-position UbViews
+    // at each use site: member tensor objects would make positions runtime
+    // loads and arm --cce-auto-sync around the copy/convert wrappers.
     __gm__ dtype *inGm = nullptr;
     __gm__ dtype *scaleReciprocalGm = nullptr;
     __gm__ dtype *offsetGm = nullptr;
