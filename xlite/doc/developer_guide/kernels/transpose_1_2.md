@@ -26,7 +26,7 @@
 ### 分块策略
 
 - 以 `16×tileDim1 × 16×tileDim2`(`tileDim1 = tileDim2 = 8`,即 128×128)的二维块为处理单元,沿 dim1、dim2 双重循环切块(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Process`,关键字 `for (uint32_t i = 0; i < dim1; i += 16 * tileDim1)`)。
-- 块间用 `aivCnt` 轮转计数将块轮流分配给各个 AIV core(`aivCnt % GetBlockNum() != GetBlockIdx()` 则跳过),实现多 Block 并行(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Process`,关键字 `aivCnt`)。
+- 块间用 `aivCnt` 轮转计数将块轮流分配给各个 AIV core(`aivCnt % block_num != block_idx` 则跳过),实现多 Block 并行(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Process`,关键字 `aivCnt`)。
 - 尾部不足整块时计算 `padDim1` / `padDim2` 补齐量,拷贝时通过 `DataCopyPadExtParams` 处理边界(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Process`,关键字 `padDim1` / `padDim2`)。
 
 ### UB 内存布局
@@ -54,7 +54,7 @@ UB 被均分为 4 份,两份输入 ping-pong 缓冲(`VECIN`)+ 两份输出 ping-
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Init`)静态把 UB 四等分:输入两份 `inBuf[0]`/`inBuf[1]`(`TPosition::VECIN`)与输出两份 `outBuf[0]`/`outBuf[1]`(`TPosition::VECOUT`)各占 `UB_SIZE / 4`,自偏移 0 顺序排布,槽位编译期固定、与输入规模无关。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 只决定实例化入口,缓冲与搬运均按 `half`(2B)处理(`LocalTensor<half>` 硬编码),fp16 与 bf16 两条路径布局完全相同,占用单列。典型配置取注意力 Q/K 布局变换(如 `[4, 4096, 64×128]`,nHeads=64、headDim=128,fp16/bf16 同取):处理块恒为 `16×tileDim1 × 16×tileDim2` = 128×128,单块数据 128×128×2 = 32768 B,占用不随配置变化。
+`Init`(`csrc/kernels/transpose_1_2.h` 的 `Transpose_1_2::Init`)静态把 UB 四等分:输入两份 `inBuf[0]`/`inBuf[1]`(`TPosition::VECIN`)与输出两份 `outBuf[0]`/`outBuf[1]`(`TPosition::VECOUT`)各占 `UB_SIZE / 4`,自偏移 0 顺序排布,槽位编译期固定、与输入规模无关。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。dtype 记法:模板参数 `Dtype` 只决定实例化入口,缓冲与搬运均按 `half`(2B)处理(`LocalTensor<half>` 硬编码),fp16 与 bf16 两条路径布局完全相同,占用单列。典型配置取注意力 Q/K 布局变换(如 `[4, 4096, 64×128]`,nHeads=64、headDim=128,fp16/bf16 同取):处理块恒为 `16×tileDim1 × 16×tileDim2` = 128×128,单块数据 128×128×2 = 32768 B,占用不随配置变化。
 
 **AIV UB(预算 `UB_SIZE=192KB`)**
 
@@ -93,7 +93,7 @@ UB 被均分为 4 份,两份输入 ping-pong 缓冲(`VECIN`)+ 两份输出 ping-
 
 - `set_mask_norm(); set_vector_mask(-1, -1);`: `TransDataTo5HD` 在 dav_c220 落到裸 `scatter_vnchwconv_b16` 指令(Level-0 形态,调用链内无 mask 自管理),依赖此处建立的全局 mask 状态;r11 起入口 mask 两行为全仓统一口径,不可删除。
 - `DumpBufferIndex(__ubuf__ float *, ...)` 调试桩:签名由共享 `debug.h` 的 `DumpBuffer(__ubuf__ T *, ...)` 接口决定,本内核内无调用点。
-- `TRANSPOSE_1_2_FUNC_DEFINE` 入口宏、launch stub 签名、`__DAV_C220_VEC__` 守卫与 `#else` 空桩分支不变。
+- `TRANSPOSE_1_2_FUNC_DEFINE` 入口宏、launch stub 签名、`__DAV_C220_VEC__`/`__DAV_C310_VEC__` 双架构守卫与 `#else` 空桩分支不变。
 
 ### 行为 / UB 包络
 

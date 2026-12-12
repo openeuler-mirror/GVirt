@@ -24,7 +24,7 @@ Python 调用方式（`tests/kernels/test_reorder_moe.py` 中 `reorder_moe(rt, i
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（按 elemBytes 字节搬运） | `csrc/kernels/reorder_moe.cpp` | `reorder_moe` |
 
-host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 float / float16 / bfloat16（`tests/kernels/test_reorder_moe.py` 的 `DTYPE_LIST`，关键字 `torch.float, torch.float16, torch.bfloat16`）。仅支持 `__DAV_C220_VEC__`。
+host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 float / float16 / bfloat16（`tests/kernels/test_reorder_moe.py` 的 `DTYPE_LIST`，关键字 `torch.float, torch.float16, torch.bfloat16`）。仅支持向量通道（`__DAV_C220_VEC__` 或 `__DAV_C310_VEC__`，CANN 双架构守卫）。
 
 ## 实现原理
 
@@ -61,7 +61,7 @@ host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 flo
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`reorder_moe_kernel`(`csrc/kernels/reorder_moe.cpp`)无 Init,进入 kernel 后从 UB 偏移 0 顺序排布三个偏移/计数表,余下空间对半分为数据中转乒乓缓冲 `dataBuf[2]`(`chunkBufSize = ROUND_DOWN((UB_SIZE - off)/2, 32B)`,让下一子块的 MTE2 装入与上一子块的 MTE3 写回重叠)——UB 占用按定义恒为 100%。各段按 `VECTOR_MAX_BYTESIZE`(256B)向上对齐,垫片按槽位字节计。dtype 记法:kernel 以 uint8 字节视角按 `elemBytes` 搬运,UB 布局与 dtype 无关,单占用列。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`)。典型模型配置:GLM-5.x 类 MoE,EP=16(moe_ep_size=16)、n_routed_experts=160、本地专家区间 10 个(nLocalExperts=10)。
+`reorder_moe_kernel`(`csrc/kernels/reorder_moe.cpp`)无 Init,进入 kernel 后从 UB 偏移 0 顺序排布三个偏移/计数表,余下空间对半分为数据中转乒乓缓冲 `dataBuf[2]`(`chunkBufSize = ROUND_DOWN((UB_SIZE - off)/2, 32B)`,让下一子块的 MTE2 装入与上一子块的 MTE3 写回重叠)——UB 占用按定义恒为 100%。各段按 `VECTOR_MAX_BYTESIZE`(256B)向上对齐,垫片按槽位字节计。dtype 记法:kernel 以 uint8 字节视角按 `elemBytes` 搬运,UB 布局与 dtype 无关,单占用列。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)。典型模型配置:GLM-5.x 类 MoE,EP=16(moe_ep_size=16)、n_routed_experts=160、本地专家区间 10 个(nLocalExperts=10)。
 
 **AIV UB(容量 192KB,每 block 一份)**
 
@@ -87,25 +87,25 @@ host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 flo
 
 ## AscendC 迁移说明（路线 A：保结构换 API）
 
-内核已从 CCE 内联 API 迁移到 AscendC 官方 API，函数骨架、UB 布局（偏移、对齐、`chunkBufSize` 定义）、事件编排、入口签名（`extern "C" reorder_moe`，launch stub `aclrtlaunch_reorder_moe`）与 `__DAV_C220_VEC__` 守卫全部保留，数值逐位一致。
+内核已从 CCE 内联 API 迁移到 AscendC 官方 API，函数骨架、UB 布局（偏移、对齐、`chunkBufSize` 定义）、事件编排、入口签名（`extern "C" reorder_moe`，launch stub `aclrtlaunch_reorder_moe`）与向量通道守卫全部保留，数值逐位一致（守卫在迁移时为 `__DAV_C220_VEC__`，后随全局重构统一翻转为 `__DAV_C220_VEC__ || __DAV_C310_VEC__` CANN 双架构形态）。
 
 主要替换（`csrc/kernels/reorder_moe.cpp`）：
 
 | CCE（迁移前） | AscendC（迁移后） |
 |---|---|
 | `set_atomic_none()` + `set_mask_norm`/`set_vector_mask` | `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask((uint64_t)-1,(uint64_t)-1)`（原样保留） |
-| `block_num` / `block_idx`（变量形态） | `GetBlockNum()` / `GetBlockIdx()` |
-| `copy_gm_to_ubuf(countsBuf, ..., 0, 1, DIV_ROUND_UP(countsBytes, 32), 0, 0)` | `DataCopy(countsLocal, countsGm, DataCopyParams(1, DIV_ROUND_UP(countsBytes, 32), 0, 0))`（Level-0，字段与 CCE 一一对应） |
+| `block_num` / `block_idx`（变量形态） | 行循环现为裸块几何 `block_num` / `block_idx`（`GetBlockNum()` / `GetBlockIdx()` 的等值原始形态，6e342119 恢复） |
+| `copy_gm_to_ubuf(countsBuf, ..., 0, 1, DIV_ROUND_UP(countsBytes, 32), 0, 0)` | `DataCopy(countsLocal, GmView(countsGm), DataCopyParams(1, DIV_ROUND_UP(countsBytes, 32), 0, 0))`（Level-0，字段与 CCE 一一对应） |
 | `set_flag`/`wait_flag(PIPE_A, PIPE_B, ID)`（含 `EVENT_ID0 + 运行时变量`） | `SetFlag`/`WaitFlag<HardEvent::A_B>(ID)`（MTE2_S、MTE3_MTE2、MTE2_MTE3 三种方向，编排逐条平移） |
 | `pipe_barrier(PIPE_V)` / `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_V>()` / `PipeBarrier<PIPE_ALL>()` |
-| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h 共享 helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），调用点传 `LocalTensor<int8_t>` / `GlobalTensor<int8_t>` 子视图（见下） |
-| `(__gm__ uint8_t *)input + off` 指针算术 | `GlobalTensor<int8_t>` 入口 `SetGlobalBuffer` 一次 + `gm[elemOffset]` 视图（int8 元素数 = 字节数） |
-| `__gm__ uint8_t *pendDst` 待写指针 | `uint64_t pendDstOff` 字节偏移 + `outputGm[pendDstOff]` 视图 |
+| `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h 共享 helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），调用点传使用点现取的 `UbView(dataBuf[..], chunkBufSize)` / `GmView(inputGm/outputGm + 偏移)` 视图（见下） |
+| `(__gm__ uint8_t *)input + off` 指针算术 | GM 基址保留裸 `__gm__ int8_t*`（`countsGm`/`inputGm`/`outputGm`），每个使用点经 `GmView`（`kernel_macro.h`）现取 `GlobalTensor` 视图 |
+| `__gm__ uint8_t *pendDst` 待写指针 | `uint64_t pendDstOff` 字节偏移 + `GmView(outputGm + pendDstOff)` 视图 |
 
 绑定方式：
 
-- 三个偏移表（`countsBuf`/`expertOffsets`/`chunkOffsets`）保留 `__ubuf__` 裸指针做 S 管道标量读写；MTE 触达的 `countsBuf` 与 `dataBuf[2]` 额外按同地址绑 `LocalTensor`（`(TPosition::VECCALC, addr, size)` 三参构造，`int8_t` 字节视角）——同址双绑定（与 unpermutation 同款）。
-- UB 布局逐字节不变：`LocalTensor` 的 addr 就是原 `__ubuf__` 指针的 0 基字节偏移，`dataLen` 取各槽位保留容量（counts 槽 = `ROUND_UP(countsBytes, VECTOR_MAX_BYTESIZE)`，暂存半区 = `chunkBufSize`）。
+- 三个偏移表（`countsBuf`/`expertOffsets`/`chunkOffsets`）保留 `__ubuf__` 裸指针做 S 管道标量读写；counts 暂存装载（MTE2）按同地址绑 `LocalTensor`（`(TPosition::VECCALC, addr, size)` 三参构造，`int8_t` 字节视角），数据乒乓半区 `dataBuf[2]` 维持裸 `__ubuf__` 指针形态、在每个使用点经 `UbView`（`kernel_macro.h`）现取视图——成员持有的张量对象会把位置洗成运行期值、激活 `--cce-auto-sync` 包裹每次调用（58fbc34e 的 auto-sync 回归修复即恢复该形态）。
+- UB 布局逐字节不变：视图的 addr 就是原 `__ubuf__` 指针的 0 基字节偏移，`dataLen` 取各槽位保留容量（counts 槽 = `ROUND_UP(countsBytes, VECTOR_MAX_BYTESIZE)`，暂存半区 = `chunkBufSize`）。
 
 字节粒度搬运（共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned`，张量签名）：32B 整倍数尺寸走元素计数 `DataCopy`（int8 计数 = 字节数，内部即 `copy_gm_to_ubuf`/`copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余尺寸走 `DataCopyPad` + `DataCopyExtParams`（`blockLen` 为 uint32 字节数，与原 CCE align 原语的 uint32 `lenBurst` 位宽一致——`DataCopyParams.blockLen` 是 uint16，>64KB 的非对齐子块会被截断，故 pad 路径必须用 ext 形态），uint8_t 下 Pad 落 `copy_*_align_b8`，与原 helper 偶数字节所选 b16 原语搬同样字节。GM→UB 方向第 4 参 `DataCopyPadExtParams<uint8_t>()` 须显式传（本 arch 无默认值），全 0 NSDMI 等价原 helper 的全 0 padding 实参。GM 侧地址 2B 对齐即可、UB 侧地址恒 32B 对齐（两个暂存半区基址均为 32B 倍数）。
 

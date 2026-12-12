@@ -40,11 +40,11 @@ host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否
 
 - 模板 `csrc/kernels/hc_post.h`(模板参数 Dtype 为 x/residual/y 的类型)。
 - 实例化文件 `csrc/kernels/hc_post_bfloat16_t.cpp`,导出 `hc_post_bfloat16_t`,即仅 **BF16**(门控 post/comb 固定 FP32)。
-- kernel 整体用 `#ifdef __DAV_C220_VEC__` 保护,非 C220 向量核平台编译为空实现(`csrc/kernels/hc_post.h` 的 `#else` 分支 `HC_POST_FUNC_DEFINE`)。
+- kernel 整体用 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)` 双架构守卫保护(C220 与 C310/A5 向量核均有实现),其余平台编译为空实现(`csrc/kernels/hc_post.h` 的 `#else` 分支 `HC_POST_FUNC_DEFINE`)。
 
 ## 实现原理
 
-单 AIV 向量核 kernel。并行按两级展开:`m` 个 token 以 `tok = GetBlockIdx(); tok < m; tok += GetBlockNum()` 网格切分(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `tok = GetBlockIdx()`);token 内 `hidden` 维再按 `dTile` 分块流式处理。
+单 AIV 向量核 kernel。并行按两级展开:`m` 个 token 以 `tok = block_idx; tok < m; tok += uint32_t(block_num)` 网格切分(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `tok = block_idx`);token 内 `hidden` 维再按 `dTile` 分块流式处理。UB 各段为裸 `__ubuf__` 指针(0 基字节偏移布局),每个使用点经 `kernel_macro.h` 的 `UbView(ptr, elems)` 绑定 `LocalTensor` 视图(position 保持编译期);GM 形参保持裸 `__gm__` 指针,行寻址经 `GmView(ptr + offset)` 使用点视图。
 
 ### tiling 与 UB 布局
 
@@ -52,11 +52,11 @@ host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否
 
 ### 每 token 流程
 
-1. **载入标量表**:MTE2 把该 token 的 `post[K]`、`comb[K*K]` 拷入 UB,`EVENT_ID5` 通知标量核(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `CopyGmToUbufAligned(postU`/`CopyGmToUbufAligned(combU` 与 `SetFlag<HardEvent::MTE2_S>(EVENT_ID5)`;拷贝走 `CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,见"实现原理"末尾说明)。in-place 调用时(测试与模型即如此),全部 K 条源流先读完才写任何输出,避免覆写尚未消费的输入(代码注释 `csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `in-place (residual==y)` 注释段);顺序由 dTile 循环内"先载入再写出"的流水约束保证。
+1. **载入标量表**:MTE2 把该 token 的 `post[K]`、`comb[K*K]` 拷入 UB,`EVENT_ID5` 通知标量核(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `CopyGmToUbufAligned(UbView(postU, postElems)`/`CopyGmToUbufAligned(UbView(combU, combElems)` 与 `SetFlag<HardEvent::MTE2_S>(EVENT_ID5)`;拷贝走 `CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,见"实现原理"末尾说明)。in-place 调用时(测试与模型即如此),全部 K 条源流先读完才写任何输出,避免覆写尚未消费的输入(代码注释 `csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `in-place (residual==y)` 注释段);顺序由 dTile 循环内"先载入再写出"的流水约束保证。
 2. **D-tile 循环**(`d = 0; d < hidden; d += dTile`,`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `for (uint32_t d = 0; d < hidden`):
-   - MTE2 载入 `xGm[tok*hidden + d]` 与 K 条 `residualGm[tok*K*hidden + h*hidden + d]` 到 IO 槽 `curr`(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `CopyGmToUbufAligned(inXDtypeArr[curr]` 与 `CopyGmToUbufAligned(inResidDtypeArr[curr][h * dTile]`),V 侧 `Cast(..., RoundMode::CAST_NONE, dCur)` 全部升精度转 fp32(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Cast(xFp32, inXDtypeArr[curr]` 与 `Cast(residualFp32[h * dTile]`);
-   - 对每个输出流 k(共 K 个):`Muls(outFp32, xFp32, postK, dCur)` 完成 term1,再对 h=0..K-1 依次 `Axpy(outFp32, residualFp32[h*dTile], combHK, dCur)` 完成 term2(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Muls(outFp32, xFp32, postK` 与 `Axpy(outFp32, residualFp32[h * dTile], combHK`;标量门 `postK`/`combHK` 由 UB 标量表经 `postU.GetValue(k)`/`combU.GetValue(h*hcMult + k)` 的 S 管道标量读取出(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `GetValue`);
-   - `Cast(outDtypeArr[curr], outFp32, kRound, dCur)`(舍入模式由 `constexpr kRound` 按 dtype 分派:fp16 `CAST_NONE`/bf16 `CAST_RINT`——两种模式数值同义,均为就近舍入;分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 实现,对应原 `vconv_f322f16`/`vconv_f322bf16r`)转回 dtype,MTE3 写出到 `yGm[tok*K*hidden + k*hidden + d]`(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Cast(outDtypeArr[curr], outFp32` 与 `CopyUbufToGmAligned(yGm[tok * hcMult * hidden + k * hidden + d]`)。
+   - MTE2 载入 `GmView(x + tok*hidden + d)` 与 K 条 `GmView(residual + tok*K*hidden + h*hidden + d)` 到 IO 槽 `curr`(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `CopyGmToUbufAligned(UbView(inXDtypeArr[curr], dtypeElems)` 与 `UbView(inResidDtypeArr[curr], residDtypeElems)[h * dTile]`),V 侧 `Cast(..., RoundMode::CAST_NONE, dCur)` 全部升精度转 fp32(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Cast(UbView(xFp32, fp32Elems), UbView(inXDtypeArr[curr], dtypeElems)` 与 `Cast(UbView(residualFp32, residFp32Elems)[h * dTile]`);
+   - 对每个输出流 k(共 K 个):`Muls(outFp32, xFp32, postK, dCur)` 完成 term1,再对 h=0..K-1 依次 `Axpy(outFp32, residualFp32[h*dTile], combHK, dCur)` 完成 term2(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Muls(UbView(outFp32, fp32Elems), UbView(xFp32, fp32Elems), postK` 与 `Axpy(UbView(outFp32, fp32Elems), UbView(residualFp32, residFp32Elems)[h * dTile], combHK`;标量门 `postK`/`combHK` 由 UB 标量表裸解引用读出(`postU[k]`/`combU[h*hcMult + k]`,直接 `__ubuf__` 解引用绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式按读管道处理,读序由 `EVENT_ID5` 的 MTE2_S fence 保证);
+   - `Cast(outDtypeArr[curr], outFp32, kRound, dCur)`(舍入模式由 `constexpr kRound` 按 dtype 分派:fp16 `CAST_NONE`/bf16 `CAST_RINT`——两种模式数值同义,均为就近舍入;分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 实现,对应原 `vconv_f322f16`/`vconv_f322bf16r`)转回 dtype,MTE3 写出到 `GmView(y + tok*K*hidden + k*hidden + d)`(`csrc/kernels/hc_post.h` 的 `hc_post`,关键字 `Cast(UbView(outDtypeArr[curr], dtypeElems), UbView(outFp32, fp32Elems)` 与 `CopyUbufToGmAligned(GmView(y + (uint64_t)tok * hcMult * hidden + k * hidden + d)`)。
 
 GM↔UB 拷贝为 `CopyGmToUbufAligned`/`CopyUbufToGmAligned` 张量化共享 helper 直调用(helper 内部按 32B 对齐性分派块计数 `DataCopy` 与字节粒度 `DataCopyPad`;2 字节 dtype 下 b8 分支不可达)。`Muls`/`Axpy`/`Cast` 的计数语义取精确 `dCur` 而非 helper 的 repeat 取整包络,故 dtype 转换保留内联单条 `Cast`、不走 `ConvertInput`/`ConvertOutput`:GM 写出恒为字节精确(整块或 `DataCopyPad` 精确字节),repeat 包络多算的 UB 尾 lane 从不出 UB,两种计数对 GM 结果逐位一致。
 
@@ -74,7 +74,7 @@ IO 槽 `curr` 在每个 dTile 末尾翻转(`curr = 1 - curr`,`csrc/kernels/hc_po
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`hc_post` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_post.h` 的 `hc_post`(关键字 `postU` 起的 UB 分配段)自偏移 0 顺序累进排布,各槽按 `UB_BUF_ALIGN_SIZE`(32B)向上取整,末尾 `assert(off <= UB_SIZE)` 防溢出;`dTile = min(hidden, 2048)` 使 hidden 超过 2048 时按 tile 流式处理、占用不再随 hidden 增长。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
+`hc_post` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_post.h` 的 `hc_post`(关键字 `postU` 起的 UB 分配段)自偏移 0 顺序累进排布,各槽按 `UB_BUF_ALIGN_SIZE`(32B)向上取整,末尾 `assert(off <= UB_SIZE)` 防溢出;`dTile = min(hidden, 2048)` 使 hidden 超过 2048 时按 tile 流式处理、占用不再随 hidden 增长。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `hc_post_bfloat16_t`(`csrc/kernels/hc_post_bfloat16_t.cpp`)固定 2B,门控 post/comb 恒为 FP32,故单占用列。典型模型配置取 DeepSeek-V4(`csrc/model.cpp` 的 `XModel::ForwardHcPost` 调用 `_c.hcMult`/`_c.hiddenSize`):hcMult K=4、hidden=4096(dim)→ dTile=2048、BF16、门控 FP32。
 
@@ -107,22 +107,22 @@ dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `h
 
 ## AscendC 迁移说明(路线 A:保结构换 API)
 
-`csrc/kernels/hc_post.h` 已由 CCE 内联 API 迁移到 AscendC 官方 API:保留原函数骨架、`get_imm` 时代的 UB 布局偏移(裸 0 基字节偏移)、手工 `SetFlag`/`WaitFlag` 流水编排、`__DAV_C220_VEC__` 守卫与 `HC_POST_FUNC_DEFINE` 入口宏(launch stub 签名不变),只逐条替换底层调用。UB 包络与迁移前逐字节一致(占用表不变)。
+`csrc/kernels/hc_post.h` 已由 CCE 内联 API 迁移到 AscendC 官方 API:保留原函数骨架、`get_imm` 时代的 UB 布局偏移(裸 0 基字节偏移)、手工 `SetFlag`/`WaitFlag` 流水编排、`__DAV_C220_VEC__`/`__DAV_C310_VEC__` 双架构守卫与 `HC_POST_FUNC_DEFINE` 入口宏(launch stub 签名不变),只逐条替换底层调用。UB 包络与迁移前逐字节一致(占用表不变)。
 
 ### 替换映射(本算子实际用到的)
 
 | 迁移前(CCE) | 迁移后(AscendC) | 备注 |
 |---|---|---|
-| `(__ubuf__ float *)off` 裸指针布局 | `LocalTensor<T>(TPosition::VECCALC, off, numel)` 三参构造 | 乒乓数组 `{slot0, slot1}` 聚合初始化;`+ h*dTile` 指针步进改 `local[h * dTile]` 偏移视图 |
-| `__gm__ T*` 行指针算术 | `GlobalTensor<T>` + `gm[elemOffset]` 视图 | 每个 GM 操作数入口 `SetGlobalBuffer` 一次 |
+| `(__ubuf__ float *)off` 裸指针布局 | 仍为裸 `__ubuf__` 指针,使用点 `UbView(ptr, elems)` 绑定视图(position 编译期) | 乒乓数组 `{slot0, slot1}` 聚合为裸指针数组;`+ h*dTile` 指针步进改 `UbView(...)[h * dTile]` 偏移视图;期间曾改 `LocalTensor` 三参构造,后因数组元素运行期 position 触发 `--cce-auto-sync` 回归而回退 |
+| `__gm__ T*` 行指针算术 | GM 形参保持裸 `__gm__` 指针,`GmView(ptr + offset)` 使用点视图 | GM position 是类型级,无需折叠 |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(raw 指针形态) | 同名张量化共享 helper 直调用 | helper 内部按 32B 对齐性分派块计数 `DataCopy`/字节粒度 `DataCopyPad`;2 字节 dtype 下 b8 分支不可达 |
 | `convert_input`(vconv_f162f32/bf162f32) | `Cast(..., RoundMode::CAST_NONE, dCur)` | 升精度无损,CAST_NONE 即不舍入;dtype 由 LocalTensor 模板参数携带,f16/bf16 收敛为单条;count 取精确 `dCur`(非 helper 的 repeat 包络),故保留内联 |
 | `convert_output`(vconv_f322f16 / f322bf16r) | `Cast(outDtypeArr[curr], outFp32, kRound, dCur)`(单条 Cast + `constexpr kRound` 按 dtype 分派) | 两种模式数值同义(就近舍入);分派仅因 dav_c220 无 f32→bf16 的 `CAST_NONE` 实现 |
 | `vmuls(dst, src, scalar, repeat, 1, 1, 8, 8)` | `Muls(dst, src, scalar, (int32_t)dCur)` | Level-2 count 形态 |
 | `vaxpy(dst, src, scalar, repeat, 1, 1, 8, 8)` | `Axpy(dst, src, scalar, (int32_t)dCur)` | `kernel_operator_vec_ternary_scalar_intf.h` 的 Level-2,dav_c220 实现即同一条 vaxpy 指令 |
-| `postU[k]` / `combU[h*K+k]` 标量读 | `postU.GetValue(k)` / `combU.GetValue(h*hcMult + k)` | S 管道标量读,与 MTE2_S 事件编排配套 |
+| `postU[k]` / `combU[h*K+k]` 标量读 | 裸 `__ubuf__` 指针直接解引用 `postU[k]` / `combU[h*hcMult + k]` | 绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式按读管道处理;读序由 MTE2_S 事件编排保证(期间曾走 GetValue/GetPhyAddr,现随裸指针迁移回到直接解引用) |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::A_B>`/`PipeBarrier<PIPE_V>` | 事件 ID、顺序、`EVENT_ID0 + curr` 动态算术全部原样;用到 `HardEvent::MTE2_S` |
-| `block_idx`/`block_num`、`set_atomic_none()` | `GetBlockIdx()`/`GetBlockNum()`、`SetAtomicNone()` | |
+| `block_idx`/`block_num`、`set_atomic_none()` | `block_idx`/`block_num`(CANN 现名,期间曾用 `GetBlockIdx()`/`GetBlockNum()` 后回退)、`SetAtomicNone()` | |
 | `set_mask_norm` + `set_vector_mask(-1, -1)` | 恢复 legacy 两行(紧跟 `SetAtomicNone()`) | r11 检视要求:不能假设前序 kernel 的掩码状态统一,入口钉死 norm 模式防偶发异常 |
 
 计数语义:全部 `Cast/Muls/Axpy` 取精确 `dCur`(元素数),而非原 repeat 取整包络(repeat × 64 lane)。二者对 GM 结果逐位一致——GM 写出路径恒为字节精确(32B 整块或 `DataCopyPad` 精确字节),包络多算的尾 lane 从不离开 UB;这也是 dtype 转换保留内联、不走 `ConvertInput`/`ConvertOutput`(其写入包络为 repeat 取整)的原因;cast.h 迁移中"块取整写回依赖包络刷新"的场景在 hc_post 不存在。

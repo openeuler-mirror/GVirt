@@ -29,7 +29,7 @@ fusion_operator_matmul_dequant_pipeline_##dtype(x, weight, out, bias, weightScal
 
 Python 调用方式（`tests/kernels/test_fusion_operator_matmul_dequant_pipeline.py` 的 `run_case`，调用 `fusion_operator_matmul_dequant_pipeline`，关键字 `fused_out`）：`fusion_operator_matmul_dequant_pipeline(rt, x, weight, out, bias, scale, weight_nz, transpose, out_scale, num)`。`weight_nz` 已废弃并将被移除：传入值被忽略，`weight` 的 FRACTAL_NZ 存储格式由 `InitXTensor` 自动检测（host 侧取 `weight.nz` 传入 kernel，见 `csrc/op.cpp` 的 `XliteOpFusionOperatorMatmulDequantPipeline`，关键字 `const bool weightNZ`）。host 侧 `XliteOpFusionOperatorMatmulDequantPipeline`（`csrc/op.cpp` 的 `XliteOpFusionOperatorMatmulDequantPipeline`）做 dtype/shape/参数完整性校验后直接 launch，不经过任何 dtype 视图转换。
 
-模型路径开关：`XliteOpMatmulDeQuant`（`csrc/op.cpp`）按 shape **自动**决定走融合还是串行路径，不再由环境变量控制。判定条件为收益门限 `FusedMatmulDeQuantBeneficial(m, k, dynQuant)`（替代原 `XLITE_FUSED_DENSE_W8A8` 全局开关，门限来自 910B3 气泡校准的单算子收益实测——融合 MIX 核有 ~3µs 固定气泡，小 shape 收益为负）：`m ≥ 8192` 恒融合；动态量化（outScale 非空，per-token dequant）时 `m ≥ 2048 && k ≥ 2048` 融合；静态量化时 `m ≥ 6144 && k ≥ 1024` 融合。
+模型路径开关：`XliteOpMatmulDeQuant`（`csrc/op.cpp`）按 shape **自动**决定走融合还是串行路径，不再由环境变量控制。判定条件为收益门限 `FusedMatmulDeQuantBeneficial(m, k, dynQuant)`（替代原 `XLITE_FUSED_DENSE_W8A8` 全局开关，门限来自 910B3 气泡校准的单算子收益实测——融合 MIX 核有 ~3µs 固定气泡，小 shape 收益为负；实现位于 `csrc/auto_tuner.cpp` 的 `FusedMatmulDeQuantBeneficial`）：`m ≥ 8192` 恒融合；动态量化（outScale 非空，per-token dequant）时 `m ≥ 6144 && k > 2048` 融合；静态量化时 `m ≥ 6144 && k ≥ 1024` 融合。此外 `XliteOpMatmulDeQuant` 的门控还要求 `in/out` 均为 2D 且 `weightScale` 非空（fixpipe 反量化是该融合路径的固定组成）。
 
 门限不满足即走串行 `matmul_dequant → dequant` fallback。
 
@@ -39,7 +39,7 @@ Python 调用方式（`tests/kernels/test_fusion_operator_matmul_dequant_pipelin
 |------|------|------|------|------|
 | int8_t | int32_t | bfloat16（kernel 内先 half 后 bfloat16） | `csrc/kernels/fusion_operator_matmul_dequant_pipeline_int8_t.cpp` | `fusion_operator_matmul_dequant_pipeline_int8_t` |
 
-模板实例化为 `FusionMatmulDequantPipeline<int8_t, int32_t, half>`（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE`，关键字 `FusionMatmulDequantPipeline<dtype, int32_t, half>`）。kernel 任务类型 `KERNEL_TYPE_MIX_AIC_1_2`（同宏，关键字 `KERNEL_TYPE_MIX_AIC_1_2`）：每个物理 block = 1 个 AIC + 2 个 AIV，AIC 与 AIV 同时执行同一 kernel 代码，靠 `__DAV_C220_CUBE__` / `__DAV_C220_VEC__` 宏分成两条路径。
+模板实例化为 `FusionMatmulDequantPipeline<int8_t, int32_t, half>`（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE`，关键字 `FusionMatmulDequantPipeline<dtype, int32_t, half>`）。kernel 任务类型 `KERNEL_TYPE_MIX_AIC_1_2`（同宏，关键字 `KERNEL_TYPE_MIX_AIC_1_2`）：每个物理 block = 1 个 AIC + 2 个 AIV，AIC 与 AIV 同时执行同一 kernel 代码，靠 `__DAV_C220_CUBE__ || __DAV_C310_CUBE__` / `__DAV_C220_VEC__ || __DAV_C310_VEC__`（CANN 双架构守卫）宏分成两条路径。
 
 ## 实现原理
 
@@ -60,11 +60,11 @@ AIV 侧行块减半：`Init` 中 `m0_aiv = m0 / GetTaskRatio()`（taskRatio=2，
 
 ### 跨核同步与锁步 tile 映射（核心机制）
 
-物理配对由硬件 flag 语义决定：`KERNEL_TYPE_MIX_AIC_1_2` 下 AIC block b 的 `CrossCoreSetFlag<0x2, PIPE_FIX>` 只唤醒同组的 AIV `2b` 与 `2b+1`（AIV 的 `GetBlockIdx() = get_block_idx()*2 + get_subblockid()`）。两侧调度循环（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的 `FusionMatmulDequantPipeline::Run`，关键字 `for (int64_t tileIdx = GetBlockIdx()`）：
+物理配对由硬件 flag 语义决定：`KERNEL_TYPE_MIX_AIC_1_2` 下 AIC block b 的 `CrossCoreSetFlag<0x2, PIPE_FIX>` 只唤醒同组的 AIV `2b` 与 `2b+1`。两侧调度循环以**扁平 worker id** 统一起跑（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的 `FusionMatmulDequantPipeline::Run`，关键字 `for (int64_t tileIdx = block_idx * GetTaskRatio() + GetSubBlockIdx()`）——AIC 侧 `GetTaskRatio()=1`、`GetSubBlockIdx()=0`，id 即裸 `block_idx`；AIV 侧 id = `block_idx*2 + sub`（即 `get_block_idx()*2 + get_subblockid()` 的裸块几何展开）：
 
 ```cpp
-AIC: for (a = GetBlockIdx(); a < tileCount_AIC; a += GetBlockNum())            // 步长 N
-AIV: for (t = GetBlockIdx(); t < tileCount_AIV; t += GetBlockNum()*GetTaskRatio())  // 步长 2N
+worker = block_idx * GetTaskRatio() + GetSubBlockIdx();   // AIC: b；AIV: 2b+sub
+for (t = worker; t < tileCount; t += block_num * GetTaskRatio())   // AIC 步长 N，AIV 步长 2N
 ```
 
 任意一轮迭代中 AIV t 与 AIC `a = t/2` 严格同物理 block、同轮次（**锁步**）。因此 AIV 的 tile 分解（`csrc/kernels/dequant.h` 的 `Dequant::RunTileByIdx`，fused 分支关键字 `aicIdx = idx >> 1`）必须先把线性索引映射到 AIC tile 再选行半块：
@@ -83,7 +83,9 @@ nIdx   = aicIdx % nTiles;                   // 列块与 AIC tile 相同
 - **AIC**：`subOp.RunTileByIdx(tileIdx)` 完成（含 `CopyToGmWithDequant` 把 fp16 结果写 GM）后执行 `CrossCoreSetFlag<0x2, PIPE_FIX>(C2V_CROSS_CORE_FLAG)`（模板参数 0x2 为 ffts 同步模式 modeId——MIX 子块同步，AIC↔AIV 双向通用；实参才是 flagId=8，`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的 `C2V_CROSS_CORE_FLAG` 宏）。通知指令挂在 FIX 管线队列尾，天然排在 CopyToGm 之后发出——被唤醒的 AIV 看到的 GM 数据必然已落地，无需额外的标量流等待；
 - **AIV**：`CrossCoreWaitFlag<0x2>(C2V_CROSS_CORE_FLAG)` 阻塞至同组 AIC 的通知（模板参数与 set 侧配对，均须显式写 0x2——`CrossCoreWaitFlag` 省略模板参数会落到默认 mode 0），再执行 `subOp.RunTileByIdx(tileIdx)`（GM fp16 → UB → vconv/vmuls/vconv → GM bf16，见 [dequant.md](dequant.md)）。
 
-flagId 8 的选择避开了 matmul（EVENT_ID0-5）与 dequant（EVENT_ID0-1）内部已占用的事件号；跨核 flag 是独立的 16 个编号空间（CANN ffts 消息按 `flagId & 0xf` 编码），与核内 `set_flag/wait_flag` 不冲突。modeId 则与 flagId 无关：MIX 块内跨核同步统一走 0x2（子块同步模式）。
+**V2C 反压（flag 9，批粒度回执）**：AIC 的 C2V set 领先 AIV wait 过多时，单一 ffts flag 槽位会被连续 set 併发吞掉，尾部 AIV 的 wait 永远等不到新 set，kernel 以 AI Core "timeout or trap" 挂死（!609 dense 侧故障形态，!654 引入同款 ack 修复）。为此反方向增加 `V2C_CROSS_CORE_FLAG=9`：AIV 每处理 `V2C_SYNC_INTERVAL=4` 个 tile 补一个 `CrossCoreSetFlag<0x2, PIPE_MTE2>(V2C_CROSS_CORE_FLAG)`（挂 MTE2 队列，待该批原位 FP16 视图的 GM 读回全部落地后才发出，数据已被消费）；AIC 在自身 `tilesProcessed` 每 4 个且 ≥ `FUSION_PIPELINE_DEPTH×4` 时先 `CrossCoreWaitFlag<0x2>(V2C_CROSS_CORE_FLAG)` 再算下一 tile（同步延迟 `FUSION_PIPELINE_DEPTH=1` 个周期启动），C2V set 流对 AIV wait 消费流的超前由此钳在约 `V2C_SYNC_INTERVAL×(FUSION_PIPELINE_DEPTH+1)`（=8）个 tile 内。主循环结束后 `FusionMatmulDequantPipeline::DrainBatchedV2CSync` 消化剩余 `FUSION_PIPELINE_DEPTH` 个回执，保证两侧 set/wait 计数平衡。
+
+flagId 8/9 的选择避开了 matmul（EVENT_ID0-5）与 dequant（EVENT_ID0-1）内部已占用的事件号；跨核 flag 是独立的 16 个编号空间（CANN ffts 消息按 `flagId & 0xf` 编码），与核内 `set_flag/wait_flag` 不冲突。modeId 则与 flagId 无关：MIX 块内跨核同步统一走 0x2（子块同步模式）。
 
 ### 数据流总览
 
@@ -91,9 +93,11 @@ flagId 8 的选择避开了 matmul（EVENT_ID0-5）与 dequant（EVENT_ID0-1）�
 AIC block b:  x,y GM --MTE2--> L1 --MTE1--> L0A/L0B --Mmad--> L0C(int32)
               --FIX: ×deqScale(VDEQF16)--> GM[out 的 fp16 视图, tile (mIdx_aic, nIdx)]
               --CrossCoreSetFlag<0x2, PIPE_FIX>(8)-->
+              （每 4 tile 先 CrossCoreWaitFlag<0x2>(9) 反压，见下文 V2C）
 AIV 2b/2b+1:  CrossCoreWaitFlag<0x2>(8)
               GM fp16 半块 --MTE2--> UB --V: vconv_f162f32--> --V: vmuls(outScale)-->
               --V: vconv_f322bf16r--> UB bf16 --MTE3--> GM[out 同一地址, 原位覆盖]
+              （每 4 tile 补 CrossCoreSetFlag<0x2, PIPE_MTE2>(9) 回执）
 ```
 
 流水收益：block b 的 AIV 做 dequant 时，其它 block 的 AIC 仍在算 matmul，两类工作跨核重叠；相比串行两 kernel，省去第二次 launch 与"全量 matmul 完成后才能开始 dequant"的全局串行点。
@@ -107,9 +111,9 @@ AIV 2b/2b+1:  CrossCoreWaitFlag<0x2>(8)
 
 ### 片上缓冲分配与占用汇总（AIC L1/L0A/L0B/L0C、AIV UB）
 
-编排层 `FusionMatmulDequantPipeline`（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的 `FusionMatmulDequantPipeline`）无自有片上缓冲，布局完全继承两侧子算子：AIC 侧（`__DAV_C220_CUBE__`）`Matmul::Init`（`csrc/kernels/matmul.h` 的 `Matmul::Init`）——L1 上 `l1aBuf`/`l1bBuf` 两对乒乓自偏移 0 累进，`l1BiasBuf`/`l1DeqScaleBuf` 逻辑位为 C1、共享 `l1bBuf[0]` 槽位，L0A（A2）/L0B（B2）/L0C（CO1）三级物理独立、各自从 0 起排；AIV 侧（`__DAV_C220_VEC__`）`Dequant<half>::Init` 的固定 UB 布局（`csrc/kernels/dequant.h` 的 `Dequant::Init`），行块缩为 m0/GetTaskRatio()=64 不影响 UB 尺寸。MIX 块内 AIC 与 AIV 分属不同物理核，L1/L0 与 UB 互不挤占。硬件容量（910B/dav C220，NpuArch 2201，CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`）：L0A 64KB、L0B 64KB、L1 512KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C；AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`，4KB×48 bank），每个 AIV subblock 各持一份独立 UB、布局相同。
+编排层 `FusionMatmulDequantPipeline`（`csrc/kernels/fusion_operator_matmul_dequant_pipeline.h` 的 `FusionMatmulDequantPipeline`）无自有片上缓冲，布局完全继承两侧子算子：AIC 侧（`__DAV_C220_CUBE__` 或 `__DAV_C310_CUBE__`）`Matmul::Init`（`csrc/kernels/matmul.h` 的 `Matmul::Init`）——L1 上 `l1aBuf`/`l1bBuf` 两对乒乓自偏移 0 累进，`l1BiasBuf`/`l1DeqScaleBuf` 逻辑位为 C1、共享 `l1bBuf[0]` 槽位，L0A（A2）/L0B（B2）/L0C（CO1）三级物理独立、各自从 0 起排；AIV 侧（`__DAV_C220_VEC__` 或 `__DAV_C310_VEC__`）`Dequant<half>::Init` 的固定 UB 布局（`csrc/kernels/dequant.h` 的 `Dequant::Init`），行块缩为 m0/GetTaskRatio()=64 不影响 UB 尺寸。MIX 块内 AIC 与 AIV 分属不同物理核，L1/L0 与 UB 互不挤占。硬件容量（910B/dav C220，NpuArch 2201，CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`）：L0A 64KB、L0B 64KB、L1 512KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C；AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`，4KB×48 bank），每个 AIV subblock 各持一份独立 UB、布局相同。
 
-dtype 记法（宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE` 固定）：AIC 侧 `Matmul<int8_t, int32_t, half>`，AIV 侧 `Dequant<half>`。典型配置取 GLM-5.1 TP16 per-rank dense W8A8 线性（`tests/performance/perf_fused_quant_matmul_dequant.py` 的 `MODEL_SIZES` 中 `dense_gate_up`：m=4096、n=1536、k=6144，dyn outScale）：host `PickMatmulTiling` 与独立 matmul 完全同一策略，产出 m0=128、n0=256、k0=128；融合门限（`csrc/op.cpp` 的 `FusedMatmulDeQuantBeneficial`：m≥8192 恒融合，dyn 时 m≥2048 且 k≥2048）保证 m 较大，m0 触顶 128。仅 int8 一个实例化，占用列取单列；占用只由分块决定，与 m/n/k 规模无关。
+dtype 记法（宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE` 固定）：AIC 侧 `Matmul<int8_t, int32_t, half>`，AIV 侧 `Dequant<half>`。典型配置取 GLM-5.1 TP16 per-rank dense W8A8 线性（`tests/performance/perf_fused_quant_matmul_dequant.py` 的 `MODEL_SIZES` 中 `dense_gate_up`：m=4096、n=1536、k=6144，dyn outScale）：host `PickMatmulTiling` 与独立 matmul 完全同一策略，产出 m0=128、n0=256、k0=128；融合门限（`csrc/auto_tuner.cpp` 的 `FusedMatmulDeQuantBeneficial`：m≥8192 恒融合，dyn 时 m≥6144 且 k>2048）保证 m 较大，m0 触顶 128。仅 int8 一个实例化，占用列取单列；占用只由分块决定，与 m/n/k 规模无关。
 
 **AIC L1（A1/B1/C1，容量 512KB）**
 
@@ -168,4 +172,4 @@ dtype 记法（宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE` 固定�
 - **AIV UB 由 `DEQUANT_N_TILE=12288` 恰好填满**（100%）：两套 in/tmp/out 乒乓共 8B/元素×2×12288=192KB，UB 是 AIV 侧唯一也是最紧的级，n 维按 12288 元素列块循环、不随 n 扩张；
 - AIC 侧默认分块恰好同时顶满 L1、L0B 与 L0C CO1（同 [matmul.md](matmul.md)），L0A 半满——AIC 与 AIV 两级容量各自独立预算，跨核流水不产生挤占；
 - **融合零新增缓冲**：编排层只加 `CrossCoreSetFlag/WaitFlag`（占 ffts flagId 8/9 编号空间，不占存储），两侧布局与独立 matmul/dequant 完全一致；
-- `n0 ≤ 256` 钳制与 bias/deqScale 专用区（C2 Bias Table 1KB、C2PIPE2GM fixpipe buffer 2KB，均在 CO1 之外）同 [matmul.md](matmul.md)，是 host 分块的容量来源。
+- `n0 ≤ 256` 钳制与 bias/deqScale 专用区（C2 Bias Table——数据块 `C2_DATABLOCK`：2201 64B / 3510 32B，见 [matmul.md](matmul.md) 的 bias staging 说明；C2PIPE2GM fixpipe buffer 2KB，均在 CO1 之外）同 [matmul.md](matmul.md)，是 host 分块的容量来源。

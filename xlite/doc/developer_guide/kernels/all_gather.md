@@ -51,14 +51,14 @@ host 侧实际 dispatch 的是 FP16/BF16/INT8/BIT1(复用 int8 变体)/INT32/FP3
 通信建立在 host 侧 `XcclComm::Init`(`csrc/ccl.cpp` 的 `XcclComm::Init`)准备好的两组 IPC 内存上:
 
 1. **ipcXTensorMems**:每个 rank 通过 TCP socket(`XSock::AllGather`)交换大块共享内存(权重/激活池)的 `aclrtIpcMemGetExportKey` 导出 key,再用 `aclrtIpcMemImportByKey`(开启 `ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS`)互相导入,得到跨 rank 可直接寻址的基地址数组(`csrc/ccl.cpp` 的 `XcclComm::Init` 中 `aclrtIpcMemImportByKey` 段)。通信的张量落在这块内存里,各 rank 只需交换"张量相对基址的偏移"即可互访。
-2. **ipcMems**:每 rank 另外分配 2MB(`XLITE_CCL_IPC_MEM_SIZE`,定义于 `csrc/ccl.cpp` 顶部 `#define XLITE_CCL_IPC_MEM_SIZE`)的小块 IPC 内存。布局约定:`[0,16)` 字节为 `XcclIpcMemData{inputOffset, outputOffset}`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`),`XLITE_IPC_MEM_FLAG_OFFSET`(4096)处开始是同步 flag 数组。
+2. **ipcMems**:每 rank 另外分配 2MB(`XLITE_CCL_IPC_MEM_SIZE`,定义于 `csrc/ccl.cpp` 顶部 `#define XLITE_CCL_IPC_MEM_SIZE`)的小块 IPC 内存。布局约定:`[0,16)` 字节为 `XcclIpcMemData{inputOffset, outputOffset}`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`),`XLITE_IPC_MEM_FLAG_OFFSET`(4096)处开始是同步 flag 数组。per-rank IPC flag 槽的统一语义(flag 0 = kernel 已启动/偏移已发布;flag 1 = 本 rank 数据拉取完成,all_gather 在 kernel 退出前置位,兼作退出 barrier;flag 2 = 尾部 consumers-done barrier,all_gather/all_reduce/reduce_scatter 三算子中仅后两者使用)集中注释于 `csrc/kernels/kernel_param.h` 的 per-rank IPC flag 段。
 3. 两组基址被打包成 `struct XcclParam` 拷贝到设备,通信 kernel 通过 `param` 入参读到(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init` 中读 `XcclParam` 段)。
 
 ### offset 发布与 rank 间同步
 
 `Init` 中 block 0 负责发布偏移:`fetchOffset` 为 true 时把本 rank input/output 指针相对自己 `ipcXTensorMems` 基址的偏移写入 `ipcMems[myRankId]` 的前两个 uint64,并 `DataCacheCleanAndInvalid` 刷写(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init` 中 `fetchOffset` 发布偏移段);随后 `SetIpcFlag(0, generation)` 置起始 flag。每个核再用 `WorkSplit` 把"等待其余 rankSize-1 个 rank 的 flag 0"均分到各核(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init` 中 `WorkSplit` 等待 flag 0 段),避免所有核对同一 GM 地址自旋造成热点。
 
-`SetIpcFlag` / `WaitIpcFlag`(`csrc/kernels/all_gather.cpp` 的 `AllGather::SetIpcFlag` / `AllGather::WaitIpcFlag`)实现 GM 信号量:写侧用 `DataCopyPad` 把 4 字节 value 写到对端可见的 `ipcMems[myRankId][flagId]`;读侧在 do-while 中反复 `DataCopyPad` 回 UB 并比较 `flagValue < expectValue`——由于 generation 每次调用单调递增,即使上次调用的旧值 1 残留,也不会误判本次完成。
+`SetIpcFlag` / `WaitIpcFlag`(`csrc/kernels/all_gather.cpp` 的 `AllGather::SetIpcFlag` / `AllGather::WaitIpcFlag`)实现 GM 信号量:写侧用 `DataCopyPad` 把 4 字节 value 写到对端可见的 `ipcMems[myRankId][flagId]`;读侧在 do-while 中反复 `DataCopyPad` 回 UB,每轮以环内 `SetFlag/WaitFlag<HardEvent::MTE2_S>(EVENT_ID3)` 配对定序(MTE2 搬运落地后 S 管线才读),再经 `*(reinterpret_cast<__ubuf__ uint32_t *>(flagBuf.GetPhyAddr()))` 裸解引用取 4 字节信号值比较 `flagValue < expectValue`——自旋读不走 `GetValue`(其隐式 S 管线处理在环内事件配对下是冗余的,裸读经双 rank A/B 实测持平或更快);由于 generation 每次调用单调递增,即使上次调用的旧值 1 残留,也不会误判本次完成。
 
 等待所有 rank 就绪后,每个核重建远端 GlobalTensor:从 `ipcMems[r]` 读出(或按对称布局推算)对端 input/output 偏移,加到 `ipcXTensorMems[r]` 上得到远端地址(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init` 中重建远端 GlobalTensor 的循环)。特例:`skipMyRank`(本 rank 输入正好是输出中自己那一段,`csrc/kernels/all_gather.cpp` 的 `AllGather::Init`,关键字 `this->skipMyRank = input == (output + offsetCurrRank * sizeof(Dtype))`)时,远端读地址改取远端 output 基址加 `r * countPerRank`(`AllGather::Init` 中 `skipMyRank` 改取远端 output 段),直接从对端输出缓冲读,省一次本地搬运;此时本 rank 段的复制被整体跳过(`AllGather::Run` 中 `skipMyRank` 跳过本 rank 段,关键字 `skipMyRank && processRankIdx == myRankId`)。
 
@@ -83,7 +83,7 @@ host 侧对应地把 launch 核数限制为 `max(rank, rank*2)`,并 `ROUND_DOWN(
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
+`Init`(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init`)手动排布全部片上缓冲:UB 上自偏移 0 起顺序累进,先给 `flagBuf` 一个 `UB_BUF_ALIGN_SIZE`(32B)对齐槽(实际只用 4 字节信号值),随后 `ubBuf[PINGPONG_BUF_NUM]` 两槽连续排布、每槽固定 `COPY_SIZE`(32768B);`inputBuf` / `outputBuf` / `ipcFlagBuf` 是 GM 侧 GlobalTensor,不占片上。硬件容量基准(910B/dav C220,NpuArch 2201):AIV UB 取 `UB_SIZE=192KB`(定义于 `csrc/kernels/kernel_param.h` 的 `UB_SIZE`:非 3510 架构 192KB,`__NPU_ARCH__ == 3510`(C310)为 248KB 可用(256KB bank 总量中保留 8KB);C220 下 4KB×48 bank 见 `csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE`/`UB_BANK_NUM`),kernel 为 `KERNEL_TYPE_MIX_AIV_1_0`(一核一 block),每个 AIV block 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参 `Dtype`,见 `ALLGATHER_FUNC_DEFINE` 实例化列表):`int8_t`/`int16_t`/`int32_t`/`float16_t`/`bfloat16_t`/`float`(BIT1 打包后复用 int8 变体)。UB 槽位大小是字节常量(`COPY_SIZE`、`UB_BUF_ALIGN_SIZE`),与 `Dtype` 无关,故单占用列;运行期入参 `copySize` 只决定每块搬运元素数 `copyCount = ROUND_DOWN(copySize, 32)/sizeof(Dtype)`,不改变槽位——host 侧默认即上限 `COPY_SIZE`,仅在 `corePerRank > 1` 且 `copySize*corePerRank > MAX_TOTAL_COPY_SIZE` 时向下钳到 `MAX_TOTAL_COPY_SIZE/corePerRank`(`csrc/op.cpp` 的 `XliteOpAllGather` 中 `copySize` 调整段)。下表占用按典型配置代入:TP=8(rankSize=8)、BF16、每 rank 张量 `[8192, 4096]`(count=33554432,DeepSeek-V4 TP 域 hidden 拼接规模)——占用与 rankSize/count/copySize 均无关,数值恒定。
 

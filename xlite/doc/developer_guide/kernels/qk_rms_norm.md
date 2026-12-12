@@ -69,7 +69,7 @@ host 要求 `in.dtype` 为 FP16/BF16 且 `out.dtype` 为同 dtype 或 FP32(`csrc
 
 ### 片上缓冲分配与占用汇总
 
-`qk_rms_norm` 自身不新排版上缓冲:Q/K 两段背靠背调用 `norm<Dtype>`,每次调用在 `csrc/kernels/norm.h` 的 `norm<Dtype>` 内部从 UB 偏移 0 独立重排同一套布局(排布细节与容量要点见 [norm.md](norm.md) 的同名小节),两段空间先后复用、不叠加,峰值取 total_dim 较大的一段。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE=196608`);fp16/bf16 两个实例均为 2B,占用不分 dtype。典型配置取 MiniMax-M2(`tests/models/minimax_m2.py`,TP=1)的 qkNormFull apply 阶段:headDim=128、qHeads=48、kHeads=8,Q 段 total_dim=headDim×qHeads=6144、K 段 headDim×kHeads=1024,均带 variance 输入(useNorm=true)。
+`qk_rms_norm` 自身不新排版上缓冲:Q/K 两段背靠背调用 `norm<Dtype>`,每次调用在 `csrc/kernels/norm.h` 的 `norm<Dtype>` 内部从 UB 偏移 0 独立重排同一套布局(排布细节与容量要点见 [norm.md](norm.md) 的同名小节),两段空间先后复用、不叠加,峰值取 total_dim 较大的一段。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE=196608`);fp16/bf16 两个实例均为 2B,占用不分 dtype。典型配置取 MiniMax-M2(`tests/models/minimax_m2.py`,TP=1)的 qkNormFull apply 阶段:headDim=128、qHeads=48、kHeads=8,Q 段 total_dim=headDim×qHeads=6144、K 段 headDim×kHeads=1024,均带 variance 输入(useNorm=true)。
 
 **UB(经 `norm<Dtype>` 排布,预算 `UB_SIZE=192KB`)**
 

@@ -119,8 +119,9 @@ python tests/performance/micro_bench.py --analyze xlite_prof_results/<csv>
 
 kernel 无计算/搬运/同步，测一次 launch 的 device 侧固有开销（下发-调度-执行-返回）。
 `empty_mix` 为 MIX_AIC_1_2（1 AIC : 2 AIV）；blockNum 对 AIV/AIC 分别指对应核的
-block 数，MIX 指 Cube block 数（硬件配 2 个 AIV）。kernel 保留一个不使用的
-`GM_ADDR dummy`，因为 host stub 提取器要求参数表非空。
+block 数，MIX 指 Cube block 数（硬件配 2 个 AIV）。合并 kernel 的统一签名保留
+`p0..p3`/`ticks` 等 GM 槽位，EMPTY case 全部不使用（host 以 nullptr 传入）——签名
+对所有 body 统一，host stub 提取器也要求参数表非空。
 
 **数据说明**：运行输出 `wall_med_us`（含 host 下发 + 同步）；device 精确值看
 `--analyze [1]`。空 kernel 的 wall 远大于 device，说明小 kernel 端到端成本由 host
@@ -167,8 +168,8 @@ block 数，MIX 指 Cube block 数（硬件配 2 个 AIV）。kernel 保留一�
 - 非 chase 时 block 以 grid-stride 平分工作集：block b 从 `b*96KB` 起，步长
   `blockNum*96KB`，尾段收缩。chase 恒 1 block。
 - chase 工作集为随机单一环置换：`size/64` 个 64B 块，块首 u32 存后继块偏移。
-- MTE intrinsic 仅 vec flavor 支持，生成宏用 `__DAV_C220_VEC__` 守卫，cube 通道
-  得到同签名空体。
+- MTE intrinsic 仅 vec flavor 支持，生成宏用 `__DAV_C220_VEC__` 或 `__DAV_C310_VEC__`
+  （CANN 双架构守卫）守卫，cube 通道得到同签名空体。
 
 **数据说明**：3a 核对 copy/write/read/chase；3b 用 iters 翻倍检查搬运未被消解；
 3c 输出 `issue / compl / drain / 聚合 GB/s / 每核 GB/s`，聚合
@@ -207,7 +208,10 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 `cube_mmad_body` 直接以 `k0` 作为 `Matmul::Init` 的 `k0` 下发（GEMM 的 `k` 同为 `k0`，
 `kLoop=1`，单次 Mmad）。tile 约束（m0/n0/k0 为 16 的倍数）：`L0A=4*m0*k0≤64KB`、
 `L0B=4*n0*k0≤64KB`、`L0C=4*m0*n0≤64KB`、`L1=(8*m0+4*n0)*k0*4≤512KB`（half：2 乒乓
-× (m0×8k0 + n0×4k0) × 2B）。
+× (m0×8k0 + n0×4k0) × 2B）。host 预算检查（`csrc/op.cpp` 的 `XliteOpBenchCube`）在
+host TU 内自带一份 `PINGPONG_BUF_NUM=2` 常量与 kernel 侧
+`csrc/kernels/kernel_macro.h` 的 `PINGPONG_BUF_NUM` 保持同步——该头是 device-only
+（引入 `kernel_operator.h` 与 `using namespace AscendC`），host 侧无法包含。
 
 **数据说明**：5a 与 numpy `A@Bᵀ` 比对；5b 用 host 下发次数翻倍检查未消解；5c 输出
 `wall us/launch`（含 host）、`issue / compl / drain` 与
@@ -242,12 +246,13 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 ### 3.8 片上缓冲分配与占用汇总
 
 五族实验按档位使用片上缓冲，来源有二：实验 3/4 的 AIV 档在 body 宏内以
-`__ubuf__` 指针直接钉在固定 UB 偏移上（`csrc/kernels/microbench.h` 的
+`__ubuf__` 指针直接钉在固定 UB 偏移上、搬运点经 `csrc/kernels/kernel_macro.h` 的
+`UbView` 构造局部 `LocalTensor` 视图（`csrc/kernels/microbench.h` 的
 `BENCH_MTE_READ_BODY` / `BENCH_MTE_COPY_BODY` / `BENCH_VEC_BIN_BODY` /
 `BENCH_VEC_CARRIER_BODY`），实验 5 的 Cube 档复用 `csrc/kernels/matmul.h` 的
 `Matmul::Init`（`Matmul<half, float, half>`，见 3.7）按 tile 形状排布 L1/L0A/L0B/L0C。
 硬件容量（910B/dav C220，NpuArch 2201，CANN 平台配置）：L0A 64KB、L0B 64KB、
-L1 512KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C；AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_macro.h`
+L1 512KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C；AIV UB 预算取 `UB_SIZE=192KB`（`csrc/kernels/kernel_param.h`
 的 `UB_SIZE`，4KB×48 bank），每 AIV block 一份。
 
 **空档与标量档无片上缓冲**：实验 1（`empty_{aiv,aic,mix}`）与实验 2
