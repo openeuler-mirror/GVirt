@@ -2089,20 +2089,42 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
     const uint32_t swaBs = _c.blockSizes[CXA_SWA_KV];
     const uint32_t compBs =
         StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]);
-    // The non-flash kernel lays out the full [SWA | compress] score row in one
-    // PingPong pass, so its UB budget caps scoreRowWidth; long rows route to
-    // FlashCXA, which tiles the compress dim into _tileSizeOfCachedKV chunks
-    // and merges them with online softmax. Short rows keep the non-flash path.
+    // Route, in priority order: dense-gather → non-flash → flash.
     const uint32_t scoreRowWidth = swaSegWidth + kvsize;
-    // Flash dispatch threshold: the non-flash PingPong UB budget;
-    // XLITE_FLASH_THRESHOLD overrides it for bisection.
     static const uint32_t flashThreshold = [] {
         const char *e = std::getenv("XLITE_FLASH_THRESHOLD");
         return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
                  : static_cast<uint32_t>(MAX_SOFTMAX_PINGPONG_LEN);
     }();
     const bool useFlash = (ratio != 0 && scoreRowWidth > flashThreshold);
-    if (!useFlash) {
+    // Dense-gather: gather the compress top-k into a contiguous cache, then run
+    // the dense CXA branch (no block table, no top-k mask, clamped to
+    // indexTopK). Needs an indexer selection (long seq), decode/MTP-shaped
+    // steps, and the gather/kernel alignment contracts; gates off when kvRaw
+    // is too short for the gather copy to pay off (2x indexTopK break-even).
+    const uint64_t denseMinCandidates = 2ull * _c.indexTopK;
+    const bool useDense =
+        pTopkIndices != nullptr && ratio != 0 && _c.indexTopK > 0 &&
+        rt._maxQueryLen <= XLITE_SMALL_PREFILL_THRESHOLD && _c.indexTopK % (4 * CXA_SVCK0) == 0 &&
+        compBs % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP == 0 && kvRaw > denseMinCandidates;
+    if (useDense) {
+        XTensor &kDense = rt.GetTensor({hiddenState.shape[0], _c.indexTopK, _c.headDim},
+                                       hiddenState.dtype, DBG_LOC);
+        // NoPE gather variant: single compress-K channel, SWA stays paged in CXA.
+        XliteOpGatherSparseKVCache(rt, kvCache[CXA_COMPRESS_KV], XTensor(), *compressBt,
+                                   *pTopkIndices, rt._attnQueryStartLoc, rt._attnLens,
+                                   rt._attnCachedLens, kDense, XTensor(), rt._batch, _c.indexTopK,
+                                   compBs, _c.headDim, 0, 1, ratio);
+        const uint32_t kvsizeDense = ROUND_UP(_c.indexTopK, 4 * CXA_SVCK0);
+        XTensor &scores = rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, swaSegWidth + kvsizeDense},
+                                       hiddenState.dtype, DBG_LOC);
+        XliteOpCXA(rt, q, kvCache[CXA_SWA_KV], kDense, swaBt, *compressBt, swaBs, compBs,
+                   attnSink[layer], scores, o, rt._batch, rt._attnQueryStartLoc, rt._attnLens,
+                   rt._attnCachedLens, nLocalHeads, _c.headDim, _c.softmaxScale, _c.windowSize,
+                   kvsizeDense, ratio, _c.indexTopK, XTensor(), true);
+        rt.PutTensor(scores);
+        rt.PutTensor(kDense);
+    } else if (!useFlash) {
         XTensor &scores =
             rt.GetTensor({rt.aicNum * XLITE_MAX_M0 * 2, scoreRowWidth}, hiddenState.dtype, DBG_LOC);
         XliteOpCXA(rt, q, kvCache[CXA_SWA_KV], kvCache[CXA_COMPRESS_KV], swaBt,
