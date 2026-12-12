@@ -1643,7 +1643,7 @@ class Model:
         input: torch.Tensor,
         attn_meta: AttnMetaV2,
         kv_cache: Sequence[Sequence[torch.Tensor]],
-        freqs_cis: torch.Tensor,
+        freqs_cis: Sequence[torch.Tensor],
         output: torch.Tensor,
         aux_outputs: Sequence[torch.Tensor],
         curr_stream: int = 0,
@@ -1663,9 +1663,11 @@ class Model:
                 model dtype.
             attn_meta (AttnMetaV2): Device-tensor attention metadata.
             kv_cache (Sequence[Sequence[torch.Tensor]]): Per-layer KV cache (see :meth:`forward`).
-            freqs_cis (torch.Tensor): Rotary frequency table, shape
-                ``[max_position, rope_head_dim]``, model dtype (per row ``[cos | sin]``
-                concatenated, indexed by token position value; single tensor, not a list).
+            freqs_cis (Sequence[torch.Tensor]): Rotary frequency tables: either one
+                shared table (broadcast to every layer) or one table per layer
+                (``len == n_layers``, e.g. DeepSeek V4/V4.1 where YaRN scaling differs
+                by layer), each ``[max_position, rope_head_dim]``, model dtype (per row
+                ``[cos | sin]`` concatenated, indexed by token position value).
             output (torch.Tensor): Output hidden-state buffer, shape
                 ``[num_tokens, hidden_size]``, model dtype.
             aux_outputs (Sequence[torch.Tensor]): Aux hidden-state capture buffers, one per
@@ -1695,7 +1697,7 @@ class Model:
         input: torch.Tensor,
         attn_meta: AttnMetaV2,
         kv_cache: Sequence[Sequence[torch.Tensor]],
-        freqs_cis: torch.Tensor,
+        freqs_cis: Sequence[torch.Tensor],
         output: torch.Tensor,
         curr_stream: int = 0,
         deepstack_input: Sequence[torch.Tensor] = ...,

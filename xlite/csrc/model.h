@@ -246,8 +246,10 @@ public:
                              std::vector<XTensor> &freqsCis, XTensor &indices, XTensor &output);
     void ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMeta &attnMeta,
                                  std::vector<std::vector<XTensor>> &kvCache,
-                                 std::vector<XTensor> &deepstackInputEmbeds, XTensor &freqsCis,
-                                 XTensor &inputIds, XTensor &output);
+                                 std::vector<XTensor> &deepstackInputEmbeds,
+                                 std::vector<XTensor> &freqsCis, XTensor &inputIds,
+                                 XTensor &output);
+    void NormalizeFreqsCis(std::vector<XTensor> &freqsCis) const;
     void SetAuxOutputs(std::vector<XTensor> &aux)
     {
         _auxOutputs = aux;
@@ -564,6 +566,7 @@ private:
                          bool sp);
     void CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &kvCache);
     void MaybeCaptureAuxHidden(XRuntime &rt, uint32_t layer, XTensor &layerOut);
+    void MaybeCaptureAuxHcMean(XRuntime &rt, XTensor &residual, uint32_t layer, uint32_t tokens);
     [[nodiscard]] bool IsAuxLayer(uint32_t layer) const;
     size_t DummyRun();
     void ForwardLinear(XRuntime &rt, uint32_t layer, XTensor &x, std::vector<MatmulWeight> &weights,
