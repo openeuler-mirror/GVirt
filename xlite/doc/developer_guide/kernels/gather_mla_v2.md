@@ -14,14 +14,14 @@ DSA 大 prefill / 大 batch decode 的 tile 级融合算子：每 query 行的 g
 单条 query 行上，融合核逐行物化 indexTopK 个 latent-KV（MTE2、head-shared、对 cached 基底平坦，成本 = 矩形 `q·μ`）；flash 逐行因果 walk（mma-bound、L2 常驻 K，成本 = 三角 `γ·q·(c+q/2)`）。行数与维度抵消后，fused 占优 iff 有效 walk 超过拐点 L\*：
 
 ```text
-c + q/2 > L* = WALK_EQUIV · topkWidth / nLocalHeads     (XLITE_GATHER_MLA_FUSED_WALK_EQUIV = 40)
+c + q/2 > L* = WALK_EQUIV · topkWidth / nLocalHeads     (WALK_EQUIV 按部件: 默认 40, 910B4=78)
 ```
 
 - 同时覆盖两种 regime：chunked prefill 的 c 随 chunk 递增逐步越过 L\*；单步 prefill（c=0）需 q/2 > L\*。
 - `nLocalHeads == 0`（非法 TP/head 配置）返回 false（fail-safe 走 flash）。
 - T/H 缩放是模型预测：头数越多 flash per-token 计算越重而 fused 物化保持 head-shared；topk 越宽物化越重。
 
-### 标定网格（GLM-5.2-w8a8 每卡视角：T=2048 / H=8 / block 128，batch=1）
+### 标定网格——默认部件（`Ascend910_93xx` 代如 9382 等；GLM-5.2-w8a8 每卡视角：T=2048 / H=8 / block 128，batch=1）
 
 算子级 device-time A/B（torch_npu.profiler 聚合 device kernel dur，5 预热 + 20 中位，逐 shape 独立进程）。**L\*=10240 落在 (8192, 12288)，使全部实测点路由到更快一方。**
 
@@ -50,17 +50,30 @@ fused 对 cached 平坦（~23–24 ms/launch），flash 随 cached 单调增长�
 
 ### WALK_EQUIV 可行区间
 
-以「全部实测点最优」为约束：
+fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma（对带宽不敏感），因此低带宽部件上物化成本约 ×2、L\* 相应约 ×2。该差异是**单部件级而非代际级**（910B3 与 910B4 同为 20 核而带宽 1.6T/0.8T；910Bx 类也有 1.8T 机型），故按 SoC 名字做**点名匹配**：运行期由 `GatherMlaFusedWalkEquiv`（auto_tuner.cpp）判别（`XRuntime::Init` 经 `aclrtGetSocName` 读一次存 `socName` 成员，算子侧不再查询），仅 `Ascend910B4` → 78，**其余一律默认 40**。
+
+**默认（`XLITE_GATHER_MLA_FUSED_WALK_EQUIV` = 40；含 `Ascend910_93xx` 代如 9382、910B3 及全部未点名部件；上述本机算子级网格）**，以「全部实测点最优」为约束：
 
 - 16384 单步走 flash：L\* > 8192 → WALK_EQUIV > 32
 - 32768 单步走 fused：L\* < 16384 → WALK_EQUIV < 64
 - chunk-2（cached=8192）走 fused：L\* < 12288 → WALK_EQUIV < 48
 
-取中值 **WALK_EQUIV = 40（L\* = 10240）**。标定口径为算子级 device-time（不含 host 开销）；部署侧若观察到某配置实际收益与算子级不符，应从 host 侧排查，而非调整本标定。
+取中值 **WALK_EQUIV = 40（L\* = 10240）**。标定口径为算子级 device-time（不含 host 开销）。
 
-## softmax 契约（`softmax_attn_aiv.h`）
+**910B4（`XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4` = 78；~0.8T HBM 带宽；标定锚点为该部件的 daily bench 实测）**：
 
-融合核的 staged softmax 复用 `RunAivSoftmax`（主干裸 `__gm__` 指针签名 + `maxSubContextSize` 尾参）：
+- 32768 单步（walk 16384）fused 亏 29% → L\* ≥ 16384 → WALK_EQUIV ≥ 64
+- 73728 单步（walk 36864）fused 赢 6% → L\* < 36864 → WALK_EQUIV < 144
+- chunk-3（walk 20480）fused 实测快 1.57× → L\* < 20480 → WALK_EQUIV < 80
 
+交集 [64, 80)，理论值（带宽 ×1/2 → L\* ×2 ≈ 80）恰在界上；取 **WALK_EQUIV(910B4) = 78（L\* = 19968）**（也是合并者 c69cec1a 在同一 daily e2e 上的原始标定值）。910B4 路由结果：8k/16k/32k 单步 flash，49k+ 单步 fused，chunk-1/2 flash、chunk-3+ fused。
+
+部署侧若观察到某配置实际收益与所属部件的标定不符，应从 host 侧排查，而非调整本标定。
+
+## softmax 契约（`gather_mla_v2.h` 私有实现）
+
+融合核的 staged softmax 用**本头文件私有的** `RunAivSoftmaxLongCapped`（带 `maxSubContextSize` cap 的 `RunAivSoftmaxLong` 拷贝，含 dav_c310 reciprocal-mul 修复），不调用共享 `softmax_attn_aiv.h` 的函数：
+
+- 不并入共享头的原因：`softmax_attn_aiv.h` 被内联进 mla_v2/attention/cxa 热核 TU，任何文本编辑（含语义等价的加默认尾参、抽 plan 辅助）都会重掷这些 kernel 的代码生成，曾致共享路径 3-4% 回退（日报 20261210）。融合 TU 是新增 TU、无基线可保护，cap 与 plan 放这里。
 - `maxSubContextSize` 的 clamp 单点在 `PlanSoftmaxLongUb`（同时是融合侧 `LayoutAivFusedUb` 的 softmax 区域水位 `.total` 与运行期布局的唯一来源，预留与实际占用恒一致）。
-- **非零 `maxSubContextSize` 要求每行单子块**（`maxSubContextSize ≥` 行的 actualCalcLen）：向量算子按固定 `curRepeat = maxRepeat` 粒度读写 in/calc，多子块会越出按钳制值分配的区域。融合侧经 host 门控 `indexTopK ≤ MAX_TOPK_NUM` 恒单子块；`RunAivSoftmaxLong` 入口有 debug assert 兜底。
+- **非零 `maxSubContextSize` 要求每行单子块**（`maxSubContextSize ≥` 行的 actualCalcLen）：向量算子按固定 `curRepeat = maxRepeat` 粒度读写 in/calc，多子块会越出按钳制值分配的区域。融合侧经 host 门控 `indexTopK ≤ MAX_TOPK_NUM` 恒单子块；`RunAivSoftmaxLongCapped` 入口有 debug assert 兜底。

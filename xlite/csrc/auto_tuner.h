@@ -4,6 +4,7 @@
 #ifndef XLITE_AUTO_TUNER_H
 #define XLITE_AUTO_TUNER_H
 
+#include <string>
 #include <vector>
 #include <cstdint>
 #include <cmath>
@@ -22,17 +23,30 @@
 //     c + q/2 > L* = T * F_cube / (B_mte * nHeads)
 //
 // the walk length whose flash cost equals one topk materialization. L* folds
-// into one calibrated hardware ratio (this macro; 910B / CANN 9.2 / bf16):
-// L* = WALK_EQUIV * topkWidth / nHeads. WALK_EQUIV = 40 gives L* = 10240 at
-// T=2048/H=8, calibrated on the op-level device-time A/B (GLM per-card
-// geometry) so that every measured single-step and chunked shape routes to
-// the faster kernel: 8k/16k single-step stays flash, 32k+ single-step and
-// chunk-2+ go fused (full calibration grid in
-// doc/developer_guide/kernels/gather_mla_v2.md). The T/H scaling is the
-// model's prediction (higher head count raises flash's per-token compute
-// while the fused gather stays head-shared; wider topk raises the
-// materialization).
+// into one calibrated hardware ratio (910B / CANN 9.2 / bf16):
+// L* = WALK_EQUIV * topkWidth / nHeads. The fused side is DMA-bound (per-row
+// topk materialization) while flash is mma-bound, so a part with half the
+// HBM bandwidth roughly doubles the ratio. Resolved once per host from the
+// SoC name (XRuntime::socName <- aclrtGetSocName(); the classifier is
+// GatherMlaFusedWalkEquiv below). The distinction is a single part, not a
+// generation: 910B3 reports the same 20 AI cores as 910B4 at double the
+// bandwidth (1.6T vs 0.8T), and other 910Bx-class parts reach 1.8T, so the
+// name must be matched per part and everything unlisted keeps the default:
+//   default (incl. the 93xx generation "Ascend910_93xx", e.g. Ascend910_9382
+//     with full bandwidth, and every other known part): WALK_EQUIV = 40,
+//     L* = 10240 at T=2048/H=8, from the op-level device-time A/B (GLM
+//     per-card geometry): 8k/16k single-step stays flash, 32k+ single-step
+//     and chunk-2+ go fused (grid in doc/developer_guide/kernels/gather_mla_v2.md).
+//   910B4 ("Ascend910B4", ~0.8T HBM bandwidth): WALK_EQUIV = 78,
+//     L* = 19968 at T=2048/H=8, from that part's daily-bench anchors:
+//     32k single-step fused lost 29% (needs W >= 64), 73k single-step fused
+//     won 6% (W < 144), chunk-3 fused measured 1.57x faster (W < 80) --
+//     intersection [64, 80), theory (x2 bandwidth ratio) predicts ~80.
+// The T/H scaling is the model's prediction (higher head count raises
+// flash's per-token compute while the fused gather stays head-shared; wider
+// topk raises the materialization).
 #define XLITE_GATHER_MLA_FUSED_WALK_EQUIV 40
+#define XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4 78
 
 // Sentinel for "use the auto tiling policy"; m0/n0/k0 passed as this value
 // (or left 0) make PickMatmulTiling derive the tiling itself.
@@ -100,11 +114,23 @@ bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k);
 // (ForwardAttnMLAV2): whether the fused gather kernel pays over the flash
 // (online-softmax) MLA family for a large prefill whose cached KV already
 // exceeds the tile (so it has left the paged route). Single cost-model
-// comparison (derivation and calibration at XLITE_GATHER_MLA_FUSED_WALK_EQUIV
-// above). Covers both regimes: chunked prefill ramps c past L* by its second
+// comparison (derivation and calibration at the WALK_EQUIV macros above).
+// Covers both regimes: chunked prefill ramps c past L* by its second
 // chunk, an un-chunked single step needs q > 2*(L* - c). nLocalHeads is the
 // per-card head count (the model's T/H scaling); maxCachedLen/maxQueryLen are
-// the batch-max tracked in the attn-meta prep.
-bool GatherMlaLargePrefillFusedPays(uint32_t maxQueryLen, uint32_t maxCachedLen, uint32_t topkWidth,
+// the batch-max tracked in the attn-meta prep. socName is XRuntime's
+// SoC-name member (selects the part-specific WALK_EQUIV).
+bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQueryLen,
+                                    uint32_t maxCachedLen, uint32_t topkWidth,
                                     uint32_t nLocalHeads);
+
+// The walk-equivalence ratio for the part socName identifies. socName comes
+// from XRuntime's socName member (aclrtGetSocName(), read once in
+// XRuntime::Init -- no per-op queries). Only 910B4 ("Ascend910B4", the
+// ~0.8T part) has its own reduced-bandwidth ratio; everything else --
+// including the full-bandwidth 93xx generation, 910B3 (same 20 cores as
+// B4 but 1.6T), and 1.8T 910Bx-class parts, or an empty/unknown name --
+// keeps the default ratio (fail safe on the listed low-bandwidth part
+// only: the observed regression mode was fused losing on 910B4).
+uint32_t GatherMlaFusedWalkEquiv(const std::string &socName);
 #endif

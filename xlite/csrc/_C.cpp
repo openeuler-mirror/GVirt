@@ -4366,6 +4366,10 @@ struct RuntimeHolder : torch::CustomClassHolder {
     {
         return rt ? rt->multiTaskParallel : false;
     }
+    [[nodiscard]] std::string getSocName() const
+    {
+        return rt ? rt->socName : std::string();
+    }
     void setMultiTaskParallel(bool v)
     {
         if (rt) {
@@ -5118,7 +5122,8 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_property("multi_task_parallel", &RuntimeHolder::getMultiTaskParallel,
                       &RuntimeHolder::setMultiTaskParallel)
         .def_property("notify", &RuntimeHolder::getNotify, &RuntimeHolder::setNotify)
-        .def_property("peer_notify", &RuntimeHolder::getPeerNotify, &RuntimeHolder::setPeerNotify);
+        .def_property("peer_notify", &RuntimeHolder::getPeerNotify, &RuntimeHolder::setPeerNotify)
+        .def_property("soc_name", &RuntimeHolder::getSocName);
 
     // Registered before ModelConfig: its v41_roles property exposes a
     // std::vector<V41LayerRoleHolder>, whose element schema must exist first.
@@ -5785,8 +5790,8 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("query_lens"), torch::arg("cached_lens"), torch::arg("block_tables"),
               torch::arg("topk_indices"), torch::arg("scale")})
         .def("gather_mla_fused_pays", op<&GatherMlaLargePrefillFusedPays>,
-             {torch::arg("max_query_len"), torch::arg("max_cached_len"), torch::arg("topk_width"),
-              torch::arg("n_local_heads")})
+             {torch::arg("soc_name"), torch::arg("max_query_len"), torch::arg("max_cached_len"),
+              torch::arg("topk_width"), torch::arg("n_local_heads")})
         .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
              {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
               torch::arg("rope_head_dim"), torch::arg("block_size")})

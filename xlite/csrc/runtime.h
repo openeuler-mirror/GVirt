@@ -292,6 +292,10 @@ public:
     uint32_t aivNum;
     uint32_t originAicNum;
     uint32_t originAivNum;
+    // SoC name from aclrtGetSocName(), read once in Init (consumed by
+    // GatherMlaLargePrefillFusedPays's part-specific WALK_EQUIV: only
+    // 910B4 "Ascend910B4" has its own reduced-bandwidth ratio).
+    std::string socName;
     HcclComm _tpComm = nullptr;
     HcclComm _dpComm = nullptr;
     HcclComm _epComm = nullptr;

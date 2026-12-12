@@ -144,6 +144,11 @@ void XRuntime::Init(size_t sizeMB)
     originAicNum = aicNum;
     originAivNum = aivNum;
 
+    // SoC name once per runtime: classifier input for the per-part
+    // WALK_EQUIV (GatherMlaLargePrefillFusedPays); no per-op queries.
+    const char *soc = aclrtGetSocName();
+    socName = soc != nullptr ? soc : "";
+
     CHECK_ACL(aclrtCreateStream(&hcclSideStream));
     CHECK_ACL(aclrtCreateEventExWithFlag(&hcclStartEv, ACL_EVENT_SYNC));
     CHECK_ACL(aclrtCreateEventExWithFlag(&hcclEndEv, ACL_EVENT_SYNC));
@@ -1880,6 +1885,11 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
     aivNum = static_cast<uint32_t>(val);
     originAicNum = aicNum;
     originAivNum = aivNum;
+
+    // Same classifier input as XRuntime::Init (no stream/device context is
+    // held by the dummy pool; aclrtGetSocName works without one).
+    const char *soc = aclrtGetSocName();
+    socName = soc != nullptr ? soc : "";
 
     ParseRuntimeEnv();
 

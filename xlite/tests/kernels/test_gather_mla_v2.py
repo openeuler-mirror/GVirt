@@ -36,7 +36,12 @@ import torch
 import torch_npu  # noqa: F401  # torch.npu backend
 
 from tests.models.weight_utils import nd2nz_or_skip
-from xlite._C import gather_mla_fused_pays, gather_mla_v2, gather_mla_v2_fused_eligible, mla_v2
+from xlite._C import (
+    gather_mla_fused_pays,
+    gather_mla_v2,
+    gather_mla_v2_fused_eligible,
+    mla_v2,
+)
 
 BLOCK_SIZE = 128
 # One golden row block for the large-prefill A/B: [rows, topk, rank+rope] of
@@ -702,18 +707,21 @@ class TestGatherMlaFusedPaysPinning:
     """Pin the large-prefill cost-model flip points (host predicate, no NPU work).
 
     PR#793 reverted the unconditional fused routing; the cost model
-    (GatherMlaLargePrefillFusedPays, WALK_EQUIV=40) is what re-lands it
-    safely. These cases pin the calibrated boundary -- L* = 10240 at the
-    GLM calibration point (topk 2048 / 8 local heads) -- so any change to
-    the model shows up here instead of as a serving regression. Derivation
-    and the full calibration grid: doc/developer_guide/kernels/gather_mla_v2.md.
+    (GatherMlaLargePrefillFusedPays) is what re-lands it safely. These cases
+    pin the default-part calibrated boundary -- L* = 10240 at the GLM
+    calibration point (topk 2048 / 8 local heads) -- so any change to the
+    model shows up here instead of as a serving regression. Derivation and
+    the full calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
+    soc_name selects the part-specific WALK_EQUIV (only 910B4 = 78,
+    everything else = 40); the 910B4 flip is spot-checked in
+    test_part_flip.
     """
 
-    # GLM per-card geometry: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
+    # GLM per-card geometry, default part: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
     TOPK, HEADS = 2048, 8
 
-    def pay(self, q, c, topk=TOPK, heads=HEADS):
-        return gather_mla_fused_pays(q, c, topk, heads)
+    def pay(self, q, c, topk=TOPK, heads=HEADS, soc="Ascend910_9382"):
+        return gather_mla_fused_pays(soc, q, c, topk, heads)
 
     def test_boundary_strict_inequality(self):
         # walk = c + q//2 must EXCEED L* (strict >): equality stays flash.
@@ -741,6 +749,28 @@ class TestGatherMlaFusedPaysPinning:
         assert self.pay(q=16384, c=2048, topk=1024)  # L* = 5120 < walk 10240
         assert self.pay(q=8192, c=2048, topk=1024)  # walk 6144 > L*(5120)
         assert self.pay(q=8192, c=2048, heads=16)  # L* = 5120 < walk 6144
+
+    def test_part_flip(self):
+        # 910B4 ("Ascend910B4", the ~0.8T part) resolves to WALK_EQUIV = 78
+        # (L* = 19968): 32k single-step stays flash (the daily -29% shape
+        # excluded), 49k+ is fused; chunk-2 stays flash, chunk-3 is fused.
+        assert not self.pay(q=32768, c=0, soc="Ascend910B4")
+        assert self.pay(q=49152, c=0, soc="Ascend910B4")
+        assert not self.pay(q=8192, c=8192, soc="Ascend910B4")
+        assert self.pay(q=8192, c=16384, soc="Ascend910B4")
+        # Every other part -- 910B3 (same 20 cores, 1.6T), the 93xx
+        # generation, an unknown name -- keeps the default 40.
+        assert self.pay(q=32768, c=0, soc="Ascend910B3")
+        assert self.pay(q=32768, c=0, soc="Ascend910_9382")
+        assert self.pay(q=32768, c=0, soc="")
+
+    def test_910b4_boundary_strict_inequality(self):
+        # The 910B4 mirror of test_boundary_strict_inequality: L*(910B4) =
+        # 78 * 2048 / 8 = 19968 must be EXACT, so equality stays flash and
+        # +1 flips -- any W in [64, 80) other than 78 fails one of these.
+        assert not self.pay(q=32768, c=3584, soc="Ascend910B4")  # 16384+3584 = 19968 == L*
+        assert self.pay(q=32768, c=3585, soc="Ascend910B4")  # 19969 > L*
+        assert not self.pay(q=32768, c=3583, soc="Ascend910B4")  # 19967 < L*
 
     def test_invalid_head_config_fails_safe(self):
         # nLocalHeads == 0 (defTpSize > nHeads / non-divisible TP) must not

@@ -26,6 +26,9 @@ class Runtime:
 
     task_id: int = ...
     """Current task slot used by multi-task parallel execution."""
+    soc_name: str = ...
+    """SoC name from ``aclrtGetSocName()``, read once in Init (e.g.
+    "Ascend910_9382"); selects the fused-route WALK_EQUIV part ratio."""
     notify: int = ...
     """Opaque aclrtNotify handle as an integer (0 while unset)."""
     peer_notify: int = ...
@@ -4016,6 +4019,7 @@ def dsa_cp_gather_mla(
     ...
 
 def gather_mla_fused_pays(
+    soc_name: str,
     max_query_len: int,
     max_cached_len: int,
     topk_width: int,
@@ -4027,13 +4031,14 @@ def gather_mla_fused_pays(
     flash (online-softmax) MLA family for a large prefill whose cached KV
     already exceeded the tile: the effective walk
     ``max_cached_len + max_query_len/2`` must clear
-    ``XLITE_GATHER_MLA_FUSED_WALK_EQUIV * topk_width / n_local_heads``
-    (L* = 10240 at the GLM calibration point T=2048/H=8; derivation and
-    calibration grid in doc/developer_guide/kernels/gather_mla_v2.md).
-    Pure host predicate -- no runtime or tensors involved. Pins the
-    routing-flip points in tests (the !793 revert root cause was exactly
-    this routing). ``n_local_heads`` of 0 (invalid TP/head config) returns
-    False (fail-safe flash).
+    ``WALK_EQUIV * topk_width / n_local_heads``. WALK_EQUIV is per
+    part, selected by ``soc_name`` (the runtime's ``aclrtGetSocName``
+    value): only 910B4 ("Ascend910B4", ~0.8T) = 78 (L* = 19968 at
+    T=2048/H=8); every other part keeps the default 40 (L* = 10240);
+    derivation and calibration grids in
+    doc/developer_guide/kernels/gather_mla_v2.md.
+    Pure host predicate -- no tensors involved. ``n_local_heads`` of 0
+    (invalid TP/head config) returns False (fail-safe flash).
     """
     ...
 
