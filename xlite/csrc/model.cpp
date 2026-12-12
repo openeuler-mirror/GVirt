@@ -2161,7 +2161,20 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
     o.View({hiddenState.shape[0], nLocalGroups, nLocalHeads * _c.headDim / nLocalGroups});
     XTensor &oa = rt.GetTensor({hiddenState.shape[0], nLocalGroups * _c.oLoraRank},
                                hiddenState.dtype, DBG_LOC);
-    XliteOpMatmul(rt, o, attnWoA[layer], oa);
+    // wo_a is block-diagonal over groups (einsum "bsgd,grd->bsgr"): each output
+    // block projects only its own group's heads. A flat matmul is correct only
+    // at nLocalGroups==1; the einsum "mht,hdt->mhd" batches the groups in one
+    // kernel (packed [N*R,W] weight → [N,R,W]=[h,d,t] for the transpose=0 hdt).
+    if (nLocalGroups == 1) {
+        XliteOpMatmul(rt, o, attnWoA[layer], oa);
+    } else {
+        const uint32_t width = nLocalHeads * _c.headDim / nLocalGroups;
+        attnWoA[layer].View({nLocalGroups, _c.oLoraRank, width});
+        XliteOpEinsumMhtHdtMhd(rt, o, attnWoA[layer], oa,
+                               static_cast<uint32_t>(hiddenState.shape[0]), nLocalGroups, width,
+                               _c.oLoraRank, /*T=*/-1, /*D=*/-1);
+        attnWoA[layer].ResetOriginal();
+    }
     rt.PutTensor(o);
 
     XliteOpMatmul(rt, oa, attnWoB[layer], hiddenState);
