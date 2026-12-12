@@ -4,7 +4,7 @@ DeepSeek-V3 / V3.1 / R1 系列（`model_type=deepseek_v3`，生产入口 `Deepse
 
 **与相邻系列的区别**：
 
-- **vs Qwen3（GQA MHA，见 [Qwen3ForCausalLM.md](Qwen3ForCausalLM.md)）**：注意力为 MLA——KV cache 每层每 token 只存 `kvLR+rH` 维 latent（单 latent 头，MQA 形状），`wkv_b`（W_UK/W_UV）在推理时按头吸收进 q/o（逐头 GEMM）；无 QK-norm（改为作用在 lora 段的 `mlaQNorm/mlaKVNorm`）；RoPE 仅 `rH=64` 维 partial（complex 风格）。MoE 为 sigmoid 打分 + `e_score_correction_bias` + 分组限制（`n_expert_groups` 个组选 `n_limited_groups` 个）+ `routeScale` 加权 + **shared expert**（`n_shared_experts=1`，带可选 sigmoid 标量门控）+ **EPLB**（`num_redundant_experts` 与 `log2phy` 重映射）；Qwen3 为 softmax + normTopK、无 bias、无 shared expert、无 EPLB。
+- **vs Qwen3（GQA MHA，见 [Qwen3ForCausalLM.md](Qwen3ForCausalLM.md)）**：注意力为 MLA——KV cache 每层每 token 只存 `kvLR+rH` 维 latent（单 latent 头，MQA 形状），`wkv_b`（W_UK/W_UV）在推理时按头吸收进 q/o（逐头 GEMM）；无 QK-norm（改为作用在 lora 段的 `mlaQNorm/mlaKVNorm`）；RoPE 仅 `rH=64` 维 partial（complex 风格）。MoE 为 sigmoid 打分 + `e_score_correction_bias` + 分组限制（`n_expert_groups` 个组选 `n_limited_groups` 个）+ `routeScale` 加权 + **shared expert**（`n_shared_experts=1`，带可选 sigmoid 标量门控）+ **EPLB**（`num_redundant_experts` 与门控融合的 `expert_replica_routing_table` 查表重映射）；Qwen3 为 softmax + normTopK、无 bias、无 shared expert、无 EPLB。
 - **vs GLM-5 系列**：本系列无 DSA indexer——attention 不做稀疏 top-k token 选择（`ForwardAttnIndexer` 与 `XliteOpGatherSparseKVCache` 仅 `attnType=AttnDSA` 生效，GLM-5 系走此路径）；MoE 侧同为 sigmoid + shared expert，差异集中在 indexer 稀疏分支与 MLA 超参（见 [GlmMoeDsaForCausalLM.md](GlmMoeDsaForCausalLM.md)）。
 - 无 hybrid 线性注意力层（每层 full attention）、无 DeepStack / M-RoPE（text-only）、`hcMult==0`（主循环恒走 `ForwardLayersNaive`）。
 
@@ -14,7 +14,7 @@ DeepSeek-V3 / V3.1 / R1 系列（`model_type=deepseek_v3`，生产入口 `Deepse
 |------|--------------------|------|-----|----------|
 | `deepseek_v3` | `run_deepseek_v3_w8a8` / **DeepSeek-V3.1-w8a8-mtp-QuaRot** | TP=16 + EP=16（`moe_ep_size=16, moe_tp_size=1`，torchrun 16 卡） | 前 3 层 dense + 后 58 层 MoE | dim=7168, n_heads=128, q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128, n_layers=61, n_dense_layers=3, inter_dim=18432, moe_inter_dim=2048, n_routed_experts=256, n_shared_experts=1, n_activated_experts=8, n_expert_groups=8, n_limited_groups=4, route_scale=2.5, score_func=sigmoid, norm_topk_prob=True, 量化 w8a8（激活 BF16）, norm_eps=1e-6（ModelArgs 默认）, RoPE YaRN（theta=1e4, factor=40, original_seq_len=4096）, max_seq_len=1024, max_batch_size=1 |
 
-> 下文数值示例以 **DeepSeek-V3.1-w8a8-mtp**（run.sh 测试配置，TP=16+EP=16 per-rank 视角）为准。`tests/models/deepseek_v3.py` 自带 xlite 后端（`FORWARD_BACKEND=xlite`）。生产 vllm-ascend 适配器 `DeepseekV3XliteModel` 的 config 转换要点：`attn_type=AttnMLA`、`n_kv_heads=1`、`head_dim=0`、`rope_head_dim/nope_head_dim/q_lora_rank/kv_lora_rank/v_head_dim` 取 HF 同名字段、`softmax_scale=(noH+rH)^-0.5`（YaRN 场景乘 `mscale²`）、`n_dense_layers=first_k_dense_replace`、`scoring_func=ScoringFuncSigmoid`、`route_scale=routed_scaling_factor`、`norm_topk_prob`、`n_expert_groups=n_group`、`n_limited_groups=topk_group`、EPLB `num_redundant_experts` + 逐层 `log2phy` 映射表、w8a8 权重按 `deq_scale` 有无自动判别静态/动态量化分支。
+> 下文数值示例以 **DeepSeek-V3.1-w8a8-mtp**（run.sh 测试配置，TP=16+EP=16 per-rank 视角）为准。`tests/models/deepseek_v3.py` 自带 xlite 后端（`FORWARD_BACKEND=xlite`）。生产 vllm-ascend 适配器 `DeepseekV3XliteModel` 的 config 转换要点：`attn_type=AttnMLA`、`n_kv_heads=1`、`head_dim=0`、`rope_head_dim/nope_head_dim/q_lora_rank/kv_lora_rank/v_head_dim` 取 HF 同名字段、`softmax_scale=(noH+rH)^-0.5`（YaRN 场景乘 `mscale²`）、`n_dense_layers=first_k_dense_replace`、`scoring_func=ScoringFuncSigmoid`、`route_scale=routed_scaling_factor`、`norm_topk_prob`、`n_expert_groups=n_group`、`n_limited_groups=topk_group`、EPLB `num_redundant_experts` + 逐层 `expert_replica_routing_table`/`expert_load`/`record_expert_load` 零拷贝绑定、w8a8 权重按 `deq_scale` 有无自动判别静态/动态量化分支。
 
 源码入口：[`csrc/model.cpp`](../../../csrc/model.cpp) `XModel::Forward` → `ForwardEmbedAndLayers` → `ForwardLayersNaive`；attention 由 `ForwardAttn` 分发（`attnType==XMODEL_ATTN_MLA` → `ForwardAttnMLAV2`）。
 
@@ -247,12 +247,9 @@ flowchart TB
     h(["hiddenState [T,H]<br/>（MoE 归一化输入；View 到 [M,H]）"]):::tensor
     gmm["XliteOpMatmul(moeGate, FP32)"]:::op
     sc(["scores [M,E]"]):::tensor
-    topk["XliteOpSigmoidTopK<br/>sigmoid 打分 ＋ e_score_correction_bias 选路<br/>（bias 仅引导，权重取 pre-bias s）<br/>分组限制（组得分=组内 top2 之和，8 组选 4）<br/>→ top-nA → normTopK → ×routeScale"]:::op
-    w(["weights [M,E]"]):::tensor
-    r(["routing [M,E] BIT1"]):::tensor
-    eplb{"log2phy 存在？（EPLB 部署）"}:::dec
-    remap["XliteOpRemapGateOutputs<br/>逻辑专家列 → 物理专家列散列"]:::op
-    wphy(["wPhy / rPhy [M,E_phy]"]):::tensor
+    topk["XliteOpSigmoidTopK<br/>sigmoid 打分 ＋ e_score_correction_bias 选路<br/>（bias 仅引导，权重取 pre-bias s）<br/>分组限制（组得分=组内 top2 之和，8 组选 4）<br/>→ top-nA → normTopK → ×routeScale<br/>EPLB：融合逐 token 行查表重映射<br/>phy = table[t % numRows][L]，输出物理槽宽"]:::op
+    w(["weights [M,E]（EPLB 时 [M,E_phy]）"]):::tensor
+    r(["routing [M,E] BIT1（EPLB 时 E_phy 位）"]):::tensor
     disp["ForwardMoEDispatch<br/>w8a8 quant-hoist：QuantDyn 前置<br/>→ XliteOpPermutation 收集 INT8 行<br/>仅排本 rank 物理专家段 [start,end)"]:::op
     es(["expertsSorted [P,H]<br/>（w8a8 hoist 时 INT8<br/>＋ expertsScale [P]）"]):::tensor
     ui(["unpIdx [E_phy,M+1] / expertsCounts [E_phy] INT32"]):::tensor
@@ -289,10 +286,8 @@ flowchart TB
   h --> gmm --> sc --> topk
   topk --> w
   topk --> r
-  w --> eplb
-  r --> eplb
-  eplb -- "是（EPLB）" --> remap --> wphy --> disp
-  eplb -- "否（run.sh: 无 EPLB）" --> disp
+  w --> disp
+  r --> disp
   disp --> es
   disp --> ui
   es --> up
@@ -319,7 +314,7 @@ flowchart TB
 ```
 
 - **Gate**：`moeGate` 为 FP32 权重。`XliteOpSigmoidTopK` 一次完成（见 [sigmoid_topk.md](../kernels/sigmoid_topk.md)）：`s = sigmoid(scores)`；加 `e_score_correction_bias`（`moeGateBias`，FP32）得 biased 得分 **b 仅引导选路，权重取 pre-bias 的 s**；组得分 = 组内 top2 之和（8 组各 32 专家），选 top `n_limited_groups=4` 组、组外专家 mask 掉；再 top-`nA=8`；权重 normTopK 归一后 ×`routeScale=2.5`。输出 `weights [M,E]` 与 BIT1 掩码 `routing [M,E]`。
-- **EPLB 重映射**：部署 EPLB 时（`numRedundantExperts>0` 且逐层 `log2phy` 非空），`XliteOpRemapGateOutputs` 把 gate 输出从逻辑专家列散列到物理专家列（`wPhy/rPhy [M,E_phy]`，`E_phy=E+冗余数`），使 Dispatch 按物理权重槽位索引；非 EPLB（run.sh 测试，`E_phy=E=256`）零开销跳过（见 [remap_gate_outputs.md](../kernels/remap_gate_outputs.md)）。适配器在动态 EPLB 下绑定 per-物理专家权重列表，重均衡经 `.copy_()` 原地更新、C++ 捕获的指针保持有效。
+- **EPLB 重映射（融合进 gate）**：部署上游 MRV2 EPLB（`--enable-eplb`）时，适配器零拷贝绑定逐层 `expert_replica_routing_table`（上游 `copy_()` 原地刷新，捕获图内保持生效）、`expert_load_view` 与共享 `should_record_tensor`。门控 `XliteOpSigmoidTopK` 直接融合逐 token 行查表：token 行 `t` 的散列目标为 `phy = table[t % numRows][L]`（与原生 `ascend_eplb_map_to_physical` 字节等价，冗余专家按上游逐行副本轮转分流），输出 `weights/routing` 即物理槽宽 `[M,E_phy]`（`E_phy=E+冗余数`），Dispatch 按物理权重槽位索引；per-物理-expert 权重列表同样零拷贝绑定，重均衡原地迁移、C++ 捕获的指针保持有效。每步 Dispatch 的 `XliteOpPermutation` 顺带把本卡逐专家计数就地录制进 `expert_load_view`（device 端读 flag，捕获安全）。表未绑定时（非 EPLB，run.sh 测试）查表路径零开销跳过（`E_phy=E=256`）。
 - **Dispatch（非 AllToAll）**：`enableMoEAllToAll=false`（run.sh / 默认；`XLITE_MOE_ALLTOALL` env 控制）走 `XliteOpPermutation`（见 [permutation.md](../kernels/permutation.md)），把 token 按 routing 重排为 expert 分组的 `expertsSorted [P,H]`；EP>1 时仅排本 rank 物理专家段 `[start, end)`（`start = rankId/moeTPSize · E_loc`，每 rank 16 个物理专家）。`unpIdx [E_phy, M+1]` 记录逆重排索引（`[e,t]` 为 token t 在专家 e 段内的行号，末列为各专家段起始偏移，`[0,0]` 复用存放本 rank 总行数）、`expertsCounts [E_phy]` 为逐专家行数；`num`（即 `unpIdx[0]`）传给下游量化 / GroupMatmul 跳过 padding 行；`mAllDp ≥ 1024` 时预分配行数按 `activeTokensRatioPerEp`（默认 1.0 即不压缩）调整。
 - **w8a8 quant-hoist**（`moeReDtype==INT8` 且 `hiddenSize%32==0`，非 AllToAll / graph 通信，默认启用，run.sh w8a8 即走此路）：`XliteOpQuantDyn` 前置到 permutation 之前（per-token 量化 hiddenState），permutation 收集 INT8 行并把 per-token scale 搭带散射到对应专家槽，`expertsSorted` 为 INT8、另有 `expertsScale [P]` FP32（`expertsSorted` 缓冲减半、量化 M 行而非 P 行、DP>1 AllGather 载荷减半）；`XLITE_DISABLE_MOE_QUANT_HOIST` 可回退 legacy BF16 收集。
 - **DP>1**（本配置 DP=1）：dispatch 前另有 AllGather 打包分发（`XliteOpConcat` → `AllGather` → `XliteOpSplit`），图中省略。AllToAll 变体 `ForwardMoEDispatchAllToAll`（EP 间 `XliteOpAlltoAllV` + `XliteOpReorderMoE` 源分组重排）与 `ForwardMoEDispatch` 在 `ForwardMoE` 内二选一；**EPLB + AllToAll 组合当前抛错不支持**。

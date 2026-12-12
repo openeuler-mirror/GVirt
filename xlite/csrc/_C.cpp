@@ -233,9 +233,15 @@ public:
     std::vector<at::Tensor> moeREDownDeqScale;
     std::vector<at::Tensor> moeREUpGateScaleBias;
     std::vector<at::Tensor> moeREDownScaleBias;
-    // EPLB: per-MoE-layer log2phy registered buffer (one per MoE layer, MoE-layer-major).
-    // Undefined/empty for non-EPLB layers; InitOptionalXTensor skips those.
-    std::vector<at::Tensor> log2phy;
+    // EPLB: per-MoE-layer expert_replica_routing_table (upstream expert_replica_routing_table),
+    // [numRows, n_routed_experts] INT32, MoE-layer-major. Undefined/empty for non-EPLB layers;
+    // InitOptionalXTensor skips those. Zero-captured: upstream copy_() keeps data_ptr stable.
+    std::vector<at::Tensor> expertReplicaRoutingTable;
+    // EPLB: per-MoE-layer expert-load accumulation view [n_routed_experts+num_redundant_experts]
+    // INT32 (upstream expert_load_view). Bound independently of the table.
+    std::vector<at::Tensor> expertLoad;
+    // EPLB: shared should-record flag (upstream should_record_tensor), 1-element INT32.
+    at::Tensor recordExpertLoad;
 
     // DeepSeek-V4 (CxA)
     std::vector<at::Tensor> attnSink;
@@ -953,16 +959,17 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
         }
     }
 
-    // EPLB (numRedundantExperts>0) requires a log2phy map for every MoE layer.
-    if (c.numRedundantExperts > 0 && log2phy.size() < numMoeLayers) {
-        throw std::invalid_argument(
-            "EPLB active (num_redundant_experts>0) but log2phy not provided for all MoE layers");
-    }
-
+    // EPLB remap is active iff a routing table is bound (not iff num_redundant_experts > 0:
+    // upstream EPLB permutes experts across ranks even with zero redundancy), so bind whatever
+    // tables/load views arrive; XModel::Init validates coverage and shapes.
     for (uint32_t i = c.nDenseLayers; i < c.nLayers; i++) {
         InitXTensor(_model->moeGate[i], moeGate[i - c.nDenseLayers], DBG_LOC);
-        if (i - c.nDenseLayers < log2phy.size()) {
-            InitOptionalXTensor(_model->log2phy[i], log2phy[i - c.nDenseLayers], DBG_LOC);
+        if (i - c.nDenseLayers < expertReplicaRoutingTable.size()) {
+            InitOptionalXTensor(_model->expertReplicaRoutingTable[i],
+                                expertReplicaRoutingTable[i - c.nDenseLayers], DBG_LOC);
+        }
+        if (i - c.nDenseLayers < expertLoad.size()) {
+            InitOptionalXTensor(_model->expertLoad[i], expertLoad[i - c.nDenseLayers], DBG_LOC);
         }
         if (c.scoringFunc == XMODEL_SCORING_FUNC_SIGMOID) {
             InitXTensor(_model->moeGateBias[i], moeGateBias[i - c.nDenseLayers], DBG_LOC);
@@ -1021,6 +1028,8 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
         InitXTensor(_model->hcHeadBase, hcHeadBase, DBG_LOC);
         InitXTensor(_model->hcHeadScale, hcHeadScale, DBG_LOC);
     }
+
+    InitOptionalXTensor(_model->recordExpertLoad, recordExpertLoad, DBG_LOC);
 
     _model->Init();
 
@@ -2909,46 +2918,72 @@ void AddAndRMSNorm(XRuntime &rt, at::Tensor &in, at::Tensor &addInOut, at::Tenso
 }
 
 void SoftmaxTopK(XRuntime &rt, at::Tensor &scores, at::Tensor &indices, at::Tensor &outWeights,
-                 at::Tensor &outRouting, uint32_t topK, bool normTopKProb)
+                 at::Tensor &outRouting, uint32_t topK, bool normTopKProb,
+                 std::optional<at::Tensor> expert_replica_routing_table)
 {
-    XTensor _scores, _indices, _outWeights, _outRouting;
+    XTensor _scores, _indices, _outWeights, _outRouting, _expertReplicaRoutingTable;
 
     InitXTensor(_scores, scores, DBG_LOC);
     InitXTensor(_indices, indices, DBG_LOC);
     InitXTensor(_outWeights, outWeights, DBG_LOC);
+    if (expert_replica_routing_table && expert_replica_routing_table->defined() &&
+        expert_replica_routing_table->numel() > 0) {
+        InitXTensor(_expertReplicaRoutingTable, *expert_replica_routing_table, DBG_LOC);
+    }
     // .vec() returns a temporary; taking begin()/end() from two separate temporaries is UB
-    // (garbage distance -> length_error). Materialise one named vector first.
-    auto scoresSizesVec = scores.sizes().vec();
-    std::vector<size_t> sizes(scoresSizesVec.begin(), scoresSizesVec.end());
+    // (garbage distance -> length_error). Materialise one named vector first. The BIT1 routing
+    // shape follows outWeights: with an EPLB table the outputs are physical-slot-major.
+    auto outWeightsSizesVec = outWeights.sizes().vec();
+    std::vector<size_t> sizes(outWeightsSizesVec.begin(), outWeightsSizesVec.end());
+    if (sizes[1] % 8 != 0 || static_cast<uint64_t>(outRouting.numel() * outRouting.element_size()) <
+                                 sizes[0] * DIV_ROUND_UP(sizes[1], 8)) {
+        TORCH_CHECK(false, "EPLB routing carrier must hold [", sizes[0], ", ",
+                    DIV_ROUND_UP(sizes[1], 8), "] bytes, got ", outRouting.numel(), " x ",
+                    outRouting.element_size(), "B");
+    }
     _outRouting.Init(sizes, BIT1, TensorPtr(outRouting));
-    XliteOpSoftmaxTopK(rt, _scores, _indices, _outWeights, _outRouting, topK, normTopKProb);
+    XliteOpSoftmaxTopK(rt, _scores, _indices, _outWeights, _outRouting, topK, normTopKProb,
+                       _expertReplicaRoutingTable);
     rt.Synchronize();
 }
 
 void SigmoidTopK(XRuntime &rt, at::Tensor &scores, at::Tensor &indices, at::Tensor &bias,
                  float scale, at::Tensor &outWeights, at::Tensor &outRouting, uint32_t nGroup,
-                 uint32_t nTopkGroup, uint32_t topK, bool normTopKProb)
+                 uint32_t nTopkGroup, uint32_t topK, bool normTopKProb,
+                 std::optional<at::Tensor> expert_replica_routing_table)
 {
-    XTensor _scores, _indices, _bias, _outWeights, _outRouting;
+    XTensor _scores, _indices, _bias, _outWeights, _outRouting, _expertReplicaRoutingTable;
 
     InitXTensor(_scores, scores, DBG_LOC);
     InitXTensor(_bias, bias, DBG_LOC);
     InitXTensor(_indices, indices, DBG_LOC);
     InitXTensor(_outWeights, outWeights, DBG_LOC);
+    if (expert_replica_routing_table && expert_replica_routing_table->defined() &&
+        expert_replica_routing_table->numel() > 0) {
+        InitXTensor(_expertReplicaRoutingTable, *expert_replica_routing_table, DBG_LOC);
+    }
     // Same UB fix as SoftmaxTopK: one named vector, not two temporaries' iterators.
-    auto scoresSizesVec = scores.sizes().vec();
-    std::vector<size_t> sizes(scoresSizesVec.begin(), scoresSizesVec.end());
+    auto outWeightsSizesVec = outWeights.sizes().vec();
+    std::vector<size_t> sizes(outWeightsSizesVec.begin(), outWeightsSizesVec.end());
+    if (sizes[1] % 8 != 0 || static_cast<uint64_t>(outRouting.numel() * outRouting.element_size()) <
+                                 sizes[0] * DIV_ROUND_UP(sizes[1], 8)) {
+        TORCH_CHECK(false, "EPLB routing carrier must hold [", sizes[0], ", ",
+                    DIV_ROUND_UP(sizes[1], 8), "] bytes, got ", outRouting.numel(), " x ",
+                    outRouting.element_size(), "B");
+    }
     _outRouting.Init(sizes, BIT1, TensorPtr(outRouting));
     XliteOpSigmoidTopK(rt, _scores, _indices, _bias, scale, _outWeights, _outRouting, nGroup,
-                       nTopkGroup, topK, normTopKProb);
+                       nTopkGroup, topK, normTopKProb, _expertReplicaRoutingTable);
     rt.Synchronize();
 }
 
 void SqrtsoftplusHashTopK(XRuntime &rt, at::Tensor &scores, at::Tensor &indices, at::Tensor &bias,
                           at::Tensor &inputIds, at::Tensor &tid2eid, at::Tensor &outWeights,
-                          at::Tensor &routingMap, float scale, uint32_t topK, bool hash)
+                          at::Tensor &routingMap, float scale, uint32_t topK, bool hash,
+                          std::optional<at::Tensor> expert_replica_routing_table)
 {
-    XTensor _scores, _indices, _bias, _inputIds, _tid2eid, _outWeights, _routingMap;
+    XTensor _scores, _indices, _bias, _inputIds, _tid2eid, _outWeights, _routingMap,
+        _expertReplicaRoutingTable;
 
     InitXTensor(_scores, scores, DBG_LOC);
     InitXTensor(_indices, indices, DBG_LOC);
@@ -2956,11 +2991,21 @@ void SqrtsoftplusHashTopK(XRuntime &rt, at::Tensor &scores, at::Tensor &indices,
     InitXTensor(_inputIds, inputIds, DBG_LOC);
     InitXTensor(_tid2eid, tid2eid, DBG_LOC);
     InitXTensor(_outWeights, outWeights, DBG_LOC);
-    auto scoresSizesVec = scores.sizes().vec();
-    std::vector<size_t> sizes(scoresSizesVec.begin(), scoresSizesVec.end());
+    if (expert_replica_routing_table && expert_replica_routing_table->defined() &&
+        expert_replica_routing_table->numel() > 0) {
+        InitXTensor(_expertReplicaRoutingTable, *expert_replica_routing_table, DBG_LOC);
+    }
+    auto outWeightsSizesVec = outWeights.sizes().vec();
+    std::vector<size_t> sizes(outWeightsSizesVec.begin(), outWeightsSizesVec.end());
+    if (sizes[1] % 8 != 0 || static_cast<uint64_t>(routingMap.numel() * routingMap.element_size()) <
+                                 sizes[0] * DIV_ROUND_UP(sizes[1], 8)) {
+        TORCH_CHECK(false, "EPLB routing carrier must hold [", sizes[0], ", ",
+                    DIV_ROUND_UP(sizes[1], 8), "] bytes, got ", routingMap.numel(), " x ",
+                    routingMap.element_size(), "B");
+    }
     _routingMap.Init(sizes, BIT1, TensorPtr(routingMap));
     XliteOpSqrtsoftplusHashTopK(rt, _scores, _indices, _bias, _inputIds, _tid2eid, _outWeights,
-                                _routingMap, scale, topK, hash);
+                                _routingMap, scale, topK, hash, _expertReplicaRoutingTable);
     rt.Synchronize();
 }
 
@@ -3007,7 +3052,8 @@ void CastDown(XRuntime &rt, at::Tensor &in, at::Tensor &out)
 
 void Permutation(XRuntime &rt, at::Tensor &in, at::Tensor &routing, uint32_t start, uint32_t end,
                  at::Tensor &out, at::Tensor &unpIdx, at::Tensor &counts,
-                 std::optional<at::Tensor> scaleIn, std::optional<at::Tensor> scaleOut)
+                 std::optional<at::Tensor> scaleIn, std::optional<at::Tensor> scaleOut,
+                 std::optional<at::Tensor> expertLoad, std::optional<at::Tensor> recordFlag)
 {
     XTensor _in, _routing, _out, _unpIdx, _counts;
 
@@ -3016,14 +3062,21 @@ void Permutation(XRuntime &rt, at::Tensor &in, at::Tensor &routing, uint32_t sta
     InitXTensor(_out, out, DBG_LOC);
     InitXTensor(_unpIdx, unpIdx, DBG_LOC);
     InitXTensor(_counts, counts, DBG_LOC);
-    XTensor _scaleIn, _scaleOut;
+    XTensor _scaleIn, _scaleOut, _expertLoad, _recordFlag;
     if (scaleIn && scaleIn->defined()) {
         InitXTensor(_scaleIn, *scaleIn, DBG_LOC);
     }
     if (scaleOut && scaleOut->defined()) {
         InitXTensor(_scaleOut, *scaleOut, DBG_LOC);
     }
-    XliteOpPermutation(rt, _in, _routing, start, end, _out, _unpIdx, _counts, _scaleIn, _scaleOut);
+    if (expertLoad && expertLoad->defined() && expertLoad->numel() > 0) {
+        InitXTensor(_expertLoad, *expertLoad, DBG_LOC);
+    }
+    if (recordFlag && recordFlag->defined() && recordFlag->numel() > 0) {
+        InitXTensor(_recordFlag, *recordFlag, DBG_LOC);
+    }
+    XliteOpPermutation(rt, _in, _routing, start, end, _out, _unpIdx, _counts, _scaleIn, _scaleOut,
+                       _expertLoad, _recordFlag);
     rt.Synchronize();
 }
 
@@ -3038,19 +3091,6 @@ void UnPermutation(XRuntime &rt, at::Tensor &in, at::Tensor &routing, at::Tensor
     InitXTensor(_unpIdx, unpIdx, DBG_LOC);
 
     XliteOpUnpermutation(rt, _in, _unpIdx, _routing, _weights, start, end, _out);
-    rt.Synchronize();
-}
-
-void RemapGateOutputs(XRuntime &rt, at::Tensor &wIn, at::Tensor &rIn, at::Tensor &wOut,
-                      at::Tensor &rOut, at::Tensor &log2phy)
-{
-    XTensor _wIn, _rIn, _wOut, _rOut, _log2phy;
-    InitXTensor(_wIn, wIn, DBG_LOC);
-    InitXTensor(_rIn, rIn, DBG_LOC);
-    InitXTensor(_wOut, wOut, DBG_LOC);
-    InitXTensor(_rOut, rOut, DBG_LOC);
-    InitXTensor(_log2phy, log2phy, DBG_LOC);
-    XliteOpRemapGateOutputs(rt, _wIn, _rIn, _wOut, _rOut, _log2phy);
     rt.Synchronize();
 }
 
@@ -5290,7 +5330,9 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_readwrite("re_down_deq_scale", &_CModel::moeREDownDeqScale)
         .def_readwrite("re_up_gate_scale_bias", &_CModel::moeREUpGateScaleBias)
         .def_readwrite("re_down_scale_bias", &_CModel::moeREDownScaleBias)
-        .def_readwrite("log2phy", &_CModel::log2phy)
+        .def_readwrite("expert_replica_routing_table", &_CModel::expertReplicaRoutingTable)
+        .def_readwrite("expert_load", &_CModel::expertLoad)
+        .def_readwrite("record_expert_load", &_CModel::recordExpertLoad)
         // DeepSeek-V4 (CxA)
         .def_readwrite("attn_sink", &_CModel::attnSink)
         .def_readwrite("attn_wq_a", &_CModel::attnWqA)
@@ -5552,17 +5594,19 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("softmax_topk", op<&SoftmaxTopK>,
              {torch::arg("rt"), torch::arg("scores"), torch::arg("indices"),
               torch::arg("out_weights"), torch::arg("out_routing"), torch::arg("top_k"),
-              torch::arg("norm_top_k_prob")})
+              torch::arg("norm_top_k_prob"),
+              torch::arg("expert_replica_routing_table") = torch::arg::none()})
         .def("sigmoid_topk", op<&SigmoidTopK>,
              {torch::arg("rt"), torch::arg("scores"), torch::arg("indices"), torch::arg("bias"),
               torch::arg("scale"), torch::arg("out_weights"), torch::arg("out_routing"),
               torch::arg("n_group"), torch::arg("n_topk_group"), torch::arg("top_k"),
-              torch::arg("norm_top_k_prob")})
+              torch::arg("norm_top_k_prob"),
+              torch::arg("expert_replica_routing_table") = torch::arg::none()})
         .def("sqrtsoftplus_hash_topk", op<&SqrtsoftplusHashTopK>,
              {torch::arg("rt"), torch::arg("scores"), torch::arg("indices"), torch::arg("bias"),
               torch::arg("input_ids"), torch::arg("tid2eid"), torch::arg("out_weights"),
               torch::arg("routing_map"), torch::arg("scale"), torch::arg("top_k"),
-              torch::arg("hash")})
+              torch::arg("hash"), torch::arg("expert_replica_routing_table") = torch::arg::none()})
         .def("topk", op<&TopK>,
              {torch::arg("rt"), torch::arg("scores"), torch::arg("indices"),
               torch::arg("outIndices"), torch::arg("query_lens"), torch::arg("cached_lens"),
@@ -5573,13 +5617,12 @@ TORCH_LIBRARY(xlite_sabi, m)
              {torch::arg("rt"), torch::arg("in_"), torch::arg("routing"), torch::arg("start"),
               torch::arg("end"), torch::arg("out"), torch::arg("unp_idx"), torch::arg("counts"),
               torch::arg("scale_in") = torch::arg::none(),
-              torch::arg("scale_out") = torch::arg::none()})
+              torch::arg("scale_out") = torch::arg::none(),
+              torch::arg("expert_load") = torch::arg::none(),
+              torch::arg("record_flag") = torch::arg::none()})
         .def("unpermutation", op<&UnPermutation>,
              {torch::arg("rt"), torch::arg("in_"), torch::arg("routing"), torch::arg("weights"),
               torch::arg("start"), torch::arg("end"), torch::arg("out"), torch::arg("unp_idx")})
-        .def("remap_gate_outputs", op<&RemapGateOutputs>,
-             {torch::arg("rt"), torch::arg("w_in"), torch::arg("r_in"), torch::arg("w_out"),
-              torch::arg("r_out"), torch::arg("log2phy")})
         .def("group_matmul", op<&GroupMatmul>,
              {torch::arg("rt"), torch::arg("in_"), torch::arg("weights"), torch::arg("scales"),
               torch::arg("counts"), torch::arg("start"), torch::arg("end"), torch::arg("out_dim"),

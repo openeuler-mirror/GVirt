@@ -361,10 +361,21 @@ public:
     std::vector<std::vector<XTensor>> moeREDownDeqScale;
     std::vector<std::vector<XTensor>> moeREUpGateScaleBias;
     std::vector<std::vector<XTensor>> moeREDownScaleBias;
-    // EPLB: per-MoE-layer logical→physical expert map, [nRoutedExperts] INT32, zero-captured
-    // from the vllm-ascend registered buffer (in-place .copy_() keeps data_ptr stable).
-    // nullptr/empty ⟺ non-EPLB layer (remap skipped in ForwardMoE).
-    std::vector<XTensor> log2phy;
+    // EPLB: per-MoE-layer logical→physical expert table (the upstream
+    // expert_replica_routing_table), [numRows, nRoutedExperts] INT32, zero-captured — upstream
+    // refreshes it in place after each rearrangement, so captured graphs stay live without
+    // rebinding. Token row t remaps through table[t % numRows]; upstream bakes the per-row replica
+    // rotation into the table, so tokens alternate between duplicated experts' replicas instead of
+    // pinning one. nullptr/empty ⟺ non-EPLB layer: the gate writes logical ids directly (remap
+    // skipped, zero overhead). Remap is active iff the table is bound — NOT iff numRedundantExperts
+    // > 0: upstream EPLB permutes experts across ranks even with zero redundancy.
+    std::vector<XTensor> expertReplicaRoutingTable;
+    // EPLB: per-MoE-layer expert-load accumulation view [nRoutedExperts+numRedundantExperts]
+    // INT32 (the upstream expert_load_view), accumulated in place by the fused gate dispatch
+    // (XliteOpPermutation) gated by recordExpertLoad. Binds independently of the table.
+    std::vector<XTensor> expertLoad;
+    // EPLB: shared should-record flag, 1-element INT32 or INT8, read on device (graph-safe).
+    XTensor recordExpertLoad;
 
     // ===== DeepSeek-V4 (CxA) attention weights =====
     std::vector<XTensor> attnSink;
@@ -492,7 +503,8 @@ private:
     std::tuple<XTensor &, XTensor &> ForwardMoEGate(XRuntime &rt, uint32_t layer, XTensor &input);
     std::tuple<XTensor &, XTensor &, XTensor &, XTensor &, XTensor &, XTensor *, MoEAlltoAllMeta>
         ForwardMoEDispatch(XRuntime &rt, XTensor &tokenSorted, XTensor &weights, XTensor &routing,
-                           enum XDtype moeReDtype);
+                           enum XDtype moeReDtype, const XTensor &expertLoad = XTensor(),
+                           const XTensor &recordFlag = XTensor());
     void ForwardMOECombine(XRuntime &rt, XTensor &tokenSorted, XTensor &weights, XTensor &routing,
                            XTensor &unpIdx, XTensor &expertsSorted, XTensor &expertsCounts);
     MoEAlltoAllMeta MoeComputeAlltoAllVMeta(const int32_t *tokensPerEpGroupAllEpHost,

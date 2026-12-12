@@ -289,53 +289,48 @@ FEATURES = {
     # --- MoE/专家类 ---
     "eplb": FeatureSpec(
         "eplb",
-        "Eplb(动态专家负载均衡)",
-        # num_redundant_experts 须显式配(=16, 与 recording/map 一致): 上游 factory 据此扩容 allocated,
-        # 不配则 allocated=16 ≠ map placement=17 触发 "EPLB local expert capacity mismatch" assert.
-        # expert_map_path 复用 recording 产出的初始分布(生产场景: dynamic 在预录分布上 rebalance).
-        extra_config={
-            "eplb_config": {
-                "dynamic_eplb": True,
-                "num_redundant_experts": 16,
-                "expert_map_path": os.path.join(HERE, "feat_verify_logs", "eplb_map.json"),
-                "expert_heat_collection_interval": 400,
-                "algorithm_execution_interval": 30,
-            }
-        },
-        extra_env={"DYNAMIC_EPLB": "true"},
-        note="dynamic_eplb=true + num_redundant_experts=16 + expert_map_path(预录初始分布) + env DYNAMIC_EPLB=true; "
-        "验证动态 EPLB(运行时 SwiftBalance rebalance)与 xlite MoE 交互; 需先跑 eplb_recording 生成 map",
-    ),
-    "eplb_recording": FeatureSpec(
-        "eplb_recording",
-        "Eplb(Recording 录制 expert map)",
-        # Recording: 生成初始专家分布 map 到 expert_map_record_path, 供 eplb_static 加载;
-        # 需 env EXPERT_MAP_RECORD=true 作 safety guard(config 单独不够)。
-        extra_config={
-            "eplb_config": {
-                "expert_map_record_path": os.path.join(HERE, "feat_verify_logs", "eplb_map.json"),
-                "num_redundant_experts": 16,
-                "expert_heat_collection_interval": 400,
-                "algorithm_execution_interval": 30,
-            }
-        },
-        extra_env={"EXPERT_MAP_RECORD": "true"},
-        note="expert_map_record_path + env EXPERT_MAP_RECORD=true; 录制 expert map 到 feat_verify_logs/eplb_map.json, "
-        "供 eplb_static 加载; num_redundant_experts=16",
+        "Eplb(动态专家负载均衡 MRV2)",
+        # 上游 EPLB(Model Runner V2, --enable-eplb): 每 step_interval 步按 xlite 录制的 expert load
+        # 重排并在原地迁移权重/刷新 expert_replica_routing_table(xlite 零拷贝绑定, 捕获图内保持生效,
+        # 启动日志 "xlite: EPLB active")。legacy V1 eplb_config(DYNAMIC_EPLB/expert_map_path)已被
+        # platform 拒绝, 不再提供场景。step_interval 调小使测试窗口内必发生一次 rearrangement,
+        # 校验重排后表+权重 liveness(重排跨步精度不回退)。模型取 BF16 MoE(Qwen3-30B-A3B, 同
+        # speculative_eagle3 的 target): 量化模型动态重排后 packed deq scale 有已知滞后(后端 P1),
+        # 严格等值门控只在 BF16 上成立。
+        model_override="/mnt/nvme0n1/models/Qwen3-30B-A3B-Instruct-2507",
+        tp_override=8,
+        disable_quantization=True,
+        max_model_len_override=8192,
+        extra_cli=[
+            "--enable-eplb",
+            "--eplb-config",
+            json.dumps({"num_redundant_experts": 16, "step_interval": 50, "window_size": 25}),
+        ],
+        extra_env={"VLLM_USE_V2_MODEL_RUNNER": "1"},
+        scenario_input_override={"long_single": 4096},
+        note="--enable-eplb + --eplb-config{num_redundant_experts=16, step_interval=50, window_size=25} + "
+        "VLLM_USE_V2_MODEL_RUNNER=1; 上游 MRV2 动态 EPLB: xlite 门控融合查表重映射 + 每步录制 "
+        "expert load, controller 周期性 in-place 重排; 'xlite: EPLB active' 启动日志与重排跨步 "
+        "liveness 依赖配套前端(companion PR, vllm-ascend 侧绑定); 判据与 harness 其余场景一致 "
+        "为输出文本质量(重排后输出仍连贯即证表/权重在位); "
+        "模型=Qwen3-30B-A3B BF16 MoE(TP=8): 量化动态重排 packed deq scale 有已知滞后(后端 P1), "
+        "量化精确性由 eplb_static 在 W8A8 上验证",
     ),
     "eplb_static": FeatureSpec(
         "eplb_static",
-        "Eplb(Static 加载预录 expert map)",
-        # Static: 加载预录 map, 无需 env; 依赖 eplb_recording 产出的 map 文件。
-        # num_redundant_experts 须与 recording 生成 map 时一致(=16): 上游 factory 据此扩容 allocated,
-        # 不配则触发 "EPLB local expert capacity mismatch" assert (与 xlite 无关).
-        extra_config={
-            "eplb_config": {
-                "expert_map_path": os.path.join(HERE, "feat_verify_logs", "eplb_map.json"),
-                "num_redundant_experts": 16,
-            }
-        },
-        note="expert_map_path + num_redundant_experts(须与录制时一致); 加载预录 expert map, 需先跑 eplb_recording 生成 feat_verify_logs/eplb_map.json",
+        "Eplb(Static 绑定不重排 MRV2)",
+        # 同 eplb 但 step_interval 极大(测试窗口内不执行 rearrangement): 表/权重/录制照常绑定,
+        # 只验证静态 EPLB(物理槽位扩容 + 逻辑→物理重映射)不改变精度 — 对所有量化精度精确。
+        # 默认模型(GLM-5.2-w8a8)即量化路径: 静态 EPLB 不执行重排, 量化精度必须无损。
+        extra_cli=[
+            "--enable-eplb",
+            "--eplb-config",
+            json.dumps({"num_redundant_experts": 16, "step_interval": 1000000000}),
+        ],
+        extra_env={"VLLM_USE_V2_MODEL_RUNNER": "1"},
+        note="--enable-eplb + --eplb-config{num_redundant_experts=16, step_interval=1e9} + "
+        "VLLM_USE_V2_MODEL_RUNNER=1; 静态 EPLB: 绑定路由表/负载视图/录制 flag 但不重排, "
+        "验证物理槽位+重映射路径精度无损(对 BF16/W8A8/W4A8 均应精确)",
     ),
     "multistream_moe": FeatureSpec(
         "multistream_moe",

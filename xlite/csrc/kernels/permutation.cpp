@@ -8,10 +8,10 @@
 #define TOKEN_TILE 4096
 
 __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR output,
-                                    GM_ADDR unp_idx, GM_ADDR counts, uint32_t n_tokens,
-                                    uint32_t dim, uint32_t max_expert_sorted,
-                                    uint32_t n_routed_experts, uint32_t experts_start_idx,
-                                    uint32_t experts_end_idx)
+                                    GM_ADDR unp_idx, GM_ADDR counts, GM_ADDR expert_load,
+                                    GM_ADDR record_flag, uint32_t n_tokens, uint32_t dim,
+                                    uint32_t max_expert_sorted, uint32_t n_routed_experts,
+                                    uint32_t experts_start_idx, uint32_t experts_end_idx)
 {
     SetAtomicNone();
     set_mask_norm();
@@ -19,9 +19,10 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
 
     // TOKEN_TILE=4096 overflows UB at 384 experts (routing bitmap alone = 192KB = UB_SIZE →
     // vector-core 507035). Fit the tile to UB for the actual expert count, capped at TOKEN_TILE
-    // so small-expert models (e.g. V4, 256) keep the original 4096 tile.
+    // so small-expert models (e.g. V4, 256) keep the original 4096 tile. The EPLB load staging
+    // buffer below reserves another n_routed_experts u32 region, so budget for both.
     uint32_t per_token_bytes = n_routed_experts / 8 + sizeof(uint32_t);
-    uint32_t max_token_tile = (UB_SIZE - n_routed_experts * sizeof(uint32_t)) / per_token_bytes;
+    uint32_t max_token_tile = (UB_SIZE - 2 * n_routed_experts * sizeof(uint32_t)) / per_token_bytes;
     max_token_tile =
         max_token_tile > BLOCK_SIZE ? max_token_tile - BLOCK_SIZE : 1;  // headroom for ROUND_UP
     if (max_token_tile > TOKEN_TILE)
@@ -29,16 +30,21 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     if (max_token_tile == 0)
         max_token_tile = 1;
 
-    // c / routing / routing_count keep raw __ubuf__ pointers for the scalar
+    // c / load / routing / routing_count keep raw __ubuf__ pointers for the scalar
     // (S-pipe) loop bodies and bitmapTest; the LocalTensors bind the same
     // addresses for the MTE / vector calls (same-address dual binding).
-    uint32_t routingOff = n_routed_experts * sizeof(uint32_t);
+    // load (EPLB): low 32B-aligned staging for the expert_load slice RMW; the slice
+    // copies below use DataCopyPad, which tolerates the 4B-aligned slice bases.
+    uint32_t loadOff = n_routed_experts * sizeof(uint32_t);
+    uint32_t routingOff = 2 * n_routed_experts * sizeof(uint32_t);
     uint32_t routingTileBytes = ROUND_UP(max_token_tile * n_routed_experts / 8, BLOCK_SIZE);
     __ubuf__ uint32_t *c = (__ubuf__ uint32_t *)(uintptr_t)0;
+    __ubuf__ uint32_t *load = (__ubuf__ uint32_t *)(uintptr_t)loadOff;
     __ubuf__ uint64_t *routing = (__ubuf__ uint64_t *)(uintptr_t)routingOff;
     __ubuf__ uint32_t *routing_count =
         (__ubuf__ uint32_t *)(uintptr_t)(routingOff + routingTileBytes);
     LocalTensor<uint32_t> cUb(TPosition::VECCALC, 0, n_routed_experts);
+    LocalTensor<uint32_t> loadUb(TPosition::VECCALC, loadOff, n_routed_experts);
     LocalTensor<uint8_t> routingUb(TPosition::VECCALC, routingOff, routingTileBytes);
     LocalTensor<uint32_t> routingCountUb(TPosition::VECCALC, routingOff + routingTileBytes,
                                          max_token_tile);
@@ -86,6 +92,7 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
     __gm__ uint8_t *routingGm = (__gm__ uint8_t *)routing_map;
     __gm__ uint32_t *unpIdxGm = (__gm__ uint32_t *)unp_idx;
     __gm__ uint32_t *countsGm = (__gm__ uint32_t *)counts;
+    __gm__ uint32_t *expertLoadGm = (__gm__ uint32_t *)expert_load;  // EPLB
 
     for (uint32_t token_start = 0; token_start < n_tokens; token_start += max_token_tile) {
         uint32_t token_tile =
@@ -127,6 +134,26 @@ __aicore__ inline void permutation1(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         DataCopyPad(GmView(countsGm + local_start), cUb,
                     DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0));
+        // EPLB expert-load record: expert_load[local_start..local_end) += counts * record_flag.
+        // Blocks own disjoint expert slices; the flag is read on device, so captured launches
+        // gate the record per step. One byte covers bool/int8 natively and int32 0/1 (vLLM
+        // #37234 made should_record_tensor a bool scalar; the frontend binds an int8 view).
+        if (expert_load != nullptr) {
+            DataCopyPad(loadUb, GmView(expertLoadGm + local_start),
+                        DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0),
+                        DataCopyPadExtParams<uint32_t>());
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
+            uint32_t flag = (*record_flag != 0) ? 1u : 0u;
+            for (uint32_t i = 0; i < local_end - local_start; i++) {
+                load[i] += c[i] * flag;
+            }
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::S_MTE3>(EVENT_ID1);
+            DataCopyPad(
+                GmView(expertLoadGm + local_start), loadUb,
+                DataCopyExtParams(1, (local_end - local_start) * sizeof(uint32_t), 0, 0, 0));
+        }
     }
 
     PipeBarrier<PIPE_ALL>();
@@ -281,17 +308,17 @@ __aicore__ inline void permutation3(GM_ADDR input, GM_ADDR routing_map, GM_ADDR 
 
 extern "C" __global__ __aicore__ void permutation(
     GM_ADDR input, GM_ADDR routing_map, GM_ADDR output, GM_ADDR unp_idx, GM_ADDR counts,
-    uint32_t n_tokens, uint32_t dim, uint32_t max_expert_sorted, uint32_t n_routed_experts,
-    uint32_t experts_start_idx, uint32_t experts_end_idx, uint32_t elem_bytes, GM_ADDR scale_in,
-    GM_ADDR scale_out)
+    GM_ADDR expert_load, GM_ADDR record_flag, uint32_t n_tokens, uint32_t dim,
+    uint32_t max_expert_sorted, uint32_t n_routed_experts, uint32_t experts_start_idx,
+    uint32_t experts_end_idx, uint32_t elem_bytes, GM_ADDR scale_in, GM_ADDR scale_out)
 {
     // Cross-core phase barrier, flag 0 / mode 0 (same-core-type broadcast): every
     // AIV signals phase completion and waits for the other AIVs before the next
     // permutation stage.
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
 
-    permutation1(input, routing_map, output, unp_idx, counts, n_tokens, dim, max_expert_sorted,
-                 n_routed_experts, experts_start_idx, experts_end_idx);
+    permutation1(input, routing_map, output, unp_idx, counts, expert_load, record_flag, n_tokens,
+                 dim, max_expert_sorted, n_routed_experts, experts_start_idx, experts_end_idx);
     CrossCoreSetFlag<0, PIPE_MTE3>(0);
     CrossCoreWaitFlag(0);
 

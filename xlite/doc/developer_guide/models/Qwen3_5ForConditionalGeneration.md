@@ -347,7 +347,7 @@ SwiGLU（`gate·silu(up)`），权重 BF16 无量化（`swiglu_limit` 未配置�
 
 ### 3.2 MoE（ForwardMoE，qwen3_5_moe 变体）
 
-`scoring_func=softmax` + `norm_topk_prob=True`、**有 shared expert**（`n_shared_experts=1`，权重 replicated 不切分）、无 EPLB 冗余专家（gate 后的 log→physical 重映射 `XliteOpRemapGateOutputs` 零开销跳过）。以 **Qwen3.5-35B-A3B**（TP=8+EP=8）与 **Qwen3.5-122B-A10B**（TP=16+EP=16）为例：`IS=512/1024`（`moe_tp_size=1`，expert 权重不按 TP 切分）、`E=256`、`E_loc=32/16`、`nA=8`。
+`scoring_func=softmax` + `norm_topk_prob=True`、**有 shared expert**（`n_shared_experts=1`，权重 replicated 不切分）、无 EPLB（`expert_replica_routing_table` 未绑定，gate 的 log→physical 查表重映射零开销跳过）。以 **Qwen3.5-35B-A3B**（TP=8+EP=8）与 **Qwen3.5-122B-A10B**（TP=16+EP=16）为例：`IS=512/1024`（`moe_tp_size=1`，expert 权重不按 TP 切分）、`E=256`、`E_loc=32/16`、`nA=8`。
 
 ```mermaid
 flowchart TB

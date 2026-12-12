@@ -227,6 +227,46 @@ static inline uint32_t LaunchNumel(uint64_t numel, const char *op)
     return static_cast<uint32_t>(numel);
 }
 
+// EPLB gate-op launch args: the logical->physical table plus the physical output width it implies.
+// An unbound table means no remap — the gate then writes logical ids at nRoutedExperts width.
+struct EplbTableArgs {
+    void *ptr = nullptr;
+    uint32_t nOut = 0;
+    uint32_t numRows = 1;
+};
+
+static EplbTableArgs ResolveEplbTable(const XTensor &scores, const XTensor &outWeights,
+                                      const XTensor &outRouting, const XTensor &table)
+{
+    EplbTableArgs args;
+    if (table.ptr == nullptr) {
+        args.nOut = static_cast<uint32_t>(scores.shape[1]);
+        return args;
+    }
+    if (table.dtype != INT32 || table.shape.size() != 2 || table.shape[1] != scores.shape[1] ||
+        table.shape[0] == 0 || outWeights.shape[1] < table.shape[1]) {
+        std::string err_str = DBG_PREFIX + XT_STR(scores) + XT_STR(outWeights) + XT_STR(table);
+        throw std::runtime_error(
+            err_str + " expects expert_replica_routing_table [numRows, n_routed_experts] INT32");
+    }
+    // nOut must be %8: gate writes DIV_ROUND_UP(nOut,8)-byte rows, permutation reads flat
+    // nOut/8 stride. The shape check sees the declared XTensor (the Python adapter
+    // validates the real carrier's bytes before fabricating the BIT1 view).
+    if (outRouting.shape.size() != 2 ||
+        static_cast<uint64_t>(outRouting.shape[1]) * XDtypeBit(outRouting.dtype) / 8 <
+            (static_cast<uint64_t>(outWeights.shape[1]) + 7) / 8 ||
+        outWeights.shape[1] % 8 != 0) {
+        std::string err_str = DBG_PREFIX + XT_STR(outWeights) + XT_STR(outRouting) + XT_STR(table);
+        throw std::runtime_error(err_str + " expects EPLB routing rows sized for " +
+                                 std::to_string(outWeights.shape[1]) +
+                                 " physical slots (bit/byte capacity, count % 8 == 0)");
+    }
+    args.ptr = table.ptr;
+    args.nOut = static_cast<uint32_t>(outWeights.shape[1]);
+    args.numRows = static_cast<uint32_t>(table.shape[0]);
+    return args;
+}
+
 // Pick how many AIV blocks to launch for a byte-wise copy kernel (concat/split)
 // based on the total bytes. Each block processes ~tilePerCore bytes in series,
 // so for small data we launch only a few blocks (avoids the multi-core launch +
@@ -1059,7 +1099,8 @@ void XliteOpCastUp(XRuntime &rt, XTensor &in, XTensor &inScale, XTensor &out)
 
 void XliteOpPermutation(XRuntime &rt, XTensor &in, XTensor &routing, uint32_t start, uint32_t end,
                         XTensor &out, XTensor &unpIdx, XTensor &counts, const XTensor &scaleIn,
-                        const XTensor &scaleOut)
+                        const XTensor &scaleOut, const XTensor &expertLoad,
+                        const XTensor &recordFlag)
 {
     if (IsDummyRuntime(rt) || in.numel == 0) {
         return;
@@ -1095,11 +1136,24 @@ void XliteOpPermutation(XRuntime &rt, XTensor &in, XTensor &routing, uint32_t st
             throw std::runtime_error(err_str + "scale length mismatch!");
         }
     }
+    bool hasLoad = expertLoad.ptr != nullptr;
+    if (hasLoad != (recordFlag.ptr != nullptr)) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": expert_load/record_flag must be provided together");
+    }
+    if (hasLoad &&
+        (expertLoad.dtype != INT32 || expertLoad.numel != counts.shape[0] ||
+         (recordFlag.dtype != INT32 && recordFlag.dtype != INT8) || recordFlag.numel != 1)) {
+        std::string err_str = DBG_PREFIX + XT_STR(expertLoad) + XT_STR(recordFlag) + XT_STR(counts);
+        throw std::runtime_error(err_str +
+                                 "expert_load [counts] INT32 + record_flag [1] INT32/INT8!");
+    }
     uint32_t elemBytes = XDtypeBit(in.dtype) / 8;
-    aclrtlaunch_permutation(rt.aivNum, rt.stream, in.ptr, routing.ptr, out.ptr, unpIdx.ptr,
-                            counts.ptr, in.shape[0], in.shape[1], out.shape[0], counts.shape[0],
-                            start, end, elemBytes, hasScaleIn ? scaleIn.ptr : nullptr,
-                            hasScaleOut ? scaleOut.ptr : nullptr);
+    aclrtlaunch_permutation(
+        rt.aivNum, rt.stream, in.ptr, routing.ptr, out.ptr, unpIdx.ptr, counts.ptr,
+        hasLoad ? expertLoad.ptr : nullptr, hasLoad ? recordFlag.ptr : nullptr, in.shape[0],
+        in.shape[1], out.shape[0], counts.shape[0], start, end, elemBytes,
+        hasScaleIn ? scaleIn.ptr : nullptr, hasScaleOut ? scaleOut.ptr : nullptr);
 }
 
 void XliteOpUnpermutation(XRuntime &rt, XTensor &in, XTensor &unpIdx, XTensor &routing,
@@ -1120,18 +1174,6 @@ void XliteOpUnpermutation(XRuntime &rt, XTensor &in, XTensor &unpIdx, XTensor &r
     }
     launchKernel(PickMinBlockNum(rt.aivNum, out.shape[0]), rt.stream, in.ptr, routing.ptr, out.ptr,
                  unpIdx.ptr, weights.ptr, out.shape[0], in.shape[1], weights.shape[1], start, end);
-}
-
-void XliteOpRemapGateOutputs(XRuntime &rt, XTensor &wIn, XTensor &rIn, XTensor &wOut, XTensor &rOut,
-                             const XTensor &log2phy)
-{
-    if (IsDummyRuntime(rt) || wIn.numel == 0) {
-        return;
-    }
-    // The kernel zeroes each rOut row in-UB before bit-set, so no separate Memset is needed.
-    aclrtlaunch_remap_gate_outputs(PickMinBlockNum(rt.aivNum, wIn.shape[0]), rt.stream, wIn.ptr,
-                                   rIn.ptr, wOut.ptr, rOut.ptr, log2phy.ptr, wIn.shape[0],
-                                   wIn.shape[1], wOut.shape[1], XDtypeBit(wIn.dtype) / 8);
 }
 
 // deqScales: uint64_t, 低 32 位 TF32 格式有效, 1 符号位, 8 指数位, 10 尾数位, 后 13 位不参与计算
@@ -2657,7 +2699,8 @@ void XliteOpAddBias(XRuntime &rt, XTensor &input, XTensor &weight, XTensor &outp
 }
 
 void XliteOpSoftmaxTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &outWeights,
-                        XTensor &outRouting, uint32_t topK, bool normTopKProb)
+                        XTensor &outRouting, uint32_t topK, bool normTopKProb,
+                        const XTensor &expertReplicaRoutingTable)
 {
     if (IsDummyRuntime(rt)) {
         return;
@@ -2674,14 +2717,17 @@ void XliteOpSoftmaxTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor
             DBG_PREFIX + XT_STR(scores) + XT_STR(indices) + XT_STR(outWeights) + XT_STR(outRouting);
         throw std::runtime_error(err_str + "not supported!");
     }
+    EplbTableArgs tableArgs =
+        ResolveEplbTable(scores, outWeights, outRouting, expertReplicaRoutingTable);
     launchKernel(PickMinBlockNum(rt.aivNum, scores.shape[0]), rt.stream, scores.ptr, indices.ptr,
-                 outWeights.ptr, outRouting.ptr, scores.shape[0], indices.shape[0], topK,
-                 normTopKProb);
+                 outWeights.ptr, outRouting.ptr, tableArgs.ptr, scores.shape[0], indices.shape[0],
+                 tableArgs.nOut, tableArgs.numRows, topK, normTopKProb);
 }
 
 void XliteOpSigmoidTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &bias, float scale,
                         XTensor &outWeights, XTensor &outRouting, uint32_t nGroup,
-                        uint32_t nTopkGroup, uint32_t topK, bool normTopKProb)
+                        uint32_t nTopkGroup, uint32_t topK, bool normTopKProb,
+                        const XTensor &expertReplicaRoutingTable)
 {
     if (IsDummyRuntime(rt)) {
         return;
@@ -2698,14 +2744,18 @@ void XliteOpSigmoidTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor
             DBG_PREFIX + XT_STR(scores) + XT_STR(indices) + XT_STR(outWeights) + XT_STR(outRouting);
         throw std::runtime_error(err_str + "not supported!");
     }
+    EplbTableArgs tableArgs =
+        ResolveEplbTable(scores, outWeights, outRouting, expertReplicaRoutingTable);
     launchKernel(PickMinBlockNum(rt.aivNum, scores.shape[0]), rt.stream, scores.ptr, indices.ptr,
-                 bias.ptr, scale, outWeights.ptr, outRouting.ptr, scores.shape[0], indices.shape[0],
-                 nGroup, nTopkGroup, topK, normTopKProb);
+                 bias.ptr, scale, outWeights.ptr, outRouting.ptr, tableArgs.ptr, scores.shape[0],
+                 indices.shape[0], tableArgs.nOut, tableArgs.numRows, nGroup, nTopkGroup, topK,
+                 normTopKProb);
 }
 
 void XliteOpSqrtsoftplusHashTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &bias,
                                  XTensor &inputIds, const XTensor &tid2eid, XTensor &outWeights,
-                                 XTensor &routingMap, float scale, uint32_t topK, bool hash)
+                                 XTensor &routingMap, float scale, uint32_t topK, bool hash,
+                                 const XTensor &expertReplicaRoutingTable)
 {
     if (IsDummyRuntime(rt)) {
         return;
@@ -2728,9 +2778,12 @@ void XliteOpSqrtsoftplusHashTopK(XRuntime &rt, XTensor &scores, XTensor &indices
     // kernel gates the bias add + DMA on `biasGm != nullptr`. Non-hash needs the real bias.
     void *biasPtr = hash ? nullptr : bias.ptr;
     void *tid2eidPtr = hash ? tid2eid.ptr : nullptr;
+    EplbTableArgs tableArgs =
+        ResolveEplbTable(scores, outWeights, routingMap, expertReplicaRoutingTable);
     launchKernel(PickMinBlockNum(rt.aivNum, scores.shape[0]), rt.stream, scores.ptr, indices.ptr,
-                 biasPtr, inputIds.ptr, tid2eidPtr, outWeights.ptr, routingMap.ptr, scale,
-                 scores.shape[0], indices.shape[0], topK, hash ? 1 : 0);
+                 biasPtr, inputIds.ptr, tid2eidPtr, outWeights.ptr, routingMap.ptr, tableArgs.ptr,
+                 scale, scores.shape[0], indices.shape[0], tableArgs.nOut, tableArgs.numRows, topK,
+                 hash ? 1 : 0);
 }
 
 void XliteOpTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor &outIndices,

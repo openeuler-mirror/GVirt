@@ -20,17 +20,32 @@ Python 侧调用(`tests/kernels/test_sqrtsoftplus_hash_topk.py` 中 `sqrtsoftplu
 
 ```python
 sqrtsoftplus_hash_topk(
-    rt, scores, indices_helper, bias, input_ids, tid2eid, out_weights, routing_map, scale, top_k, use_hash
+    rt,
+    scores,
+    indices_helper,
+    bias,
+    input_ids,
+    tid2eid,
+    out_weights,
+    routing_map,
+    scale,
+    top_k,
+    use_hash,
+    expert_replica_routing_table=None,
 )
 ```
+
+EPLB(上游 MRV2 `--enable-eplb`)下,门控把逻辑→物理专家重映射融合进本 kernel(与 `softmax_topk.md` 的融合重映射一节同机制):传入 `expert_replica_routing_table` 路由表(`[numRows, numRoutedExperts]` int32)时,token 行 `t` 的散列目标为 `phy = expert_replica_routing_table[t % numRows][idx]`——hash 模式下 `tid2eid` 查得的专家 id 同样是逻辑 id,照样查表重映射;输出宽度变为物理槽数。未绑定时行为与旧版完全一致(零额外开销)。测试见 `tests/kernels/test_eplb_gate_topk.py`。
 
 host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpSqrtsoftplusHashTopK`。kernel 签名(`csrc/kernels/sqrtsoftplus_hash_topk.h` 的 `SQRTSOFTPLUS_HASH_TOPK_FUNC_DEFINE` 宏 / `sqrtsoftplus_hash_topk_<dtype>` 入口):
 
 ```cpp
 sqrtsoftplus_hash_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias,
                                GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR outWeights,
-                               GM_ADDR routingMap, float scale, uint32_t numTokens,
-                               uint32_t numRoutedExperts, uint32_t topK, uint8_t hash)
+                               GM_ADDR routingMap, GM_ADDR routingTable, float scale,
+                               uint32_t numTokens, uint32_t numRoutedExperts,
+                               uint32_t numPhysicalExperts, uint32_t numRows,
+                               uint32_t topK, uint8_t hash)
 ```
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
@@ -40,10 +55,11 @@ sqrtsoftplus_hash_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias,
 | bias | 输入 | `[numRoutedExperts]` 或空 | fp32 | 选路 bias;hash 模式下 host 传 nullptr(dead weight,`csrc/op.cpp` 的 `XliteOpSqrtsoftplusHashTopK`,关键字 `biasPtr = hash ? nullptr`) |
 | inputIds | 输入 | `[numTokens]` 或空 | int32 | token 的 input id(词表索引);仅 hash 模式使用 |
 | tid2eid | 输入 | `[vocab_size, topK]` 或空 | int32 | hash 表:input_id → topK 个专家 id;仅 hash 模式使用 |
-| outWeights | 输出 | `[numTokens, numRoutedExperts]` | 与 scores 同 dtype | 稀疏权重行:被选 topK 槽位为归一化×scale 权重,其余 0 |
-| routingMap | 输出 | `[numTokens, ceil(numRoutedExperts/32)]` | BIT1(u32 位图) | 每个被选专家置 1 bit |
+| outWeights | 输出 | `[numTokens, numRoutedExperts]`(EPLB 时 `[numTokens, numPhysicalExperts]`) | 与 scores 同 dtype | 稀疏权重行:被选物理槽位为归一化×scale 权重,其余 0 |
+| routingMap | 输出 | BIT1 打包,每行 `ceil(输出列数/8)` 字节 | BIT1 | 每个被选物理槽位置 1 bit |
+| expert_replica_routing_table | 输入(可选) | `[numRows, numRoutedExperts]` | int32 | EPLB 逐 token 行逻辑→物理路由表;null = 不重映射 |
 | scale | — | 标量 | float | route_scale(V4 默认 1.5) |
-| numTokens / numRoutedExperts / topK / hash | — | 标量 | uint32 / u8 | 测试配置:M ∈ {9, 4096},N ∈ {64, 96, 256, 384}(64/96 覆盖 <128 的补齐路径),topK=6,hash ∈ {0,1} |
+| numTokens / numRoutedExperts / numPhysicalExperts / numRows / topK / hash | — | 标量 | uint32 / u8 | 测试配置:M ∈ {9, 4096},N ∈ {64, 96, 256, 384}(64/96 覆盖 <128 的补齐路径),topK=6,hash ∈ {0,1};EPLB 用例见 `tests/kernels/test_eplb_gate_topk.py` |
 
 ## 支持的数据类型
 
@@ -80,7 +96,7 @@ hash 模式的 `input_ids` 采用**窗口预取**:`PrefetchInputIds`(`Sqrtsoftpl
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|
-| `copy_gm_to_ubuf_align_b32` 直调 / `CopyGmToUbufAligned`(kernel_macro.h helper) | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | 按首元素 `sizeof` 编译期选 b32/b16 原语(与原直调/偶数字节 helper 同字节),长度以字节计;GM 侧 `operator[]` 元素偏移视图定址;tid2eid 行(24B)/inputIds 预取/routingMap 搬出原走 b16,现 uint32 绑定落 b32——同字节不同原语、设备逐位一致 |
+| `copy_gm_to_ubuf_align_b32` 直调 / `CopyGmToUbufAligned`(kernel_macro.h helper) | `DataCopyPad` + `DataCopyExtParams`(GM→UB 另传 `DataCopyPadExtParams<T>()`) | 按首元素 `sizeof` 编译期选 b32/b16 原语(与原直调/偶数字节 helper 同字节),长度以字节计;GM 侧 `operator[]` 元素偏移视图定址;tid2eid 行(24B)/inputIds 预取/EPLB 表行原走 b16,现 uint32 绑定落 b32——同字节不同原语、设备逐位一致;EPLB 位图行(UB→GM)经 uint8 视图 `DataCopyPad`,行宽非 4B 倍数时 u32 元素索引无法逐行定址 |
 | `copy_ubuf_to_ubuf` | `DataCopy`(UB→UB,`DataCopyParams`) | 同字段替换(nBurst=blockCount、lenBurst=blockLen[32B 块]、gap=0) |
 | `vabs`/`vmuls`/`vexp`/`vadds`/`vln`/`vrelu`/`vadd`/`vsqrt`(CalcScores 链,规范连续 stride) | `Abs`/`Muls`/`Exp`/`Adds`/`Ln`/`Relu`/`Add`/`Sqrt`(Level-2 count) | count 包络 = calcRepeat×64 lanes;`vln`/`vrelu` 为本内核首次触达(→ `Ln`/`Relu`,dav_c220 impl 落同一 `vln`/`vrelu` 原语) |
 | `vconv_bf162f32` / `vconv_f322bf16r`(`set_vector_1src_xt` 打包) | 共享 `ConvertInput`/`ConvertOutput`(Level-0 全掩码 repeat 形态) | 升精度仅 `NONE`(fp16/bf16 双向);bf16 出口 `RINT` 即 round-to-nearest-even;包络 = repeat×64 == 原 count 精确值 |
@@ -105,20 +121,20 @@ hash 模式的 `input_ids` 采用**窗口预取**:`PrefetchInputIds`(`Sqrtsoftpl
 
 `Init`(`SqrtsoftplusHashTopK::Init`)精心划分了四类区域(头注释 `SqrtsoftplusHashTopK::Init` 内分区域注释):
 
-- **输入 DMA 乒乓**:`scoresInTmp[2]`(Dtype)、`tid2eidRow[2]`(topK 个 u32);
+- **输入 DMA 乒乓**:`scoresInTmp[2]`(Dtype)、`tid2eidRow[2]`(topK 个 u32)、`tableRow[2]`(EPLB:当前 token 的路由表行);
 - **常驻**:`scoresIn`(V 私有 fp32)、`biasIn`、`indicesIn`、`inputIdsArr`(256×u32);
-- **计算区(单份,V/S 私有)**:`calc`、`calc_unbiased`、`reduceTmp`、`sortTmp`(2 倍)、`sortMrgTmp`(2 倍)、`weightsTopK`、`indicesTopK`、`weightsSparse`、`routingMap`。其中被排序触碰的 `indicesIn`(常驻区)与 `calc`、`sortTmp`、`sortMrgTmp` 按补齐宽度定尺(`padSortN = max(padN, ROUND_UP(nSortScores,64)*4)`,`SqrtsoftplusHashTopK::Init` 内关键字 `padSortN`);`numRoutedExperts >= 128` 时 `padSortN == padN`,UB 布局与旧版逐字节一致;
-- **输出 DMA 乒乓**:`weightsOut[2]`(Dtype)、`routingMapOut[2]`。
+- **计算区(单份,V/S 私有)**:`calc`、`calc_unbiased`、`reduceTmp`、`sortTmp`(2 倍)、`sortMrgTmp`(2 倍)、`weightsTopK`、`indicesTopK`、`weightsSparse`/`routingMap`(物理槽宽 `padOut`)。其中被排序触碰的 `indicesIn`(常驻区)与 `calc`、`sortTmp`、`sortMrgTmp` 按补齐宽度定尺(`padSortN = max(padN, ROUND_UP(nSortScores,64)*4)`,`SqrtsoftplusHashTopK::Init` 内关键字 `padSortN`);`numRoutedExperts >= 128` 时 `padSortN == padN`,UB 布局与旧版逐字节一致;
+- **输出 DMA 乒乓**:`weightsOut[2]`(Dtype,物理槽宽 `padNDtypeOut`)、`routingMapOut[2]`(物理槽宽 `padOut`)。
 
-topK 相关缓冲按 256B 向量块对齐(`padK`,`SqrtsoftplusHashTopK::Init` 内 `padK` 注释:ReduceSum/vbrcb/vreducev2 假定块对齐)。
+topK 相关缓冲按 256B 向量块对齐(`padK`,`SqrtsoftplusHashTopK::Init` 内 `padK` 注释:ReduceSum/vbrcb/vreducev2 假定块对齐)。输出侧宽度按物理槽数上界取(无 EPLB 时等于逻辑宽度,布局不变)。
 
 ### 流水线同步
 
-全算子以计数事件构成多轨软件流水(头注释 `SqrtsoftplusHashTopK::Run` 内 flag 轨道注释):scores 轨道 V↔MTE2 ID0+curr、输出轨道 V↔MTE3 ID0+curr、tid2eid 轨道 V↔MTE2 ID2+curr,`Run` 开头"预置"全部 slot-free flag 使首 token 不阻塞(`SqrtsoftplusHashTopK::Run` 内 `Pre-arm` 预置段),循环结束后 drain 最后一次 set,防止计数 flag 泄漏到下一次 launch(`SqrtsoftplusHashTopK::Run` 末尾 drain 段)。V→S 的 EVENT_ID0 用于 S 管线读 `indicesTopK` 前的栅栏(`NormalizeAndScale` 末尾 `SetFlag<HardEvent::V_S>(EVENT_ID0)` 与 `FillRoutingMap` 开头 `WaitFlag`);S→MTE2 的 EVENT_ID1 用于 tid2eid 行地址可见性(`SqrtsoftplusHashTopK::CopyIn` 内 `addr ready` 栅栏);hash 预取的 MTE2↔S ID0 见 `PrefetchInputIds`。
+全算子以计数事件构成多轨软件流水(头注释 `SqrtsoftplusHashTopK::Run` 内 flag 轨道注释):scores 轨道 V↔MTE2 ID0+curr、输出轨道 V↔MTE3 ID0+curr、tid2eid 轨道 V↔MTE2 ID2+curr、EPLB 表行轨道 S↔MTE2 ID4+curr(MTE2 搬入当前 token 的行、S 管线在 `FillRoutingMap` 查表消费,双槽使下一 token 的 DMA 与本 token 的标量查表重叠),`Run` 开头"预置"全部 slot-free flag 使首 token 不阻塞(`SqrtsoftplusHashTopK::Run` 内 `Pre-arm` 预置段),循环结束后 drain 最后一次 set,防止计数 flag 泄漏到下一次 launch(`SqrtsoftplusHashTopK::Run` 末尾 drain 段)。V→S 的 EVENT_ID0 用于 S 管线读 `indicesTopK` 前的栅栏(`NormalizeAndScale` 末尾 `SetFlag<HardEvent::V_S>(EVENT_ID0)` 与 `FillRoutingMap` 开头 `WaitFlag`);S→MTE2 的 EVENT_ID1 用于 tid2eid 行地址可见性(`SqrtsoftplusHashTopK::CopyIn` 内 `addr ready` 栅栏);hash 预取的 MTE2↔S ID0 见 `PrefetchInputIds`。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`Init`(`csrc/kernels/sqrtsoftplus_hash_topk.h` 的 `SqrtsoftplusHashTopK::Init`)自偏移 0 起在 UB 上按"输入 DMA 乒乓 → 常驻 → 计算区 → 输出 DMA 乒乓"四类区域顺序排布:行缓冲以 `padN = ROUND_UP(numRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp` 按补齐宽度 `padSortN = MAX(padN, ROUND_UP(nSortScores,64)*4)` 定尺,topK 相关槽位按 256B 向量块对齐(`padK = ROUND_UP(topK,64)*4`),hash 预取窗口 `inputIdsArr` 固定 `ROUND_UP(HASH_INPUT_IDS_BATCH*4, VECTOR_MAX_BYTESIZE)`;计算全程 fp32。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/outWeights 元素类型(fp32/bf16),`padNDtype = ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;hash 与非 hash 共用同一布局(排序缓冲在 hash 路径闲置),`numTokens` 不参与定尺。典型配置:numRoutedExperts=256、topK=6、scale=1.5(V4 门控,`nSortScores=256`、`padSortN == padN`);两条 dtype 路径同取该配置,占用差异仅来自 `padNDtype` 定尺的 4 个 Dtype 槽。
+`Init`(`csrc/kernels/sqrtsoftplus_hash_topk.h` 的 `SqrtsoftplusHashTopK::Init`)自偏移 0 起在 UB 上按"输入 DMA 乒乓 → 常驻 → 计算区 → 输出 DMA 乒乓"四类区域顺序排布:行缓冲以 `padN = ROUND_UP(numRoutedExperts, VECTOR_MAX_NUM_OF_FP32)*4` 定尺,被排序触碰的 `indicesIn`/`calc` 及 `sortTmp`/`sortMrgTmp` 按补齐宽度 `padSortN = MAX(padN, ROUND_UP(nSortScores,64)*4)` 定尺,topK 相关槽位按 256B 向量块对齐(`padK = ROUND_UP(topK,64)*4`),hash 预取窗口 `inputIdsArr` 固定 `ROUND_UP(HASH_INPUT_IDS_BATCH*4, VECTOR_MAX_BYTESIZE)`;计算全程 fp32。硬件容量基准(910B/dav C220,NpuArch 2201):UB 预算取 `UB_SIZE=192KB`(`csrc/kernels/kernel_macro.h` 的 `UB_SIZE`,4KB×48 bank),每个 AIV subblock 各持一份独立 UB、布局相同。dtype 记法:`Dtype` 为 scores/outWeights 元素类型(fp32/bf16),`padNDtype = ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE/sizeof(Dtype))*sizeof(Dtype)`;hash 与非 hash 共用同一布局(排序缓冲在 hash 路径闲置),`numTokens` 不参与定尺。典型配置:numRoutedExperts=256、topK=6、scale=1.5(V4 门控,`nSortScores=256`、`padSortN == padN`);两条 dtype 路径同取该配置,占用差异仅来自 `padNDtype` 定尺的 4 个 Dtype 槽;下表为无 EPLB 基准,EPLB 时 `weightsSparse`/`routingMap` 与输出乒乓(`weightsOut`/`routingMapOut`)改按物理槽宽(`padOut`/`padNDtypeOut`)定尺并追加 `tableRow[2]`,占用增量约 +3KB。
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 
@@ -137,11 +153,12 @@ topK 相关缓冲按 256B 向量块对齐(`padK`,`SqrtsoftplusHashTopK::Init` �
 | `sortMrgTmp` | 512 float(排序工作区) | float | 1 | `2*padSortN` | 2048 | 2048 |
 | `weightsTopK` | 64 float 槽位(topK=6 载荷) | float | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
 | `indicesTopK` | 64 uint32 槽位(topK=6 载荷) | uint32 | 1 | `VECTOR_MAX_BYTESIZE` | 256 | 256 |
-| `weightsSparse` | 256 float | float | 1 | `padN` | 1024 | 1024 |
+| `weightsSparse` | 256 float | float | 1 | `padN`(EPLB 时 `padOut`) | 1024 | 1024 |
 | `routingMap` | 8 uint32(位图,按 padN 定尺) | uint32 | 1 | `padN` | 1024 | 1024 |
-| `weightsOut[2]` | 256 Dtype(输出乒乓) | Dtype | 2(输出轨道,ID0+curr) | `padNDtype` | 2048 | 1024 |
+| `weightsOut[2]` | 256 Dtype(输出乒乓) | Dtype | 2(输出轨道,ID0+curr) | `padNDtype`(EPLB 时 `padNDtypeOut`) | 2048 | 1024 |
 | `routingMapOut[2]` | 8 uint32(输出乒乓,按 padN 定尺) | uint32 | 2(输出轨道,ID0+curr) | `padN` | 2048 | 2048 |
-| **合计** | | | | | **19712** | **17664** |
+| `tableRow[2]`(EPLB) | 256 uint32(逻辑宽度行) | uint32 | 2(EPLB 轨道,ID4+curr) | `padN` | +2048 | +2048 |
+| **合计** | | | | | **19712**(EPLB ~22.8KB) | **17664**(EPLB ~20.7KB) |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
 
@@ -154,4 +171,5 @@ topK 相关缓冲按 256B 向量块对齐(`padK`,`SqrtsoftplusHashTopK::Init` �
 - **fp32 路径占用反而高于 bf16**:`padNDtype` 定尺的 `scoresInTmp[2]`/`weightsOut[2]` 四个 Dtype 槽在 fp32 时各 1024 B、bf16 减半到 512 B,这是两条路径唯一的占用差异(其余槽位全为 fp32);
 - 排序工作区 `sortTmp`/`sortMrgTmp`(各 `2*padSortN`,合计 4096 B)与 `padN`/`padSortN` 定尺的行缓冲共占主体;hash 路径不排序但共用同一布局,`inputIdsArr` 预取窗口恒为 1024 B(与 numTokens 无关);
 - `numRoutedExperts >= 128` 时 `padSortN == padN`(N=256 即是);低于 128(GLM-4.7-Flash 的 64/96)时补齐宽度 `ROUND_UP(128,64)*4 = 512` 接管定尺;
-- 无 kernel 断言,host(`csrc/op.cpp` 的 `XliteOpSqrtsoftplusHashTopK`)只校验 dtype/BIT1;布局随 `numRoutedExperts` 线性缩放,测试最大 384 专家时 fp32 占用亦仅 28416 B(14.5%),容量风险不存在。
+- EPLB 增量:`weightsSparse`/`weightsOut[2]` 按 `padOut`/`padNDtypeOut` 增长(256+16=272 → `padOut`=1280B)+ `tableRow[2]` 2KB,EPLB 合计仍 <12%;
+- 防线:kernel 侧查表后 `idx >= nOut` 跳过;host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数);布局随 `numRoutedExperts` 线性缩放,测试最大 384 专家时 fp32 占用亦仅 28416 B(14.5%),容量风险不存在。

@@ -19,8 +19,9 @@ public:
     __aicore__ inline SoftmaxTopK() = default;
 
     __aicore__ inline void Init(GM_ADDR scores, GM_ADDR indices, GM_ADDR weightsMap,
-                                GM_ADDR routingMap, uint32_t numTokens, uint32_t numRoutedExperts,
-                                uint32_t topK, bool normTopKProb)
+                                GM_ADDR routingMap, GM_ADDR routingTable, uint32_t numTokens,
+                                uint32_t numRoutedExperts, uint32_t numPhysicalExperts,
+                                uint32_t numRows, uint32_t topK, bool normTopKProb)
     {
         set_mask_norm();
         // Raw __gm__ members (baseline storage form): the tensor views are
@@ -28,7 +29,16 @@ public:
         this->socresGm = reinterpret_cast<__gm__ Dtype *>(scores);
         this->weightsMapGm = reinterpret_cast<__gm__ Dtype *>(weightsMap);
         this->indicesGm = reinterpret_cast<__gm__ uint32_t *>(indices);
-        this->routingMapGm = reinterpret_cast<__gm__ uint32_t *>(routingMap);
+        this->routingMapBytesGm = reinterpret_cast<__gm__ uint8_t *>(routingMap);
+        // EPLB: routingTable [numRows, nRoutedExperts] int32 logical->physical table; token
+        // row t scatters through table[t % numRows] (replica rotation baked in). Null = no
+        // remap, logical ids at nRoutedExperts width.
+        this->eplb = routingTable != nullptr;
+        if (this->eplb) {
+            this->routingTableGm = reinterpret_cast<__gm__ uint32_t *>(routingTable);
+        }
+        this->numRows = numRows;
+        this->nOut = this->eplb ? numPhysicalExperts : nRoutedExperts;
 
         this->nTokens = numTokens;
         this->nRoutedExperts = numRoutedExperts;
@@ -50,6 +60,9 @@ public:
         uint32_t idxPad = MAX(pad, sortPad);
         uint32_t padDtype =
             ROUND_UP(numRoutedExperts, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
+        // EPLB: output-side buffers are physical-slot wide (nOut), not logical.
+        uint32_t padOut = ROUND_UP(nOut, VECTOR_MAX_NUM_OF_FP32) * sizeof(float);
+        uint32_t padDtypeOut = ROUND_UP(nOut, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
         uint64_t off = 0;
         // Raw __ubuf__ members (baseline storage form): `off` byte addresses
         // accumulate from 0; the views are pinned at each use site via UbView so
@@ -60,14 +73,17 @@ public:
         this->idxBufElems = idxPad / sizeof(float);
         this->sortTmpElems = 2 * idxPad / sizeof(float);
         this->dtypeBufElems = padDtype / sizeof(Dtype);
+        // EPLB: output-side element counts (logical width when unbound).
+        this->outBufElems = padOut / sizeof(float);
+        this->dtypeOutElems = padDtypeOut / sizeof(Dtype);
         socresInUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += pad;
         indicesInUb = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += idxPad;
         routingMapOutUb = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
-        off += pad;
+        off += padOut;
         weightsOutUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
-        off += pad;
+        off += padOut;
         calcUb = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
         off += idxPad;
         // Brcb reinterprets reduceTmp as uint32 in place: ReinterpretCast at the
@@ -86,7 +102,16 @@ public:
             socresInTmpUb = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
             off += padDtype;
             weightsOutTmpUb = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
+            off += padDtypeOut;
+        } else {
+            // indicesTopK slot: the bf16 path accounts it via the `off += pad` above
+            // (pad >= VECTOR_MAX_BYTESIZE); fp32 must account it here or the EPLB table
+            // row below would overlap it.
+            off += VECTOR_MAX_BYTESIZE;
         }
+        // EPLB table row (logical width); S<->MTE2 EVENT_ID2 ring: CopyIn fills, FillOutMap reads.
+        tableRowUb = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
+        off += pad;
         // GatherMask pattern-form src0 (topSort = sortTmp/sortMrgTmp) invariant:
         // keep the whole layout below the guard line (UB_GATHERMASK_GUARD).
         assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
@@ -112,6 +137,10 @@ public:
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        // EPLB table row slot ring: S->MTE2 EVENT_ID2 (free) pairs MTE2->S EVENT_ID2 (filled).
+        if (eplb) {
+            SetFlag<HardEvent::S_MTE2>(EVENT_ID2);
+        }
         for (int tokenIdx = block_idx; tokenIdx < nTokens; tokenIdx += block_num) {
             // Init the output buffers
             InitOutBuf();
@@ -129,6 +158,9 @@ public:
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        if (eplb) {
+            WaitFlag<HardEvent::S_MTE2>(EVENT_ID2);
+        }
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -184,14 +216,14 @@ public:
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // init routingMap
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        Duplicate<uint32_t, false>(UbView(routingMapOutUb, fp32BufElems), uint32_t(0), fullMask, 1,
+        Duplicate<uint32_t, false>(UbView(routingMapOutUb, outBufElems), uint32_t(0), fullMask, 1,
                                    (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         // init weights
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        Duplicate<float, false>(UbView(weightsOutUb, fp32BufElems), float(0), fullMask,
-                                (uint8_t)DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32),
-                                (uint16_t)1, (uint8_t)8);
+        Duplicate<float, false>(UbView(weightsOutUb, outBufElems), float(0), fullMask,
+                                (uint8_t)DIV_ROUND_UP(nOut, VECTOR_MAX_NUM_OF_FP32), (uint16_t)1,
+                                (uint8_t)8);
         PipeBarrier<PIPE_V>();
     }
 
@@ -210,6 +242,17 @@ public:
                         DataCopyPadExtParams<Dtype>());
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        // EPLB: table row queued after the scores-ready flag so the handoff never waits
+        // on the table DMA (sqrtsoftplus's shape).
+        if (eplb) {
+            WaitFlag<HardEvent::S_MTE2>(EVENT_ID2);
+            DataCopyPad(
+                UbView(tableRowUb, fp32BufElems),
+                GmView(routingTableGm + (uint64_t)(tokenIdx % numRows) * nRoutedExperts),
+                DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(uint32_t)), 0, 0, 0),
+                DataCopyPadExtParams<uint32_t>());
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID2);
+        }
     }
 
     __aicore__ inline void CalcSoftmax()
@@ -326,22 +369,34 @@ public:
     __aicore__ inline void FillOutMap()
     {
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        if (eplb) {
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID2);
+        }
         for (int i = 0; i < topK; ++i) {
             // Raw UB derefs: GetValue's __inout_pipe__(S) adds implicit per-read
             // pipe handling; the V_S wait above orders the topk results.
             uint32_t idx = *(indicesTopKUb + (uint32_t)i);
+            if (eplb) {
+                idx = tableRowUb[idx];
+                if (idx >= nOut) {
+                    continue;
+                }
+            }
             // kernel_macro.h bitmapSet: retained raw-pointer helper (u64 bit
             // set); the raw __ubuf__ member feeds it directly.
             bitmapSet((__ubuf__ uint64_t *)routingMapOutUb, idx);
             weightsOutUb[idx] = *(weightsTopKUb + i);
         }
+        if (eplb) {
+            SetFlag<HardEvent::S_MTE2>(EVENT_ID2);
+        }
         if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            uint64_t repeatf32 = DIV_ROUND_UP(nRoutedExperts, VECTOR_MAX_NUM_OF_FP32);
+            uint64_t repeatf32 = DIV_ROUND_UP(nOut, VECTOR_MAX_NUM_OF_FP32);
             SetFlag<HardEvent::S_V>(EVENT_ID0);
             WaitFlag<HardEvent::S_V>(EVENT_ID0);
             // Down-convert the fp32 weights to bf16 (round-to-nearest-even).
-            ConvertOutput(UbView(weightsOutTmpUb, dtypeBufElems),
-                          UbView(weightsOutUb, fp32BufElems), (uint16_t)repeatf32);
+            ConvertOutput(UbView(weightsOutTmpUb, dtypeOutElems), UbView(weightsOutUb, outBufElems),
+                          (uint16_t)repeatf32);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         } else if constexpr (std::is_same<Dtype, float>::value) {
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
@@ -356,22 +411,22 @@ public:
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         }
 
-        // copy out indices map
-        DataCopyPad(
-            GmView(routingMapGm + (uint64_t)tokenIdx * nRoutedExperts / BIT_SIZE_OF_U32),
-            UbView(routingMapOutUb, fp32BufElems),
-            DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(uint32_t) / BIT_SIZE_OF_U32), 0,
-                              0, 0));
+        // BIT1 rows are DIV_ROUND_UP(nOut, 8) bytes (272 experts -> 34B): the row stride is not
+        // always a 4B multiple, so rows are addressed through the uint8 view (u32 element
+        // indexing reaches every row only when nOut % 32 == 0).
+        DataCopyPad(GmView(routingMapBytesGm + (uint64_t)tokenIdx * DIV_ROUND_UP(nOut, 8)),
+                    UbView((__ubuf__ uint8_t *)routingMapOutUb, DIV_ROUND_UP(nOut, 8)),
+                    DataCopyExtParams(1, (uint32_t)DIV_ROUND_UP(nOut, 8), 0, 0, 0));
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         // copy out weight map
         if constexpr (std::is_same<Dtype, float>::value) {
-            DataCopyPad(GmView(weightsMapGm + (uint64_t)tokenIdx * nRoutedExperts),
-                        UbView(weightsOutUb, fp32BufElems),
-                        DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(Dtype)), 0, 0, 0));
+            DataCopyPad(GmView(weightsMapGm + (uint64_t)tokenIdx * nOut),
+                        UbView(weightsOutUb, outBufElems),
+                        DataCopyExtParams(1, (uint32_t)(nOut * sizeof(Dtype)), 0, 0, 0));
         } else if constexpr (std::is_same<Dtype, bfloat16_t>::value) {
-            DataCopyPad(GmView(weightsMapGm + (uint64_t)tokenIdx * nRoutedExperts),
-                        UbView(weightsOutTmpUb, dtypeBufElems),
-                        DataCopyExtParams(1, (uint32_t)(nRoutedExperts * sizeof(Dtype)), 0, 0, 0));
+            DataCopyPad(GmView(weightsMapGm + (uint64_t)tokenIdx * nOut),
+                        UbView(weightsOutTmpUb, dtypeOutElems),
+                        DataCopyExtParams(1, (uint32_t)(nOut * sizeof(Dtype)), 0, 0, 0));
         }
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     }
@@ -379,6 +434,9 @@ public:
 private:
     uint32_t nTokens;
     uint32_t nRoutedExperts;
+    uint32_t nOut;  // output slots: physical experts with EPLB, else nRoutedExperts
+    uint32_t numRows;
+    bool eplb;
     uint32_t topK;
     bool normTopKProb;
     uint32_t nSortScores;  // nRoutedExperts padded up to >= 4 * SORT_BLOCK_SIZE for vmrgsort4
@@ -386,7 +444,8 @@ private:
     __gm__ Dtype *socresGm;
     __gm__ Dtype *weightsMapGm;
     __gm__ uint32_t *indicesGm;
-    __gm__ uint32_t *routingMapGm;
+    __gm__ uint32_t *routingTableGm;    // EPLB
+    __gm__ uint8_t *routingMapBytesGm;  // EPLB: uint8 view; bitmap rows are byte-strided
 
     // Raw UB slots (baseline storage form). The AscendC call surface goes
     // through constant-position UbView bindings at the use sites;
@@ -409,28 +468,33 @@ private:
     __ubuf__ uint32_t *indicesTopKUb;
     __ubuf__ Dtype *socresInTmpUb;
     __ubuf__ Dtype *weightsOutTmpUb;
+    __ubuf__ uint32_t *tableRowUb;  // EPLB: this token's table row
     // Element counts for the UbView bindings above (bytes laid out in Init).
     uint32_t fp32BufElems = 0;   // pad / sizeof(float) family
     uint32_t idxBufElems = 0;    // idxPad / sizeof(float) family
     uint32_t sortTmpElems = 0;   // sortTmpUb / sortMrgTmpUb: 2 * idxPad / sizeof(float)
     uint32_t dtypeBufElems = 0;  // bf16 staging slots: padDtype / sizeof(Dtype)
+    uint32_t outBufElems = 0;    // EPLB: output slots at padOut / sizeof(float)
+    uint32_t dtypeOutElems = 0;  // EPLB: bf16 output slots at padDtypeOut / sizeof(Dtype)
 };
 
-#define SOFTMAX_TOPK_FUNC_DEFINE(dtype)                                                     \
-    extern "C" __global__ __aicore__ void softmax_topk_##dtype(                             \
-        GM_ADDR scores, GM_ADDR indices, GM_ADDR weightsMap, GM_ADDR routingMap,            \
-        uint32_t numTokens, uint32_t numRoutedExperts, uint32_t topK, bool normTopKProb)    \
-    {                                                                                       \
-        SoftmaxTopK<dtype> op;                                                              \
-        op.Init(scores, indices, weightsMap, routingMap, numTokens, numRoutedExperts, topK, \
-                normTopKProb);                                                              \
-        op.Run();                                                                           \
+#define SOFTMAX_TOPK_FUNC_DEFINE(dtype)                                                  \
+    extern "C" __global__ __aicore__ void softmax_topk_##dtype(                          \
+        GM_ADDR scores, GM_ADDR indices, GM_ADDR weightsMap, GM_ADDR routingMap,         \
+        GM_ADDR routingTable, uint32_t numTokens, uint32_t numRoutedExperts,             \
+        uint32_t numPhysicalExperts, uint32_t numRows, uint32_t topK, bool normTopKProb) \
+    {                                                                                    \
+        SoftmaxTopK<dtype> op;                                                           \
+        op.Init(scores, indices, weightsMap, routingMap, routingTable, numTokens,        \
+                numRoutedExperts, numPhysicalExperts, numRows, topK, normTopKProb);      \
+        op.Run();                                                                        \
     }
 #else
 #define SOFTMAX_TOPK_FUNC_DEFINE(dtype)                                                  \
     extern "C" __global__ __aicore__ void softmax_topk_##dtype(                          \
         GM_ADDR scores, GM_ADDR indices, GM_ADDR weightsMap, GM_ADDR routingMap,         \
-        uint32_t numTokens, uint32_t numRoutedExperts, uint32_t topK, bool normTopKProb) \
+        GM_ADDR routingTable, uint32_t numTokens, uint32_t numRoutedExperts,             \
+        uint32_t numPhysicalExperts, uint32_t numRows, uint32_t topK, bool normTopKProb) \
     {                                                                                    \
     }
 #endif

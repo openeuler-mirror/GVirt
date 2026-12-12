@@ -15,11 +15,13 @@ MoE token 重排（permutation）：按路由位图 `routing_map` 将每个 toke
 | counts | 输出 | [n_routed_experts, 1] | int32 | 每个专家收到的 token 数（host 侧取 `counts.shape[0]` 作 n_routed_experts，`csrc/op.cpp` 的 `XliteOpPermutation`，关键字 `counts.shape[0]`） |
 | scale_in | 输入（可选） | [num_tokens] | float32 | 逐 token 反量化 scale。提供时，每个 token 的 scale 搭带（piggyback）散射到与该 token 行相同的专家槽，使下游 `group_matmul_dequant` 拿到 bit-exact 的输入（逐 token 量化与行置换可交换）。BF16 路径传 `nullptr` |
 | scale_out | 输出（可选） | [max_expert_sorted] | float32 | 置换后的逐 token scale，与 `output` 行 1:1 对齐。提供 `scale_in` 时必须提供 |
+| expert_load | 输入输出（可选） | [n_routed_experts] | int32 | EPLB 负载录制视图（上游 `expert_load_view`，物理专家宽度，须与 `counts` 同长）。提供时，阶段 1 刚算完、还驻留 UB 的本块专家计数切片就地累加进 `expert_load[start..end)`：`expert_load[e] += counts[e] * record_flag`。各块专家切片互不相交，就地读改写无竞争；flag 在 device 端读取，捕获图内 launch 恰好在 controller 使能的步上录制。不提供则零开销跳过 |
+| record_flag | 输入（可选） | [1] | int32 / int8 | EPLB 共享 should-record 标志（上游 `should_record_tensor`；vLLM #37234 起为 0 维 bool 标量，前端以零拷贝 int8 view 绑定），0/1。kernel 单字节读取：int8/bool 原生覆盖，int32 0/1 取小端低字节。提供 `expert_load` 时必须提供 |
 | n_tokens / dim | 标量 | - | uint32_t | `in.shape[0]` / `in.shape[1]` |
 | max_expert_sorted | 标量 | - | uint32_t | `out.shape[0]`，即排序缓冲区容量，kernel 内 assert 总数不超过它（`csrc/kernels/permutation.cpp` 的 `permutation2`，关键字 `assert(sum <= max_expert_sorted)`） |
 | experts_start_idx / experts_end_idx | 标量 | - | uint32_t | 本卡（EP rank）负责的专家区间 [start, end)，区间外专家不计数、不搬数 |
 
-Python 调用方式（`tests/kernels/test_permutation.py` 中 `permutation(rt, x, routing_xlite, START, END, experts_sorted, unp_idx, experts_counts)` 调用）。
+Python 调用方式（`tests/kernels/test_permutation.py` 中 `permutation(rt, x, routing_xlite, START, END, experts_sorted, unp_idx, experts_counts)` 调用；EPLB 录制路径见 `tests/kernels/test_eplb_gate_topk.py` 的 record 用例，传 `expert_load`/`record_flag` 关键字参数）。
 
 ## 支持的数据类型
 
@@ -39,6 +41,7 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 - token 按 `TOKEN_TILE = 4096` 分块（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `#define TOKEN_TILE 4096`），每块把 routing 位图 tile 从 GM 搬到 UB（`routing`，约 `TOKEN_TILE * n_routed_experts / 8` 字节）。
 - 对本 block 负责的每个专家 e：标量扫描 tile 内所有 token，若位图命中则 `routing_count[i] = c[e]；c[e]++`（c 为该专家的 UB 计数器），随后把整段 `routing_count` 写到 `unp_idx[e, token_start : token_start+token_tile]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `routing_count[i] = c[curr_expert - local_start]`）。即 `[e, t]` 记录 token t 在专家 e 段内的相对行号。
 - 结束后把每个本地专家的计数 c 写到 GM 的 `counts[e]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `countsGm`、`DataCopyPad(countsGm[local_start]`）。
+- **EPLB 负载录制（融合进本阶段）**：提供 `expert_load` 时，紧随 counts 写出之后，本 block 把 `expert_load[local_start..local_end)` 切片经 `DataCopyPad` 读入 UB（MTE2→S EVENT_ID1 配对），S 管线按单字节读一次 device 端 `record_flag`（0/1；int8/bool 原生，int32 0/1 走小端低字节），就地累加 `load[i] += c[i] * flag` 后写回（S→MTE3 EVENT_ID1 配对，`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `expert_load != nullptr`）。因为 counts 本就驻留 UB，录制不增加 kernel launch、也不重读 counts；累加走 S 管线标量循环——切片仅 n/block_num（~2-40）个元素，低于向量化固定开销（掩码/跨管线可见性栅栏），且与 MTE3 搬出重叠；各块专家切片互不相交，就地读改写无竞争；末尾 `PipeBarrier<PIPE_ALL>` 在跨核同步前保证写回可见。DP>1 语义（有意为之，勿"修复"）：`ForwardMoEDispatch` 先 all-gather 门控输出，各 rank 对全量 DP token 做 permutation 但只录制本卡专家切片 —— EP all-reduce 使每个（token, expert）激活恰被求和一次，比上游文档中 naive all-to-all 的 dp_size 倍增语义更严格（精确）。
 
 ### 阶段 2：permutation2 —— 前缀和（仅 block 0，`csrc/kernels/permutation.cpp` 的 `permutation2`）
 
