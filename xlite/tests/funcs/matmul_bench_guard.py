@@ -2,9 +2,8 @@
 # Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
 """Value-guard regression test for the matmul_bench op (csrc/_C.cpp MatmulBench).
 
-MatmulBench returns `res / iterations` after its timing loop. Before the
-argument guard this had two failure modes, both demonstrated on the CANN
-simulator:
+MatmulBench returns `res / iterations` after its timing loop. Without the
+argument guard it has two failure modes:
 
   - iterations=0: integer division by zero raises SIGFPE and kills the whole
     process (shell status 136) — not a Python exception.
@@ -16,8 +15,6 @@ MatmulBench, before any tensor or device work, so every negative probe below
 must fail with a Python error naming the offending parameter and must not
 launch anything on the device (torch surfaces the C++ std::invalid_argument
 as ValueError; RuntimeError is accepted too, see the other negative probes).
-Until the guard lands, the first probe kills this test process with SIGFPE —
-a loud failure, not a silent one.
 
 Run on an NPU machine:
 

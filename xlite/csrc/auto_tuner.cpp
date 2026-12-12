@@ -94,20 +94,20 @@ static float CalcTileScore(std::vector<uint32_t> &cachedLens, std::vector<uint32
                            uint32_t headNumInGroup, uint32_t nKVHeads, uint32_t aicNum,
                            uint32_t tileSize)
 {
-    // 仅用于全decode场景，评分权重固定
+    // Decode-only heuristic; the scoring weights below are fixed.
     float kvScore = CalcKvRemainderScore(cachedLens, queryLens, tileSize);
     float taskScore = CalcTotalTaskNumRemainderScore(cachedLens, queryLens, headNumInGroup,
                                                      nKVHeads, aicNum, tileSize);
     float tileSizeScore = static_cast<float>(tileSize) / static_cast<float>(MAX_KV_TILE_SIZE);
 
-    // decode场景：KvScore权重0.7，taskScore权重0.2，TileSizeScore权重0.1
     return kvScore * 0.7f + taskScore * 0.2f + tileSizeScore * 0.1f;
 }
 
 uint32_t GetBestTileSizeByFitting(const std::vector<uint32_t> &cachedLens, size_t batch,
                                   uint32_t aicNum, uint32_t blockSize)
 {
-    // 单 batch 下，最优 tasks 与 cachedLen 开根号为正相关，用拟合的公式计算
+    // Single batch: the optimal task count scales with sqrt(cachedLen); use the fitted
+    // formula below.
     if (cachedLens.size() != batch || batch != 1) {
         throw std::runtime_error(std::string(__func__) + ":" + std::to_string(__LINE__) +
                                  ": invalid batch: " + std::to_string(batch) +
@@ -115,24 +115,19 @@ uint32_t GetBestTileSizeByFitting(const std::vector<uint32_t> &cachedLens, size_
     }
     double cachedLen = static_cast<double>(cachedLens[0]);
 
-    /*
-     * 拟合单 batch 最优 tasks 数量
-     * 拟合方式：单独运行 mla 算子，并用 msprof 采集算子耗时拆解，其中 8~128K 单轮下发均优于多轮任务
-     * 算子耗时大致以下内容：
-     * 1. scalar 每次执行均会有耗时，假设为固定值
-     * 2. cube 计算耗时在单轮内包括 QK、SM、SV 三个阶段，并行后计算、通信量均与 tile 正相关
-     * 3. vector 耗时主要在核间等待，假设与 taskNum 正相关
-     * 综上，latency = scalar_time + cube_time * kvTile + cachedLen / kvTile * vector_time
-     * 根据表达式可知，最优 taskNum 及最优 tile 与 cachedLen 呈正相关
-     */
+    // Fitted optimal task count: latency = scalar_time + cube_time * kvTile + (cachedLen /
+    // kvTile) * vector_time — scalar cost is fixed per launch, cube (QK/SM/SV) scales with
+    // the tile, vector cost is cross-core waiting ~ taskNum — measured via msprof on the
+    // standalone mla op (8..128K: single-round dispatch beats multi-round), so the optimal
+    // taskNum and tile grow with cachedLen.
     double bestTasks = std::round(1.5 * std::sqrt(cachedLen / 1024.0) + 3);
 
-    // tasks 尽量小于 aicNum 避免多轮开销
+    // Keep tasks <= aicNum to avoid multi-round dispatch overhead.
     uint32_t bestTasksInt = static_cast<uint32_t>(bestTasks);
     bestTasksInt = bestTasksInt > aicNum ? aicNum : bestTasksInt;
     bestTasksInt = bestTasksInt < 1 ? 1 : bestTasksInt;
 
-    // 选取小 tile 有利于避免 tile 内的浪费，并保证在界内 blockSize 对齐
+    // A small tile avoids intra-tile waste; round up to blockSize and clamp in range.
     uint32_t cachedLenInt = static_cast<uint32_t>(std::ceil(cachedLen));
     uint32_t tile = DIV_ROUND_UP(cachedLenInt, bestTasksInt);
     tile = ROUND_UP(tile, blockSize);
@@ -268,10 +263,9 @@ uint32_t PickMinBlockNum(uint32_t coreNum, uint64_t totalRows)
     return totalRows >= coreNum ? coreNum : static_cast<uint32_t>(totalRows);
 }
 
-// Mirror of the kernel's MapPosToKv causal-boundary mapping (indexer_topk.h):
-// token pos for compressRatio<=1 (inclusive of own position), last
-// completed-block index otherwise. Int32 math on purpose - the kernel
-// compares the same values.
+// Mirror of the kernel's MapPosToKv causal-boundary mapping (indexer_topk.h): token pos
+// for compressRatio<=1 (inclusive of own position), last completed-block index otherwise.
+// Int32 math on purpose — the kernel compares the same values.
 static int32_t MapPosToKv(int32_t pos, uint32_t compressRatio)
 {
     return compressRatio <= 1 ? pos : (pos + 1) / static_cast<int32_t>(compressRatio) - 1;
@@ -296,14 +290,11 @@ uint32_t PickIndexerQTile(const std::vector<uint32_t> &cachedLens,
             maxSparseQueryLen = std::max(maxSparseQueryLen, queryLen);
         }
     }
-    // Measured on 910B (interleaved same-window A/B, medians, vs the macro
-    // default 24): tile 17 gains 6.9% on mixed batches and 3.2% on chunked
-    // prefill (non-overlapping distributions), while 2048-row prefill is
-    // flat at tile 22 (-0.6%, within noise). >4096-row prefill prefers a
-    // large tile: 17 is 2.95% slower than even tile 25. The tile-flat tiers
-    // (decode-only, >4096) keep the macro default 24: tile 25 regressed
-    // 1.6-2.8% there (default work set, non-overlapping distributions), so
-    // the ceiling tier stays at the legacy default.
+    // Measured on 910B (interleaved same-window A/B, medians, vs macro default 24): tile
+    // 17 gains 6.9% on mixed batches and 3.2% on chunked prefill, while 2048-row prefill
+    // is flat at 22 (-0.6%, noise); >4096-row prefill prefers a large tile (17 is 2.95%
+    // slower than tile 25). Tile-flat tiers (decode-only, >4096) keep the macro default:
+    // tile 25 regressed 1.6-2.8% there.
     if (maxSparseQueryLen == 0 || maxSparseQueryLen > 4096) {
         return MAX_INDEXER_Q_TILE_LEN;
     }
@@ -314,10 +305,9 @@ uint8_t PickIndexerKvSplit(const std::vector<uint32_t> &cachedLens,
                            const std::vector<uint32_t> &queryLens, uint32_t blockNum, uint32_t topK,
                            uint32_t compressRatio, uint32_t queryTileSize)
 {
-    // The tile is caller input, so guard it here: 0 would stall the walk loop
-    // below (qOffset += 0) and wrap p0End; treat 0 as the compile-time default
-    // and clamp above the macro like the kernel's Init does, so the sparse-tile
-    // count always reflects the real task granularity.
+    // The tile is caller input: 0 would stall the walk loop below (qOffset += 0) and wrap
+    // p0End, so clamp it to the macro default like the kernel's Init, keeping the
+    // sparse-tile count at the real task granularity.
     if (queryTileSize == 0 || queryTileSize > MAX_INDEXER_Q_TILE_LEN) {
         queryTileSize = MAX_INDEXER_Q_TILE_LEN;
     }
@@ -371,17 +361,13 @@ bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQuer
                                     uint32_t maxCachedLen, uint32_t topkWidth, uint32_t nLocalHeads)
 {
     // Fused pays iff the effective walk c+q/2 clears L* = WALK_EQUIV*topk/nHeads
-    // (the walk length whose flash cost equals one topk materialization). See
-    // the cost-model derivation at the WALK_EQUIV macros in auto_tuner.h.
-    // Part-specific ratio (default/910B4 calibration anchors in
-    // auto_tuner.h). At the GLM calibration point (T=2048/H=8): the default
-    // L*=10240 -- 8k/16k single-step stays flash, 32k+ single-step and
-    // chunk-2+ go fused; 910B4 L*=19968 -- 8k/16k/32k single-step stays
-    // flash, 49k+ single-step and chunk-3+ go fused.
-    // nLocalHeads == 0 (nHeads == 0 with defTpSize > 0) would SIGFPE the host
-    // below; fail safe to the flash baseline instead. ForwardAttnMLAV2DsaCp
-    // rejects the config, but ForwardAttnMLACommonV2's divisibility check
-    // passes 0 % defTpSize == 0, so it can reach this predicate.
+    // (derivation and per-part calibration at the WALK_EQUIV macros in auto_tuner.h).
+    // At the GLM calibration point (T=2048/H=8): default L*=10240 — 8k/16k single-step
+    // stays flash, 32k+ single-step and chunk-2+ go fused; 910B4 L*=19968 — 8k/16k/32k
+    // single-step stays flash, 49k+ single-step and chunk-3+ go fused.
+    // nLocalHeads == 0 (nHeads == 0 with defTpSize > 0) would SIGFPE the host below; fail
+    // safe to the flash baseline — ForwardAttnMLACommonV2's divisibility check passes
+    // 0 % defTpSize == 0, so a 0-head config can reach this predicate.
     if (nLocalHeads == 0) {
         return false;
     }

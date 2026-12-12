@@ -325,10 +325,9 @@ def check_verify_span(runtime):
     span, rows, channels, dim = 3, 3, 192, 64
     starts = torch.tensor([0, span], dtype=torch.int32, device="npu")
     initial = torch.ones(1, dtype=torch.int32, device="npu")
-    # Widened [B, C=6] row: col 0 = read page, cols 1..2 = snapshot pages
-    # for span tokens 0..1 (the span-final token commits to the col-0 page,
-    # mirrored at col 3), col C-3 = conv page, cols C-2/C-1 = conv
-    # readRow/writeRows (unused by the SSM op, kept zero).
+    # Widened [B, C=6] row: col 0 = read page, cols 1..2 = snapshot pages for tokens
+    # 0..1 (the span-final token commits to col 0, mirrored at col 3), col C-3 = conv
+    # page, cols C-2/C-1 = conv readRow/writeRows (unused by the SSM op, kept zero).
     indices = torch.tensor([[3, 1, 2, 3, 0, 0]], dtype=torch.int32, device="npu")
     state = (torch.randn(5, 1, dim, dim) * 0.01).to("npu")
     before = state.cpu().clone()

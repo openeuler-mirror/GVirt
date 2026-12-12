@@ -7,15 +7,12 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // Capacity envelope (kernel_param.h MLA_CACHE_C8_MAX_LATENT_DIM /
-// MLA_C8_MAX_ROPE_DIM): the corner of the envelope must fit the ping-pong
-// layout below, or the host guard would admit a shape the device rejects
-// (the layout grows monotonically in both dims, so the corner bounds the
-// whole rectangle). The expression mirrors the off accumulation in
-// mla_cache_c8 exactly — per set: inputs/packed/x/quant-scratch rows, the
-// amax and factor repeats, the half staging row, each set end rounded up to
-// UB_BANKGROUP_ROW_SIZE — and is evaluated per arch (the C220 192KB UB is
-// the binding side; the entry is BF16-only, so sizeof(bfloat16_t) is the
-// dtype size).
+// MLA_C8_MAX_ROPE_DIM): the corner must fit the ping-pong layout below — the
+// layout grows monotonically in both dims, so the corner bounds the rectangle
+// and the host guard would otherwise admit a shape the device rejects. The
+// expression mirrors the off accumulation — per set: inputs/packed/x/quant-
+// scratch rows, the amax and factor repeats, the half staging row, each set
+// end rounded up to UB_BANKGROUP_ROW_SIZE (C220 192KB binds; BF16-only entry).
 static_assert(
     2 * ROUND_UP(
             ROUND_UP(MLA_CACHE_C8_MAX_LATENT_DIM * sizeof(bfloat16_t), VECTOR_REPEAT_BYTESIZE) +
@@ -89,9 +86,8 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
     float factorVal = 0.0f;
     if (amaxVal != 0.0f) {
         // Scalar lane-0 chain: pin the lane-0 window once (SetMask(1)) instead
-        // of the per-call count-mask dance. The vector Div/Muls stay - the
-        // npu_dynamic_block_quant reference matches vdiv's rounding bit for
-        // bit, a C++ scalar division does not.
+        // of the per-call count-mask dance. The vector Div/Muls stay — the
+        // npu_dynamic_block_quant reference matches vdiv's rounding bit for bit.
         SetMask(1);
         Duplicate<float, false>(factor, 1.0f, laneMask, (uint8_t)1, (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
@@ -142,11 +138,9 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     uint32_t xBufSize = ROUND_UP(latentDim * sizeof(float), UB_BUF_ALIGN_SIZE);
     uint32_t halfBufSize = ROUND_UP(latentDim * sizeof(half), UB_BUF_ALIGN_SIZE);
     constexpr uint32_t calcSize = ROUND_UP(groupSize * sizeof(float), UB_BUF_ALIGN_SIZE);
-    // Ping-pong UB windows (byte offsets from the window start) held as raw
-    // __ubuf__ pointers; the LocalTensor views over them are pinned at each use
-    // site (UbView) so the tensor positions stay compile-time. packed holds
-    // [latent int8 | pe Dtype | scale float]; peBuf/scale bind its interior slots.
-    // Element envelopes for the UbView bindings (debug-side tensor checks).
+    // Ping-pong UB windows (byte offsets from 0) held as raw __ubuf__ pointers;
+    // LocalTensor views are pinned at each use site (UbView) so the positions
+    // stay compile-time. packed holds [latent int8 | pe Dtype | scale float].
     uint32_t inputElems = inputSize / sizeof(Dtype);
     uint32_t packedElems = packedSize;  // int8: elements == bytes
     uint32_t xElems = xBufSize / sizeof(float);

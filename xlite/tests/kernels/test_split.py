@@ -44,10 +44,9 @@ SIZES_ELEMS_LIST = [
 LARGE_DTYPES = [torch.float16, torch.bfloat16]
 LARGE_SEG_ELEMS = [100_000, 1_000_000, 3_000_000]
 
-# minimax_m2 packedRecv: after AllGather, packedRecv = totalBytes * defDpSize.
-# With defDpSize packets, each packet =
-# [input m*3072*2 B, weights m*256*4 B, routing m*32 B].
-# Here m=32768 gives ~230 MB/packet; simulate defDpSize via num_packets.
+# minimax_m2 packedRecv: after AllGather, packedRecv = totalBytes * defDpSize; with
+# defDpSize packets, each packet = [input m*3072*2B, weights m*256*4B, routing m*32B].
+# m=32768 gives ~230 MB/packet; simulate defDpSize via num_packets.
 MINIMAX_M = 32768
 MINIMAX_CASES = [
     pytest.param(1, torch.bfloat16, id="n1-bfloat16"),

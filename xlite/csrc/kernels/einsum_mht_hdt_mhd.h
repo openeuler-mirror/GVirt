@@ -28,19 +28,17 @@ __aicore__ void einsum_mht_hdt_mhd(GM_ADDR mht, GM_ADDR hdt, GM_ADDR mhd, uint32
     int srcDStride = h * T;
     int dstDStride = h * D;
 
-    // All heads share the GEMM geometry, so TaskTilesInit runs once (head 0)
-    // and only the GM bases move per head via RebindGm.  With mLoop >= 2 and
-    // the whole K range fitting B's two L1 ping-pong slots (k = t <= 8 * k0,
-    // see Matmul::BWholeKResident), the tiles are ordered group-first (head
-    // -> nidx -> midx inner) and split into contiguous per-core chunks: each
-    // core then touches only ~2-3 heads instead of every head, so the B
-    // reloads that the residency tracker cannot dedup across (head, core)
-    // pairs shrink by ~blockNum.  A larger k recycles the B slots under the
-    // k ping-pong and the reuse decays to the last two windows, so it stays
-    // on the legacy round-robin path where chunking has no reload to save.
-    // A group cut by a chunk boundary is loaded by both cores (Matmul flags
-    // and trackers are per-core state).  mLoop == 1 (decode) keeps the legacy
-    // head-staggered split, with RebindGm as the per-head scalar hoist.
+    // All heads share the GEMM geometry: TaskTilesInit runs once (head 0) and
+    // the GM bases move per head via RebindGm. With mLoop >= 2 and the whole K
+    // range fitting B's two L1 ping-pong slots (k = t <= 8 * k0, see
+    // Matmul::BWholeKResident), tiles are ordered group-first (head -> nidx ->
+    // midx inner) and split into contiguous per-core chunks: each core touches
+    // only ~2-3 heads instead of every head, shrinking the B reloads the
+    // residency tracker cannot dedup across (head, core) pairs by ~blockNum. A
+    // larger k recycles the B slots (reuse decays to the last two windows), so
+    // it stays on the round-robin path where chunking has no reload to save. A
+    // group cut by a chunk boundary is loaded by both cores (flags/trackers
+    // are per-core). mLoop == 1 (decode) keeps the head-staggered split.
     int64_t tiles =
         matmul_op.TaskTilesInit(mht, hdt, mhd, nullptr, nullptr, m, d, t, srcDStride, dstDStride);
     if (matmul_op.MLoop() >= 2 && matmul_op.BWholeKResident(t)) {

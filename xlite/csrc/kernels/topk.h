@@ -26,7 +26,6 @@
 #include "kernel_operator.h"
 #include <limits>
 
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -67,9 +66,8 @@ public:
         uint32_t padDtype = ROUND_UP(topK, VECTOR_MAX_BYTESIZE / sizeof(Dtype)) * sizeof(Dtype);
         uint64_t off = 0;
         // Raw __ubuf__ members (baseline storage form): `off` byte addresses
-        // accumulate from 0; the views are pinned at each use site via UbView so
-        // the tensor position stays compile-time. The *Elems members carry the
-        // element counts for those bindings.
+        // accumulate from 0; views are pinned at each use site via UbView so
+        // the tensor position stays compile-time. *Elems carry the counts.
         this->padElems = pad / sizeof(float);
         this->topkBufElems = 4 * pad / sizeof(float);
         this->scratchElems = 2 * pad / sizeof(float);
@@ -276,23 +274,20 @@ public:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        // Tail window: write exactly the [tail, vbatch) lanes with the base kept
-        // on the vbatch boundary. A count-form write from buf[len] would use a
-        // non-32B-aligned base and fault (507035, device-verified on the len=1
-        // bf16 case), so the masked Level-0 form is mandatory here.
+        // Tail window: write exactly the [tail, vbatch) lanes with the base on
+        // the vbatch boundary; a count-form write from buf[len] would use a
+        // non-32B-aligned base and fault (507035), so the masked form is required.
         uint64_t tailMask[2] = {bottom, top};
         Duplicate(UbView(scoresDtypeUb, padElems)[(uint32_t)(chunk * vbatch)], min, tailMask, 1, 1,
                   8);
         // The masked window leaves tailMask in the register; restore the full
-        // window before the Level-0 call below (the old count form's dance used
-        // to reset the register implicitly; ConvertInput after PadInputs also
-        // reads the full window).
+        // window before the Level-0 call below (ConvertInput after PadInputs
+        // also reads the full window).
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
         // Remaining full vbatch windows up to CHUNK_SIZE: 256B-aligned base, so
-        // the count form's repeat x vbatch envelope converts to the Level-0 full
-        // mask form (reads the full window restored above; the entry pin itself
-        // was already overwritten by initTopk's even/odd windows).
+        // the repeat x vbatch envelope runs under the Level-0 full mask (the
+        // entry pin was already overwritten by initTopk's even/odd windows).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Duplicate<Dtype, false>(UbView(scoresDtypeUb, padElems)[(uint32_t)((chunk + 1) * vbatch)],
                                 min, fullMask, (uint8_t)repeat, (uint16_t)1, (uint8_t)8);
@@ -349,9 +344,8 @@ public:
         DumpBuffer((__ubuf__ uint32_t *)topkBufF32[current], "Result", 10, 2, 1, true);
 
         // Pattern 2 (odd lanes) extracts the index payload from the interleaved
-        // (value, index) pairs under the pinned full mask; the dense
-        // topK-element output envelope is unchanged on both fork paths (arch
-        // rationale in kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+        // (value, index) pairs under the pinned full mask (arch rationale in
+        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
 #if defined(__DAV_C220_VEC__)
         KmGatherMask(topkBufNext.ReinterpretCast<uint32_t>(),
                      topkBufCur.ReinterpretCast<uint32_t>(), (uint8_t)2,
@@ -379,14 +373,11 @@ private:
     __gm__ uint32_t *queryLensGm;
     __gm__ uint32_t *cachedLensGm;
 
-    // Raw UB slots (baseline storage form). The AscendC call surface goes
-    // through constant-position UbView bindings at the use sites: scoresInF32
-    // is the fp32 buffer (Sort32 src); scoresDtypeUb is the dtype staging slot
-    // (fp32: aliases scoresIn; bf16: the scoresInTmp slot); topkBufF32 is the
-    // interleaved value+index buffer pair (the uint32 index-payload view is
-    // derived at the call sites via ReinterpretCast); scratchUb is the sort
-    // workspace. The retained raw-pointer surface (DumpBuffer debugging and
-    // the S-pipe lens reads) consumes the raw members directly.
+    // Raw UB slots (baseline storage form); the AscendC call surface uses
+    // constant-position UbViews at the use sites, while DumpBuffer and the
+    // S-pipe lens reads consume the raw members. scoresDtypeUb aliases scoresIn
+    // for fp32 (consumed in place) and is the bf16 staging slot; topkBufF32
+    // holds interleaved value+index pairs; scratchUb is the sort workspace.
     __ubuf__ float *scoresInF32;
     __ubuf__ Dtype *scoresDtypeUb;
     __ubuf__ uint32_t *indicesInUb;

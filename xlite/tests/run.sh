@@ -18,26 +18,24 @@ export MASTER_PORT=${MASTER_PORT:-$((29600 + RANDOM % 399))}
 #   XLITE_DP_SIZE=<dp>   DP size (default 1 = pure TP)
 #   XLITE_ENABLE_GRAPH_COMM=<0|1>  1 = in-graph HCCL (ag/rs/ar; default unset = eager)
 #   MODEL=<func>         run.sh function; omit for the default sweep
-#   MAX_NEW_TOKENS, TEMPERATURE, RUN_MODE, FORWARD_BACKEND as before
+#   MAX_NEW_TOKENS, TEMPERATURE, RUN_MODE, FORWARD_BACKEND also apply
 # Example: XLITE_NPUS=0,1,...,15 XLITE_ENABLE_GRAPH_COMM=1 XLITE_DP_SIZE=2 \
 #          MAX_NEW_TOKENS=16 MODEL=run_deepseek_v3_w8a8 bash tests/run.sh /mnt/sdb/models
 #
 # DP layout: world_size = tp_size * dp_size; contiguous tp_size ranks form a TP
-# group, same tp_rank across groups form a DP group. Dense layers shard within
-# the TP group; MoE experts span the full world (moe_ep_size * moe_tp_size ==
-# world_size, keep config's moe_ep_size as-is). DP only changes XLITE_DP_SIZE.
-# Interactive mode rejects XLITE_DP_SIZE>1 (use single/bench).
+# group, same tp_rank across groups a DP group. Dense shards within TP; MoE
+# spans the full world (moe_ep*moe_tp == world_size). Interactive rejects DP>1.
 
-RUN_ARGS=(--config "$test_config_path") # 通用运行参数数组
+RUN_ARGS=(--config "$test_config_path")
 max_new_tokens=${MAX_NEW_TOKENS:-128}
 RUN_ARGS+=(--max-new-tokens "$max_new_tokens")
 temperature=${TEMPERATURE:-0.0}
 RUN_ARGS+=(--temperature "$temperature")
 
-# 交互模式配置开关，可选single/interactive/bench，默认为single
+# RUN_MODE selects single/interactive/bench (default single).
 run_mode=${RUN_MODE:-single}
 if [ "$run_mode" = "bench" ]; then
-    # bench模式不需要确定性环境变量
+    # bench mode skips the deterministic-HCCL env vars
     RUN_ARGS+=(--mode bench)
     bench_batch_size=${BENCH_BS:-16}
     bench_iters=${BENCH_IT:-4}
@@ -53,9 +51,8 @@ else
     export LCCL_DETERMINISTIC=true
     RUN_ARGS+=(--mode single)
     # DP>1 needs a multiple of dp_size IDENTICAL queries so every DP rank gets
-    # the same row count (uniform m for MoE AllGather/ReduceScatter); no rank
-    # gets an empty-query sentinel whose MoE forward would corrupt the real
-    # query via the DP AllGather. dp_size==1 keeps the original single query.
+    # the same row count (uniform m for MoE AllGather/ReduceScatter); an
+    # empty-query sentinel would corrupt the real queries via the DP AllGather.
     _dp_n=${XLITE_DP_SIZE:-1}
     if [ -n "${XLITE_INPUT_FILE:-}" ] && [ -f "${XLITE_INPUT_FILE}" ]; then
         # External multi-query input file (correctness multi-batch). Copy into the
@@ -263,9 +260,9 @@ function run_deepseek_v3_w8a8()
 
 function run_deepseek_v4_w8a8()
 {
-    # 层数 (离线 bench 可裁剪, 如 10 层只测性能); 默认 43 = 完整模型。
+    # layer count (offline bench may trim, e.g. 10 for perf-only); 43 = full model.
     local _n_layers=${XLITE_N_LAYERS:-43}
-    # checkpoint 目录名 (不同环境挂载名可能不同); 默认 DeepSeek-V4-Flash-w8a8-mtp。
+    # checkpoint dir name (mounts differ per environment); default DeepSeek-V4-Flash-w8a8-mtp.
     local _ckpt_dir=${XLITE_DEEPSEEK_V4_W8A8_CKPT:-DeepSeek-V4-Flash-w8a8-mtp}
     local _mb=${XLITE_MAX_BATCH_SIZE:-1}
     echo '{
@@ -316,23 +313,16 @@ function run_deepseek_v4_w8a8()
 
 function run_deepseek_v4_1_w8a8()
 {
-    # DeepSeek-V4.1-Flash (deepseek_v4_1): CxA attention + MoE + engram + MHC.
-    # 384 experts: 完整 40 层需 EP16; 8 卡场景裁层 (XLITE_N_LAYERS) + EP8
-    # (XLITE_MOE_EP_SIZE) 控制显存。裁层时 layer id 按 n_layers 过滤不越界
-    # (ModelArgs.__post_init__)。其余字段取 ModelArgs 默认值。
+    # DeepSeek-V4.1-Flash (deepseek_v4_1): CxA attention + MoE + engram + MHC;
+    # full 40 layers need EP16 — 8-card setups trim layers (XLITE_N_LAYERS) and
+    # EP (XLITE_MOE_EP_SIZE) to fit HBM; layer ids filter by n_layers.
     local _n_layers=${XLITE_N_LAYERS:-40}
     local _moe_ep_size=${XLITE_MOE_EP_SIZE:-16}
     local _ckpt_dir=${XLITE_DEEPSEEK_V4_1_W8A8_CKPT:-DeepSeek-V4.1-Flash-1017-w8a8}
     local _mb=${XLITE_MAX_BATCH_SIZE:-1}
-    # max_seq_len caps the C++ tensor pool (aclrtMalloc'd, sized to max_batch*
-    # max_seq_len) and the kvcache. The default 2048 is fine for gate_run's
-    # long-context loads, but the single-query correctness harness needs only
-    # prompt+max_new_tokens (~20) tokens; with TP8+DP2+EP16 the device is ~99%
-    # full (expandable_segments strands the freed expert-merge fragments), and
-    # the 2048-sized pool leaves <1 GiB free for HCCL's aclrtMalloc workspaces
-    # -> OOM (EL0019 / HcclResult:24) at the first collective. A smaller
-    # max_seq_len shrinks that pool, freeing device GM for HCCL. Default
-    # unchanged (2048) so gate_run / long-seq runs are unaffected.
+    # max_seq_len sizes the C++ tensor pool (aclrtMalloc, max_batch*max_seq_len) and
+    # the kvcache: under TP8+DP2+EP16 the device is ~99% full — a 2048 pool leaves
+    # <1 GiB for HCCL's workspaces (OOM at the first collective), so shrink it.
     local _msl=${XLITE_MAX_SEQ_LEN:-2048}
     echo '{
         "dtype": "bf16",
@@ -365,16 +355,13 @@ function run_glm4_moe()
 
 function run_glm4_moe_flash()
 {
-    # GLM-4.7-Flash has 20 attention heads: TP size (= XLITE_DEVS_PER_NODE unless
-    # XLITE_DP_SIZE splits it) must divide 20 (4 or 5 per rank on 4 davinci cards).
-    # MoE uses EP across the same world (64 experts / devs per rank), matching the
-    # deepseek_v3 run_* style. The old hardcoded moe_tp_size=16 could never work
-    # (20 % 16 != 0) and assumed a 16-card node.
+    # GLM-4.7-Flash has 20 attention heads: TP size (= XLITE_DEVS_PER_NODE, or
+    # split by XLITE_DP_SIZE) must divide 20 (4 or 5 per rank on 4 cards); MoE
+    # uses EP across the same world.
     local devs=${XLITE_DEVS_PER_NODE:-4}
     # Path must be container-visible: the podman mount maps
     # /mnt/nvme1/home/kylin/GVirt_test -> /workspace/GVirt_test, so the host
-    # path does NOT exist inside the container (prepare_hf_model_weights would
-    # then treat it as an HF repo id and fail with HFValidationError).
+    # path does not exist inside the container.
     local glm47_flash_ckpt=${GLM47_FLASH_CKPT:-/workspace/GVirt_test/models/GLM-4.7-Flash}
     echo "{
         \"moe_ep_size\": $devs,
@@ -390,11 +377,9 @@ function run_glm4_moe_flash()
 function run_glm4_moe_flash_w8a8moe()
 {
     # Mixed quantization: routed experts W8A8_DYNAMIC int8, attention/dense/shared
-    # bf16. Produce the checkpoint first from a bf16 GLM-4.7-Flash:
-    #   python xlite/tools/quantize_moe_w8a8.py \
-    #       --input  <GLM-4.7-Flash dir> --output <out dir>
-    # then point GLM47_FLASH_W8A8MOE_CKPT at <out dir> (container-visible path,
-    # same mount caveat as run_glm4_moe_flash above).
+    # bf16. Produce with xlite/tools/quantize_moe_w8a8.py --input <bf16 GLM-4.7-Flash
+    # dir> --output <dir>; point GLM47_FLASH_W8A8MOE_CKPT at it (same mount caveat
+    # as run_glm4_moe_flash).
     local devs=${XLITE_DEVS_PER_NODE:-4}
     local glm47_flash_w8a8moe_ckpt=${GLM47_FLASH_W8A8MOE_CKPT:-/workspace/GVirt_test/models/GLM-4.7-Flash-w8a8-moe}
     echo "{
@@ -411,16 +396,11 @@ function run_glm4_moe_flash_w8a8moe()
 
 function run_glm4_moe_flash_a2a()
 {
-    # MoE AllToAll on GLM-4.7-Flash, 4 devs. XLITE_DP_SIZE=2 (set at
-    # invocation; there is no in-function default) runs TP2+DP2+EP4: the
-    # commOptimize row-sliced combo (DP>1 && TP>1 && EP>1
-    # + AllToAll) that needs shared experts on every TP rank — before that fix
-    # it deadlocked at the first decode step and non-zero TP ranks silently
-    # lost the shared contribution. XLITE_DP_SIZE=4 covers the TP1+DP4
-    # regression layout. DP must be set at invocation: run.sh reads it at
-    # startup to replicate the single-mode queries per DP rank:
-    #   XLITE_NPUS=0,1,2,3 XLITE_DP_SIZE=2 MODEL=run_glm4_moe_flash_a2a \
-    #       bash tests/run.sh
+    # MoE AllToAll on GLM-4.7-Flash, 4 devs. XLITE_DP_SIZE=2 (set at invocation,
+    # no in-function default) runs TP2+DP2+EP4, the row-sliced combo that needs
+    # shared experts on every TP rank; XLITE_DP_SIZE=4 covers the TP1+DP4 layout.
+    # run.sh reads XLITE_DP_SIZE at startup to replicate queries per DP rank:
+    #   XLITE_NPUS=0,1,2,3 XLITE_DP_SIZE=2 MODEL=run_glm4_moe_flash_a2a bash tests/run.sh
     # Regression reference without AllToAll: XLITE_DP_SIZE=2 MODEL=run_glm4_moe_flash.
     if [ "${XLITE_DP_SIZE:-1}" -le 1 ]; then
         echo "run_glm4_moe_flash_a2a: set XLITE_DP_SIZE=2 (TP2+DP2+EP4) or 4 (TP1+DP4); running TP${XLITE_DEVS_PER_NODE:-4}+DP1 + AllToAll instead" >&2
@@ -522,11 +502,11 @@ function run_glm5()
 
 function run_glm5_w8a8()
 {
-    # 层数 (离线 bench 可裁剪, 如 8 层只测性能); 默认 78 = 完整模型。
+    # layer count (offline bench may trim, e.g. 8 for perf-only); 78 = full model.
     local _n_layers=${XLITE_N_LAYERS:-78}
-    # moe_ep_size 须等于卡数; 默认 16, 离线 8 卡场景设 8。
+    # moe_ep_size must equal the card count; 16 default, 8 for offline 8-card runs.
     local _moe_ep_size=${XLITE_MOE_EP_SIZE:-16}
-    # checkpoint 目录名 (不同环境挂载名可能不同); 默认 GLM-5-w8a8。
+    # checkpoint dir name (mounts differ per environment); default GLM-5-w8a8.
     local _ckpt_dir=${XLITE_GLM5_W8A8_CKPT:-GLM-5-w8a8}
     echo '{
         "vocab_size": 154880,
@@ -621,15 +601,15 @@ function run_glm5_w4a8()
 
 function run_glm53_flash_w8a8()
 {
-    # GLM-5.3-Flash (glm5_next): 混合 MHC + 线性注意力(KDA) + 稀疏 MLA + MoE。
-    # 层数默认 45 (不含 MTP 层 45); 离线 bench 可裁剪。
+    # GLM-5.3-Flash (glm5_next): hybrid MHC + linear attention (KDA) + sparse MLA + MoE.
+    # 45 layers default (MTP layer 45 excluded); offline bench may trim.
     local _n_layers=${XLITE_N_LAYERS:-45}
-    # moe_ep_size 须等于卡数; 默认 16, 离线 8 卡场景设 8。
+    # moe_ep_size must equal the card count; 16 default, 8 for offline 8-card runs.
     local _moe_ep_size=${XLITE_MOE_EP_SIZE:-16}
-    # checkpoint 目录名 (不同环境挂载名可能不同); 默认 GLM-5.3-Flash-w8a8。
+    # checkpoint dir name (mounts differ per environment); default GLM-5.3-Flash-w8a8.
     local _ckpt_dir=${XLITE_GLM53_FLASH_W8A8_CKPT:-GLM-5.3-Flash-w8a8}
-    # 贪心解码 (temp=0, 走 run.sh 全局 RUN_ARGS)。KDA 递推状态用 fp32 维护
-    # (见 glm5_next.py LinearAttention)，贪心下不再陷入重复循环。
+    # Greedy decoding (temp=0, via run.sh global RUN_ARGS); fp32 KDA recurrent state
+    # (glm5_next.py LinearAttention) keeps greedy from falling into repetition loops.
     echo '{
         "vocab_size": 154880,
         "dim": 4096,
@@ -834,20 +814,12 @@ function run_qwen3_5_moe_122B()
 model_func=${MODEL:-}
 
 if [ -n "$model_func" ]; then
-    # 仅运行指定模型
     $model_func
 else
-    # 默认运行所有模型
     run_llama_7B
     run_llama_13B
-    #run_llama_34B
-
-    #run_qwen2.5_0.5B
-    #run_qwen2_32B
     run_qwen3_32B
     run_qwen3_moe_30B
-    #run_qwen3_5_0.8B
-    #run_qwen3_5_moe_35B
 
     npu_count=$(python -c "import torch; print(torch.npu.device_count())")
     if [ $npu_count -ge 16 ]; then
@@ -857,15 +829,9 @@ else
         run_glm5_w4a8
         run_glm53_flash_w8a8
         run_minimax_m2
-        #run_qwen3_5_moe_122B
     fi
-
-    # bf16 need 32 NPUs
-    #run_deepseek_v32
-    #run_glm5
 fi
 
-# 清理默认输入文件（如果存在）
 if [ -f "$test_input_path" ]; then
     rm $test_input_path
 fi

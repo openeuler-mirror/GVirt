@@ -49,17 +49,11 @@ using namespace AscendC;
 #define UB_BANKGROUP_SIZE 131072   // 128 KB
 #define UB_BANK_CONFLICT_OFFSET 0  // UB_BANKGROUP_ROW_SIZE == VECTOR_REPEAT_BYTESIZE
 #endif
-// Top-of-UB headroom. GatherMask forms that reach above src0:
-// dav_c220's derived dummy src1 (src0 + ONE_REPEAT_BYTE_SIZE * sizeof(T), +4KB
-// for u32) tripped the 507035 address check once it left UB, and dav_3510's
-// software squeeze borrows the top-32B temporary buffer; pattern-form src0
-// windows must stay at or below UB_SIZE - UB_GATHERMASK_GUARD (top-down
-// layouts grow from it). The call sites bind src1 explicitly on dav_c220
-// (deprecated 1:1 form, no derived pointer), and dav_c310's
-// KmGatherMaskDintlv went back to the pattern form (the DINTLV path has no
-// dav-c310-vec lowering), whose count-mode squeeze borrows the
-// top-32B temporary buffer - so the band is live headroom on dav_c310 again;
-// on dav_c220 it only keeps buffer addresses unchanged.
+// Top-of-UB headroom: dav_c220's derived dummy src1 (src0 + ONE_REPEAT_BYTE_SIZE *
+// sizeof(T)) tripped the 507035 address check once it left UB, and dav_c310's software
+// squeeze borrows the top-32B temporary buffer — pattern-form src0 windows must stay at
+// or below UB_SIZE - UB_GATHERMASK_GUARD (top-down layouts grow from it). On dav_c220
+// the call sites bind src1 explicitly, so the band only keeps addresses unchanged.
 #define UB_GATHERMASK_GUARD 4096
 #define PINGPONG_BUF_NUM 2
 // L1 -> C2 (BiasTable) DataCopy blockLen unit, in bytes. 3510 halves the unit
@@ -83,17 +77,10 @@ using namespace AscendC;
 
 #define GetDTypeBits(Dtype) (std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS))
 
-// PipeBarrier for pipes that only exist on the A5 (dav-c310) cube core: the
-// M (Mmad), MTE1 (L1->L0 load) and FIX (fixpipe) pipes. A5 splits the AI core
-// into a cube core (AIC: S/MTE1/MTE2/FIX/M) and a vector core (AIV: S/V/
-// MTE2/MTE3), and every kernel TU is compiled for both channels; the vec
-// channel's pipe_barrier builtin only accepts MTE2/MTE3/ALL (range [4, 6]) and
-// rejects the cube-only pipes. Gate the barrier to the AIC: on the cube core —
-// the only core where Mmad / fixpipe code runs — the barrier is emitted and
-// executes exactly like the 910B one (BAR.M / BAR.F), while the vec-channel
-// compilation drops the call at compile time (g_coreType is constexpr per
-// channel). Same idiom as CANN's own dav_3510 PipeBarrierImpl specialization
-// (if ASCEND_IS_AIC { pipe_barrier(pipe); }).
+// PipeBarrier for cube-core-only pipes (M/MTE1/FIX): A5's vec channel rejects them
+// (pipe_barrier accepts only MTE2/MTE3/ALL), so gate to the AIC where Mmad/fixpipe
+// code actually runs; the vec-channel compilation drops the call (g_coreType is
+// constexpr). Same idiom as CANN's own dav_3510 PipeBarrierImpl.
 template <pipe_t pipe>
 __aicore__ inline void AicPipeBarrier()
 {
@@ -126,22 +113,13 @@ __aicore__ inline void CopyGmToL1Nd2Nz(const LocalTensor<Dtype> &dst,
     }
 }
 
-// DataCopyParams fields for GM->L1 are counted in 32-byte blocks, not elements:
-// a burst of `nValue` blocks is `nValue * 32B`, the per-burst GM pitch is
-// `nStride` blocks (`srcGap = nStride - nValue`), and the L1 destination
-// advances `nValue` blocks per burst (dstGap = 0, k-block rows contiguous).
-// The block counts coincide numerically with the element counts the callers
-// pass, for every dtype: one burst is one k-block row, i.e. kBlockSize k rows
-// of nValue elements, and kBlockSize is exactly the element count of a 32B
-// block (32*8/dtypeBits), so a burst is nValue blocks and the row pitch is
-// nStride blocks. srcGap is uint16_t, so a row pitch above 65535 blocks
-// (n > 65535 + nValue elements, e.g. a large-vocab lm_head with n = 151936,
-// or n = 65552 on a 16-wide tail tile) wraps around and the copy silently
-// reads the wrong rows. In that case issue one burst per row instead: each
-// row's GM source address is computed at full width in elements (one 32B
-// block is 32*8/dtypeBits elements, the quantity the callers name kBlockSize),
-// and the L1 row pitch is the burst length, so the L0B load path is
-// unaffected.
+// DataCopyParams for GM->L1 counts in 32-byte blocks: a burst of nValue blocks is
+// nValue*32B, the GM pitch is nStride blocks (srcGap = nStride - nValue), the L1 side
+// advances nValue blocks (dstGap 0). The block counts coincide with the element counts
+// callers pass (kBlockSize = 32*8/dtypeBits elements = one 32B block). srcGap is
+// uint16_t: a row pitch above 65535 blocks (large-vocab lm_head n = 151936) wraps and
+// silently reads wrong rows — then issue one burst per row instead (full-width element
+// addresses; the L0B load path is unaffected).
 template <typename Dtype>
 __aicore__ inline void CopyGmToL1(const LocalTensor<Dtype> &dst, const GlobalTensor<Dtype> &src,
                                   int nValue, int kBlockNum, int nStride)
@@ -365,13 +343,11 @@ inline __aicore__ void DataCacheCleanAndInvalid(__gm__ void *__restrict__ gm)
     __asm__ __volatile__("");
 }
 
-// Views are defined unguarded so both the vector (VEC) and cube (CUBE/AIC)
-// passes see them: MIX kernels' Init/RunAic also compile on the cube side and
-// bind raw GM members through GmView.
-// LocalTensor view over a member-held __ubuf__ pointer: constant position,
-// runtime address. A tensor object stored as a class member would turn the
-// position into a runtime load, which keeps the DataCopy/GetValue wrappers'
-// position dispatch alive and arms --cce-auto-sync around every call.
+// Views are unguarded so the VEC and CUBE passes both see them (MIX kernels' RunAic
+// binds raw GM members through GmView). LocalTensor view over a member __ubuf__
+// pointer: constant position, runtime address — a member tensor object would turn the
+// position into a runtime load, keeping the wrappers' position dispatch alive and
+// arming --cce-auto-sync around every call.
 template <typename T>
 __aicore__ inline LocalTensor<T> UbView(__ubuf__ T *ubPtr, uint32_t elemCount)
 {
@@ -391,20 +367,13 @@ __aicore__ inline GlobalTensor<T> GmView(__gm__ T *gmPtr)
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #if defined(__DAV_C220_VEC__)
-// dav_c220 GatherMask, deprecated 1:1 immediate form (the ONLY in-tree caller
-// of it): the impl emits the bare vreducev2 with zero mask side effects and
-// takes its window from the ambient mask register, so the caller pins the
-// window (SetMask) first. src1 is never dereferenced at pattern 1/2 but its
-// address is formed, so it binds the same-address view of src0 here - never
-// the 4-arg overload, whose derived nullsrc1 = src0 + ONE_REPEAT_BYTE_SIZE *
-// sizeof(T) (+4KB for u32) reads outside the src0 buffer (deterministic 507035
-// vector-core crash, device-proven on an earlier migration attempt). The
-// non-deprecated immediate form is deliberately avoided: it wraps vreducev2 in
-// the count-mask
-// dance (SetMaskCount + set_vector_mask(0, mask) + trailing SetMaskNorm) and
-// leaves the (0, mask) residue for every call. The [[deprecated]] attribute is
-// silenced once here; the form is retained on purpose and will be removed only
-// with the deprecation itself.
+// dav_c220 GatherMask, deprecated 1:1 immediate form (only in-tree caller): emits the
+// bare vreducev2 with zero mask side effects, taking its window from the ambient mask
+// register — the caller pins it (SetMask) first. src1 is never dereferenced but its
+// address is formed, so bind the same-address view of src0 — never the 4-arg overload,
+// whose derived nullsrc1 reads outside src0 (deterministic 507035 crash). The
+// non-deprecated immediate form is avoided: it leaves the (0, mask) residue per call.
+// Retained on purpose; removed only with the deprecation itself.
 template <typename T>
 __aicore__ inline void KmGatherMask(const LocalTensor<T> &dst, const LocalTensor<T> &src0,
                                     const uint8_t pattern, const GatherMaskParams &params)
@@ -417,35 +386,18 @@ __aicore__ inline void KmGatherMask(const LocalTensor<T> &dst, const LocalTensor
 #endif  // __DAV_C220_VEC__
 
 #if defined(__DAV_C310_VEC__)
-// dav_c310 (dav_3510) replacement for the GatherMask pattern 1/2 de-interleave.
-// The vlds DIST_DINTLV_B32 / Reg::DeInterleave path this helper originally used
-// has no lowering in the dav-c310-vec backend of current CANN (both are dav_3510
-// backend intrinsics rejected at codegen), so de-interleave through the
-// non-deprecated AscendC GatherMask pattern form instead: on this target its
-// GatherMaskCal is a software squeeze implementing the same legacy
-// patternMode 1/2. Geometry is the pre-fork call-site geometry:
-// src0BlockStride=1, repeatTimes = repeatRegs, src0RepeatStride=8 (one 256B
-// register window per repeat, 8 x 32B blocks), count = VECTOR_MAX_NUM_OF_FP32.
-// Each output stream lands densely at
-// dst[0 .. 32 * repeatRegs) exactly like the vreducev2 squeeze.
-// The count form (reduceMode=true) is device-verified; do NOT switch to the
-// bit form (reduceMode=false): its GatherMaskSqueezeNormalTmpBuffer sequence
-// (in-place MaskAnd + POST_MODE_UPDATE LoadAlign) raises "The scalar
-// instruction is abnormal" on A5 (Ascend950PR) hardware, while the Reduce
-// TmpBuffer sequence (separate executeMask + explicit addresses) runs clean.
-// Both branches compile into .text on the current toolchain (the reduceMode
-// fork stays a runtime branch through the inline chain), so a .text census
-// cannot distinguish them - only the device can. The count-mode squeeze
-// leaves the (0, count) residue in the mask register and borrows the top-32B
-// temporary buffer above self-managed UB layouts - the UB_GATHERMASK_GUARD
-// band every caller asserts below already covers that buffer. The trailing
-// full-mask restore keeps the helper's mask-register contract: every call
-// site enters with the full mask pinned (the SetMask windows live in the
-// c220 branches) and the DINTLV form this helper replaced never touched the
-// register, so downstream Level-0 isSetMask=false consumers keep reading the
-// full mask. kStoreEven/kStoreOdd pick which stream is stored (pass nullptr
-// for the discarded side). u32 only: every call site gathers fp32 bit
-// patterns through a u32 view, matching the B32 (4-byte) interleave unit.
+// dav_c310 replacement for the GatherMask pattern 1/2 de-interleave: the vlds
+// DIST_DINTLV_B32 path has no dav-c310-vec lowering, so de-interleave through the
+// non-deprecated GatherMask pattern form (on this target a software squeeze of the
+// same legacy patternMode 1/2). Geometry is the pre-fork call-site geometry
+// (src0BlockStride=1, repeatTimes=repeatRegs, src0RepeatStride=8, count =
+// VECTOR_MAX_NUM_OF_FP32); each output stream lands densely at dst[0..32*repeatRegs).
+// The count form (reduceMode=true) is device-verified; the bit form raises "scalar
+// instruction is abnormal" on A5 — a .text census cannot distinguish the branches,
+// only the device can. The count-mode squeeze leaves the (0, count) residue and
+// borrows the top-32B temporary buffer (covered by UB_GATHERMASK_GUARD); the trailing
+// full-mask restore keeps every call site's pinned full-mask contract. kStoreEven/
+// kStoreOdd pick the stored stream (nullptr discards). u32 only (B32 interleave unit).
 template <bool kStoreEven, bool kStoreOdd>
 __aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ uint32_t *dstOdd,
                                           __ubuf__ uint32_t *src, uint16_t repeatRegs)
@@ -467,20 +419,13 @@ __aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ u
 }
 #endif  // __DAV_C310_VEC__
 
-// Mask-register state helpers below program the same set_vector_mask register
-// through the public AscendC state API (basic_api/kernel_common.h:
-// SetVectorMask<T>(high, low) / ResetMask() / SetMaskNorm()); callers still
-// consume the register through Level-0 isSetMask=false calls, and on dav_c220
-// through the deprecated GatherMask 1:1 form, whose bare vreducev2 reads the
-// ambient register as its window and leaves it untouched (zero side effects -
-// the pinned window before the call doubles as the state for whatever
-// follows). dav_c310's KmGatherMaskDintlv is the exception: its count-mode
-// squeeze leaves the (0, count) residue, and the helper's trailing
-// full-mask + norm restore returns the register to the caller's pinned
-// state - that restore is load-bearing, not redundant.
-// The 1-arg SetVectorMask<T>(len) public form is NOT used: it special-cases
-// len==typeLen/len>=128 into a full mask (AscendCUtils::SetMask), which
-// differs from this pure bit-mask computation.
+// Mask-register state helpers program set_vector_mask through the public AscendC
+// API (SetVectorMask<T>(high, low) / ResetMask / SetMaskNorm); callers consume the
+// register via Level-0 isSetMask=false calls and the deprecated GatherMask 1:1 form
+// (zero side effects). KmGatherMaskDintlv is the exception: its count-mode squeeze
+// leaves the (0, count) residue, and its trailing full-mask+norm restore is
+// load-bearing. The 1-arg SetVectorMask<T>(len) form is NOT used — it special-cases
+// len>=128 into a full mask, unlike this pure bit-mask computation.
 
 // make sure that: len != 0
 inline __aicore__ void SetMask(int32_t len)
@@ -526,22 +471,12 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
     SetVectorMask<uint8_t>(0, mask);
 }
 
-// The tree-reduction helpers below exist in two coexisting signatures per
-// entry point: the raw __ubuf__ pointer overloads (a6d signature) build the
-// entry views once per call (UbView: constant position, runtime address),
-// and the LocalTensor overloads (39c5e674 signature) instead take the
-// caller-held views -- the softmax hot loops call the latter (see the
-// LocalTensor-family note above the V1 overloads for the frequency
-// contract). Apart from the entry construction and the trailing-chunk
-// origin comparison (orgSrc view vs raw pointer) the bodies are identical,
-// and issue AscendC calls internally: single vcmax/vcadd ->
-// WholeReduceMax/WholeReduceSum, per-level vmax/vadd -> Level-0 Max/Add, tail
-// padding vector_dup -> Level-0 Duplicate, tail copy_ubuf_to_ubuf ->
-// DataCopy. Every call passes isSetMask=false so the bare instruction runs
-// under the mask register exactly like the CCE original; the explicit windows
-// program the same register values through the exported SetMask helpers /
-// public SetMaskNorm()/ResetMask(). The tree structure (levels, chunking,
-// iteration order) and all stride/mask arguments are unchanged.
+// Tree-reduction helpers exist in two signatures per entry point: raw __ubuf__
+// pointer overloads (build entry views per call) and LocalTensor overloads (take
+// caller-held views; the softmax hot loops call these — see the LocalTensor-family
+// note). Bodies are identical apart from entry construction; every call passes
+// isSetMask=false so the bare instruction runs under the mask register like the CCE
+// original. Tree structure and stride/mask arguments are unchanged.
 template <typename Dtype>
 __inline__ __aicore__ void ReduceMaxV3(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
                                        uint32_t dim)
@@ -1114,15 +1049,11 @@ __inline__ __aicore__ void ReduceSumV2(__ubuf__ Dtype *dst, __ubuf__ Dtype *src,
     WholeReduceSum<Dtype, false>(dstV, cur, fullMask, 1, 1, 1, 8);
 }
 
-// LocalTensor-parameter overloads of the tree-reduction family. The softmax
-// hot loops call these many times per chunk/row; passing the caller-held view
-// (built once outside the loop) keeps the tensor object a single SSA value for
-// the whole loop body. Routing those calls through the raw-pointer form makes
-// every call rebuild the entry views, and under --cce-auto-sync each rebuild
-// arms extra sync words on the scalar pipe (measured +6.4% aiv_scalar on
-// mla_v2 prefill, +3.5% wall on the 8192-token prefill bench). Callers outside
-// the softmax loops (norm/indexer_topk/topk/quant/...) stay on the raw-pointer
-// form, which is neutral there.
+// LocalTensor overloads of the tree-reduction family: passing the caller-held view
+// keeps the tensor a single SSA value across the softmax hot loop; the raw-pointer
+// form rebuilds entry views per call, and under --cce-auto-sync each rebuild arms
+// extra scalar-pipe sync words (measured +6.4% aiv_scalar on mla_v2 prefill). Callers
+// outside the softmax loops stay on the raw-pointer form (neutral there).
 template <typename Dtype>
 __inline__ __aicore__ void ReduceMax(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
                                      uint32_t dim)
@@ -1395,11 +1326,9 @@ __inline__ __aicore__ void MrgSort(__ubuf__ float *sort0, __ubuf__ float *sort1,
         uint64_t topLen = MIN(lenPerRepeat, topK);
         if (fullRepeat > 0) {
             uint64_t stride = fullRepeat * lenPerRepeat * 2;
-            // vmrgsort4 -> 6-param AscendC MrgSort (topk.h precedent): the impl
-            // packs the same config (repeat[7:0] | validBit[11:8]) and per-16-bit
-            // element lengths and lowers to the same vmrgsort4 primitive.
-            // vmrgsort4 reads four consecutive srcs from addrs[0]; keep all four
-            // lens equal (trim to topLen only when fullRepeat==1).
+            // vmrgsort4 -> 6-param AscendC MrgSort (topk.h precedent): same config and
+            // per-16-bit lengths, same primitive. vmrgsort4 reads four consecutive srcs;
+            // keep all four lens equal (trim to topLen only when fullRepeat==1).
             uint64_t firstLen = fullRepeat > 1 ? lenPerRepeat : topLen;
             MrgSortSrcList<float> srcList(UbView<float>(srcAddr, sortLen0),
                                           UbView<float>(srcAddr + stride, sortLen0),
@@ -1492,13 +1421,10 @@ inline __aicore__ int bitmapTest(__ubuf__ uint64_t *addr, uint32_t id)
     return ((*p) & (1ULL << (id % BITS_PER_DWORD))) ? 1 : 0;
 }
 
-// Byte-granular GM<->UB staging with automatic alignment handling: 32B
-// multiples go through the block-count DataCopy, everything else through
-// DataCopyPad, which selects the byte-granular align primitive by
-// sizeof(DstT) (1-byte -> b8, 2-byte -> b16, 4-byte -> b32). DstT and SrcT can
-// differ (raw bytes unchanged, e.g. a float window over uint32_t sort
-// buffers); the DataCopy forms below take same-dtype operands, so the
-// mixed-dtype case rebinds the other side as DstT.
+// Byte-granular GM<->UB staging: 32B multiples go through the block-count DataCopy,
+// everything else through DataCopyPad (align primitive picked by sizeof(DstT)).
+// DstT/SrcT can differ (raw bytes unchanged); the DataCopy forms take same-dtype
+// operands, so the mixed-dtype case rebinds the other side.
 template <typename DstT, typename SrcT = DstT>
 __aicore__ inline void CopyGmToUbufAligned(const LocalTensor<DstT> &dst,
                                            const GlobalTensor<SrcT> &src, uint32_t byteSize)
@@ -1543,13 +1469,10 @@ __aicore__ inline void CopyUbufToGmAligned(const GlobalTensor<DstT> &dst,
     }
 }
 
-// Up/down-cast helpers between fp32 and fp16/bf16 rows. Every Cast runs with
-// isSetMask=false so the bare vconv keeps reading the caller's mask register
-// (indexer_prepare_c8 calls ConvertInput inside a raw SetMask(count) window);
-// the tail window programs the same register values through the exported
-// SetMask plus the public ResetMask. One unconditional Cast covers fp16 and
-// bf16: CAST_NONE and CAST_RINT are the same round-to-nearest-even for these
-// conversions. Any other Dtype instantiates to a no-op.
+// Up/down-cast helpers between fp32 and fp16/bf16 rows. Every Cast runs
+// isSetMask=false so the bare vconv keeps the caller's mask register (the tail window
+// programs the same values via SetMask/ResetMask). One Cast covers fp16 and bf16:
+// CAST_NONE and CAST_RINT are the same round-to-nearest-even here.
 template <typename Dtype>
 __aicore__ inline void ConvertInput(const LocalTensor<float> &dst, const LocalTensor<Dtype> &src,
                                     uint16_t fullRepeat, uint16_t tailLen = 0)
@@ -1574,13 +1497,10 @@ __aicore__ inline void ConvertOutput(const LocalTensor<Dtype> &dst, const LocalT
                                      uint16_t fullRepeat, uint16_t tailLen = 0)
 {
     if constexpr (std::is_same_v<Dtype, float16_t> || std::is_same_v<Dtype, bfloat16_t>) {
-        // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for lossy
-        // conversions (CANN RoundMode doc), but dav_c220 implements the CAST_NONE
-        // spelling only for the f32->f16 pair: the f32->bf16 pair has no CAST_NONE
-        // case and the impl falls through an unsupported-mode debug assert without
-        // emitting an instruction (device-verified: the bf16 destination keeps its
-        // previous bytes). Pick the spelling the arch implements per dtype; both
-        // lower to the same rounding on dav_c220.
+        // CAST_NONE and CAST_RINT are the same round-to-nearest-even for lossy
+        // conversions, but dav_c220 implements CAST_NONE only for f32->f16: f32->bf16
+        // falls through an unsupported-mode assert without emitting an instruction
+        // (device-verified). Pick the spelling the arch implements per dtype.
         constexpr RoundMode kRound =
             std::is_same<Dtype, float16_t>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -1637,33 +1557,17 @@ inline __aicore__ uint32_t GetOptimalM0(int queryLen, int cachedLen)
 }
 
 /*
- * Fit the adaptive cube M0 returned by GetOptimalM0 to the head count.
- *
- * attention/mla_v2/cxa tile the query dimension as `queryTileSize = m0 / nHeads`, and
- * one tile then occupies `mSize = queryTaskLen * nHeads` cube M rows. Every L1/L0 A
- * buffer is sized for XLITE_MAX_M0 rows (MlaAicHelper::Init's static layout)
- * and so is the per-core qk GM workspace (ForwardAttnMLAV2's qk allocation),
- * while RunAivSoftmax parks its max/sum scratch at qk rows [m0, m0 + 4)
- * (RunAivSoftmax in softmax_attn_aiv.h, called by mla_v2.h's RunAiv). The
- * invariant all of that relies on is therefore
- *     queryTaskLen * nHeads <= m0 <= XLITE_MAX_M0.
- *
- * GetOptimalM0 picks m0 purely from the sequence length and knows nothing about nHeads,
- * so it returns 16 for any queryLen <= SEQLEN_64. For a model with more than 16 local
- * heads that makes `m0 / nHeads` zero, and the historic `queryTileSize = m0` fallback
- * then packs m0 * nHeads rows into a tile -- GLM-4.7-Flash (nHeads = 20) reaches 320
- * rows against a 128-row L1 buffer and a 256-row qk workspace. The resulting
- * out-of-bounds writes corrupt device memory and only surface later as a stream failure
- * (aclError:507057) on the next synchronize.
- *
- * Rounding m0 up to the smallest MBLOCKSIZE multiple that still holds every head in one
- * tile restores queryTileSize >= 1, hence mSize <= m0. The round-up keeps mSize a whole
- * number of cube M-blocks, and because GetOptimalM0's own values (128/112/96/80/64/48/
- * 32/16) are all MBLOCKSIZE multiples, this is a no-op for every head count that
- * already fits -- DeepSeek-V3 at TP16 (8 heads) keeps m0 = 16, queryTileSize = 2.
- * nHeads > XLITE_MAX_M0 cannot be served by a single tile and is rejected host side in
- * XliteOpMLAV2 / XliteOpFlashMLAV2; the XLITE_MAX_M0 clamp here only keeps the helper
- * total.
+ * Fit GetOptimalM0's adaptive cube M0 to the head count. Tiles occupy mSize =
+ * queryTaskLen * nHeads M rows while every L1/L0 A buffer, the qk workspace, and
+ * RunAivSoftmax's parked scratch (qk rows [m0, m0+4)) are sized for m0 <= XLITE_MAX_M0,
+ * so the invariant is queryTaskLen * nHeads <= m0 <= XLITE_MAX_M0.
+ * GetOptimalM0 knows nothing about nHeads and returns 16 for queryLen <= SEQLEN_64:
+ * with > 16 local heads the queryTileSize = m0 fallback packs m0*nHeads rows —
+ * GLM-4.7-Flash (20 heads) reaches 320 rows against a 128-row buffer, corrupting
+ * device memory (surfacing as aclError:507057 on the next synchronize).
+ * Rounding m0 up to the smallest head-covering MBLOCKSIZE multiple restores
+ * queryTileSize >= 1 (no-op for head counts that already fit; GetOptimalM0's values
+ * are all MBLOCKSIZE multiples). nHeads > XLITE_MAX_M0 is rejected host-side.
  */
 inline __aicore__ uint32_t XliteFitM0ToHeads(uint32_t m0, uint32_t nHeads)
 {
@@ -1674,34 +1578,18 @@ inline __aicore__ uint32_t XliteFitM0ToHeads(uint32_t m0, uint32_t nHeads)
 }
 
 // ---- Generic in-kernel SYS_CNT cycle sampling (micro-benchmarks) ----
-// Usable for any instruction class (scalar / vector / cube / MTE): GetSystemCycle()
-// (kernel_operator_sys_var_intf.h) reads the SYS_CNT counter, which ticks at a
-// fixed 50 MHz - NOT at the core clock - so cycles / 50 = microseconds (20 ns
-// resolution: plenty for aggregate regions, meaningless for a single op; per-op
-// costs still come from an iters slope).
-//
-// Usage pattern inside a kernel:
-//   BENCH_TICKS_DECL;          // uint64_t benchTicks[BENCH_TICK_MAX]
-//   BENCH_TICK(0);             // region start
-//   <measured code>            // may capture more slots mid-region (phases)
-//   BENCH_TICK(1);             // issue-side end (in-order pipes only)
-//   PipeBarrier<PIPE_ALL>();   // drain ALL pipes: true completion
-//   BENCH_TICK(2);             // completion cycle
-//   <store region results>     // e.g. the accumulator, anti-DCE
-//   BENCH_TICKS_FLUSH(gm, 3);  // batch-write the slots to pre-allocated GM
-//
-// Two load-bearing details:
-// - the PIPE_ALL barrier before the closing tick: the scalar / vector / cube /
-//   MTE pipes run in parallel and instruction ISSUE is not COMPLETION. A tick
-//   right after the last instruction timestamps "issued", not "retired"; the
-//   tick after the barrier is the true completion time, and the tick1->tick2
-//   gap is the in-flight drain.
-// - register slots plus one batched flush: storing each sample to GM as it is
-//   taken would put MTE3 stores inside the measured window. All slots live in
-//   registers during the region and are written only after the closing tick;
-//   the flush is a plain scalar store loop, which compiles on both the vec and
-//   cube channels (unlike MTE copy intrinsics).
-// See doc/kernels/microbench.md for the measured zero-point calibration.
+// GetSystemCycle() reads SYS_CNT, ticking at a fixed 50 MHz (NOT the core clock):
+// cycles/50 = microseconds — 20ns resolution, plenty for aggregate regions but
+// meaningless for a single op (per-op costs come from an iters slope).
+// Usage: BENCH_TICKS_DECL; BENCH_TICK(0); <code>; BENCH_TICK(1) (issue-side end,
+// in-order pipes only); PipeBarrier<PIPE_ALL>(); BENCH_TICK(2) (completion);
+// <store region results>; BENCH_TICKS_FLUSH(gm, 3) batch-writes the slots to GM.
+// Two load-bearing details: the PIPE_ALL barrier before the closing tick — pipes run
+// in parallel and ISSUE is not COMPLETION, so the post-barrier tick is the true end
+// and the tick1->tick2 gap is the drain; and register slots + one batched flush —
+// per-sample GM stores would put MTE3 traffic inside the measured window, and the
+// scalar flush loop compiles on both the vec and cube channels.
+// See doc/kernels/microbench.md for the zero-point calibration.
 
 #define BENCH_TICK_MAX 8        // slots per kernel, enough for phase timing
 #define BENCH_CYCLES_PER_US 50  // SYS_CNT ticks at a fixed 50 MHz

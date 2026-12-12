@@ -71,9 +71,8 @@ def hc_head_ref(mixes, hc_scale, hc_base, hc_mult=4, eps=1e-6):
 HC_MULT = 4
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
 # bf16 pre-merge I/O dim. Small (256) for the gate cases: vecRep=4 > 1 exercises the
-# vaxpy/convert multi-repeat path without the memory cost of 4096. The dedicated MERGE
-# cases below exercise the real hidden=4096 path (vecRep=64, convert split into <=255
-# chunks, UB boundary).
+# vaxpy/convert multi-repeat path without the memory cost of 4096; the dedicated MERGE
+# cases below exercise the real hidden=4096 path (vecRep=64, convert split, UB boundary).
 MERGE_HIDDEN_SMALL = 256
 MERGE_HIDDEN = 4096
 
@@ -127,10 +126,9 @@ def run_case(runtime, b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL
 
     # ---- compare ----
     tag = f"b={b} s={s} iters={sinkhorn_iters} eps={eps} hidden={merge_hidden}"
-    # y is bf16 out: kernel and torch NPU are two independent fp32 chains (each
-    # within ~2 ulp of fp64), so 1-ulp wobble flips the final bf16 rounding and
-    # cancellation at near-zero y amplifies it; (1e-2, 1e-2) covers any such
-    # flip (ulp/|y| <= 2^-8 < 1e-2). Cf. test_hc_pre.py's y rationale.
+    # y is bf16 out: kernel and torch NPU are independent fp32 chains, so 1-ulp
+    # wobble flips the final bf16 rounding (cancellation at near-zero y amplifies
+    # it); (1e-2, 1e-2) covers any flip (ulp/|y| <= 2^-8 < 1e-2); cf. test_hc_pre.py.
     tol = {"post": (1e-5, 1e-3), "comb": (1e-5, 1e-3), "y": (1e-2, 1e-2)}
     for name, got, want in [("post", post, ref_post), ("comb", comb, ref_comb), ("y", y_out, y_ref)]:
         atol, rtol = tol[name]

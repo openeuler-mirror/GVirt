@@ -16,47 +16,34 @@
 #define DSA_GROUP_SIZE 128
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-// Sparse (top-k) KV cache gather, split by setup stage: Init (shape-dependent UB
-// layout, no GM data) / SetFlags / TaskTilesInit (GM binding + tile counting) /
-// RunTileByIdx (one (query row, topK chunk) tile) / WaitFlags, with Run as the
-// grid-stride standalone driver. Tiles are write-disjoint (distinct (query
-// token, topk offset) ranges of the dense cache), so any core partition is
-// output-equivalent; a tile with an exhausted candidate window (cnt <= 0) is
-// empty and returns immediately.
+// Sparse (top-k) KV cache gather; Run is the grid-stride standalone driver over the
+// stage-split API below. Tiles are write-disjoint (distinct (query token, topk offset) ranges
+// of the dense cache), so any core partition is output-equivalent. Dtype = paged-cache element
+// type: bfloat16_t passthrough, or int8_t for SFA-C8 (FP32 kScaleCache dequant to bfloat16_t
+// via OutDtype); the EVENT_ID0+curr chunk-buffer handshake is uniform across dtypes. Sequential
+// mode (null topkIndices; the host rejects it for non-C8 dtypes) expands each batch's whole
+// causal cache into one output row.
 //
-// Dtype = paged-cache element type: bfloat16_t passthrough, or int8_t for
-// SFA-C8 (FP32 kScaleCache dequant to bfloat16_t via OutDtype). The
-// chunk-buffer handshake runs on EVENT_ID0+curr for every dtype (C8's shared
-// in/out bank and the other dtypes' chunk buffers play the same role).
-// Sequential mode (null topkIndices; the host rejects it for non-C8 dtypes)
-// expands each batch's whole causal cache into one output row.
-//
-// ---- fused gather_mla_v2 contract ----
-// The fused operator (gather_mla_v2.h's FusionGatherMLAV2) embeds this class
-// with Init(..., isFused=true) and drives it per query row instead of walking
-// the tile index space:
-//   - isFused selects the flag channels: EVENT_ID6/7 with 2 slots, clear of
-//     the standalone EVENT_ID0-3 and the MLA softmax's EVENT_ID0-5; standalone
-//     mode uses EVENT_ID0 with all BUF_NUM chunk buffers.
-//   - TaskTilesInit (one signature, both modes): the fused branch binds the
-//     gather pointers ONLY (one GM set per launch; lens/batch args unused --
-//     the operator schedules rows itself). The standalone UB (offset 0:
-//     chunk buffers + lens window) is the operator's softmax-region memory on
-//     a fused core; the fused path never touches it, RunRow works off
-//     operator-supplied slots and parameterized lens.
-//   - RunRow gathers exactly one query row (chunks split across the 2 AIV
-//     subcores, slot buffers from the operator's AIV-half UB, rowBase via the
-//     shared MlaTileWsRowBase formula). Dispatches MTE2/MTE3 and returns
-//     without blocking the scalar core; the in-flight DMA overlaps the
-//     caller's softmax on the V pipe. The operator owns the flag2 signal.
+// ---- fused gather_mla_v2 contract (cross-file ABI with gather_mla_v2.h) ----
+// FusionGatherMLAV2 embeds this class with Init(..., isFused=true) and drives it per query
+// row instead of walking the tile index space:
+//   - isFused selects the flag channels: EVENT_ID6/7 (2 slots), clear of the standalone
+//     EVENT_ID0-3 and the MLA softmax's EVENT_ID0-5; standalone mode uses EVENT_ID0 with
+//     all BUF_NUM chunk buffers.
+//   - TaskTilesInit (one signature, both modes): the fused branch binds the gather pointers
+//     ONLY (one GM set per launch; the operator schedules rows). The standalone UB (offset
+//     0) is the operator's softmax-region memory on a fused core; the fused path never
+//     touches it, RunRow works off operator-supplied slots/lens.
+//   - RunRow gathers exactly one query row (chunks split across the 2 AIV subcores, rowBase
+//     via the shared MlaTileWsRowBase formula), dispatches MTE2/MTE3 and returns without
+//     blocking the scalar core; the in-flight DMA overlaps the caller's softmax on the V
+//     pipe. The operator owns the flag2 signal.
 template <typename Dtype, typename OutDtype = Dtype>
 class GatherSparseKVCache
 {
 public:
-    // One fused pingpong slot's size per channel, single-sourced for the
-    // fused operator's UB layout (gather_mla_v2.h; same ROUND_UP the standalone
-    // Init lays out per chunk buffer): kSlot/peSlot = ROUND_UP(cnt * dim *
-    // sizeof(OutDtype), 32B), topkSlot = ROUND_UP(cnt * 4B, 32B).
+    // Fused pingpong slot sizes, single-sourced for the fused operator's UB
+    // layout (gather_mla_v2.h): ROUND_UP(cnt * dim * sizeof(OutDtype), 32B).
     static constexpr uint32_t KSlotBytes(uint32_t kvLoraRank, uint32_t cnt)
     {
         return ROUND_UP(cnt * kvLoraRank * (uint32_t)sizeof(OutDtype), BLOCK_SIZE);
@@ -74,23 +61,18 @@ public:
     {
     }
 
-    // Shape-dependent setup only: parameter binding, burst clamping and the UB
-    // buffer layout. burstCopySize only confines the per-burst size (compile-time
-    // optimum GM_UB_BURST_SIZE_TILING); the count derives from the input K bytes
-    // per token. K and PE cover the same run; a burst never crosses a chunk loop
-    // nor a cache block; burstCopyCnt == 1 degrades to token-by-token copy, even
-    // for dense rows. isFused: see the fused gather_mla_v2 contract above.
+    // burstCopySize confines only the per-burst size; a burst never crosses a
+    // chunk loop nor a cache block, and burstCopyCnt == 1 degrades to
+    // token-by-token copy. isFused: see the fused contract above.
     __aicore__ inline void Init(uint32_t topK, uint32_t blockSize, uint32_t blockTableStride,
                                 uint32_t kvLoraRank, uint32_t ropeHeadDim, uint32_t kCacheStride,
                                 uint32_t peCacheStride, uint32_t compressRatio,
                                 uint32_t burstCopySize, bool isFused = false)
     {
         SetAtomicNone();
-        // Pin norm mode + full mask at entry: ConvertInput/ConvertOutput (called
-        // by KCacheDequant) are shared kernel_macro.h helpers that emit bare
-        // vector conversions reading the caller's mask state; a previous kernel
-        // on this core may leave a count-mode/partial mask residue (mask state
-        // never self-restores).
+        // Pin norm mode + full mask: ConvertInput/ConvertOutput (called by
+        // KCacheDequant) read the caller's mask state, and a previous kernel's
+        // count-mode/partial residue never self-restores.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -124,9 +106,8 @@ public:
         this->burstCopyCnt = CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u,
                                    MIN(this->tokensPerTask, blockSize));
 
-        // UB layout: `off` byte addresses accumulate from 0 (C8 groups
-        // 512B-aligned first). Views over the stored pointers are pinned at
-        // each use site (UbView) so the tensor position stays compile-time.
+        // C8 groups land 512B-aligned first; views are pinned at each use site
+        // (UbView) so the tensor position stays compile-time.
         this->kBufElems = kHeadBytesPad / sizeof(OutDtype);
         this->int8BufElems = inputBufBytes;
         this->halfBufElems = this->tokensPerTask * kvLoraRank;
@@ -152,11 +133,9 @@ public:
             off += peHeadBytesPad;
 #endif
         }
-        // Reserve one 32B block up front: the plain three-way split fills UB
-        // exactly (off == UB_SIZE) for the glm5 double-channel layout, which
-        // trips the debug assert below. Window sizes stay 32B-aligned, so an
-        // unaligned-length window DMA still rounds up inside its own window --
-        // the block is the margin that keeps the assert true for every shape.
+        // Reserve one 32B block of margin: the plain three-way split can fill
+        // UB exactly (off == UB_SIZE) and trip the assert below; unaligned
+        // window DMAs round up inside their own 32B-aligned window.
         uint32_t windowBytes = ROUND_DOWN((UB_SIZE - off - BLOCK_SIZE) / 3u, BLOCK_SIZE);
         this->maxBatchSize = windowBytes / sizeof(int32_t);
         this->windowElems = windowBytes / sizeof(int32_t);
@@ -166,29 +145,25 @@ public:
         off += windowBytes;
         this->cachedLensUb = reinterpret_cast<__ubuf__ int32_t *>(off);
         off += windowBytes;
-        // The reserve above guarantees headroom, so this is a pure invariant
-        // (it also catches a (UB_SIZE - off) underflow blow-up). Pure
-        // parameter checks run host-side (op.cpp).
+        // The reserve above guarantees headroom; pure parameter checks run
+        // host-side (op.cpp).
         assert(off + BLOCK_SIZE <= UB_SIZE);
         if (isInt8Cache) {
-            // C8: one KCacheDequant Cast call converts a whole chunk's int8
-            // rows, but repeatTimes is a hardware uint8_t field (instruction
-            // encoding) -- more than 255 repeats would silently truncate. The
-            // full chunk is the worst case, so assert it here and issue a
-            // single call.
+            // C8: one Cast call converts a whole chunk, but repeatTimes is a
+            // hardware uint8_t field -- >255 repeats silently truncate; the
+            // full chunk is the worst case, so assert and issue a single call.
             assert(this->tokensPerTask * (kvLoraRank / DSA_GROUP_SIZE) <= VECTOR_MAX_REPEAT);
         }
     }
 
-    // Pre-arm the pipe flags; the final WaitFlags keeps the per-core set/wait
-    // counts balanced. Channel set per the fused gather_mla_v2 contract.
+    // Pre-arm the pipe flags (WaitFlags keeps per-core set/wait counts
+    // balanced); channels per the fused contract.
     __aicore__ inline void SetFlags()
     {
         if (this->isFused) {
-            // EVENT_ID6/7 with 2 slots: topk staging (S sets, MTE2 waits) and
-            // the chunk buffers (MTE3 sets, MTE2 waits). The standalone
-            // EVENT_ID0 channels stay unused on a fused core -- its UB offset
-            // 0 is the fused operator's softmax-region memory.
+            // EVENT_ID6/7, 2 slots: topk staging (S sets, MTE2 waits) and the
+            // chunk buffers (MTE3 sets, MTE2 waits); standalone EVENT_ID0 stays
+            // unused on a fused core (UB 0 = the operator's softmax memory).
             for (uint32_t b = 0; b < 2u; b++) {
                 SetFlag<HardEvent::S_MTE2>(EVENT_ID6 + b);
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID6 + b);
@@ -202,20 +177,18 @@ public:
         }
     }
 
-    // Bind the gather sources and count tiles (sum of queryLen * indexCnt per
-    // batch, identical on every core). Sequential mode (null indices,
-    // whole-cache expansion) counts one row per batch.
+    // Bind the gather sources and count tiles: the count (sum of queryLen *
+    // indexCnt per batch) is identical on every core; sequential mode counts
+    // one row per batch.
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables,
                                             GM_ADDR topkIndices, GM_ADDR queryStartLoc,
                                             GM_ADDR queryLens, GM_ADDR cachedLens,
                                             GM_ADDR kDenseCache, GM_ADDR peDenseCache,
                                             uint32_t batch, GM_ADDR scaleCache = nullptr)
     {
-        // Fused contract: bind the gather pointers ONLY (one GM set per
-        // launch, called once by the fused operator's Init); no lens window here -- its
-        // UB + EVENT_ID4 sit in the operator's softmax region on the fused core, and
-        // the operator schedules rows itself (lens/batch args pass through
-        // unused). Tile counting is the standalone driver's business.
+        // Fused: bind the gather pointers only (one GM set per launch); the lens
+        // window + EVENT_ID4 live in the operator's softmax region, and the
+        // operator schedules rows itself (lens/batch args pass through unused).
         if (this->isFused) {
             kCacheGm = reinterpret_cast<__gm__ Dtype *>(kCache);
             blockTablesGm = reinterpret_cast<__gm__ int32_t *>(blockTables);
@@ -230,10 +203,9 @@ public:
         }
         kCacheGm = reinterpret_cast<__gm__ Dtype *>(kCache);
         blockTablesGm = reinterpret_cast<__gm__ int32_t *>(blockTables);
-        // topkIndices holds the kernel's uint32_t token positions; the uint32
-        // binding pairs with the uint32 reads below (int32 at GM level, same
-        // bytes). Null base for sequential (C8-only): bound but never
-        // dereferenced.
+        // topkIndices holds uint32 token positions; the uint32 binding pairs
+        // with the uint32 reads below (int32 at GM level, same bytes). Null
+        // base for sequential (C8-only): bound but never dereferenced.
         topkIndicesGm = reinterpret_cast<__gm__ uint32_t *>(topkIndices);
         kDenseGm = reinterpret_cast<__gm__ OutDtype *>(kDenseCache);
         // null base for the non-C8 instantiations: bound but never dereferenced
@@ -267,11 +239,9 @@ public:
         return tiles;
     }
 
-    // Run one (query row, topK chunk) tile: prepare, gather. Empty tiles
-    // (exhausted candidate window) return immediately.
-    // Fused guard: standalone tile indexing + the lens window (EVENT_ID4)
-    // belong to the standalone kernel; on a fused core both sit inside the fused operator's
-    // softmax UB region -- the fused operator drives RunRow instead.
+    // Run one (query row, topK chunk) tile. On a fused core, tile indexing +
+    // the lens window sit inside the operator's softmax UB region -- it
+    // drives RunRow instead.
     // TODO: Recheck C8 scheduling performance and token grouping after tail skipping.
     __aicore__ inline void RunTileByIdx(int64_t idx)
     {
@@ -289,7 +259,6 @@ public:
         curr = (curr + 1) % GATHER_SPARSE_KV_CACHE_BUF_NUM;
     }
 
-    // Drain the flags armed by SetFlags.
     __aicore__ inline void WaitFlags()
     {
         if (this->isFused) {
@@ -321,15 +290,9 @@ public:
 
     // ---- fused gather_mla_v2 path (per-row, operator-driven) ----
 
-    // Gather exactly one query row for the fused operator (gather_mla_v2.h): the
-    // row's topK chunks split across the two AIV sub-cores by chunk parity,
-    // the slot buffers (k/pe/topk) come from the fused operator's UB layout and the
-    // event channels run on EVENT_ID6+slot (2 rotating slots). Differs from
-    // the standalone tile path: topk indices stage through the operator's UB
-    // slot (4B-aligned GM source; see RunChunkRow) and the output row lands
-    // at the tile-workspace phase offset `rowBase` (MlaTileWsRowBase, can be
-    // negative relative to the dense row index -- kept int32 downstream).
-    // C8 is not wired into the fused path (gather_mla_v2 is BF16 today).
+    // One query row for the fused operator: topK chunks split across the two
+    // AIV subcores by chunk parity; slot buffers (k/pe/topk) and EVENT_ID6+slot
+    // channels come from the operator's UB layout. C8 is not wired in (BF16 only).
     __aicore__ inline void RunRow(uint32_t curBatch, uint32_t offsetInQuery, int32_t queryStart,
                                   int32_t cachedLen, int32_t rowBase, __ubuf__ OutDtype *kBuf,
                                   __ubuf__ OutDtype *peBuf, __ubuf__ uint32_t *topkBuf,
@@ -356,16 +319,9 @@ public:
     }
 
 private:
-    // Prepare one tile for RunChunk: localize linear idx to (batch, chunk
-    // offsets) then size the chunk from the prefetched lens window. Sequential
-    // rows expand the whole causal cache; otherwise the candidate window is
-    // [0, cachedLen + offsetInQuery] and dense rows (window <= topK) map
-    // identity without reading topkIndices. The per-core idx ascends, so the
-    // non-sequential walk advances a monotone cursor and never rescans
-    // (sequential is one row per batch by direct division); the counting in
-    // TaskTilesInit must match this walk. Returns false for tiles the walk
-    // passes over or with an exhausted candidate window (cnt <= 0) -- nothing
-    // to gather.
+    // Dense rows (window <= topK) map identity without topkIndices; sequential
+    // rows expand the whole causal cache. The ascending per-core idx lets a
+    // monotone cursor cover the walk (TaskTilesInit must match); false = cnt<=0.
     __aicore__ inline bool PrepareTile(int64_t idx, uint32_t &curBatch, uint32_t &offsetInQuery,
                                        uint32_t &offsetInTopk, int32_t &queryStart, bool &denseRow,
                                        int32_t &cnt)
@@ -396,8 +352,7 @@ private:
         int32_t qStart = queryStartLocUb[curBatch - batchStart];
         int32_t cachedLen = cachedLensUb[curBatch - batchStart];
         // +1: the current query token's own KV is a candidate (causal
-        // self-attention), matching the indexer's per-query range
-        // MapPosToKv(cachedLen + offsetInQuery) + 1.
+        // self-attention), matching the indexer's MapPosToKv + 1 range.
         int32_t candidates =
             sequential ? (cachedLen + queryLensUb[curBatch - batchStart]) / (int32_t)compressRatio
                        : (cachedLen + (int32_t)offsetInQuery + 1) / (int32_t)compressRatio;
@@ -419,14 +374,10 @@ private:
         constexpr uint32_t groupSize = DSA_GROUP_SIZE;
         uint32_t groupNum = kvLoraRank / groupSize;
 
-        // One contiguous pass over the whole count x kvLoraRank region: each
-        // repeat step converts one DSA_GROUP_SIZE (128) slice with uniform
-        // repeat strides (no row pitch), so a single Level-0 Cast under a full
-        // mask covers the chunk -- Init asserts count * groupNum fits one
-        // call's uint8_t repeatTimes. isSetMask=false reads the Init-pinned full
-        // window: this Cast is the kernel's only mask-register reader after the
-        // entry pin (isSetMask=false never writes the register; the Muls group
-        // below and all copies are false/non-vector).
+        // Uniform repeat strides (no row pitch) let one Level-0 Cast cover
+        // the chunk (Init asserts count*groupNum fits one uint8_t
+        // repeatTimes); isSetMask=false reads the Init-pinned full window
+        // (only mask-register reader after the entry pin).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast<half, int8_t, false>(
             halfValues, input, RoundMode::CAST_NONE, fullMask, (uint8_t)(count * groupNum),
@@ -437,21 +388,18 @@ private:
         ConvertInput(x, halfValues, repeats);
         PipeBarrier<PIPE_V>();
         for (int i = 0; i < count; ++i) {
-            // Scale rows live at byte offset scaleOffset + i * scaleStride inside
-            // the int8 input buffer; rebind the row as float.
+            // Scale rows live at scaleOffset + i * scaleStride; rebind as float.
             LocalTensor<float> scalesUb =
                 input[(uint32_t)(i * ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE)) + scaleOffset]
                     .ReinterpretCast<float>();
             for (uint32_t group = 0; group < groupNum; ++group) {
-                // R3 experiment: this scale read stays on GetValue -- same
-                // gather-family holdback (msprof showed gather avg +26% with
-                // only the GM side reverted).
+                // Stays scalar (GetValue): vectorizing this read regressed
+                // gather avg by +26% (msprof).
                 float s = scalesUb.GetValue(group);
                 uint32_t valueOffset = i * kvLoraRank + group * groupSize;
-                // One group is 128 contiguous fp32 lanes (2 full repeats); the
-                // legacy vmuls ran repeat=2 with strides 1/1/8/8, and
-                // isSetMask=false reads the Init-pinned full mask instead of
-                // re-emitting the count-mode mask dance per group.
+                // One group = 128 contiguous fp32 lanes (2 repeats, strides
+                // 1/1/8/8); isSetMask=false reads the Init-pinned full mask
+                // instead of re-emitting it per group.
                 Muls<float, false>(x[valueOffset], x[valueOffset], s, fullMask,
                                    (uint8_t)(groupSize / VECTOR_MAX_NUM_OF_FP32),
                                    UnaryRepeatParams(1, 1, 8, 8));
@@ -461,9 +409,6 @@ private:
         ConvertOutput(dst, x, repeats);
     }
 
-    // One burst's three MTE2 copy-ins: K rows, PE rows and (C8) the token's
-    // scale rows. `blk`/`srcTok` locate the run in GM; `i` indexes the chunk
-    // slot the run lands in.
     __aicore__ inline void BurstCopyIn(const LocalTensor<Dtype> &kInput, uint32_t i,
                                        uint32_t iBurst, uint32_t blk, uint32_t srcTok,
                                        uint32_t perKBytes, uint32_t perPeBytes, uint32_t groupNum)
@@ -483,11 +428,9 @@ private:
 #endif
         if (isInt8Cache) {
             uint64_t slot = (uint64_t)blk * blockSize + srcTok;
-            // Per-token scale rows as one multi-burst copy: blockCount = iBurst
-            // bursts of groupNum * 4B each, strides 0 -- every burst lands in
-            // its own 32B UB slot at i * scaleStride, the pitch KCacheDequant
-            // reads back (GM rows are groupNum-float packed; the shared helper
-            // cannot express a multi-burst copy).
+            // One multi-burst copy, strides 0: each burst lands in its own 32B
+            // slot at i * scaleStride, the pitch KCacheDequant reads back (GM rows
+            // are groupNum-float packed; the shared helper cannot multi-burst).
             DataCopyPad(
                 UbView(inputBuf[curr], int8BufElems)[(uint32_t)(splitScaleOffset + i * scaleStride)]
                     .template ReinterpretCast<float>(),
@@ -497,17 +440,16 @@ private:
         }
     }
 
-    // Gather one topK chunk of one query row: resolve source tokens (dense rows
-    // map identity, sparse rows read topkIndices), burst-merge in-block runs,
-    // dequantize on the V pipe in between (C8), copy the chunk out.
+    // Gather one topK chunk of one query row: dense rows map identity, sparse
+    // rows read topkIndices; C8 dequant runs on the V pipe between the
+    // copy-in/copy-out bursts.
     __aicore__ inline void RunChunk(uint32_t curBatch, uint32_t offsetInQuery,
                                     uint32_t offsetInTopk, int32_t cnt, bool denseRow,
                                     int32_t queryStart)
     {
         uint32_t inOffset = sequential ? curBatch : queryStart + offsetInQuery;
         uint64_t outputOffset = (uint64_t)inOffset * topK + offsetInTopk;
-        // Channel widths: on C8 the K source rows are int8 (Dtype) while the K
-        // output is OutDtype.
+        // C8: K source rows are int8 (Dtype), the K output is OutDtype.
         const uint32_t perKBytes = kvLoraRank * sizeof(Dtype);
         const uint32_t outKBytes = kvLoraRank * sizeof(OutDtype);
         const uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
@@ -566,20 +508,16 @@ private:
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
     }
 
-    // Resolve the chunk's source tokens into the per-chunk maps (dense rows
-    // take the identity-template arm; sparse rows read topkIndices from GM).
+    // Dense rows take the identity-template arm; sparse rows read topkIndices from GM.
     __aicore__ inline void ResolveSourceTokens(uint32_t curBatch, uint32_t offsetInTopk,
                                                uint64_t outputOffset, int32_t cnt, bool denseRow)
     {
-        // Address computation (scalar core)
         GlobalTensor<int32_t> blkTbGm =
             GmView(blockTablesGm + (uint64_t)(blockTableStride * curBatch));
         if (denseRow) {
-            // Identity template: a dense row's topk result is [0, pos] + dummies, so
-            // slot i maps to token offsetInTopk + i and topkIndices is not read.
-            // blockSize % tokensPerTask is host-checked per dtype (C8 uses
-            // C8_CNT_ONE_LOOP, the rest CNT_ONE_LOOP), which keeps a whole dense
-            // chunk inside one physical block.
+            // Identity template: a dense row's topk result is [0, pos] + dummies,
+            // so slot i maps to token offsetInTopk + i (topkIndices not read); the
+            // host checks blockSize % tokensPerTask (whole chunk in one block).
             for (int i = 0; i < cnt; i++) {
                 physBlock[i] = blkTbGm.GetValue(offsetInTopk / blockSize);
                 physInBlockOffset[i] = offsetInTopk % blockSize + i;
@@ -596,17 +534,12 @@ private:
         }
     }
 
-    // ---- fused per-row chunk (RunRow's worker; see the fused gather_mla_v2 contract) ----
-    // The standalone RunChunk's row-oriented twin for the fused path: the
-    // slot buffers, event channel and tile-workspace row offset arrive as
-    // parameters (the fused operator owns the rotation), and the row's topk indices
-    // stage through the operator's UB slot -- the GM source is only 4B-aligned
-    // in general (topK * inOffset + offsetInTopk is an int32 element offset),
-    // so the 32B-block primitive the size alone would allow cannot be used
-    // (b16 granularity tolerates it). Buffer pointers stay raw __ubuf__/__gm__
-    // (they alias the fused operator's UB layout, which has no LocalTensor view) and
-    // the copies go through the byte-granular primitives directly. C8 is not
-    // wired into the fused path.
+    // ---- fused per-row chunk (RunRow's worker; see the fused contract) ----
+    // RunChunk's fused twin: slot buffers, event channel and row offset
+    // arrive as parameters (the operator owns the rotation). The topk GM
+    // source is only 4B-aligned (int32 element offset), so the 32B-block
+    // primitive cannot be used; raw __ubuf__/__gm__ pointers alias the
+    // operator's UB (no LocalTensor view) via byte-granular primitives.
     __aicore__ inline void RunChunkRow(uint32_t curBatch, uint32_t offsetInQuery,
                                        uint32_t offsetInTopk, int32_t cnt, bool denseRow,
                                        int32_t queryStart, int32_t rowBase, __ubuf__ OutDtype *kBuf,
@@ -621,10 +554,8 @@ private:
         GlobalTensor<int32_t> blkTbGm =
             GmView(blockTablesGm + (uint64_t)(blockTableStride * curBatch));
         if (denseRow) {
-            // Identity template (ResolveSourceTokens semantics): a dense row's
-            // topk result is [0, pos] + dummies, so slot i maps to token
-            // offsetInTopk + i; topkIndices is not read, and
-            // blockSize % tokensPerTask keeps the whole chunk in one block.
+            // Identity template (ResolveSourceTokens semantics): slot i maps
+            // to token offsetInTopk + i, no topkIndices read.
             uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
             uint32_t base = offsetInTopk % blockSize;
             for (int i = 0; i < cnt; i++) {
@@ -714,13 +645,9 @@ private:
         return iBurst;
     }
 
-    // Prefetch the rolling lens window: reload [batchStart, batchEnd) from GM
-    // when it does not cover b. The `b < batchStart` arm must stay:
-    // TaskTilesInit leaves the window on the LAST segment while RunTileByIdx
-    // restarts at 0, so the first reload of RunTileByIdx can arrive at batch 0
-    // with batchStart > 0; without the arm it reads windowUb[0 - batchStart] --
-    // uint32 underflow, silent OOB UB read (`b >= batchEnd` never fires a
-    // reload).
+    // Reload [batchStart, batchEnd) when it does not cover b. The `b < batchStart`
+    // arm must stay: TaskTilesInit leaves the window on the LAST segment while
+    // RunTileByIdx restarts at 0; without it, uint32 underflow reads OOB.
     __aicore__ inline void PrefetchLensWindow(uint32_t b)
     {
         if (b >= batchEnd || b < batchStart) {
@@ -804,8 +731,7 @@ private:
     uint32_t physInBlockOffset[CNT_ONE_LOOP];
 };
 
-// Thin template entry for the FUNC_DEFINE symbols below (whole-batch launch,
-// hardware grid).
+// Thin template entry for the FUNC_DEFINE symbols below.
 template <typename Dtype, typename OutDtype = Dtype>
 __aicore__ __inline__ void gather_sparse_kv_cache(
     GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables, GM_ADDR topkIndices,

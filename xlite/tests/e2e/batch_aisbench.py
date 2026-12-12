@@ -35,8 +35,8 @@ import pandas as pd
 from daily_bot_utils import check_subprocess_result, env_with_proxy, expand_values, pad_to_last, tile_each
 from dataset_spec import DATASETS, ensure_dataset, parse_dataset_entry, venv_activate_cmd
 
-CWD = Path(__file__).parent.resolve()  # current working directory
-AIS_BENCH_DIR = Path.home() / "benchmark"  # path to clone ais_bench repo and store datasets
+CWD = Path(__file__).parent.resolve()
+AIS_BENCH_DIR = Path.home() / "benchmark"
 # CPU-only torch wheel index: ais_bench requires an unpinned `torch`, which PyPI resolves
 # to the multi-GB CUDA build (plus its nvidia-* dependencies) on Linux
 TORCH_INDEX_URL = "https://download.pytorch.org/whl/cpu/"
@@ -135,7 +135,6 @@ def stop_process_group(process: subprocess.Popen, sleep_time: int = 120):
         return
 
     while True:
-        # check if the process is still alive
         try:
             os.killpg(os.getpgid(pid), 0)  # check if process group is alive
             seconds_passed = (datetime.now() - t1).total_seconds()
@@ -361,7 +360,6 @@ def prepare_env(ais_bench_dir: Path | None = None, datasets: list[str] | None = 
     # parts) are resolved by the caller before reaching here
     datasets = list(datasets or ["ceval"])
 
-    # check if benchmark repo exists; if so, hard-reset it to the wanted tag
     if not ais_bench_dir.exists():
         print(f"Cloning ais_bench repo ({aisbench_git_tag}) to {ais_bench_dir}...")
         res = subprocess.run(
@@ -386,7 +384,6 @@ def prepare_env(ais_bench_dir: Path | None = None, datasets: list[str] | None = 
         print(f"Updating virtual environment for ais_bench at {venv_abspath}...")
         res = subprocess.run([sys.executable, "-m", "venv", "--upgrade", str(venv_abspath)])
         if res.returncode != 0:
-            # try remove `.venv/bin/python` and then upgrade again
             shutil.rmtree(venv_abspath / "bin" / "python", ignore_errors=True)
             res = subprocess.run([sys.executable, "-m", "venv", "--upgrade", str(venv_abspath)])
         check_subprocess_result(res, "Failed to upgrade virtual environment")
@@ -419,7 +416,6 @@ def prepare_env(ais_bench_dir: Path | None = None, datasets: list[str] | None = 
         )
         check_subprocess_result(res, "Failed to install ais_bench requirements")
 
-    # download / set up every dataset the run needs (idempotent)
     for dataset_key in dict.fromkeys(datasets):
         ensure_dataset(dataset_key, ais_bench_dir)
 
@@ -443,7 +439,7 @@ def check_port_available(port: int, timeout: int = 30) -> bool:
         time_delta = (datetime.now() - t1).total_seconds()
         if available or time_delta > timeout:
             return available
-        time.sleep(1)  # wait a bit before retrying
+        time.sleep(1)
 
 
 def find_available_port(start_port: int = 8241, n: int = 20000) -> int:
@@ -522,7 +518,6 @@ def start_vllm_server(
             f"device IDs: {device_ids} (N = {len(device_ids)})"
         )
 
-    # start vllm server with the specified model and settings
     if port is None:
         port = find_available_port()
     if not check_port_available(port):
@@ -586,12 +581,9 @@ def start_vllm_server(
     ]
     if quantization:
         vllm_cmd_lst.append("--quantization ascend")
-    # draft weights default to the main model's own (integrated draft heads, e.g. MTP — the
-    # same config `vllm_xlite.sh` uses); otherwise the entry names a sibling dir of the main
-    # model dir, and methods like eagle3/dspark/dflash (see bd5020ad6) need it passed as
-    # `model` in the speculative config. The 4th tuple element is an optional JSON object
-    # merged into the speculative-config (built fields win) for method-specific extras,
-    # e.g. extract_hidden_states' `draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids`.
+    # Draft weights default to the main model's own (integrated MTP-style heads); else a
+    # sibling dir, which draft-based methods (eagle3/dspark/dflash) need as `model` in the
+    # speculative config. The 4th tuple element is optional JSON merged in (built wins).
     spec_method, num_spec_tokens, draft_dir, spec_extra_json = spec_decode
     if num_spec_tokens > 0:
         spec_config: dict = {"method": spec_method, "num_speculative_tokens": num_spec_tokens}
@@ -616,15 +608,12 @@ def start_vllm_server(
     env_copy["XLITE_DEVS_PER_NODE"] = str(dp_size * tp_size)
     env_copy["XLITE_FLASH_ATTENTION_ENABLE"] = "1"
     # xlite's XRuntime binds its HCCL/XCCL bootstrap sockets at `XLITE_PORT` (+ per-domain
-    # offsets up to ~500); concurrent servers on one host must not share the base port or
-    # their inits collide (`XRuntime: HCCL initialization failed`). Space consecutive
-    # servers 1000 apart (same convention as feat_verify.py's per-instance isolation).
+    # offsets up to ~500); concurrent servers must not share the base port or their inits
+    # collide (`XRuntime: HCCL initialization failed`), so space consecutive servers 1000 apart.
     env_copy.setdefault("XLITE_PORT", str(20000 + (port - 8241) * 1000))
-    # HCCL binds its NPU network adapter sockets on the device-side default port 16666; when a
-    # stale process (e.g. an uncleanly-exited co-tenant deployment) holds it, every
-    # hcclCommInitRootInfo dies with `Communication_Error_Bind_IP_Port(EI0020): The IP address
-    # ... and port 16666 have already been bound` / error code 7 (resource unavailable).
-    # Move the adapter socket range out of the way; space per-invocation like XLITE_PORT.
+    # HCCL binds device-side adapter sockets on the default port 16666; a stale process
+    # holding it makes every hcclCommInitRootInfo die with Communication_Error_Bind_IP_Port
+    # (EI0020) / error code 7, so move the adapter range out of the way, spaced per-invocation.
     _pb = 40000 + (port - 8241) * 200
     env_copy.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", f"{_pb}-{_pb + 99}")
 
@@ -648,7 +637,6 @@ def start_vllm_server(
         stderr=stdprint_target,
     )
 
-    # check if the server is ready by checking port availability
     try:
         while (datetime.now() - t1).total_seconds() < timeout:
             if process.poll() is not None:
@@ -660,13 +648,12 @@ def start_vllm_server(
                 if sock.connect_ex(("localhost", port)) == 0:
                     break  # successfully connected to the port, server is ready
             time.sleep(1)
-        else:  # if `break` was not hit and loop exhausted
+        else:  # for-else: loop exhausted without break
             raise TimeoutError(f"vLLM server did not start within {timeout} seconds")
 
         # uvicorn binds the listening socket before the engine finishes startup; a client
-        # that fires here hits a half-booted server and every request fails with
-        # ConnectError (surfacing later as a nan accuracy row). Wait for the app to
-        # actually serve before handing over to ais_bench.
+        # firing here hits a half-booted server and every request fails with ConnectError
+        # (surfacing later as a nan accuracy row), so wait for /health before ais_bench.
         health_deadline = datetime.now() + timedelta(minutes=15)
         while True:
             if process.poll() is not None:
@@ -722,7 +709,7 @@ def run_ais_bench(
     xlite_full_mode: bool = False,
     extra_args: str = "",
     device_ids: list[int] | None = None,
-    timeout: int = 2 * 3600,  # 2 hours
+    timeout: int = 2 * 3600,
     retry: int = 3,
     vllm_timeout: int = 1800,
 ) -> BenchResult:
@@ -804,36 +791,31 @@ def run_ais_bench(
         ais_bench_output_dir.mkdir(parents=True)
     print(f"ais_bench output directory: {ais_bench_output_dir}")
 
-    # Work on a per-invocation copy of the model config: the `sed -i` edits below (host_port,
-    # model, max_out_len, batch_size) must not leak into concurrent batch_aisbench invocations
-    # sharing the same ais_bench repo (a concurrent run's client would connect to this run's
-    # port and vice versa). ais_bench resolves `--models <name>` under configs/models/vllm_api/.
+    # Work on a per-invocation copy of the model config: the sed -i edits below must not
+    # leak into concurrent invocations sharing this repo (cross-connected clients).
+    # ais_bench resolves `--models <name>` under configs/models/vllm_api/.
     ais_bench_model_name = f"{spec.model_config}_{port}"
     ais_bench_script_run = ais_bench_script.parent / f"{ais_bench_model_name}.py"
     shutil.copyfile(ais_bench_script, ais_bench_script_run)
     ais_bench_script = ais_bench_script_run
-    # find the line `host_port=xxx` in the script and replace it with the actual port
     res = subprocess.run(
         f'sed -i -E "s/(host_port[[:space:]]*=[[:space:]]*)[0-9]+/\\1{port}/" "{ais_bench_script}"',
         shell=True,
         executable="/bin/bash",
     )
     check_subprocess_result(res, "Failed to update port in ais_bench script")
-    # find the line `model=xxx` in the script and replace it with the actual model
     res = subprocess.run(
         f'sed -i -E "s/(model[[:space:]]*=[[:space:]]*)\\"[^\\"]*\\"/\\1\\"{model_name}\\"/" "{ais_bench_script}"',
         shell=True,
         executable="/bin/bash",
     )
     check_subprocess_result(res, "Failed to update model in ais_bench script")
-    # find the line `max_out_len=xxx` in the script and replace it with the actual model max length
     res = subprocess.run(
         f'sed -i -E "s/(max_out_len[[:space:]]*=[[:space:]]*)[0-9]+/\\1{max_model_len}/" "{ais_bench_script}"',
         shell=True,
         executable="/bin/bash",
     )
     check_subprocess_result(res, "Failed to update max_out_len in ais_bench script")
-    # find the line `batch_size=xxx` in the script and replace it with the actual batch size (max_num_seqs)
     res = subprocess.run(
         f'sed -i -E "s/(batch_size[[:space:]]*=[[:space:]]*)[0-9]+/\\1{max_num_seqs}/" "{ais_bench_script}"',
         shell=True,
@@ -883,9 +865,8 @@ def run_ais_bench(
         for i in range(1, retry + 1):
             retry_str = f"[attempt {i}/{retry}] " if retry > 1 else ""
             print(f"\n{retry_str}Running ais_bench for model {model_name}...")
-            # if the process failed before the timeout, retry
             if i > 1 and " --reuse" not in aisbench_cmd and " -r" not in aisbench_cmd:
-                aisbench_cmd += " --reuse"  # add --reuse flag for subsequent attempts
+                aisbench_cmd += " --reuse"
                 print(f"{retry_str}ais_bench failed on previous attempt(s), retrying with --reuse...")
             process = subprocess.Popen(
                 aisbench_cmd, shell=True, start_new_session=True, executable="/bin/bash", env=env_with_proxy()
@@ -910,7 +891,6 @@ def run_ais_bench(
                 process.kill()
                 stop_process_group(process, 5)  # ensure the process is stopped before the next attempt
 
-        # from the output directory, find the latest ais_bench_output_dir/*datetime*/summary/summary_*.csv
         summary_path = max(ais_bench_output_dir.glob("*/summary/summary_*.csv"), key=os.path.getmtime)
         # a summary exists, so the eval has run: failures from here on mean "ran but no valid
         # number" (NaN), not "not run" (accuracy stays None)
@@ -1196,7 +1176,6 @@ and `/path/to/ais_bench_dir/outputs/model2/aclgraph/TP4DP1EP-gsm8k` respectively
             raise ValueError(f"Invalid dataset(s) specified: {invalid}; available datasets: {sorted(DATASETS)}")
 
     if not args.dry_run or args.env_only:
-        # prepare the environment: clone ais_bench repo, create virtual environment, install requirements, download datasets
         prepare_env(args.ais_bench_dir, datasets=[name for name, _ in dataset_entries])
     if args.env_only:
         print("Environment preparation complete, exiting as --env-only was specified.")
@@ -1296,13 +1275,10 @@ and `/path/to/ais_bench_dir/outputs/model2/aclgraph/TP4DP1EP-gsm8k` respectively
     log_file_path.parent.mkdir(parents=True, exist_ok=True)
     log_csv_path: Path = log_file_path.with_suffix(".csv")
 
-    # Write headers first
     with open(log_file_path, "w") as f:
         f.write(f"# Benchmark Report - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-        # Record the software versions for reference
         versions = "\n".join(f"{name}: `{ver}`" for name, ver in get_stack_versions().items())
         f.write(f"## Version Information\n\nxlite: `{get_xlite_version()}`\npython: `{sys.version}`\n{versions}\n\n")
-        # Record the shell command used to run this script for reference
         command = shlex.join(["python", str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
         f.write(f"## Command Used\n\n```bash\n{command}\n```\n\n")
         f.write("## Final Benchmark Results:\n\n")
@@ -1358,7 +1334,6 @@ and `/path/to/ais_bench_dir/outputs/model2/aclgraph/TP4DP1EP-gsm8k` respectively
             cleanup_on_exit()
             break
         finally:
-            # ensure all started vLLM server processes are stopped
             cleanup_on_exit()
 
         # Append this result to the log files immediately

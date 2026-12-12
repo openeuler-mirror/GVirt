@@ -18,13 +18,8 @@ __aicore__ inline void hc_col_normalize(__ubuf__ float *comb, __ubuf__ float *co
                                         uint32_t hcMult, uint32_t combRowStride, float eps)
 {
     // colSum = Σ_r row_r (cross-row same-column add), +eps, then comb[r][c] /= colSum[c].
-    // The legacy SetMask(hcMult) bit-mask rides the Level-0 mask[] operand of each call
-    // (mask[0]=lo=(1<<hcMult)-1, mask[1]=0); the mask mode stays norm for the whole kernel
-    // (pinned at entry). Every call in this helper shares that one mask value, so it is
-    // pinned once at entry and all calls read it (isSetMask=false) instead of each
-    // re-emitting set_vector_mask.
-    // Views are bound at each use site over the raw __ubuf__ pointers (kernel_macro.h
-    // UbView) so the tensor position stays compile-time.
+    // The hcMult-lane bit-mask rides the Level-0 mask[] operand of each call; the mode
+    // stays norm (pinned at entry) and every call shares the one pinned mask value.
     const uint32_t combElems =
         (uint32_t)(ROUND_UP(hcMult * combRowStride * sizeof(float), VECTOR_MAX_BYTESIZE) /
                    sizeof(float));
@@ -44,7 +39,6 @@ __aicore__ inline void hc_col_normalize(__ubuf__ float *comb, __ubuf__ float *co
     }
     Adds<float, false>(UbView(colBuf, colElems), UbView(colBuf, colElems), eps, maskArr, (uint8_t)1,
                        UnaryRepeatParams(1, 1, (uint8_t)combRowStride, (uint8_t)combRowStride));
-    // denom = colSum + eps
     PipeBarrier<PIPE_V>();
     Div<float, false>(UbView(comb, combElems), UbView(comb, combElems), UbView(colBuf, colElems),
                       maskArr, (uint8_t)hcMult, BinaryRepeatParams(1, 1, 0, 1, 1, 0));
@@ -56,11 +50,8 @@ __aicore__ inline void hc_row_normalize(__ubuf__ float *comb, __ubuf__ float *sc
                                         uint32_t combRowStride, int combRep, float eps)
 {
     // rowSum = Σ_c comb[r][c], +eps, broadcast per row, then comb /= rowSum.
-    // The whole-reduce keeps its own lane mask emission (hcMult-lane window,
-    // mutually exclusive with the full-window chain below); the count-form
-    // Adds/Div convert to Level-0 under a full window pinned right after it.
-    // Views are bound at each use site over the raw __ubuf__ pointers (kernel_macro.h
-    // UbView) so the tensor position stays compile-time.
+    // The whole-reduce keeps its own hcMult-lane mask emission; the count-form
+    // Adds/Div run as Level-0 under the full window pinned right after it.
     const uint32_t combElems =
         (uint32_t)(ROUND_UP(hcMult * combRowStride * sizeof(float), VECTOR_MAX_BYTESIZE) /
                    sizeof(float));
@@ -71,7 +62,7 @@ __aicore__ inline void hc_row_normalize(__ubuf__ float *comb, __ubuf__ float *sc
     PipeBarrier<PIPE_V>();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     Adds<float, false>(UbView(scalarBuf, combElems), UbView(scalarBuf, combElems), eps, fullMask,
-                       (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));  // denom = rowSum + eps
+                       (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
     Brcb(UbView(brcbBuf, combElems), UbView(scalarBuf, combElems), (uint8_t)1,
          BrcbRepeatParams(1, 8));
@@ -86,11 +77,8 @@ __aicore__ inline void hc_softmax_rows(__ubuf__ float *comb, __ubuf__ float *sca
                                        uint32_t combRowStride, int combRep, float eps)
 {
     // softmax over rows: rowMax → -= max → exp → rowSum → /= sum, +eps.
-    // The whole-reduces keep their own hcMult-lane mask emissions (mutually
-    // exclusive with the full windows); the count-form Sub/Exp/Div/Adds
-    // convert to Level-0 under full windows pinned after each reduce.
-    // Views are bound at each use site over the raw __ubuf__ pointers (kernel_macro.h
-    // UbView) so the tensor position stays compile-time.
+    // The whole-reduces keep their own hcMult-lane mask emissions; the count-form
+    // Sub/Exp/Div/Adds run as Level-0 under full windows pinned after each reduce.
     const uint32_t combElems =
         (uint32_t)(ROUND_UP(hcMult * combRowStride * sizeof(float), VECTOR_MAX_BYTESIZE) /
                    sizeof(float));
@@ -120,7 +108,7 @@ __aicore__ inline void hc_softmax_rows(__ubuf__ float *comb, __ubuf__ float *sca
                       fullMask, (uint8_t)combRep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     PipeBarrier<PIPE_V>();
     Adds<float, false>(UbView(comb, combElems), UbView(comb, combElems), eps, fullMask,
-                       (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));  // softmax + eps
+                       (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
 }
 
@@ -132,10 +120,9 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                               __gm__ Dtype *yOut, uint32_t hidden)
 {
     SetAtomicNone();
-    // Pin the mask mode to norm at entry: the Level-0 calls below (Add/Muls/Exp/Adds/Div,
-    // WholeReduceSum/WholeReduceMax, Gather) only supply mask values, not the mode, so a
-    // count mode left over by a previous kernel on this core would skew the bit-mask
-    // semantics.
+    // Pin mask mode to norm at entry: the Level-0 calls below (Add/Muls/Exp/Adds/Div,
+    // WholeReduceSum/WholeReduceMax, Gather) only supply mask values, not the mode, so
+    // a leftover count mode would skew the bit-mask semantics.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -166,11 +153,9 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     const uint64_t lenBaseUb = ROUND_UP(baseUbBytes, VECTOR_MAX_BYTESIZE);
 
     // UB layout keeps the legacy 0-based byte-offset plan; segments stay raw __ubuf__
-    // pointers and ping-pong pairs aggregate into two-element pointer arrays. Views are
-    // bound at each use site via UbView (kernel_macro.h) so the tensor position stays
-    // compile-time (a LocalTensor stored in an array element would turn the position into
-    // a runtime load and arm --cce-auto-sync around every tensor call).
-    // preSum-branch slots are bound inside the branch.
+    // pointers, ping-pong pairs aggregate into two-element arrays. Views bind at each
+    // use site via UbView so the tensor position stays compile-time (a LocalTensor in
+    // an array element would arm --cce-auto-sync). preSum-branch slots bind in-branch.
     const uint32_t baseElems = (uint32_t)(lenBaseUb / sizeof(float));
     const uint32_t prePostElems = (uint32_t)(lenPrePost / sizeof(float));
     uint64_t off = 0;
@@ -265,10 +250,9 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     const uint32_t yCalcElems = preSum ? mergeF32Elems : prePostElems;
     assert(off <= UB_SIZE);
 
-    // GM operands stay raw __gm__ pointers (the function parameters); row addressing
-    // goes through GmView(ptr + offset) at each use site. pre/xResid/yOut may be null
-    // on the unused path; they are only dereferenced under the matching preSum branch,
-    // so a null base is never read (same as the legacy pointers).
+    // GM operands stay raw __gm__ pointers; row addressing goes through GmView(ptr +
+    // offset) at each use site. pre/xResid/yOut may be null on the unused path and are
+    // only dereferenced under the matching preSum branch.
     CopyGmToUbufAligned(UbView(baseUb, baseElems), GmView(hcBase), (uint32_t)baseUbBytes);
     const uint32_t scaleBytes = headOnly ? sizeof(float) : 3 * sizeof(float);
     CopyGmToUbufAligned(UbView(scaleUb, prePostElems), GmView(hcScale), scaleBytes);
@@ -332,10 +316,8 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         }
         if (preSum) {
             // Up-cast the [hcMult, hidden] bf16 residual to fp32, chunked because the
-            // conversion repeat count is 8-bit. ConvertInput's Cast runs with
-            // isSetMask=false and reads the mask register, which still holds the
-            // sigmoid chain's Level-0 gate mask; restore the full mask the legacy
-            // convert_input ran under before converting.
+            // conversion repeat count is 8-bit. ConvertInput's Cast reads the mask
+            // register, which still holds the sigmoid chain's gate mask; restore full.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             for (int chunk = 0; chunk < totalRep; chunk += VECTOR_MAX_REPEAT) {
                 const int rep =
@@ -355,9 +337,9 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         Add(UbView(calcUb, baseElems), UbView(calcUb, baseElems), UbView(baseUb, baseElems),
             maskAllArr, (uint8_t)repeat, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
-        // sigmoid chain runs only on pre+post lanes (comb is not sigmoided).
-        // The 4-call chain shares maskPrePostArr, so it is pinned once instead
-        // of every call re-emitting it (maskPrePost doc stays).
+        // Sigmoid chain runs only on pre+post lanes (comb is not sigmoided).
+        // The 4-call chain shares maskPrePostArr, pinned once instead of each
+        // call re-emitting it.
         set_vector_mask(maskPrePostArr[1], maskPrePostArr[0]);
         Muls<float, false>(UbView(calcUb, baseElems), UbView(calcUb, baseElems), -1.0f,
                            maskPrePostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
@@ -373,8 +355,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
         // pre = sigmoid + eps (maskPre, always); post = 2*sigmoid, no eps (maskPost,
-        // headOnly skips it). Pin each sub window once and run the calls
-        // isSetMask=false reading it.
+        // headOnly skips it). Each sub window is pinned once; the calls read it.
         set_vector_mask(maskPreArr[1], maskPreArr[0]);
         Adds<float, false>(UbView(calcUb, baseElems), UbView(calcUb, baseElems), eps, maskPreArr,
                            (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
@@ -399,14 +380,13 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             // y = Σ_h pre[h]*x[h,hidden]
             SetFlag<HardEvent::V_S>(EVENT_ID4);
             WaitFlag<HardEvent::V_S>(EVENT_ID4);
-            // The chain above leaves a partial window in the register (the
-            // gather count residue in merge mode, the post-sigmoid lane mask
-            // in head mode); pin the full window the Level-0 Axpy reads.
+            // The chain above leaves a partial window in the register (gather
+            // count residue in merge mode, post-sigmoid lane mask in head mode);
+            // pin the full window the Level-0 Axpy reads.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             for (uint32_t h = 0; h < hcMult; h++) {
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
-                // per-read pipe handling; the V_S pair above orders the
-                // sigmoid-chain results this reads.
+                // per-read pipe handling; the V_S pair above orders the results.
                 float preH = calcUb[h];
                 Axpy<float, float, false>(UbView(yCalc, yCalcElems),
                                           UbView(xFp32, residF32Elems)[h * hidden], preH, fullMask,
@@ -422,10 +402,9 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID6 + curr);
         if (preSum) {
             // ConvertOutput dispatches the round mode per dtype (fp16: CAST_NONE, bf16:
-            // CAST_RINT) — numerically the same round-to-nearest-even, split only because
-            // dav_c220 implements CAST_NONE for f32->f16 but not f32->bf16. Its Cast reads
-            // the mask register (isSetMask=false); the gather/axpy chain above leaves the
-            // count-window residue in it, so restore the full mask first.
+            // CAST_RINT) — both round-to-nearest-even, split only because dav_c220
+            // implements CAST_NONE for f32->f16 but not f32->bf16. Its Cast reads the
+            // mask register; the gather/axpy chain leaves count residue, restore full.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             ConvertOutput(UbView(outDtypeArr[curr], yElems), UbView(yCalc, yCalcElems),
                           (uint16_t)vecRep);

@@ -3,11 +3,9 @@
  */
 #include "microbench.h"
 
-// Merged AIC micro-benchmark kernel (one kernel per TU - see microbench.h
-// "Translation unit layout"). KERNEL_TASK_TYPE_DEFAULT is emitted once at the
-// top; the switch dispatches on op (kernel_param.h BenchOp) to the per-op BODY macro.
-// Valid ops: EMPTY + six scalar chains (both builds); MICROBENCH_TIMED adds the
-// scalar timed twins and CUBE_MMAD.
+// Merged AIC micro-benchmark kernel (one kernel per TU; see microbench.h "Translation unit
+// layout"): the switch dispatches op (kernel_param.h BenchOp) to the per-op BODY macros.
+// Valid ops: EMPTY + six scalar chains; MICROBENCH_TIMED adds the timed twins and CUBE_MMAD.
 extern "C" __global__ __aicore__ void bench_aic(GM_ADDR p0, GM_ADDR p1, GM_ADDR p2, GM_ADDR p3,
                                                 GM_ADDR ticks, uint32_t seed, uint64_t sz0,
                                                 uint64_t sz1, uint64_t sz2, uint32_t iters,

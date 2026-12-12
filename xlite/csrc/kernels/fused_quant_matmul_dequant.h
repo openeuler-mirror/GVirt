@@ -14,9 +14,9 @@ using namespace AscendC;
 
 // Cross-core flag ids live in a dedicated 16-entry space (independent of the
 // intra-core set_flag/wait_flag ids used by matmul/dequant/quant). Both
-// directions use ffts mode 0x2 (MIX sub-block sync, the same mode CANN's own
-// SyncAll uses for cube<->vector notifies); the set/wait template args must
-// match, and an un-templated CrossCoreWaitFlag falls back to mode 0.
+// directions use ffts mode 0x2 (MIX sub-block sync, CANN's SyncAll mode for
+// cube<->vector notifies); the set/wait template args must match, and an
+// un-templated CrossCoreWaitFlag falls back to mode 0.
 #define C2V_CROSS_CORE_FLAG 8  // AIC tile done -> paired AIVs run one dequant tile (per tile)
 #define V2C_CROSS_CORE_FLAG 9  // AIV quant done -> paired AIC starts matmul (once per AIV)
 #define FUSION_MATMUL_DQ_LINEAR_SWIZZLE 0ULL
@@ -37,9 +37,8 @@ using namespace AscendC;
 // cross-core release with data-visibility guarantees on this platform (a
 // fine-grained per-m-tile variant is not possible here: no scalar atomics,
 // MTE1 does not go through L2, and ffts flags route only within the group).
-// Both sides stay
-// balanced: quant is split evenly across ALL AIVs (contiguous chunk each)
-// and matmul keeps the standalone grid-stride.
+// Both sides stay balanced: quant is split evenly across ALL AIVs
+// (contiguous chunk each) and matmul keeps the standalone grid-stride.
 //
 // m0 must be even (PickMatmulTiling rounds it to a multiple of 32).
 template <typename Dtype, typename MatDtype, typename OutDtype, typename XDtype>
@@ -68,12 +67,11 @@ public:
                                uint64_t n, uint64_t k, uint64_t m0, uint64_t n0)
     {
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
-        // Coarse V2C barrier in mode 0x2 (MIX sub-block sync): this wait
-        // fires only after BOTH paired AIVs have set flag 9, and each set
-        // is in turn ordered behind SyncAll<true> (the all-AIV soft barrier
-        // — quant rows are spread over the whole AIV array, not just this
-        // group). Both sets landing therefore implies every row this core
-        // will read is quantized with its stores visible.
+        // Coarse V2C barrier in mode 0x2 (MIX sub-block sync): this wait fires
+        // only after BOTH paired AIVs have set flag 9, each ordered behind
+        // SyncAll<true> (the all-AIV soft barrier — quant rows are spread over
+        // the whole AIV array, not just this group). Both sets landing therefore
+        // implies every row this core reads is quantized with stores visible.
         CrossCoreWaitFlag<0x2>(V2C_CROSS_CORE_FLAG);
 
         this->matmulOp.TaskTilesInit(xQuant, weight, out, bias, deqScale, m, n, k);
@@ -94,12 +92,10 @@ public:
         bool isDyn = (quantScaleRec == nullptr);
 
         // ---- stage 1: quantize this AIV's contiguous chunk of rows — even
-        // split over all AIVs (ceil(m / aiv_count) each), same quant
-        // parallelism as the standalone kernel. Both stages run tile t whole
-        // (TaskTilesInit derives tileRows from the same block_num *
-        // task_ratio denominator, so tile t IS this AIV's chunk): both run
-        // the batched engine only (both reject ragged k on the host; the
-        // engine uses 2D DMA in 32B units).
+        // split over all AIVs (ceil(m / aiv_count) each), the standalone
+        // kernel's quant parallelism; tile t IS this AIV's chunk (TaskTilesInit
+        // derives tileRows from the same block_num * task_ratio denominator).
+        // Both stages run the batched engine only (ragged k host-rejected).
         if (isDyn) {
             this->quantDynOp.TaskTilesInit(x, outScale, xQuant, nullptr, m, k, GetTaskRatio());
             this->quantDynOp.SetFlags();
@@ -115,17 +111,15 @@ public:
         }
 
         // Aggregate release: SyncAll<true> is an AIV-only soft barrier — every
-        // AIV's quant stores have retired when it returns; each AIV then
-        // notifies its own group's AIC in mode 0x2, whose single wait needs
-        // BOTH of this group's sets — and by SyncAll, either set already
-        // implies the whole array's quant is complete and visible.
+        // AIV's quant stores have retired when it returns; each AIV then notifies
+        // its own group's AIC in mode 0x2, whose wait needs BOTH of this group's
+        // sets — by SyncAll, either set implies the whole array is done.
         AscendC::SyncAll<true>();
         CrossCoreSetFlag<0x2, PIPE_MTE3>(V2C_CROSS_CORE_FLAG);
 
-        // ---- stage 2: dequant — same loop structure as
-        // fusion_operator_matmul_dequant_pipeline. TaskTilesInit returns the
-        // AIV tile count in fused mode; RunTileByIdx decodes idx = 2*aicIdx +
-        // sub internally.
+        // ---- stage 2: dequant. TaskTilesInit returns the AIV tile count in
+        // fused mode; RunTileByIdx decodes idx = 2*aicIdx + sub internally
+        // (same loop structure as the fusion pipeline).
         int64_t tiles = this->dequantOp.TaskTilesInit(out, outScale, out, num, m, n, true);
         this->dequantOp.SetFlags();
         for (int64_t tileIdx = t; tileIdx < tiles; tileIdx += block_num * GetTaskRatio()) {

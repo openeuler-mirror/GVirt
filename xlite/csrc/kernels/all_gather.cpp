@@ -142,10 +142,9 @@ public:
     __aicore__ inline void WaitIpcFlag(uint32_t rankId, uint32_t flagId, uint32_t expectValue)
     {
         uint32_t flagValue = 0;
-        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S
-        // pair; the 2-rank A/B retest found the raw form equal-or-faster
-        // (small collectives -1~-3%, large shapes neutral). Same family as
-        // ring_sync's generation poll.
+        // Spin/poll read: raw deref. Ordering comes from the in-loop MTE2_S pair; the raw
+        // form measured equal-or-faster on a 2-rank A/B (small collectives -1~-3%, large
+        // shapes neutral). Same family as ring_sync's generation poll.
         do {
             DataCopyParams copyParams;
             copyParams.blockLen = sizeof(uint32_t);

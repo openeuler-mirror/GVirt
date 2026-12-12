@@ -23,7 +23,6 @@ from xlite._C import topk as xlite_topk
 K = 2048
 MAX_SEQ_LEN = 131072
 
-# Dtype order matches the legacy script's reversed([float32, bfloat16]).
 DTYPES = [torch.bfloat16, torch.float32]
 
 # Work configurations: batch_size, cached_lens, query_lens.

@@ -89,11 +89,10 @@ void StageLaunchShapes(const char *kernelName, const TensorDesc *inputs, uint32_
 
 }  // namespace msprofshape
 
-// The launch-stub hook injected by scripts/patch_host_stub.py; fires right
-// after StartAscendProf captured startTime (the stamp the stub's node record
-// carries). Defined outside the anonymous namespace because the patched stub
-// calls it as a C symbol; with the macro off it is never defined and the
-// stub's weak reference stays null.
+// The launch-stub hook injected by scripts/patch_host_stub.py; fires right after
+// StartAscendProf captured startTime (the stub's node-record stamp). Defined outside the
+// anonymous namespace as a C symbol; with the macro off the stub's weak reference stays
+// null.
 extern "C" void XLiteMsprofShapeHook(const char *name, uint64_t startTime)
 {
     if (name == nullptr) {

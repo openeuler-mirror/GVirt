@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """
-GVirt 每日测试机器人调度器
+GVirt daily test bot scheduler.
 
-使用 schedule 库实现定时任务
+Scheduled jobs via the `schedule` library.
 
-安装依赖:
+Install dependency:
     pip install schedule
 
-使用方法:
+Usage:
     python3 run_benchmark_scheduler.py
 
-特性:
-    - 每天凌晨 2:00 自动执行测试
-    - 支持 Ctrl+C 退出
-    - 自动记录日志
-    - 支持自定义执行时间
+Features:
+    - runs the test automatically every day at 02:00 by default
+    - exits cleanly on Ctrl+C
+    - logs to a file
+    - supports a custom run time
 """
 
 import os
@@ -28,19 +28,16 @@ from typing import Literal
 
 import schedule
 
-# ====================== 配置 ======================
-# 脚本目录
+# ====================== config ======================
 SCRIPT_DIR = Path(__file__).parent
-# Python 解释器路径
 PYTHON_CMD = sys.executable
 
-# 默认配置
 DEFAULT_RECEIVER = "927280411401503971"
-DEFAULT_RUN_TIME = "20:00"  # 默认晚上 8:00
+DEFAULT_RUN_TIME = "20:00"
 
 
 class BenchmarkScheduler:
-    """测试任务调度器"""
+    """Test job scheduler."""
 
     def __init__(
         self,
@@ -73,22 +70,20 @@ class BenchmarkScheduler:
         self.offline_models = offline_models
         self.model_args = model_args
 
-        # 注册信号处理
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
     def _signal_handler(self, signum, frame):
-        """处理退出信号"""
+        """Handle exit signals."""
         self.log(f"收到信号 {signum}，准备退出...")
         self.running = False
 
     def log(self, message):
-        """记录日志"""
+        """Log a message."""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         log_line = f"[{timestamp}] {message}"
         print(log_line)
 
-        # 写入日志文件
         try:
             with open(self.log_file, "a", encoding="utf-8") as f:
                 f.write(log_line + "\n")
@@ -96,7 +91,7 @@ class BenchmarkScheduler:
             print(f"写入日志失败: {e}")
 
     def run_benchmark(self):
-        """执行测试任务"""
+        """Run the benchmark task."""
         self.log("=" * 60)
         self.log(f"开始执行每日测试任务 - {self.type.upper()} - 在线模型: {self.online_models}")
         self.log("=" * 60)
@@ -111,18 +106,16 @@ class BenchmarkScheduler:
                 self.receiver,
             ]
             if self.offline_only:
-                # offline_only=True => 跳过在线, 仅跑离线 bench (透传 bot 的 --offline-bench)
+                # offline_only=True skips online and runs only the offline bench (the bot's --offline-bench)
                 cmd.append("--offline-bench")
             if self.offline_models:
-                # 透传离线模型列表给 bot (bot 侧校验合法性), 不传则 bot 默认跑全部
+                # The offline model list passes through for the bot to validate; omitted = run all
                 cmd.extend(["--offline-models", self.offline_models])
 
             self.log(f"执行命令: {' '.join(cmd)}")
 
-            # 执行测试脚本
             result = subprocess.run(cmd, cwd=SCRIPT_DIR, capture_output=not self.debug, text=True)
 
-            # 记录输出
             if result.stdout:
                 self.log(f"标准输出:\n{result.stdout}")
 
@@ -144,7 +137,7 @@ class BenchmarkScheduler:
         self.log("=" * 60)
 
     def run_accuracy(self):
-        """执行精度测试任务"""
+        """Run the accuracy test task."""
         self.log("=" * 60)
         self.log(f"开始执行每日精度测试任务 - {self.type.upper()}")
         self.log("=" * 60)
@@ -169,10 +162,8 @@ class BenchmarkScheduler:
 
             self.log(f"执行命令: {' '.join(cmd)}")
 
-            # 执行测试脚本
             result = subprocess.run(cmd, cwd=SCRIPT_DIR, capture_output=not self.debug, text=True)
 
-            # 记录输出
             if result.stdout:
                 self.log(f"标准输出:\n{result.stdout}")
 
@@ -194,18 +185,17 @@ class BenchmarkScheduler:
         self.log("=" * 60)
 
     def setup_schedule(self):
-        """设置定时任务"""
+        """Set up the scheduled task."""
         self.log(f"设置定时任务: 每天 {self.run_time} 执行")
         task = self.run_benchmark if self.type == "bench" else self.run_accuracy
         schedule.every().day.at(self.run_time).do(task)
 
-        # 显示下次执行时间
         next_run = schedule.next_run()
         if next_run:
             self.log(f"下次执行时间: {next_run.strftime('%Y-%m-%d %H:%M:%S')}")
 
     def run(self):
-        """运行调度器"""
+        """Run the scheduler."""
         self.log("========================================")
         self.log("GVirt 每日测试机器人调度器启动")
         self.log("========================================")
@@ -222,17 +212,15 @@ class BenchmarkScheduler:
             self.log(f"仅离线 bench: {'是' if self.offline_only else '否 (默认: 在线→离线 两阶段)'}")
         self.log("========================================")
 
-        # 设置定时任务
         self.setup_schedule()
 
-        # 主循环
         self.log("调度器已启动，等待定时任务...")
         self.log("按 Ctrl+C 退出")
 
         while self.running:
             try:
                 schedule.run_pending()
-                time.sleep(60)  # 每分钟检查一次
+                time.sleep(60)  # check once a minute
             except KeyboardInterrupt:
                 subprocess.run(
                     ["pkill", "-e", "-f", "-9", "VLLM|vllm|ais_bench|aisbench"],
@@ -249,7 +237,7 @@ class BenchmarkScheduler:
 
 
 def main():
-    """主函数"""
+    """Entry point."""
     import argparse
 
     parser = argparse.ArgumentParser(description="GVirt 每日测试机器人调度器")
@@ -331,7 +319,6 @@ def main():
         script_path = SCRIPT_DIR / "daily_aisbench_bot.py"
     log_file = args.log if args.log else SCRIPT_DIR / f"scheduler-{args.script}.log"
 
-    # 创建调度器
     scheduler = BenchmarkScheduler(
         type=args.script,
         script=script_path,
@@ -348,7 +335,6 @@ def main():
         model_args=args.model_args,
     )
 
-    # 如果需要立即执行
     if args.run_now:
         scheduler.log("立即执行测试...")
         if args.script == "bench":
@@ -356,7 +342,6 @@ def main():
         else:
             scheduler.run_accuracy()
 
-    # 运行调度器
     scheduler.run()
 
 

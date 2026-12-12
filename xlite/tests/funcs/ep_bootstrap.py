@@ -7,7 +7,7 @@
 group id is `rank % moe_tp_size`. With `moe_tp_size == 1` — the value every other
 test and the shipped configurations use — that index is always 0, so the EP path
 is never exercised with an index that can leave the vector. A `moe_tp_size > 1`
-layout used to read past it (silent out-of-bounds read -> SIGSEGV on odd ranks).
+layout reads past it (silent out-of-bounds read -> SIGSEGV on odd ranks).
 
 Usage (no arguments, no dependency on the working directory; the script
 re-executes itself once per rank):

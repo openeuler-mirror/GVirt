@@ -31,11 +31,10 @@ import torch
 import torch_npu  # noqa: F401
 
 # CANN's TBE repository manager lazily spawns a multiprocessing.Manager on the
-# process's first GE op-compile (e.g. the NZ->ND transdata when an NZ-format
-# tensor is copied back to CPU). With the default fork start method that forks
-# a process already running torch_npu/driver threads, which Python 3.12 warns
-# about and which can genuinely deadlock in the child. Switch to spawn before
-# the first compile happens.
+# process's first GE op-compile (e.g. the NZ->ND transdata when an NZ-format tensor
+# is copied back to CPU). Forking a process already running torch_npu/driver threads
+# is warned about by Python 3.12 and can genuinely deadlock in the child, so switch
+# to spawn before the first compile happens.
 if mp.get_start_method(allow_none=True) is None:
     mp.set_start_method("spawn")
 

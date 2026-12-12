@@ -5,10 +5,9 @@
 #include "kernel_macro.h"
 #include "kernel_operator.h"
 
-// hc_pre: y[m,hidden] = Σ_h pre[h] * x[m,h,hidden]  (non-fused counterpart of hc_act's
-// merge).  x bf16, pre fp32 (from GM, the hc_split_sinkhorn output), y bf16 out.
-// pre is MTE2-loaded into preStage (ping-pong), ub2ub-relayed into preCalc, scalar-read
-// as the Axpy coefficient.
+// hc_pre: y[m,hidden] = Σ_h pre[h] * x[m,h,hidden]  (non-fused counterpart of
+// hc_act's merge). x bf16, pre fp32 (hc_split_sinkhorn output), y bf16 out; pre
+// is staged ping-pong into UB and scalar-read as the Axpy coefficient.
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 template <typename Dtype>
@@ -30,11 +29,9 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
         ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);  // one hc row of fp32
     const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
 
-    // UB layout keeps the legacy 0-based byte-offset plan (segments are 32B-aligned after
-    // ROUND_UP); the segments stay raw __ubuf__ pointers and the ping-pong pairs aggregate
-    // into two-element pointer arrays. Views are bound at each use site via UbView
-    // (kernel_macro.h) so the tensor position stays compile-time; the GM operands keep
-    // their __gm__ parameter pointers with GmView(ptr + offset) addressing.
+    // UB layout: 0-based byte offsets (segments 32B-aligned after ROUND_UP);
+    // segments stay raw __ubuf__ pointers, ping-pong pairs aggregate into
+    // arrays, views bind via UbView at each use site (GM: GmView addressing).
     const uint32_t preElems = (uint32_t)(lenPre / sizeof(float));
     const uint32_t residElems = (uint32_t)(residDtypeLen / sizeof(Dtype));
     const uint32_t yElems = (uint32_t)(yDtypeLen / sizeof(Dtype));

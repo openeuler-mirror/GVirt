@@ -8,9 +8,8 @@
 # ===============================================================================
 """PyTorch implementations of V4-specific kernels (sparse_attn, hc_split_sinkhorn).
 
-These are simplified ports of the tilelang kernels in dsv4/inference/kernel.py so
-that the V4 reference path runs on NPU without requiring tilelang compilation.
-Correctness is preserved; performance is not optimized.
+Pure-torch rewrites that keep the V4 reference path runnable on NPU without
+tilelang compilation. Correctness is preserved; performance is not optimized.
 """
 
 import torch
@@ -45,10 +44,8 @@ def sparse_attn(
     invalid = (topk_idxs < 0).to(q.device)  # [b, s, topk]
     idxs = topk_idxs.clamp(min=0).long().to(q.device)  # [b, s, topk]
 
-    # Gather kv: [b, s, topk, d]
-    # kv: [b, n, d] -> expand to [b, s, n, d] would blow memory; use gather along dim=1.
-    # kv_expanded[b, i, t, d] = kv[b, idxs[b, i, t], d]
-    # Implement via advanced indexing per batch.
+    # Gather kv [b, s, topk, d] per batch: expanding to [b, s, n, d] would blow
+    # memory; kv_gather[bi] = kv[bi][idxs[bi]].
     kv_gather = torch.empty(b, s, topk, d, dtype=kv.dtype, device=kv.device)
     for bi in range(b):
         kv_gather[bi] = kv[bi][idxs[bi]]  # [s, topk, d]
@@ -82,8 +79,6 @@ def hc_split_sinkhorn(
     eps: float = 1e-6,
 ):
     """Split the (2+hc_mult)*hc_mult mixing weights into pre/post/comb via Sinkhorn.
-
-    Pure-PyTorch port of hc_split_sinkhorn_kernel in dsv4/inference/kernel.py.
 
     Args:
         mixes: [b, s, mix_hc] fp32, where mix_hc = (2 + hc_mult) * hc_mult

@@ -6,7 +6,7 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 # ===============================================================================
-"""silu_and_mul kernel tests (migrated from the legacy loop script).
+"""silu_and_mul kernel tests.
 
 Collected by the default pytest run; also directly executable:
 ``python tests/kernels/test_silu_and_mul.py``.
@@ -41,14 +41,13 @@ segment width is a 16-element multiple and the row's last (shorter) segment
 covers the tail columns, so every per-segment MTE copy is an exact 32B block
 count: no drift across segment/row boundaries, no overrun past the tensor
 tail. Rows that are not 16-element multiples cannot get an exact tail
-segment — pre-fix they dropped tail columns silently (dim=19521), drifted
-racy zeros across boundaries, overran the tail by 16B, and halved widths
-below an 8-element residue faulted the vector core (aclError 507035,
-dim=6554/78) — so the host rejects them (issue #55), mirroring the fp16/fp32
+segment — they drop tail columns, drift racy zeros across boundaries,
+overrun the tail, and short residues can fault the vector core (aclError
+507035) — so the host rejects them (issue #55), mirroring the fp16/fp32
 guard of issue #38.
 
 The first xlite launch of a process has a caller-side ordering artifact
-(issue #55 defect 4, observed as "bf16 dim=19520 M=4 writes no output"):
+(issue #55, observed as "bf16 dim=19520 M=4 writes no output"):
 without a device sync after the tensor fills, torch's first-use op compile
 can delay the fills past the kernel on the runtime's stream and the late
 fill overwrites the result. It hits every dtype equally and disappears
@@ -67,17 +66,13 @@ import torch_npu  # noqa: F401
 
 from xlite._C import silu_and_mul
 
-M = 41  # rows, matches the legacy script and the issue #40 reproduction
+M = 41  # rows (issue #40 repro shape)
 DIMS = [2304, 6400]
 
-# Row widths whose token_len is NOT a 32B multiple (issue #38): fp16
-# dim%16 != 0, fp32 dim%8 != 0. 2306 is the issue's literal repro
-# (token_len = 4612B fp16 / 9224B fp32), 2311 an odd width, 1025 a small odd
-# width. The host guard rejects these before any launch — the exact error
-# text, the untouched sentinel output, and the post-rejection stream health
-# are asserted below. bf16 is excluded on purpose: it dispatches to the
-# split-segment variant, which is exempt from this guard (issue #40
-# precedent) and carries its own segment-alignment defect instead.
+# Row widths whose token_len is NOT a 32B multiple (issue #38; fp16 dim%16 != 0,
+# fp32 dim%8 != 0): 2306 = the issue's literal repro, 2311 an odd width, 1025 a
+# small odd width, all host-rejected below. bf16 is excluded: it dispatches to
+# the split-segment variant, which carries its own segment-alignment guard.
 MISALIGNED_DIMS = [2306, 2311, 1025]
 MISALIGNED_IDS = ["odd-2306", "odd-2311", "small-odd-1025"]
 
@@ -97,10 +92,9 @@ def _alignment_error(dtype, dim):
     )
 
 
-# fp32 op-order flips the final rounding by 1 output ULP; a 1-ULP bf16 error
-# is 2^-7 = 0.78% relative, so bf16 needs an ULP-aware rtol. The clamp output
-# magnitude scales ~ L*L, and fp16 silu underflows for gate < -11.09 (error
-# <= 1.693e-4 * limit, absorbed by atol).
+# fp32 op-order flips the final rounding by 1 output ULP; a 1-ULP bf16 error is
+# 2^-7 = 0.78% relative, so bf16 needs an ULP-aware rtol. The clamp output magnitude
+# scales ~ L*L, and fp16 silu underflow for gate < -11.09 is absorbed by atol.
 TOLERANCES = {
     torch.float: (2e-5, 2e-3),
     torch.float16: (2e-5, 2e-3),
@@ -113,9 +107,9 @@ CLAMP_TOLERANCES = {
 }
 
 # Hidden-size byte budget of one UB piece (SILU_AND_MUL_MAX_HIDDENSIZE_BYTES,
-# issue #40): fp16/fp32 slices wider than 38912 bytes hang the tile loop, so
-# the host rejects them; bf16 splits wide rows (19520 = 4 x 4880, issue #55),
-# unaligned widths (e.g. 19457) by the alignment guard below.
+# issue #40): fp16/fp32 slices wider than 38912 bytes hang the tile loop, so the
+# host rejects them; bf16 splits wide rows (19520 = 4 x 4880; unaligned widths
+# fall to the alignment guard below).
 HIDDEN_BUDGET_DIMS = [
     (torch.float, 9728, True),
     (torch.float16, 19456, True),
@@ -131,14 +125,11 @@ HIDDEN_BUDGET_IDS = [
     "fp16-19457-rejected",
 ]
 
-# bf16 single-segment UB capacity (issue #39): the six staging buffers cost
-# 30 bytes per *padded* column (5 fp32 + 5 bf16 views; padded_dim =
-# ROUND_UP(dim_split, 64)), so the widest single segment is
-# ROUND_DOWN(UB_SIZE / 30, 64) = 6528 on C220. The old raw-column bound 6554
-# staged 30 * ROUND_UP(6554, 64) = 197760B, 1152B past the 196608B UB.
-# 6528 is the new single-segment maximum; 13024 splits with padded_dim = 6528
-# (the tightest layout that occurs); 13056 splits with dim_split = 6528
-# exactly. All three are 32B-aligned segment widths with full coverage.
+# bf16 single-segment UB capacity (issue #39): the six staging buffers cost 30 bytes
+# per *padded* column (padded_dim = ROUND_UP(dim_split, 64)), so the widest single
+# segment is ROUND_DOWN(UB_SIZE / 30, 64) = 6528 on C220 (the raw-column bound 6554
+# overshot UB by 1152B). 13024 splits at padded_dim = 6528; 13056 at dim_split
+# = 6528 exactly; all 32B-aligned.
 BF16_SPLIT_CAP_DIMS = [6528, 13024, 13056]
 BF16_SPLIT_CAP_IDS = ["single-6528", "split-padded6528-13024", "split-dimsplit6528-13056"]
 
@@ -450,7 +441,7 @@ def test_bf16_misaligned_edges_rejected(runtime, m):
 
 @pytest.mark.parametrize("dim", BF16_TAIL_SEGMENT_DIMS, ids=BF16_TAIL_SEGMENT_IDS)
 def test_bf16_aligned_split_tail_segments(runtime, dim):
-    """issue #55: the aligned split covers the tail columns exactly, in-process (the 6544 class used to need isolation)."""
+    """issue #55: the aligned split covers the tail columns exactly, in-process."""
     input = torch.randn(M, dim * 2, dtype=torch.bfloat16)
     output = torch.empty(M, dim, dtype=torch.bfloat16)
     d = input.shape[-1] // 2

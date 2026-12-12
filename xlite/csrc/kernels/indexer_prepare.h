@@ -21,21 +21,14 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
                                       float scale = 1.0f, uint32_t top_k = 2048,
                                       int core_offset = 0, int *next_core_offset = nullptr)
 {
-    /*
-     * | <----------------------------- n_cols ------------------------------> |
-     * | <------------------------- calc_dim ------------------------> |
-     * | <-------------- norm_dim -------------> | <--- scale_dim ---> |
-     * | <--- rope_dim ---> | <--- nope_dim ---> | <--- scale_dim ---> |
-     *
-     * NOTES:
-     * 1. `weight` and `bias` should be of dtype float32 or the same Dtype as `kw`
-     * 2. set `index_k_cache` to nullptr if no caching is needed
-     * 3. set `scale_dim` to 0 if no scaling is needed
-     * 4. currently only support LayerNorm with one attention head, assuming rope_dim > 0
-     * 5. `rope` is the first half of the norm_dim, and `nope` is the second half of the norm_dim
-     * 6. all dims are expected to be multiples of 64 to avoid unexpected overflows
-     *
-     */
+    // | <----------------------------- n_cols ------------------------------> |
+    // | <------------------------- calc_dim ------------------------> |
+    // | <-------------- norm_dim -------------> | <--- scale_dim ---> |
+    // | <--- rope_dim ---> | <--- nope_dim ---> | <--- scale_dim ---> |
+    //
+    // weight/bias: fp32 or kw's Dtype. Null kcache skips caching; scale_dim == 0
+    // skips scaling. One attention head, rope_dim > 0; rope is the first half of
+    // norm_dim, nope the second. All dims are multiples of 64 (overflow guard).
     uint32_t n_rows_per_core = DIV_ROUND_UP(n_rows, block_num);
     uint32_t rel_block_idx =
         (block_idx + block_num - core_offset) % block_num;  // relative block index
@@ -66,12 +59,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     // the same block-rounded window (rope_repeat * lanes) as the GatherMask calls.
     uint32_t rope_repeat = DIV_ROUND_UP(rope_dim, VECTOR_MAX_NUM_OF_FP32);
 
-    // The following UB layout is designed for NPU arch 220*
-    // The top-down region grows from UB_SIZE - UB_GATHERMASK_GUARD (not
-    // UB_BANKGROUP_ROW_SIZE): conservative headroom kept for layout stability
-    // (see UB_GATHERMASK_GUARD in kernel_macro.h; subsumes the old 512B
-    // bank-group reservation); out_float below is the GatherMask src0 for
-    // the in_even/in_odd split.
+    // UB layout for NPU arch 220*. The top-down region grows from UB_SIZE -
+    // UB_GATHERMASK_GUARD (conservative headroom for layout stability; see
+    // kernel_macro.h); out_float below is the GatherMask src0 for the
+    // in_even/in_odd split.
     uint64_t off = 0, invoff = UB_SIZE - UB_GATHERMASK_GUARD;
     uint32_t norm_size_row =
         ROUND_UP(norm_dim * sizeof(float) + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
@@ -89,11 +80,9 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         off += ROUND_UP(ub_pos_num * sizeof(uint32_t), UB_BANKGROUP_ROW_SIZE);
     }
 
-    // in/out buffers with Dtype, and copy in buffer for freqs with float. The
-    // ping-pong windows keep raw __ubuf__ pointers (rebound via UbView at each
-    // use site) so the tensor position stays compile-time under --cce-auto-sync;
-    // the u32 views of the freqs windows are derived the same way at the
-    // GatherMask call sites.
+    // in/out buffers are Dtype, the freqs copy-in is float. Ping-pong windows
+    // keep raw __ubuf__ pointers (rebound via UbView at each use site) so the
+    // tensor position stays compile-time under --cce-auto-sync.
     uint32_t col_size_row = ROUND_UP(col_size + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
     uint32_t rope_size_row =
         ROUND_UP(rope_dim * sizeof(float) + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
@@ -184,9 +173,9 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
                                       rope_repeat * VECTOR_MAX_NUM_OF_FP32);
     assert(off <= invoff);
 
-    // Ping-pong arrays keep the a6d raw-pointer form: a LocalTensor array
-    // indexed by the runtime `curr` washes the position to a runtime load at
-    // every use, arming --cce-auto-sync around each annotated call.
+    // Ping-pong arrays keep the raw-pointer form: a LocalTensor array indexed
+    // by the runtime `curr` washes the position to a runtime load at every
+    // use, arming --cce-auto-sync around each annotated call.
     __ubuf__ Dtype *in[2] = {in0, in1};
     __ubuf__ Dtype *out[2] = {out0, out1};
     __ubuf__ float *ub_freqs[2] = {ub_freqs0, ub_freqs1};
@@ -200,19 +189,14 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     uint32_t rope_blocks = DIV_ROUND_UP(rope_dim, BLOCK_SIZE / sizeof(float));
     uint32_t half_rope_blocks = DIV_ROUND_UP(rope_dim, BLOCK_SIZE * 2 / sizeof(float));
     uint32_t scale_repeat = DIV_ROUND_UP(scale_dim, VECTOR_REPEAT_BYTESIZE / sizeof(float));
-    // assert(scale_dim == 0 || scale != 1.0f);
-    // Level-0 masks: one repeat covers VECTOR_MAX_NUM_OF_FP32 fp32 lanes, so the
-    // norm/scale segments run full-mask repeats (they keep the tail-lane UB
-    // refresh of the old Level-2 envelope counts), and the RoPE pair math runs
-    // on the [0, rope_dim / 2) lane window — SetMask programs the register and
-    // rope_mask is that window's doc value (rope_dim <= 64 asserted at the
-    // vgather below keeps it inside the low mask register).
+    // Level-0 masks: the norm/scale segments run full-mask repeats; the RoPE
+    // pair math runs on the [0, rope_dim / 2) lane window -- rope_mask is its
+    // doc value (rope_dim <= 64, asserted below, keeps it inside the low
+    // register).
     uint64_t rope_mask = ((uint64_t)1 << (rope_dim / 2)) - 1;
 
     // GM address book: raw __gm__ pointers, rebound via GmView at each use
-    // site (the a6d form). Null GM formals are bound as-is: the pointers are
-    // only dereferenced behind the matching `if (weight)` / `if (bias)` /
-    // needs_cache guards.
+    // site; null formals are only dereferenced behind their guards.
     __gm__ Dtype *kwGm = (__gm__ Dtype *)kw;
     __gm__ float *weightFp32Gm = (__gm__ float *)weight;
     __gm__ Dtype *weightDtypeGm = (__gm__ Dtype *)weight;
@@ -309,10 +293,9 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         ConvertInput(inFloatUb, UbView(in[curr], col_elems), calc_repeat);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release in[curr]
 
-        // scalar unit fetches position/slot_mapping from UB. Raw UB deref:
-        // GetValue's __inout_pipe__(S) adds implicit per-read pipe handling;
-        // the MTE2_S pair at the window load above orders these reads (the
-        // window stays stable between reloads).
+        // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit per-read
+        // pipe handling; the MTE2_S pair at the window load above orders these
+        // reads (the window stays stable between reloads).
         uint64_t ipos =
             *(reinterpret_cast<__ubuf__ uint64_t *>(ubPosUb.GetPhyAddr()) + (irow - ub_pos_start));
         __gm__ float *freqsRowGm = freqsGm + (uint64_t)ipos * rope_dim;
@@ -332,14 +315,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
                  rope_blocks * BLOCK_SIZE / sizeof(float));
         SetFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2 + curr);
-        // freqs: separate into sin/cos
-        // [cos(k/(theta^(2t/dim))]
-        // Pattern 1 (0x5555) picks the even lanes, pattern 2 (0xaaaa) the odd
-        // lanes; the result lands dense in dst and consumers read only the
-        // first rope_dim/2. dav_c220 takes the window from the SetMask(rope_dim)
-        // ambient (vreducev2 reads the register); the full-mask restore below
-        // re-widens it for the CCE-surface helpers. Arch rationale in
-        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv.
+        // freqs -> sin/cos: pattern 1 (0x5555) takes the even lanes, pattern 2
+        // (0xaaaa) the odd; consumers read the first rope_dim/2. dav_c220 takes
+        // the window from the SetMask(rope_dim) ambient (vreducev2 reads the
+        // register).
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);
         KmGatherMask(
@@ -359,10 +338,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // release ub_freqs[curr]
 
         PipeBarrier<PIPE_V>();
-        // The full-mask restore stays for the retained CCE-surface helpers below
-        // (reduce_sum/duplicate_item/ConvertInput read the mask register state):
-        // on dav_c220 it also undoes the SetMask(rope_dim) window; on dav_c310
-        // the squeeze helper already restores the full mask and this re-pins it.
+        // Full-mask restore for the CCE-surface helpers below
+        // (reduce_sum/duplicate_item/ConvertInput read the register state): on
+        // dav_c220 it undoes the SetMask(rope_dim) window; on dav_c310 it just
+        // re-pins what the helper restored.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
         // BEGIN: muls
@@ -375,10 +354,8 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // DONE: muls
 
         // BEGIN: norm
-        // x / n. Level-0 forms with isSetMask=false: the calls read the loop's
-        // full-mask register env instead of paying the per-call count-mask
-        // dance (set_mask_count + dynamic set_vector_mask + full-mask restore)
-        // of the Level-2 count form.
+        // x / n. Level-0 isSetMask=false: the calls read the loop's full-mask
+        // register env instead of the Level-2 count-mask dance.
         Muls<float, false>(calcFloatUb, inFloatUb, inv_norm_dim, (uint64_t)-1, (uint8_t)norm_repeat,
                            UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -406,10 +383,8 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         reduce_sum(in_float, 1, norm_dim);
         PipeBarrier<PIPE_V>();
         // sum ((x - mean)^2 / n) + eps
-        // count=1 ops under the SetMask(1) lane-0 window: the Level-0 calls
-        // read the register window; ResetMask restores the full-mask env (the
-        // CCE original's set_vector_mask(-1, -1) restore, which the Level-2
-        // self-restore had been masking).
+        // count=1 ops under the SetMask(1) lane-0 window; ResetMask restores
+        // the full-mask env the neighbouring isSetMask=false calls read.
         SetMask(1);
         Adds<float, false>(inFloatUb, inFloatUb, norm_eps, (uint64_t)0x1, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 0, 0));
@@ -443,12 +418,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // END: norm
 
         // BEGIN: rope
-        // DSA indexer K layout is [rope | nope]: RoPE applies to the FIRST rope_dim elements
-        // [x0, x2, x4, ...] — pattern 1/2 de-interleave on the src0 (out_float)
-        // window, same fork as the cos/sin split above. c220 keeps the
-        // SetMask(rope_dim) window below and the c310 helper restores the
-        // full mask; the Level-2 count APIs below manage their own masks,
-        // so no trailing restore is needed either way.
+        // DSA indexer K layout is [rope | nope]: RoPE applies to the FIRST
+        // rope_dim elements -- pattern 1/2 de-interleave on the out_float
+        // window, same fork as the cos/sin split above. The Level-2 count APIs
+        // below manage their own masks, so no trailing restore is needed.
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);  // rope_fim must not be 0
         // [x0, x2, x4, ...]
@@ -464,10 +437,8 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 #endif
         PipeBarrier<PIPE_V>();
         // Only [0, rope_dim / 2) lanes participate: program the pair window the
-        // Level-0 isSetMask=false calls below read (rope_mask is its doc value)
-        // - it also clears the GatherMask (0, mask) count-mode residue. The
-        // intermediate SetMask(rope_dim) the pair-math used to carry is dead
-        // here: this pin overwrites it before any reader.
+        // isSetMask=false calls below read -- it also clears the GatherMask
+        // count-mode residue (this pin overwrites it before any reader).
         SetMask(rope_dim / 2);
         // x[0::2] * cos
         Mul<float, false>(
@@ -496,11 +467,10 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
                           BinaryRepeatParams(1, 1, 1, (uint8_t)rope_blocks,
                                              (uint8_t)half_rope_blocks, (uint8_t)half_rope_blocks));
         PipeBarrier<PIPE_V>();
-        // Interleave the half-split rope [real|imag] -> [r0,i0,r1,i1,...]: Gather with
-        // an element-count mask (srcBaseOffset folds into the ropeScratchU32 base).
-        // The count mask lowers to a single-register bit mask, which only reproduces
-        // the count window while rope_dim <= 64; larger dims would need the
-        // cross-register mask shape.
+        // Interleave the half-split rope [real|imag] -> [r0,i0,r1,i1,...]:
+        // Gather with an element-count mask (srcBaseOffset folds into the
+        // ropeScratchU32 base). The count mask lowers to a single-register bit
+        // mask, valid only while rope_dim <= 64.
         assert(rope_dim <= 64);
         Gather(outFloatU32, ropeScratchU32, vgatherIndicesUb, 0, (uint64_t)rope_dim, 1, 0);
         PipeBarrier<PIPE_V>();
@@ -551,10 +521,9 @@ __aicore__ inline void indexer_prepare(
     float scale = 1.0f, uint32_t top_k = 2048, bool is_long = false)
 {
     SetAtomicNone();
-    // The raw mask init stays: the retained CCE-surface consumers below (the
-    // dav_c220 GatherMask window pins read the ambient; norm.h
-    // reduce_sum/duplicate_item and the Level-0 Casts inside
-    // ConvertInput/ConvertOutput read the mask register state).
+    // The raw mask init stays: the dav_c220 GatherMask window pins read the
+    // ambient, and norm.h reduce_sum/duplicate_item plus the Level-0 Casts
+    // inside ConvertInput/ConvertOutput read the mask register state.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 

@@ -9,14 +9,11 @@
 """DeepSeek-V4.1-Flash (w8a8) reference + xlite test model.
 
 The V4.1 counterpart of ``deepseek_v4.py``: a native ``forward_naive`` path
-(PyTorch reference ported from the official ``inference/{engram,model}.py`` and
-the vllm-ascend ``engram/`` package) and a ``forward_xlite`` path that wires the
-same weights into the xlite C++ ``Model`` exactly the way the production adapter
-(``vllm_ascend/xlite/xlite.py:DeepseekV41XliteModel``) does. xlite's C++ V4.1
-support (v41_roles, engram_layer_ids, set_engram_inputs, ForwardLayersMhcEngram,
-idx_w_k/idx_k_norm) now exists, so the xlite path is real, not stubbed.
+(PyTorch reference) and a ``forward_xlite`` path that wires the same weights into
+the xlite C++ ``Model`` exactly the way the production adapter
+(``vllm_ascend/xlite/xlite.py:DeepseekV41XliteModel``) does.
 
-V4.1-Flash-w8a8 vs V4-Flash-w8a8 (load-bearing differences, all ported here):
+V4.1-Flash-w8a8 vs V4-Flash-w8a8 (load-bearing differences):
 
 * **Engram** -- n-gram hash lookups added into the residual stream at
   ``engram_layer_ids`` ([1, 14]). Each layer owns one huge int8 hash table
@@ -49,8 +46,9 @@ V4.1-Flash-w8a8 vs V4-Flash-w8a8 (load-bearing differences, all ported here):
   `F8_E8M0 [N,8]`, group_size=32), NOT fp8 e4m3. Experts use separate w1/w2/w3
   in the checkpoint; the model pre-merges them into one w13 tensor per expert
   (zero-copy halves, matching vllm ``gate_up_proj`` and the xlite
-  ``se_up_gate``/``re_up_gate`` merged-weight contract). ⚠ ``engram.wkv`` is FLOAT -- binding a deq_scale to it is the
-  DECISIVE-11 dummy-scale bug family; this model binds weight-only.
+  ``se_up_gate``/``re_up_gate`` merged-weight contract). ⚠ ``engram.wkv`` is
+  FLOAT -- binding a deq_scale to it triggers the dummy-scale bug; this model
+  binds weight-only.
 
 Deployment: TP8 DP2 EP16 (16 cards). Dense layers reduce within the TP group only
 (MoE + engram embed use the global group for EP-wide summation). The native path
@@ -82,10 +80,9 @@ from tests.models.weight_utils import (
 )
 
 # ----------------------------------------------------------------------------
-# Process-wide globals. One model per process (same as V4). Dense layers run
-# under a TP-only view (world_size<-tp_size, rank<-tp_rank); MoE and the engram
-# embed shard over the FULL world (global_*). ``tp_group`` is the TP-only process
-# group dense collectives reduce within (so DP replicas stay independent).
+# Process-wide globals: one model per process. Dense layers run under a TP-only
+# view (world_size<-tp_size, rank<-tp_rank); MoE and the engram embed shard over
+# the FULL world (global_*). tp_group keeps DP replicas independent.
 # ----------------------------------------------------------------------------
 world_size = 1
 rank = 0
@@ -96,9 +93,8 @@ tp_group: Optional["dist.ProcessGroup"] = None
 forward_backend = os.getenv("FORWARD_BACKEND", "torch_npu")
 if forward_backend == "xlite":
     # CXA 5-tuple per-cache block sizes (adapter ``_cxa_block_sizes``):
-    #   (indexer_state, indexer_k, compress_kv, state, swa_kv) = [8, 128, 128, 32, 128]
-    # V4.1 storage block_size for indexer_k / compress_kv is config_bs // ratio
-    # (tokens_per_state = compress_ratio), so ratio2 -> 64, ratio1 -> 128.
+    # (indexer_state, indexer_k, compress_kv, state, swa_kv). Storage block_size for
+    # indexer_k/compress_kv is config_bs // ratio (ratio2 -> 64, ratio1 -> 128).
     cxa_block_sizes = [8, 128, 128, 32, 128]
     from xlite._C import (
         AttnCxA,
@@ -112,11 +108,9 @@ if forward_backend == "xlite":
 
 
 # ============================================================================
-# ModelArgs. Field names mirror the V4.1 ``text_config`` JSON keys so the test
-# harness (generate.py) can build it directly from config.json by filtering the
-# top-level config to dataclass fields. ``text_config`` (the nested dict) is
-# merged up in __post_init__, so a raw config.json works verbatim. Short-name
-# properties (dim, n_layers, ...) adapt the ported native code that uses them.
+# ModelArgs. Field names mirror the V4.1 ``text_config`` JSON keys: generate.py
+# builds it from config.json by filtering to dataclass fields (the nested
+# ``text_config`` dict is merged up in __post_init__).
 # ============================================================================
 @dataclass
 class ModelArgs:
@@ -252,10 +246,9 @@ class ModelArgs:
             self.text_config = None
         if not getattr(self, "intermediate_size", None):
             self.intermediate_size = self.moe_intermediate_size
-        # 离线 bench 裁层 (num_hidden_layers < 完整 40) 时, 裁剪范围外的 layer id 会悬空:
-        # 按 self.layers[id] 取层 / C++ model.cpp 校验都会越界。Block range(n_layers) 本
-        # 就不创建裁掉的层, 故过滤掉 >= n_layers 的 id 即可。engram_num_embeddings 与
-        # engram_layer_ids 一一对应, 同步过滤避免索引错位。
+        # Truncated bench (num_hidden_layers < 40): ids >= n_layers dangle (self.layers[id]
+        # and C++ validation go OOB); blocks past n_layers are never built, so filter the
+        # id lists. engram_num_embeddings pairs 1:1 with engram_layer_ids -- filter both.
         if self.num_hidden_layers < 40:
             n = self.num_hidden_layers
             keep = [(lid, ne) for lid, ne in zip(self.engram_layer_ids, self.engram_num_embeddings) if lid < n]
@@ -266,7 +259,7 @@ class ModelArgs:
             if self.candidate_source_layer_id >= n:
                 self.candidate_source_layer_id = -1
 
-    # ---- short-name property aliases used by the ported native code ----
+    # ---- short-name property aliases (native-style forward code uses them) ----
     @property
     def dim(self) -> int:
         return self.hidden_size
@@ -317,8 +310,8 @@ class ModelArgs:
 
 
 # ============================================================================
-# w8a8 Linear primitives (ported from deepseek_v4.py). int8 weights carry
-# per-row weight_scale/weight_offset and are dequantized to bf16 at forward time.
+# w8a8 Linear primitives. int8 weights carry per-row weight_scale/weight_offset
+# and are dequantized to bf16 at forward time.
 # ============================================================================
 def linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """Dequant int8 weight to bf16 then F.linear; bf16/fp32 weights pass through.
@@ -452,8 +445,7 @@ class ParallelHead(nn.Module):
 
 
 # ============================================================================
-# Engram: hash layout, hash state, embedding table, gate, layer.
-# Ported from inference/engram.py + vllm-ascend engram/common.py. The embed
+# Engram: hash layout, hash state, embedding table, gate, layer. The embed
 # table is I8 + F8_E8M0 (per-32-group e8m0 scale), head-row sharded over the TP
 # group and kept on CPU (~6-12 GB/rank, too large for device memory).
 # ============================================================================
@@ -494,10 +486,9 @@ def build_compressed_token_map(tokenizer):
     alike collapse together. N-grams are hashed over these compressed ids."""
     from tokenizers import Regex, normalizers
 
-    # U+E000 (private-use): a lone space is replaced with this sentinel so it
-    # survives Strip() instead of collapsing to the empty string and merging
-    # with unrelated tokens. Use explicit escapes -- bare PUA chars can be
-    # stripped by editors/terminals, which silently breaks the normalization.
+    # U+E000 sentinel: a lone space survives Strip() as this private-use char instead
+    # of collapsing to "" and merging with unrelated tokens. Use explicit escapes --
+    # bare PUA chars can be stripped by editors/terminals.
     sentinel = ""
     replacement_char = "�"  # U+FFFD: marks a partial UTF-8 byte token
     normalizer = normalizers.Sequence(
@@ -590,8 +581,8 @@ class EngramLayout:
 
 
 class NgramHashState(nn.Module):
-    """Maps each position to the hash ids of the n-grams ending there. Ported
-    from inference/engram.py. DEAD=-1 marks tokens (image spans) that take no
+    """Maps each position to the hash ids of the n-grams ending there.
+    DEAD=-1 marks tokens (image spans) that take no
     part in an n-gram; look-back stops there."""
 
     DEAD = -1
@@ -670,13 +661,12 @@ class ParallelEngramEmbedding(nn.Module):
         self.layer_hash_index = layer_hash_index
         self.n_hash_cols = len(head_sizes)
         assert sum(head_sizes) <= num_embeddings
-        # Head sharding across TP. Each rank owns part_n_hash_cols contiguous
-        # head columns -> a contiguous row slice of the table. (24 head columns
-        # do not divide 16 ranks; the last ranks take one fewer column. The
-        # all_gather + cat reassembles them in order regardless.)
+        # Head sharding across TP: each rank owns part_n_hash_cols contiguous head
+        # columns -> a contiguous row slice. 24 columns do not divide 16 ranks; the
+        # all_gather + cat reassembles them in order regardless.
         base, rem = divmod(self.n_hash_cols, world_size)
-        # Even split with the remainder spread over the first ranks; rank offsets
-        # are prefix sums so every rank agrees on the global head_start.
+        # Even split with the remainder on the first ranks; prefix-sum offsets keep
+        # every rank agreed on the global head_start.
         counts = [base + (1 if r < rem else 0) for r in range(world_size)]
         starts = [sum(counts[:r]) for r in range(world_size + 1)]
         self.part_n_hash_cols = counts[rank]
@@ -725,8 +715,7 @@ class ParallelEngramEmbedding(nn.Module):
 
 def load_engram_rotation_block(model_root: str, hidden_size: int) -> torch.Tensor:
     """Load the 32x32 QuaRot global rotation block (block-diagonal in hidden_size).
-    Ported from vllm-ascend ``engram/common.load_engram_rotation_block``. The
-    engram gate undoes this rotation on the hidden state before scoring, because
+    The engram gate undoes this rotation on the hidden state before scoring, because
     ``q_weight``/``k_weight`` are in the original basis while the residual stream
     is QuaRot-rotated (``engram_rotation_config.value_projection_rotated``)."""
     rotation_path = Path(model_root) / "optional" / "quarot.safetensors"
@@ -755,8 +744,7 @@ def engram_gate(
     eps: float,
 ) -> torch.Tensor:
     """Apply original-basis gating, undoing checkpoint rotation when present.
-    Ported from vllm-ascend ``engram/common.engram_gate``. ``hidden``/``key`` are
-    [tokens, hc_mult, dim]; ``value`` is [tokens, dim]. Restore hidden to the
+    ``hidden``/``key`` are [tokens, hc_mult, dim]; ``value`` is [tokens, dim]. Restore hidden to the
     original basis (FP32) for the dot; the value projection already includes the
     forward rotation so it stays in the (rotated) residual basis."""
     dim = hidden.shape[-1]
@@ -773,8 +761,8 @@ def engram_gate(
 
 
 class Engram(nn.Module):
-    """Writes an n-gram lookup into the residual stream, gated by match. Ported
-    from vllm-ascend ``engram/layer.AscendEngram``. ``wkv`` is FLOAT bf16 (V4.1
+    """Writes an n-gram lookup into the residual stream, gated by match.
+    ``wkv`` is FLOAT bf16 (V4.1
     w8a8 excludes engram.wkv from quantization); ``q_weight``/``k_weight`` are
     bf16 Parameters in the original (unrotated) basis."""
 
@@ -884,8 +872,8 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = F
 
 
 def get_window_topk_idxs(window_size: int, bsz: int, seqlen: int, start_pos: int):
-    """Sliding-window cache slots each query attends to; -1 = empty slot.
-    Ported from inference/model.py (ring buffer, oldest-first in decode)."""
+    """Sliding-window cache slots each query attends to; -1 = empty slot
+    (ring buffer, oldest-first in decode)."""
     if start_pos == 0:
         end = torch.arange(seqlen).unsqueeze(1)
         idxs = (end - window_size + 1).clamp(0) + torch.arange(min(seqlen, window_size))
@@ -899,7 +887,7 @@ def get_window_topk_idxs(window_size: int, bsz: int, seqlen: int, start_pos: int
 
 def select_candidate_blocks(logits, compress_lens, topk_blocks, block_size):
     """Level one of the two-level top-k: keep the topk_blocks highest-scoring
-    blocks per query. Ported from inference/model.py."""
+    blocks per query."""
     width = logits.size(-1)
     scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
@@ -934,7 +922,7 @@ shared_attn = SharedAttentionRuntime()  # one model per process
 
 # ============================================================================
 # Compressor. ratio==1 bypass (bf16 wkv + norm, no gate/state/ape); ratio>1 fp32
-# wkv/wgate + fp32 state. NO overlap, NO ape. Ported from inference/model.py.
+# wkv/wgate + fp32 state. NO overlap, NO ape.
 # ============================================================================
 class Compressor(nn.Module):
     def __init__(self, args: "ModelArgs", layer_id: int):
@@ -987,9 +975,8 @@ class Compressor(nn.Module):
 
 # ============================================================================
 # Indexer. owns_k layers (kv_source ∧ index_source) own wk/k_norm and write
-# index-K from the compressor latent; consumer index_source layers alias the
-# source's k_cache. wq_b + weights_proj are ColumnParallel (TP-sharded); index_score
-# all-reduces over the TP group. Ported from inference/model.py.
+# index-K from the compressor latent; consumers alias the source's k_cache.
+# wq_b/weights_proj are ColumnParallel; index_score all-reduces over TP.
 # ============================================================================
 class Indexer(nn.Module):
     def __init__(self, args: "ModelArgs", layer_id: int):
@@ -1216,9 +1203,8 @@ class Attention(nn.Module):
 
 # ============================================================================
 # MoE. V4.1 Gate (bias + bias_vl, no hash routing). Expert stores ONE pre-merged
-# w13 int8 tensor (w1 gate rows || w3 up rows) + w2; w1/w3 exist as zero-copy
-# half views so the native forward and the checkpoint's separate w1/w3 keys
-# keep working. Experts EP-sharded over the FULL world.
+# w13 int8 tensor (w1 gate rows || w3 up rows) + w2; w1/w3 are zero-copy half
+# views so the native forward and ckpt w1/w3 keys keep working. EP over FULL world.
 # ============================================================================
 class Gate(nn.Module):
     def __init__(self, layer_id: int, args: "ModelArgs"):
@@ -1345,7 +1331,7 @@ class MoE(nn.Module):
 
 # ============================================================================
 # Block. Multi-stage Hyper-Connections with the engram gate applied before
-# hc_pre. Ends with hc_pre collapse (no hc_head). Ported from inference/model.py.
+# hc_pre. Ends with hc_pre collapse (no hc_head).
 # ============================================================================
 def make_identity_pre_mix(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
     """Initial one-hot mix for the first layer's attention."""
@@ -1431,12 +1417,9 @@ class Transformer(nn.Module):
         self.tp_size = world_size // self.dp_size
         self.tp_rank = rank % self.tp_size
         self.dp_rank = rank // self.tp_size
-        # Build the TP-only process group: ranks sharing the same dp_rank. Dense
-        # collectives (embed/wo_b/head/indexer/engram-lookup) reduce here only, so
-        # DP replicas stay independent. MoE + engram embed use the default (global)
-        # group for EP-wide summation. new_group is a COLLECTIVE: every rank must
-        # call it with the SAME sequence of rank-lists (per-rank-different lists
-        # desync HCCL cluster detection), so all ranks iterate over every DP group.
+        # TP-only group (ranks sharing a dp_rank) keeps DP replicas independent; MoE
+        # + engram embed use the global group. new_group is a COLLECTIVE: every rank
+        # must iterate over every DP group (per-rank lists desync HCCL).
         if dist.is_initialized() and self.tp_size > 1:
             tp_group = None
             for dp in range(self.dp_size):
@@ -1494,14 +1477,9 @@ class Transformer(nn.Module):
         image_mask = None  # text-only: no image spans
         engram_mask = None
         engram_hashes = self.engram_hash(input_ids, start_pos, engram_mask) if self.engram_hash is not None else None
-        # Reset the shared attention runtime at the start of each NEW request
-        # (start_pos==0 == prefill). Within a request, decode steps (start_pos>0)
-        # MUST reuse the index_k/compress_kv/topk_idxs/candidates written during
-        # prefill, because ratio>1 layers skip rewriting index_k when their compress
-        # group is incomplete -- so do NOT reset on decode. The native ground truth
-        # (inference/model.py) never resets because it serves one request per model;
-        # this harness runs a warmup pass then the real prompts on the same model,
-        # so a stale warmup state would leak. Only prefill is a safe reset point.
+        # Reset the shared runtime only at prefill: decode must reuse prefill's
+        # index_k/compress_kv/topk_idxs/candidates (ratio>1 layers skip rewrites while
+        # their compress group is incomplete); a warmup pass would leak stale state.
         if start_pos == 0:
             shared_attn.compress_kv = None
             shared_attn.index_k = None
@@ -1572,8 +1550,6 @@ class Transformer(nn.Module):
         ALWAYS empty (V4.1 has no indexer compressor). storage block_size for
         indexer_k/compress_kv is config_bs // ratio (tokens_per_state = ratio).
         Per-layer rows are role-driven; consumer layers alias the source's row.
-        Modeled on tests/models/xlite_utils.py (uniform identity pools) + the
-        adapter's role-driven per-layer rows.
         """
         args = self.args
         roles = self._v41_roles
@@ -1724,10 +1700,9 @@ class Transformer(nn.Module):
             torch.npu.synchronize()
             print("=== XLITE_SYNC_PROBE: sync after engram lookup OK ===", file=_sys.stderr, flush=True)
         _skip_engram = os.getenv("XLITE_SKIP_ENGRAM") == "1"
-        # An empty rows_vec resizes _engramRowsVec to 0, so the engram gate's
-        # size check (engramIdx < size) fails and the whole engram block is
-        # skipped. Covers both XLITE_SKIP_ENGRAM and the engram-tables-unloaded
-        # case (prepare_engram_inputs returns empty rows) uniformly.
+        # An empty rows_vec resizes _engramRowsVec to 0, so the engram gate's size
+        # check fails and the engram block is skipped -- uniformly covers
+        # XLITE_SKIP_ENGRAM and the engram-tables-unloaded case.
         if _skip_engram or not rows_vec:
             self.xlite_rt.set_engram_inputs([], torch.empty(0, dtype=torch.int32))
         else:
@@ -1871,10 +1846,9 @@ class Transformer(nn.Module):
                     continue
 
             target_name = name
-            # The Ascend w8a8 checkpoint stores the per-row int8 scale as
-            # ``.weight_scale`` (with a matching ``.weight_offset``), but Linear
-            # registers it as the parameter ``.scale`` (see Linear.__init__).
-            # Rename so the checkpoint key resolves to the model parameter.
+            # The Ascend w8a8 ckpt stores the per-row int8 scale as ``.weight_scale``;
+            # Linear registers it as ``.scale`` (see Linear.__init__). Rename so the
+            # checkpoint key resolves to the model parameter.
             if target_name.endswith(".weight_scale"):
                 target_name = target_name[: -len(".weight_scale")] + ".scale"
             is_scale = target_name.endswith(".scale")
@@ -1882,13 +1856,9 @@ class Transformer(nn.Module):
             # engram.q_weight/k_weight have no .weight suffix -- keep as-is.
 
             # ===== Pre-merged expert w13: redirect w1/w3 loads into half views =====
-            # Experts allocate ONE w13 [2*inter,dim] int8 tensor; w1/w3 are
-            # zero-copy halves (see Expert.__init__). The checkpoint keeps the
-            # separate w1/w3 keys (weight + per-row scale/offset), so land each
-            # in the matching half of the w13 parameter. This must run BEFORE
-            # the param_dict membership gate below: w1/w3 no longer exist as
-            # model params, so without the redirect those keys would be
-            # bypass-warned and the expert weights would never load.
+            # Ckpt keeps separate w1/w3 keys but experts store ONE merged w13, so land
+            # each key in its half. Must run BEFORE the param_dict gate below: w1/w3
+            # are not model params, so without the redirect those keys never load.
             parts = target_name.split(".")
             if (
                 parts[-1] in ("weight", "scale", "weight_offset")
@@ -1957,10 +1927,8 @@ class Transformer(nn.Module):
                 continue
 
             # ===== per-row scale/offset for int8 Linear (shard output dim for col-parallel) =====
-            # Both attn.wq_b and indexer.wq_b are ColumnParallel: their scale/offset
-            # shard the output dim. param.shape[0] is already the per-rank shard size
-            # (n_heads*head_dim//world for attn, index_n_heads*index_head_dim//world
-            # for indexer), so the same slice works for both.
+            # attn.wq_b and indexer.wq_b are ColumnParallel: scale/offset shard the output
+            # dim; param.shape[0] is already the per-rank shard size, so one slice fits both.
             if is_scale or is_offset:
                 loaded_weight = convert_pyslice_to_tensor(loaded_weight)
                 col_parallel = any(s in target_name for s in ("wq_b", "wo_a")) and "wo_b" not in target_name
@@ -2062,8 +2030,8 @@ class Transformer(nn.Module):
             # snapshot below this pins down init_tensor_pool OOM margins exactly.
             pool_size = self.xlite_model.get_tensor_pool_size(dbg=1)
             _free, _tot = torch.npu.mem_get_info()
-            # pool_size 单位是 MB (get_tensor_pool_size 返回 DIV_ROUND_UP(bytes, 1<<20));
-            # 之前误当 bytes 除以 1024**3, 10GiB 的池显示成 0.00GiB, 误导排查。
+            # pool_size is in MiB (get_tensor_pool_size = DIV_ROUND_UP(bytes, 1<<20)), so
+            # the GiB printout divides by 1024, not 1024**3.
             print(
                 f"[POOLDBG] rank={self.global_rank} free={_free / 1024**3:.2f}GiB"
                 f" pool_request={pool_size / 1024:.2f}GiB ({pool_size} MiB)",
@@ -2084,13 +2052,9 @@ class Transformer(nn.Module):
                     f" KV Cache: {kv_size // 1024 // 1024} MB"
                     f" Tensor pool: {pool_size} MB"
                 )
-            # Note: the xlite init above (Runtime HCCL-comm init, DummyRun pool
-            # measurement, kvcache/pool aclrtMalloc) plus whatever expandable_segments
-            # still caches (small load-time transients; the big expert w13 duplicate
-            # was eliminated by pre-merging in Expert) leaves several GiB free only
-            # when msl stays small. run.sh's XLITE_MAX_SEQ_LEN env (default 2048,
-            # gate_run-safe) caps the pool+kvcache; >16k needs the full ~23 GiB
-            # headroom the pre-merge reclaims.
+            # Runtime HCCL init + DummyRun + aclrtMalloc leave several GiB free only when
+            # msl stays small. run.sh's XLITE_MAX_SEQ_LEN (default 2048) caps pool+kvcache;
+            # >16k needs the ~23 GiB headroom the expert w13 pre-merge reclaims.
 
     def _load_engram_tables(self, model_path: str):
         """Stream each engram layer's int8 codes + e8m0 scales, head-row sharded.
@@ -2249,19 +2213,13 @@ class Transformer(nn.Module):
         config.index_topk = args.index_topk
         config.v41_roles = self._v41_roles
         config.engram_layer_ids = list(args.engram_layer_ids)
-        # Indexer C8 mask MUST agree with init_xlite_kv_cache's tuple arity (5 vs 6 planes).
-        # V4.1's index-K write path (ForwardAttnCXAIndexer isV41 branch) quantizes to
-        # int8+fp16-scale unconditionally, and the topk read path branches on this mask —
-        # so index-source layers MUST be C8 (mask True, 6-plane tuple with the fp16
-        # indexer_k_scale pool), matching the vendored adapter ([r.is_index_source for r
-        # in roles]). Consumer layers keep 5-plane tuples; C++ never touches plane 5 for
-        # them (write gated on latent, read gated on the mask).
+        # Indexer C8 mask must match init_xlite_kvcache's tuple arity: V4.1's index-K
+        # write path quantizes to int8+fp16-scale unconditionally, so index-source layers
+        # need C8 (6-plane tuple w/ fp16 scale pool); consumers keep 5 (plane 5 unused).
         config.index_c8_mask = [r.is_index_source for r in self._v41_roles]
-        # Candidate pre-filter: candidateTopkBlocks > 0 arms the mode
-        # derivation (source layer emits relay block IDs, filter layers mask
-        # non-candidate scores). Numerically a no-op while compressed length
-        # <= topk*blockSize, so e2e equivalence is unaffected; this exercises
-        # the mode-1/2 dispatch and the candidateSourceLayer role cross-check.
+        # Candidate pre-filter: candidateTopkBlocks > 0 arms the mode derivation (source
+        # emits relay block IDs, filter layers mask non-candidate scores). Numerically a
+        # no-op while compressed length <= topk*blockSize; exercises the mode dispatch.
         config.candidate_source_layer = args.candidate_source_layer_id
         config.candidate_topk_blocks = args.candidate_topk_blocks if args.candidate_source_layer_id >= 0 else 0
         config.candidate_block_size = args.candidate_block_size
@@ -2289,7 +2247,7 @@ class Transformer(nn.Module):
         self.xlite_model.mla_q_norm = [L.attn.q_norm.weight.to(torch.bfloat16).contiguous() for L in self.layers]
         self.xlite_model.mla_kv_norm = [L.attn.kv_norm.weight.to(torch.bfloat16).contiguous() for L in self.layers]
         self.xlite_model.attn_out = []  # CxA uses attn_wo_a/wo_b, not attn_out
-        # wkv is FLOAT -> NO attn_wkv_deq_scale (binding one = DECISIVE-11 bug family).
+        # wkv is FLOAT -> NO attn_wkv_deq_scale (binding one triggers the dummy-scale bug).
 
         # Compressor (kv_source layers). V4.1 has NO ape. ratio2: fp32 wkv/wgate;
         # ratio1: bf16 wkv only (bypass, no gate/state). comp_norm always bf16.
@@ -2365,11 +2323,9 @@ class Transformer(nn.Module):
             for L in self.layers
         ]
         self.xlite_model.tid2eid = []
-        # shared + routed experts: bind w13 (W8A8 int8, pre-merged in Expert) + w2.
-        # _merged_w13 returns the w13 parameter storage-shared (no second copy);
-        # the w1/w3 half-view refs are dropped so the only expert storage left is
-        # the w13 param itself, aliased into the se_/re_ lists.
-        # (forward_xlite only needs xlite_model, not self.layers weights.)
+        # shared + routed experts: bind w13 (pre-merged in Expert) + w2 storage-shared
+        # (no second copy); the w1/w3 half-view refs are dropped so the only expert
+        # storage is the w13 param aliased into the se_/re_ lists.
         _dbgf = os.getenv("XLITE_MEM_DEBUG")
         if _dbgf:
             _free, _tot = torch.npu.mem_get_info()
@@ -2420,8 +2376,8 @@ class Transformer(nn.Module):
         torch.npu.empty_cache()
 
         # Engram weights (per-engram-layer). engram_wkv is FLOAT bf16 (NO deq_scale
-        # field exists; binding one = DECISIVE-11). engram_rotation is the [32,32]
-        # QuaRot block bound when value_projection_rotated=True.
+        # field exists; binding one triggers the dummy-scale bug). engram_rotation is
+        # the [32,32] QuaRot block bound when value_projection_rotated=True.
         if args.engram_layer_ids:
             engram_layers = [self.layers[i] for i in args.engram_layer_ids]
             self.xlite_model.engram_wkv = [L.engram.wkv.weight.to(torch.bfloat16).contiguous() for L in engram_layers]
@@ -2432,27 +2388,14 @@ class Transformer(nn.Module):
                 L.engram.k_weight.to(torch.bfloat16).contiguous() for L in engram_layers
             ]
             rot_cfg = args.engram_rotation_config or {}
-            # The rotation block must be bound to C++ whenever it was loaded for
-            # the native gate (load_engram_rotation_block, line 1747) -- which is
-            # whenever quarot.safetensors exists (returns eye(32) otherwise).
-            # Native applies the rotation unconditionally (Engram.rotation set at
-            # line 1750, used by engram_gate regardless of the config flag). The
-            # prior gate on ``value_projection_rotated`` was wrong for this harness:
-            # config.json has no engram_rotation_config, so ModelArgs defaults it to
-            # None -> rot_cfg={} -> flag False -> engram_rotation bound EMPTY ->
-            # C++ ``rotated=false`` -> the gate scores the residual in the (still
-            # QuaRot-rotated) basis instead of the un-rotated original basis, so the
-            # dot product is wrong, the sigmoid saturates, and the engram inject
-            # blows up ~14x at L1 (native 7.89->11.12 vs xlite 7.89->158.84). Bind
-            # the block whenever it was loaded; eye(32) (file absent) is a harmless
-            # identity under C++'s ``rotated=true`` path, matching native exactly.
+            # Bind the rotation whenever it was loaded: native applies it unconditionally,
+            # and config.json has no engram_rotation_config, so the flag below would bind
+            # EMPTY -> gate scores in the rotated basis. eye(32) is a harmless identity.
             value_rotated = rot_cfg.get("value_projection_rotated", True)
             if self.engram_rotation is not None and value_rotated:
-                # MUST be on the NPU: the C++ engram rotation matmul reads this tensor's data
-                # pointer as a GM address. A CPU/host VA (the default from
-                # load_engram_rotation_block, which returns a CPU tensor) makes the kernel's
-                # MTE2 DMA read an invalid GM address -> 507057 "cross-device memory access
-                # times out". .to(dtype) alone leaves it on CPU; pin the device too.
+                # Must live on NPU: the C++ rotation matmul reads the data pointer as a GM
+                # address; a host VA makes the MTE2 DMA read invalid -> 507057 cross-device
+                # timeout. load_engram_rotation_block returns CPU; pin the device too.
                 self.xlite_model.engram_rotation = self.engram_rotation.to(
                     device=torch.npu.current_device(), dtype=torch.float32
                 ).contiguous()
@@ -2487,16 +2430,13 @@ class Transformer(nn.Module):
             return (n_slots + bs - 1) // bs * args.max_batch_size
 
         self.xlite_kv_cache = []
-        # Pass 1: allocate compress_kv (and state) for kv_source layers, so reader
-        # layers can alias the source layer's compress_kv in pass 2 (C++ model.cpp:5232
-        # requires ratio>0 non-kv-source readers to carry a non-empty compress_kv =
-        # the source layer's long_kv_cache, mirroring native long_kv_source_prefix).
+        # Pass 1 allocates compress_kv/state for kv_source layers so readers can alias
+        # them in pass 2 (C++ requires ratio>0 non-source readers to carry the source's
+        # long_kv_cache, mirroring native long_kv_source_prefix).
         comp_kv_by_source: dict[int, torch.Tensor] = {}
-        # Indexer-K is owned by kv-source ∧ index-source layers; consumer
-        # index-source layers alias the source's pool (mirrors native
-        # shared_attn.index_k and the adapter's index_k_source_prefix). The
-        # C++ write path skips consumers (latent == nullptr), so a fresh zero
-        # pool would feed TopK all-zero K — alias the source's written pool.
+        # Indexer-K is owned by kv-source ∧ index-source layers; consumers alias the
+        # source's pool (native shared_attn.index_k). C++ write skips consumers, so a
+        # fresh zero pool would feed TopK all-zero K -- alias the written pool.
         idx_kv_by_source: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for i in range(args.n_layers):
             ratio = ratios[i]
@@ -2534,10 +2474,9 @@ class Transformer(nn.Module):
                 if role.is_kv_source:
                     indexer_k, indexer_k_scale = idx_kv_by_source[i]
                 else:
-                    # Consumer index-source: alias the source's index-K pool.
-                    # The block table (idx_bt[src_ratio]) is identity and uses
-                    # the source's per-ratio storage page, so the alias reads
-                    # the source's written K — never a fresh zero pool.
+                    # Consumer index-source: alias the source's index-K pool. The block
+                    # table is identity on the source's storage page, so the alias reads
+                    # the source's written K, never a fresh zero pool.
                     indexer_k, indexer_k_scale = idx_kv_by_source[role.kv_source_layer]
             else:
                 indexer_k = _empty()
@@ -2545,10 +2484,9 @@ class Transformer(nn.Module):
             if role.is_kv_source:
                 compress_kv = comp_kv_by_source[i]
                 if ratio == 2:
-                    # C++ model.cpp:5194 expects state.shape[3] = 2*coff*head_dim where
-                    # coff = LayerCoff(i) = 1 + overlap; V4.1 overlap=0 (LayerOverlap
-                    # returns 0 for IsV41()) so coff=1, NOT ratio. Using ratio (2) here
-                    # doubled the dim (2048 vs 1024) and tripped the shape check.
+                    # C++ expects state.shape[3] = 2*coff*head_dim with coff = 1 + overlap;
+                    # V4.1 overlap=0 so coff=1, NOT ratio (ratio is 2 here and would
+                    # double the dim).
                     coff = 1  # V4.1: no overlap (LayerOverlap==0)
                     state_dim = 2 * coff * args.head_dim
                     state_blocks = _blocks(args.max_seq_len, bs_state)

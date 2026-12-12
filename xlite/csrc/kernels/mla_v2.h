@@ -5,17 +5,15 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 #include "kernel_operator.h"
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 #include "softmax_attn_aiv.h"
 #include "mla_aic_helper.h"
 
 // Unified MLA decode kernel covering both KV cache layouts (dense flag):
-//   - sparse : paged KV cache walked via
-//     blockTables, with optional top-k token selection (DSA) driven by
-//     topkIndices.
-//   - dense : contiguous KV cache per query token (gathered) or per batch (expanded).
-//     blockTable is unused; densePerQuery selects the cache row layout.
+//   - sparse : paged KV cache walked via blockTables, with optional top-k
+//     token selection (DSA) driven by topkIndices.
+//   - dense : contiguous KV cache per query token (gathered) or per batch
+//     (expanded); blockTable unused, densePerQuery selects the row layout.
 // Top-k selection is independent of the cache layout.
 template <typename Dtype>
 class MLAV2
@@ -110,10 +108,9 @@ public:
                                                  batchIdx * blockTableStride * sizeof(uint32_t));
             }
 
-            // Gathered dense mode: each query token has its own cache row, so tile one
-            // query token at a time (queryTileSize = m0 / nHeads = 1 -> m0 = nHeads).
-            // Other modes fit m0 to the head count so queryTileSize stays >= 1
-            // (and clamp to XLITE_MAX_M0) even when nHeads exceeds XLITE_MAX_M0.
+            // Gathered dense mode: each query token has its own cache row, so tile
+            // one query token at a time (m0 = nHeads). Other modes fit m0 to the
+            // head count so queryTileSize stays >= 1 even when nHeads > XLITE_MAX_M0.
             uint32_t m0 = densePerQuery
                               ? nHeads
                               : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads);
@@ -166,7 +163,6 @@ public:
                 if (needDoSV != 0) {
                     // wait vector softmax done
                     CrossCoreWaitFlag(1);
-                    // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
                                " use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
@@ -193,7 +189,7 @@ public:
             cachedLen = -1;
         }
 
-        // do last softmax * V
+        // SV of the final tile: no successor QK to overlap with, so it runs here.
         if (needDoSV != 0) {
             CrossCoreWaitFlag(1);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u), calcLen %d}"
@@ -209,9 +205,8 @@ public:
     {
         SetAtomicNone();
         // Conservative mask-mode init: RunAivSoftmax/RunAivSoftmaxPingPong mix
-        // Level-0 masked calls with the ReduceMaxV2/ReduceSumV2
-        // helpers, which read the mask register with the mode pinned at norm /
-        // full mask.
+        // Level-0 masked calls with ReduceMaxV2/ReduceSumV2 helpers, which read
+        // the mask register with the mode pinned at norm / full mask.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // Cross-core handshake (AIV side), mode 2 = inner-group aic/aiv sync:
@@ -230,10 +225,9 @@ public:
                 cachedLen = cachedLens[batchIdx];
             }
 
-            // Gathered dense mode: each query token has its own cache row, so tile one
-            // query token at a time (queryTileSize = m0 / nHeads = 1 -> m0 = nHeads).
-            // Other modes fit m0 to the head count so queryTileSize stays >= 1
-            // (and clamp to XLITE_MAX_M0) even when nHeads exceeds XLITE_MAX_M0.
+            // Gathered dense mode: each query token has its own cache row, so tile
+            // one query token at a time (m0 = nHeads). Other modes fit m0 to the
+            // head count so queryTileSize stays >= 1 even when nHeads > XLITE_MAX_M0.
             uint32_t m0 = densePerQuery
                               ? nHeads
                               : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads);
@@ -276,10 +270,9 @@ public:
                 }
                 uint32_t qkOffset = nWorkStart * qkStride;
                 uint32_t calcSoftmaxLen = cachedLen + queryTaskStart + 1;
-                // Since RunAicSVAbsorb reads (queryTokens, nHeads, 4 * svk0) from QK
-                // each time, softmax must be padded to 4 * svk0 to prevent residual values in
-                // QK from being included in SV computation along the cached token dimension and
-                // degrading accuracy.
+                // RunAicSVAbsorb reads (queryTokens, nHeads, 4 * svk0) from QK each
+                // time, so softmax pads to 4 * svk0 to keep residual QK values out
+                // of the SV accumulation along the cached-token dimension.
                 uint32_t outN = ROUND_UP(calcLen, 4 * svk0);
                 if (outN > maxSeqLen) {
                     outN = maxSeqLen;
@@ -288,7 +281,6 @@ public:
                 // wait aic qk done
                 CrossCoreWaitFlag(0);
 
-                // do softmax
                 int dbgBlockIdx = block_idx;
                 dbg_printf("block%d subblock%u: {batch %d, query [%u - %u) "
                            "query x head group [%u - "

@@ -74,18 +74,14 @@ Runtime = _classes_ns.xlite_sabi.Runtime
 AttnMeta = _classes_ns.xlite_sabi.AttnMeta
 AttnMetaV2 = _classes_ns.xlite_sabi.AttnMetaV2
 CoreAssigner = _classes_ns.xlite_sabi.CoreAssigner
-# DeepSeek-V4.1 per-layer role descriptor (torch::class_ value type). Bound raw
-# (like AttnMeta): instances carry def_rw fields (kv_source_layer, engram_slot,
-# ...) read/written directly on the ScriptObject; no subclassing downstream, so
-# no subclassable proxy is needed. Consumed via ModelConfig.v41_roles.
+# DeepSeek-V4.1 per-layer role descriptor, bound raw like AttnMeta: nothing
+# subclasses it, so def_rw fields need no subclassable proxy.
 V41LayerRole = _classes_ns.xlite_sabi.V41LayerRole
-# Model / ModelConfig wrap the raw torch.classes objects in a subclassable
-# proxy (defined below, after _parse_pyi supplies the field lists).
+# Model / ModelConfig get subclassable proxies, defined below once _parse_pyi supplies the field lists.
 
 # ---------------------------------------------------------------------------
-# Enums — IntEnum with the same int values the C++ enums use, and the same
-# member names the pybind11 block exported (.export_values + module-level
-# aliases). ModelConfig.attn_type / scoring_func carry these as int64.
+# Enums — values must match the C++ enums (no compile-time link);
+# ModelConfig.attn_type / scoring_func carry these as int64.
 # ---------------------------------------------------------------------------
 AttnType = enum.IntEnum(
     "AttnType",
@@ -107,7 +103,7 @@ ScoringFuncType = enum.IntEnum(
     },
 )
 
-# Flat aliases mirroring the pybind11 .export_values() module-level names.
+# Flat aliases so call sites can import the member names directly.
 AttnMHA = AttnType.AttnMHA
 AttnMLA = AttnType.AttnMLA
 AttnDSA = AttnType.AttnDSA
@@ -119,19 +115,12 @@ ScoringFuncSigmoid = ScoringFuncType.ScoringFuncSigmoid
 ScoringFuncSqrtsoftplus = ScoringFuncType.ScoringFuncSqrtsoftplus
 
 # ---------------------------------------------------------------------------
-# Ops. Bound from torch.ops.xlite_sabi.<name> into this module's namespace so
-# `from xlite._C import add` / `xlite._C.add(...)` both work. Not-registered ops
-# (compiled out unless XLITE_BENCH_TIMED=ON) bind None — see _MISSING below.
-# The op-name list is derived from _C.pyi (single source of truth) by
-# _parse_pyi() below, so adding an op needs only _C.cpp + _C.pyi.
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Enforced binding contract. _C.pyi marks every callable whose call shape is
-# restricted (`/` positional-only, `*` keyword-only). torch's dispatcher can't
-# enforce those markers (see module docstring), so generate Python wrappers
-# with native `/`/`*` syntax from the stub and re-export them under the same
-# names. tests/funcs/binding_contract.py probes every generated wrapper.
+# Ops, bound into this namespace so `from xlite._C import add` works; compiled-
+# out ops bind None (see _MISSING); op names come from _C.pyi, so adding an op
+# needs only _C.cpp + _C.pyi.
+#
+# Contract: torch can't enforce _C.pyi's `/`/`*` markers, so marked ops/ctors
+# get generated Python wrappers (probed by tests/funcs/binding_contract.py).
 # ---------------------------------------------------------------------------
 _UNSET = object()
 
@@ -244,34 +233,20 @@ def _contract_wrapper(name, params, doc, target):
 
 
 # ---------------------------------------------------------------------------
-# Single _C.pyi parse drives both phases: op-name list (every module-level
-# function) + contract specs (only marked functions / ctors) + class specs
-# (Model/ModelConfig field+method names for the proxy classes below).
+# One _C.pyi parse drives everything below: op names, contract specs, and the
+# Model/ModelConfig class specs for the proxies.
 # ---------------------------------------------------------------------------
 _OP_NAMES, _specs, _class_specs = _parse_pyi()
 
 
 # ---------------------------------------------------------------------------
-# Class proxies for Model / ModelConfig.
-#
-# torch::class_ registers these as torch ScriptObjects whose metaclass is not a
-# subclass of `type`, so Python cannot subclass them — `class X(Mixin, Model)`
-# raises metaclass conflict. Downstream relies on that subclassing
-# (`class XModel(AttributeSetterMixin, Model)`), so the proxy is a plain
-# Python class holding the real ScriptObject as `_inner`.
-#
-# Two subtleties (both verified):
-# 1. AttributeSetterMixin's __setattr__ gates on `hasattr(type(self), name) or
-#    name in self.__dict__`. ScriptObject does not expose def_rw fields at
-#    class level, so `hasattr(Model, 'embed')` is False; a plain
-#    __getattr__/__setattr__ proxy is silently blocked by the mixin (every
-#    field write, including `_inner`, is dropped, then reads recurse). The fix
-#    is a class-level forwarding descriptor per field, so the gate passes.
-# 2. A proxy passed straight to a C++ method expecting `intrusive_ptr<T>` is
-#    undefined behaviour (toCustomClass<T> casts out a garbage pointer). So
-#    Model.init unwraps its `config` arg to the underlying ScriptObject before
-#    forwarding. Runtime / AttnMeta stay raw ScriptObjects downstream, so
-#    forward*'s rt/attn_meta need no unwrap.
+# Class proxies: torch::class_ ScriptObjects have a non-`type` metaclass, so
+# Python cannot subclass them, yet downstream does (XModel(AttributeSetterMixin,
+# Model)). The proxy holds the ScriptObject as `_inner`; invariants:
+# 1. every def_rw field needs a class-level _Fwd, or the mixin's
+#    `hasattr(type(self), name)` gate silently drops field writes;
+# 2. a proxy passed where C++ expects `intrusive_ptr<T>` is UB — Model.init
+#    unwraps its config arg first (Runtime/AttnMeta stay raw, no unwrap).
 # ---------------------------------------------------------------------------
 class _Fwd:
     """Class-level forwarding descriptor: routes get/set to ``obj._inner``
@@ -331,11 +306,8 @@ Model = _class_proxy(_classes_ns.xlite_sabi.Model, "Model")
 _sabi_ops = torch.ops.xlite_sabi
 _MISSING = []
 
-# Phase 1: bind every op name. Registered ops get the torch op handle;
-# compiled-out ops (e.g. bench_timed/mte/vec/cube unless XLITE_BENCH_TIMED=ON)
-# bind None so downstream `getattr(_C, name, None) is None` / `hasattr`
-# availability checks behave as in the pybind11 era. _MISSING lists the
-# compiled-out names for callers that need the definitive set.
+# Phase 1: bind every op name; compiled-out ops get None so `getattr(_C, name,
+# None)` availability checks work. _MISSING lists the compiled-out names.
 for _name in _OP_NAMES:
     _op = getattr(_sabi_ops, _name, None)
     if _op is None:
@@ -345,10 +317,8 @@ for _name in _OP_NAMES:
         globals()[_name] = _op
 del _name
 
-# Phase 2: upgrade marked ops + marked constructors to contract wrappers that
-# enforce the `/`/`*` call shape from _C.pyi (torch can't express this natively
-# — see module docstring). Unmarked ops keep the raw handle from Phase 1.
-# name -> (wrapper, posonly names, pos-or-kw names, kwonly names)
+# Phase 2: upgrade marked ops + marked constructors to contract wrappers
+# (torch can't express the `/`/`*` shape natively); unmarked ops keep raw handles.
 _CONTRACT = {}
 for _key, (_params, _doc) in _specs.items():
     if isinstance(_key, tuple):

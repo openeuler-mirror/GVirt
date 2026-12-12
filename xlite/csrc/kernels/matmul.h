@@ -16,9 +16,8 @@
 using namespace AscendC;
 
 // out = ((A * B) + bias) * deqScale
-// bias: int32 or float
-// deqScale: TF32 格式, 1 符号位, 8 指数位, 10 尾数位, 后 13 位不参与计算
-// The entry kernel function must set KERNEL_TASK_TYPE_DEFAULT itself
+// bias: int32 or float; deqScale: TF32 (1 sign, 8 exponent, 10 mantissa bits),
+// remaining 13 bits ignored. The entry kernel must set KERNEL_TASK_TYPE_DEFAULT.
 template <typename Dtype, typename MatDtype, typename OutDtype>
 class Matmul
 {
@@ -214,10 +213,8 @@ public:
     }
 
     // Rebind the A/B/C GM bases to the next batch (einsum head), keeping the
-    // TaskTilesInit geometry.  The residency trackers are keyed by tile
-    // offsets only, not by GM base, so they must be reset here: a rebind to a
-    // different head would otherwise "hit" on the previous head's resident
-    // data.  Within a batch the trackers keep working across tiles.
+    // TaskTilesInit geometry.  The residency trackers are keyed by tile offsets
+    // only, so they must be reset or a rebind would "hit" stale resident data.
     __aicore__ inline void RebindGm(GM_ADDR x, GM_ADDR y, GM_ADDR z)
     {
         this->aGmBuf.SetGlobalBuffer((__gm__ Dtype *)x);
@@ -243,12 +240,10 @@ public:
     }
 
     // Whether B's two l1bBuf ping-pong slots (k4TileSize = 4 * k0 each) can
-    // hold the whole K range at once (ceil(k / k4TileSize) <= 2).  Only then
-    // do all of a tile's B window keys survive into the next tile of the same
-    // (head, nidx) group; beyond it the k ping-pong recycles a slot and the
-    // overwritten key forces a reload, decaying the cross-tile reuse to the
-    // last two windows.  Drivers whose traversal is justified by that reuse
-    // (the einsum chunked path) gate on this.  Must be called after Init.
+    // hold the whole K range at once.  Only then do all of a tile's B window
+    // keys survive into the next tile of the same (head, nidx) group; beyond
+    // it the k ping-pong recycles a slot, decaying cross-tile reuse to the
+    // last two windows.  Drivers gate reuse on this; call after Init.
     __aicore__ inline bool BWholeKResident(uint64_t k) const
     {
         return k <= static_cast<uint64_t>(k4TileSize) * PINGPONG_BUF_NUM;
@@ -328,31 +323,26 @@ private:
 
                 // DeqScale L1 -> fbuf
                 WaitFlag<HardEvent::MTE2_FIX>(EVENT_ID5);
-                // If dst is in C2PIPE2GM(fixpipe Buffer), the size of DataBlock is 128B
-                // fixpipe hardware requirement: fp32 is stored as uint64_t, with the upper bits
-                // being 0 and the lower bits being the binary value in fp32 format. Notice:
-                // DataCopy from L1 to fbuf is belong to fixpipe barrier
+                // fixpipe hardware requirements: DataBlock is 128B for a C2PIPE2GM dst;
+                // fp32 is stored as uint64_t (upper bits 0, lower bits the fp32 binary
+                // value); the L1->fbuf DataCopy belongs to the fixpipe barrier.
                 DataCopy(fixpipeBuf, l1DeqScaleBuf,
                          {1,
                           (uint16_t)(DIV_ROUND_UP((nActualBlockPad * sizeof(uint64_t)),
                                                   FIXPIPE_DATABLOCK)),
                           0, 0});
-                // Drain the FIX pipe so the deqScale copy L1->fbuf has landed
-                // before any later fixpipe instruction reads fbuf (the L0C->GM
-                // dequant copy) and before the flag chain lets MTE2 refill
-                // l1DeqScaleBuf. A5: FIX pipe exists only on the cube core, so
-                // the barrier is AIC-only (see AicPipeBarrier).
+                // Drain the FIX pipe so the deqScale copy L1->fbuf lands before
+                // any later fixpipe instruction reads fbuf (the L0C->GM dequant
+                // copy) and before MTE2 refills l1DeqScaleBuf. A5: FIX is cube-only.
                 AicPipeBarrier<PIPE_FIX>();
                 SetFlag<HardEvent::FIX_MTE1>(EVENT_ID5);
                 WaitFlag<HardEvent::FIX_MTE1>(EVENT_ID5);
                 SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
             }
             biasROffset = nOffset;
-            // l1BiasBuf / l1DeqScaleBuf alias the head of l1bBuf[0] (see the
-            // L1 layout in Init): staging bias / deqScale through L1 overwrites
-            // buf0's resident B tile, so its residency tracking must be
-            // invalidated — a later B "hit" on buf0 would read the bias bytes
-            // as B fragments.
+            // l1BiasBuf / l1DeqScaleBuf alias the head of l1bBuf[0] (L1 layout in
+            // Init): staging them through L1 overwrites buf0's resident B tile, so
+            // its residency must be invalidated — a later B "hit" reads bias bytes.
             nROffset[0] = -1;
         }
 
@@ -457,12 +447,9 @@ private:
             WaitFlag<HardEvent::MTE1_M>(EVENT_ID0 + kIdx2);
 
             // Serialize L0C write-read between consecutive Mmads only for small
-            // tiles. For large tiles the Cube scheduler pipelines the Mmads and
-            // resolves the L0C write-read hazard itself, so the barrier would
-            // only stall. Threshold: (m/16)*(n/16) < 10 in cube-block units.
-            // A5: the M pipe exists only on the cube core, so the barrier is
-            // AIC-only (see AicPipeBarrier).
-            // See:
+            // tiles: the Cube scheduler pipelines large-tile Mmads and resolves
+            // the hazard itself. Threshold: (m/16)*(n/16) < 10 in cube-block
+            // units; A5: M pipe is cube-only.
             // https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/API/ascendcopapi/docs/zh/api/SIMD-API/basic_api/cube_compute_ISASI/mmad_compute/Mmad.md
             if (mActualBlockNum * nActualBlockNum < 10) {
                 AicPipeBarrier<PIPE_M>();
@@ -496,8 +483,7 @@ private:
     }
 
     // Delegates to the shared free GetSwizzledMNBlockIdx so the
-    // GroupTileWalker AIV mirror can apply the identical traversal remap. Pure
-    // code motion: behavior is unchanged from the previous inline body.
+    // GroupTileWalker AIV mirror can apply the identical traversal remap.
     __aicore__ inline void GetMNBlockIdx(int32_t loopIdx, int32_t mLoop, int32_t nLoop,
                                          int32_t swizzlDirection, int32_t swizzlCount,
                                          int64_t &mIdx, int64_t &nIdx)
@@ -552,16 +538,12 @@ private:
     int kRAOffset[PINGPONG_BUF_NUM];
     int kRBOffset[PINGPONG_BUF_NUM];
     int biasROffset;
-    // Per-L1-slot k-block count of the B window resident in that slot
-    // (DIV_ROUND_UP of the window's kRemSize).  Written by the load that
-    // establishes the slot's (nOffset, kOffset) key; a residency hit reads
-    // the same slot, so the entry always matches the slot's layout even
-    // when one tile's two windows have different widths (partial second
-    // window: 4*k0 < k < 8*k0 and k not a multiple of 4*k0 — a single
-    // member shared by both slots would carry the other window's count
-    // into a hit and the transpose path would read L1 at the wrong
-    // n-fractal stride).  Consumers: CopyToL0BTCol on the transpose path
-    // (srcStride) and the nz == 1 CopyGmToL1 (block count).
+    // Per-L1-slot k-block count of the resident B window (DIV_ROUND_UP of
+    // kRemSize), written by the load establishing the slot's (nOffset, kOffset)
+    // key. Per-slot: a partial second window (k not a multiple of 4*k0) differs
+    // from the first, and a hit with the other's count reads the transpose L1
+    // at the wrong n-fractal stride. Consumers: CopyToL0BTCol (srcStride), the
+    // nz==1 CopyGmToL1 (block count).
     int k4TileActualBlockNum[PINGPONG_BUF_NUM];
 };
 

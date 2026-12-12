@@ -40,10 +40,9 @@ dtype_list = [torch.float16, torch.bfloat16]
 # rows-per-core threshold that routes embed_kernel to the ping-pong pipelined
 # loop on 910B.
 BATCH_SIZES = (64, 512)
-# Deterministic out-of-interval tokens: id 0 only falls inside rank 0's shard
-# and VOCAB_SIZE - 1 only inside the last rank's shard, so every rank is
-# guaranteed rows that must come out as exact zeros (issue #41). All three ids
-# stay inside [0, VOCAB_SIZE) for any world size (single rank: whole vocab).
+# Deterministic out-of-interval tokens: id 0 only falls inside rank 0's shard and
+# VOCAB_SIZE - 1 only inside the last rank's, so every rank is guaranteed rows
+# that must come out as exact zeros (issue #41); all ids stay in [0, VOCAB_SIZE).
 FORCED_IDS = (VOCAB_SIZE - 1, 0, VOCAB_SIZE // world_size - 1)
 
 for test_dtype in dtype_list:
@@ -72,11 +71,10 @@ for test_dtype in dtype_list:
             torch.npu.synchronize()
             embed(rt, weight, x, y, emb_start_idx, emb_end_idx)
             if world_size > 1:
-                # Out-of-interval rows are written verbatim from the kernel's
-                # zero template before any all-reduce mixes in the other ranks'
-                # contributions, so they must be exactly zero here -- including
-                # the trailing dim % 128 lanes when dim is not a repeat multiple
-                # (issue #41).
+                # Out-of-interval rows are written verbatim from the kernel's zero
+                # template before any all-reduce mixes in other ranks' contributions,
+                # so they must be exactly zero here — including the trailing dim % 128
+                # lanes when dim is not a repeat multiple (issue #41).
                 out_mask = (x < emb_start_idx) | (x >= emb_end_idx)
                 if bool(out_mask.any()):
                     try:

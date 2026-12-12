@@ -45,9 +45,8 @@ N_HEADS = 64
 HEAD_DIM = 128
 MAX_TOPK_NUM = 2048
 
-# Debug strings are in. Running the failing repro (cached=4096, ql=12, topK=2048, nH=32):
-# default work configurations: (batch, cached_lens, query_lens); kept small so
-# all cases fit in device memory at once (built up front, before the delay)
+# Default work configs: (batch, cached_lens, query_lens); kept small so all
+# cases fit in device memory at once (built up front, before the delay).
 DEFAULT_WORK = [
     (1, [0], [3142]),  # prefill
     (1, [0], [4096]),  # prefill

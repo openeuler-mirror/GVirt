@@ -51,10 +51,9 @@
 
 /* ---- color helpers ------------------------------------------------------- */
 
-// Each non-Reset enumerator's underlying value IS its xterm 256-color palette
-// index (a light/"younger" shade chosen to read well on a black background).
-// AnsiColor builds the escape from that value directly, so the index lives in
-// exactly one place: the enum definition.
+// Each non-Reset enumerator's underlying value IS its xterm 256-color palette index
+// (a light shade chosen to read well on a black background); AnsiColor builds the
+// escape from that value directly, so the index lives only in the enum definition.
 enum class XDebugColor {
     Red = 210,      // light red
     Orange = 215,   // light orange
@@ -73,17 +72,13 @@ inline constexpr XDebugColor kXDebugPalette[] = {
     XDebugColor::Red,  XDebugColor::Orange, XDebugColor::Yellow,  XDebugColor::Green,
     XDebugColor::Cyan, XDebugColor::Blue,   XDebugColor::Magenta, XDebugColor::Pink};
 
-// Number of available rank colors. Derived from the palette array, so adding
-// or removing a color only requires editing the enum + kXDebugPalette -- no
-// manual count to keep in sync.
+// Derived from kXDebugPalette so adding/removing a color needs no manual count sync.
 constexpr size_t XDebugColorCount()
 {
     return sizeof(kXDebugPalette) / sizeof(kXDebugPalette[0]);
 }
 
-// Return the ANSI escape for a color. For non-Reset colors the underlying enum
-// value is the xterm index, so the escape is built from it directly (the
-// static buffer makes it safe to return a const char*).
+// The static thread_local buffer makes returning a const char* safe.
 inline const char *AnsiColor(XDebugColor c)
 {
     if (c == XDebugColor::Reset) {
@@ -92,14 +87,11 @@ inline const char *AnsiColor(XDebugColor c)
     // 256-color foreground: "\033[38;5;<idx>m" -- idx is the enum value (0..255).
     static thread_local char buf[16];
     int idx = static_cast<int>(c);
-    // Bounds: idx is one of the enum palette indices, always 0..255.
     int n = std::snprintf(buf, sizeof(buf), "\033[38;5;%dm", idx);
     return (n > 0) ? buf : "";
 }
 
-// Pick a per-rank color by rankId modulo the number of available colors. The
-// divisor is XDebugColorCount() (derived from kXDebugPalette), so it stays
-// correct automatically if colors are added/removed.
+// The divisor XDebugColorCount() is derived from kXDebugPalette, so it tracks palette edits.
 inline XDebugColor RankColor(uint32_t rankId)
 {
     return kXDebugPalette[rankId % XDebugColorCount()];
@@ -113,37 +105,17 @@ inline std::string RankTag(uint32_t rankId)
 
 /* ---- atomic print primitives -------------------------------------------- */
 
-/*
- * Emit one debug line, atomically (single write + flush, guarded by a process-wide
- * mutex so concurrent threads/ranks do not interleave).
- *
- * When hasRank is true, the line is prefixed with "R<rank>" (plus optional info):
- *   R0 attn: <body>
- * The prefix is colored by rank (RankColor) unless overrideColor is set (i.e. not
- * Reset), in which case that color is used instead -- handy to force, say, red for
- * an error regardless of rank.
- * When hasRank is false, no R-tag is emitted; only the optional "<info>: " prefix
- * precedes the body, colored only if overrideColor is set.
- * A trailing newline is ensured.
- */
+// Emit one debug line atomically (single write + flush, process-wide mutex) so
+// concurrent threads/ranks never interleave; a trailing newline is ensured.
+// hasRank prefixes "R<rank> <info>: " colored by RankColor, or overrideColor when
+// set (not Reset) — handy to force, say, red for errors regardless of rank.
 void XDebugLog(bool hasRank, uint32_t rankId, const std::string &info, const std::string &body,
                XDebugColor overrideColor = XDebugColor::Reset);
 
-/*
- * RAII stream: accumulate with <<, then flush atomically on destruction.
- *
- * rank id is OPTIONAL -- use the no-rank constructor when no rank is available
- * (e.g. inside free functions with no runtime context):
- *   XDebugStream s(rankId, "attn");    // rank-aware: colored "R<rank> attn: " prefix
- *   XDebugStream s("auto_tuner");      // no rank:    plain "<info>: " prefix (no color)
- *   XDebugStream s;                    // no rank, no info: bare content
- *
- * To force a specific color instead of the rank-derived one, chain .color(...):
- *   XDebugStream s(rankId, "error").color(XDebugColor::Red) << "boom";
- * Reset is not allowed (it is the "no override" sentinel).
- *
- * If the content stream is empty on destruction, nothing is emitted.
- */
+// RAII stream: accumulate with <<, flush atomically on destruction (rank tag + color
+// included); an empty stream emits nothing. rankId is optional — use the no-rank
+// constructor where no runtime context exists; .color(...) overrides the rank color
+// (Reset is the "no override" sentinel, so passing it is a no-op).
 class XDebugStream
 {
 public:
@@ -187,9 +159,8 @@ public:
         return _oss;
     }
 
-    // Access the underlying stream so callers can pass it to functions that take
-    // std::ostream& (e.g. XTensor::Print(..., os)). Output written this way is
-    // captured and flushed atomically (with rank tag + color) on destruction.
+    // Access the underlying stream for functions taking std::ostream& (e.g.
+    // XTensor::Print); output written this way still flushes atomically on destruction.
     std::ostringstream &stream()
     {
         return _oss;
@@ -205,43 +176,25 @@ private:
 };
 
 /* ---------- debug tensor ops -------------------------------- */
-/*
- * Debug inspection entry points, used across model.cpp/op.cpp via the
- * XDEBUG_* macros below. Each op, when active:
- *   - gates on a process-wide debug flag (defaulted OFF when compiled in; set
- *     per-call with XDebugSetState / XDEBUG_SET_STATE to fold a dynamic
- *     condition -- e.g. rank/layer narrowing -- into the gate),
- *   - synchronizes the runtime stream before reading device memory,
- *   - runs the inspection (Print / PrintPtr / Save) and, into the SAME stream,
- *     a CheckNanInf pass -- so the print and any NaN/Inf summary flush together
- *     as one atomic, rank-tagged, colored line.
- *
- * The optional `threshold` (forwarded to CheckNanInf; -1.0 disables the
- * large-value check) is a default argument on the XDebug* functions, so the
- * macros have a single form each -- callers may omit threshold.
- *
- * Categorized control (driven by the XLITE_DEBUG_ON env var; CMakeLists.txt
- * parses it into macros, this header maps macros to behavior):
- *   XLITE_DEBUG_ON              base debug -- defined for any non-falsy env
- *                              value. Compiles the SHARED debug infra:
- *                              XDebugStream/XDebugLog, the XDebug* impls in
- *                              debug.cpp (incl. the runtime flag), <torch/torch.h>,
- *                              ToScalarType/Save in base.*. Every category
- *                              needs the base macro.
- *   XLITE_DEBUG_ON_FORWARD      the XDEBUG_PRINT* / XDEBUG_SET_STATE macros are
- *                              real (else empty). The forward intermediate-
- *                              tensor prints in model.cpp are LIVE (uncommented)
- *                              but compile to nothing unless this is defined, so
- *                              forward is INDEPENDENT of tuner/gettensor.
- *   XLITE_DEBUG_ON_TUNER        #ifdef block in auto_tuner.cpp (tile-size logs).
- *   XLITE_DEBUG_ON_GETTENSOR    #ifdef blocks in base.cpp (dummy-pool alloc logs).
- *   XLITE_DEBUG_ON_MISC         #ifdef blocks in _C.cpp (variance logs).
- *
- * Env grammar (see CMakeLists.txt): XLITE_DEBUG_ON is unset/empty/falsy -> no
- * macros; =<tok>[,<tok>...] -> XLITE_DEBUG_ON + XLITE_DEBUG_ON_<TOK> per token,
- * e.g. XLITE_DEBUG_ON=forward,tuner -> XLITE_DEBUG_ON, XLITE_DEBUG_ON_FORWARD,
- * XLITE_DEBUG_ON_TUNER.
- */
+// Debug inspection entry points, used across model.cpp/op.cpp via the XDEBUG_* macros
+// below. Each op, when active: gates on a process-wide debug flag (defaulted OFF; set
+// per-call with XDebugSetState / XDEBUG_SET_STATE to fold in a dynamic condition, e.g.
+// rank/layer narrowing), synchronizes the runtime stream before reading device memory,
+// and runs the inspection (Print / PrintPtr / Save) plus a CheckNanInf pass into the
+// SAME stream so they flush together as one atomic, rank-tagged, colored line. The
+// optional threshold (forwarded to CheckNanInf; -1.0 disables the large-value check)
+// is a default argument on the XDebug* functions, so each macro has a single form.
+// Categorized control — the XLITE_DEBUG_ON env var is parsed into macros by
+// CMakeLists.txt (env grammar lives there):
+//   XLITE_DEBUG_ON            shared debug infra (XDebugStream/XDebugLog, the
+//                            XDebug* impls in debug.cpp, torch include, Save in
+//                            base.*); every category needs it.
+//   XLITE_DEBUG_ON_FORWARD    XDEBUG_PRINT* / XDEBUG_SET_STATE macros are real
+//                            (else empty); model.cpp's live forward prints compile
+//                            to nothing without it, keeping forward independent
+//                            of tuner/gettensor.
+//   XLITE_DEBUG_ON_TUNER / _GETTENSOR / _MISC    #ifdef blocks in auto_tuner.cpp /
+//                            base.cpp / _C.cpp.
 #ifdef XLITE_DEBUG_ON
 void XDebugSetState(bool condition);
 void XDebugPrintLog(XRuntime &rt, const char *header, const char *str);
@@ -258,11 +211,9 @@ void XDebugDumpXTensor(XRuntime &rt, XTensor &h, const std::string &path);
 #define XDEBUG_LOG(rt, str)
 #endif
 
-/* ---- forward category: print/inspect macros ----------------------------- *
- * These are the inspection ops used by the forward pass in model.cpp. They are
- * real only when BOTH XLITE_DEBUG_ON (base, for the XDebug* impls they call)
- * and XLITE_DEBUG_ON_FORWARD are defined.
- */
+/* ---- forward category: print/inspect macros ----------------------------- */
+// Real only when BOTH XLITE_DEBUG_ON (base, for the XDebug* impls they call) and
+// XLITE_DEBUG_ON_FORWARD are defined; otherwise they compile to nothing.
 #if defined(XLITE_DEBUG_ON) && defined(XLITE_DEBUG_ON_FORWARD)
 #define XDEBUG_SET_STATE(condition) XDebugSetState((condition))
 #define XDEBUG_PRINT_LOG(rt, header, str) XDebugPrintLog((rt), (header), (str))

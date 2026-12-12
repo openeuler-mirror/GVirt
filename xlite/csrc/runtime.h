@@ -54,11 +54,10 @@ inline bool IsHybridKda(XModelAttnType type)
     return type == XMODEL_ATTN_HYBRID_KDA;
 }
 
-// Family-level predicate: true for every hybrid-attention model. ONLY use it for
-// logic genuinely shared by all hybrid families (e.g. the blockTables family-slot
-// layout). Anything GDN-specific or KDA-specific must use IsHybridGdn/IsHybridKda;
-// otherwise a new hybrid family silently falls into the first branch of an
-// if/else-if chain and the dedicated branch below becomes dead code.
+// Family-level predicate: true for every hybrid-attention model. ONLY use for logic
+// genuinely shared by all hybrid families (e.g. the blockTables family-slot layout);
+// GDN- or KDA-specific logic must use IsHybridGdn/IsHybridKda, else a new hybrid family
+// silently falls into the first branch of an if/else-if chain and its branch goes dead.
 inline bool IsHybridAttn(XModelAttnType type)
 {
     return IsHybridGdn(type) || IsHybridKda(type);
@@ -95,10 +94,9 @@ struct XModelAttnMeta {
 
     /* only for version 2 */
     std::vector<XTensor>
-        blockTables;  // family slots: [0]=main KV, [1]=mamba state
-                      // descriptors [batch, C] (hybrid; C==1 legacy or
-                      // C>=5 MTP (col C-3 = conv page), see hybrid_mtp_state_contract.md),
-                      // [2]=tail ring (GLM only, when hasTailRing)
+        blockTables;  // family slots: [0]=main KV, [1]=mamba state descriptors
+                      // [batch, C] (hybrid; C==1 legacy or C>=5 MTP, col C-3 = conv page,
+                      // see hybrid_mtp_state_contract.md), [2]=tail ring (GLM, hasTailRing)
     std::vector<XTensor> slotMapping;  // single main-KV token slot table
     XTensor queryStartLoc;
     XTensor lens;
@@ -282,7 +280,8 @@ public:
     uint64_t _rsPerTokenBytes = 0;
     uint32_t _rsHiddenSize = 0;
     std::vector<GraphCaptureEntry> _arGraphs;
-    XTensor _arBuf;  // single in-place buffer: HCCL AllReduce supports send==recv (capture焊死同址)
+    XTensor _arBuf;  // single in-place buffer: HCCL AllReduce supports send==recv (captured at this
+                     // fixed address)
     uint64_t _arPerTokenBytes = 0;  // hiddenSize * dtypeBytes(_arDtype)
     CommMsgBytes _cclMsgBytes{};    // resolved at pool init, consumed when comms are created
     uint32_t _arHiddenSize = 0;     // per-token element count captured

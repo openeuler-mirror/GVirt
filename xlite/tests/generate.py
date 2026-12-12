@@ -15,16 +15,13 @@ from pathlib import Path
 from typing import Literal
 
 # expandable_segments lets the caching allocator reclaim the blocks freed by
-# the weight-build w13 expert merge (w1+w3 -> w13); without it they stay
-# stranded and the build OOMs. Both gate_run_v41_*.py scripts set this; the
-# harness must match. Must be set before the first NPU allocation.
+# the w13 expert merge (w1+w3 -> w13); without it they stay stranded and the
+# build OOMs. Must precede the first NPU allocation.
 os.environ.setdefault("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
 
-# V4.1 needs a marker after <｜Assistant｜> to begin generation: 128821
-# (thinking_start) = thinking mode -- reasoning trace before the answer;
-# 128822 (thinking_end) = chat mode -- answers directly. Default is
-# thinking; XLITE_V41_THINKING=0 switches to chat for short-gen tests.
-# Test-harness-only (gate_run / vllm-serve path unaffected).
+# V4.1 needs a marker after <｜Assistant｜> to start generating: 128821
+# (thinking_start) = reasoning trace first; 128822 (thinking_end) = answers
+# directly. Default thinking; XLITE_V41_THINKING=0 selects chat (harness-only).
 _V41_THINKING = os.environ.get("XLITE_V41_THINKING", "1") != "0"
 _V41_GEN_TOKEN = 128821 if _V41_THINKING else 128822  # thinking_start vs thinking_end
 
@@ -199,10 +196,9 @@ def main(
     if world_size > 1:
         dist.init_process_group("hccl")
 
-    # DP deployment: world_size = tp_size * dp_size. tp_rank = rank % tp_size,
-    # dp_rank = rank // tp_size (matches C++ XRuntime). Weights replicated across
-    # DP groups, sharded within TP; each DP rank serves a disjoint prompt subset.
-    # The C++ engine handles MoE DP AllGather/ReduceScatter; dense layers per-DP.
+    # DP deployment: world_size = tp_size * dp_size; tp_rank = rank % tp_size,
+    # dp_rank = rank // tp_size (matches C++ XRuntime). Weights replicate across DP
+    # groups and shard within TP; the C++ engine runs MoE DP collectives, dense per-DP.
     dp_size = int(os.getenv("XLITE_DP_SIZE", "1"))
     assert world_size % dp_size == 0, f"WORLD_SIZE ({world_size}) must be divisible by XLITE_DP_SIZE ({dp_size})"
     # DP: xlite native (C++ engine MoE DP collectives). torch_npu: no DP
@@ -233,9 +229,8 @@ def main(
         dp_group_ranks = [g * tp_size + tp_rank for g in range(dp_size)]
         dist.new_group(ranks=dp_group_ranks)
 
-    # DP: each DP group's root (tp_rank==0) prints its shard, prefixed [rankN]
-    # so concurrent output stays readable; global summaries use _raw_print.
-    # Non-DP: only rank 0 prints, as before.
+    # DP: each DP group's root (tp_rank==0) prints its shard prefixed [rankN] so
+    # concurrent output stays readable; global summaries use _raw_print. Else rank 0.
     global print
     _raw_print = print  # unprefixed, for global summaries
     _is_dp_printer = (dp_size == 1 and rank == 0) or (dp_size > 1 and rank % tp_size == 0)
@@ -391,12 +386,9 @@ def main(
                         wrapped = "<｜User｜>" + prompt + "<｜Assistant｜>"
                         prompt_tokens = bos_list + tokenizer.encode(wrapped, add_special_tokens=False)
                         # V4.1 (reasoning model) EOSes immediately on the bare
-                        # <｜Assistant｜> template: append a thinking_start token.
-                        # The special id is hardcoded — convert_tokens_to_ids
-                        # returns the BPE word 'think' (62589) instead.
+                        # <｜Assistant｜> template: append a thinking marker; the id
+                        # is hardcoded — convert_tokens_to_ids returns 'think' (62589).
                         if model_type == "deepseek_v4_1":
-                            # thinking_start (128821) or thinking_end (128822,
-                            # chat; XLITE_V41_THINKING=0) — see _V41_GEN_TOKEN.
                             prompt_tokens = prompt_tokens + [_V41_GEN_TOKEN]
                     else:
                         prompt_tokens = bos_list + tokenizer.encode(prompt)
@@ -452,13 +444,9 @@ def main(
                         if model_type in {"deepseek_v3", "deepseek_v4", "deepseek_v4_1"}:
                             wrapped = "<｜User｜>" + item["query"] + "<｜Assistant｜>"
                             toks = bos_list + tokenizer.encode(wrapped, add_special_tokens=False)
-                            # V4.1 (reasoning model) EOSes immediately on the bare
-                            # <｜Assistant｜> template: append a thinking_start token.
-                            # The special id is hardcoded — convert_tokens_to_ids
-                            # returns the BPE word 'think' (62589) instead.
+                            # V4.1: same bare-template EOS quirk — append the
+                            # hardcoded thinking marker (see above).
                             if model_type == "deepseek_v4_1":
-                                # thinking_start (128821) or thinking_end (128822,
-                                # chat; XLITE_V41_THINKING=0) — see _V41_GEN_TOKEN.
                                 toks = toks + [_V41_GEN_TOKEN]
                         else:
                             toks = bos_list + tokenizer.encode(item["query"])
@@ -524,10 +512,9 @@ def main(
                 dist.barrier()
 
         if dp_size > 1:
-            # Gather local_data back to rank 0 on the default group (torch_npu's
-            # gather_object needs dst as a global rank, no group= on non-dst).
-            # rank 0 picks the dp_rank=0 member of each DP group (global ranks
-            # 0, tp_size, 2*tp_size, ...) — the real shards; TP ranks are replicas.
+            # Gather local_data to rank 0 on the default group (torch_npu's
+            # gather_object needs a global dst rank, no group= on non-dst). rank 0
+            # reads the dp_rank=0 member of each DP group — the real shards.
             gathered = [None] * world_size if rank == 0 else None
             dist.gather_object(local_data, object_gather_list=gathered if rank == 0 else None, dst=0)
             if rank == 0:

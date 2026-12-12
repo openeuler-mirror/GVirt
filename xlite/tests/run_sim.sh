@@ -99,12 +99,11 @@ cmd_build() {
     command -v "$CC" >/dev/null || die "host compiler '$CC' not found (set CC/CXX to override)"
     command -v "$CXX" >/dev/null || die "host compiler '$CXX' not found"
 
-    # Build out of tree ($XLITE_SIM_BUILD, default $XLITE_SIM_WORK/build) so
-    # the default clean build never wipes a regular NPU build in $REPO_ROOT/build.
-    # CMake caches the imported Torch package dir (Torch_DIR) from the
-    # first configure, and the AscendC kernel preprocess step is not reliable
-    # on incremental rebuilds (`ld.lld: unknown file type`). Default to a clean
-    # build; set XLITE_SIM_INCREMENTAL=1 to reuse an existing build dir.
+    # Build out of tree ($XLITE_SIM_BUILD, default $XLITE_SIM_WORK/build) so the
+    # default clean build never wipes a regular NPU build in $REPO_ROOT/build, and
+    # because CMake caches Torch_DIR while the AscendC kernel preprocess is not
+    # reliable on incremental rebuilds (`ld.lld: unknown file type`). Default is
+    # clean; XLITE_SIM_INCREMENTAL=1 reuses an existing build dir.
     local sig stamp
     sig="$SOC|$CC|$CXX|$CANN_HOME|$VENV|$REPO_ROOT"
     stamp="$BUILD_DIR/.xlite-sim-config"
@@ -163,14 +162,13 @@ subcommands are setup|build|run|all; to prepare the environment run '$0 setup'"
     launcher="$REPO_ROOT/tests/sim_launch.py"
     [[ -f "$launcher" ]] || die "missing $launcher"
     # The launcher skips interpreter finalization: torch-npu/camodel teardown
-    # segfaults on the stub driver after the test has finished ("Child process
-    # killed by signal 11"), which makes msprof report a failed run even though
-    # every kernel ran and the profile was written. See tests/sim_launch.py.
+    # segfaults on the stub driver after the test finishes ("Child process killed
+    # by signal 11"), which msprof reports as a failed run even though every
+    # kernel ran. See tests/sim_launch.py.
     #
-    # msprof does not forward the child's exit status: a failing test only
-    # prints "[WARN] Child process exited with status 256" and msprof itself
-    # exits 0. The wrapper records the status in $rc_file so `run` can return
-    # it and CI sees test failures.
+    # msprof does not forward the child's exit status (a failing test only prints
+    # "[WARN] ... exited with status 256"; msprof exits 0); the wrapper records it
+    # in $rc_file so `run` returns it and CI sees test failures.
     local rc_file="$WORK/run_wrapper.rc"
     rm -f "$rc_file"
     wrapper="$WORK/run_wrapper.sh"

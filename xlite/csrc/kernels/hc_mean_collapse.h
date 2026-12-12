@@ -1,36 +1,24 @@
 /*
  * Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
  *
- * GLM-5.3-Flash head mean-collapse (weight-free). The MHC layer stream leaves a
- * residual of shape [m, hcMult*hidden] (hcMult blocks of `hidden` concatenated
- * along the column dim by ConcatCol/ForwardHcPre). GLM-5.3 has no hc_head
- * parameter, so the head is a plain unweighted mean over the hcMult streams:
- *
- *   y[m, j] = (1 / hcMult) * Σ_{h=0}^{hcMult-1} x[m, h*hidden + j]
- *
- * This is the unweighted counterpart of hc_pre (y = Σ_h pre[h] * x[m,h,*]).
- * Accumulation is done in fp32 (matching PyTorch's bf16 .mean() which upcasts),
- * then cast back to Dtype; the per-stream scale 1/hcMult is folded into the
- * Axpy accumulator (dst = dst + src*scalar, the AscendC form of vaxpy) so no
- * separate Muls pass is needed. invHcMult is passed as a host-computed float
- * param (CCE forbids uint->float cast inside aicore).
+ * GLM-5.3-Flash head mean-collapse (weight-free): the MHC stream leaves a
+ * [m, hcMult*hidden] residual (hcMult blocks of `hidden` concatenated by
+ * ConcatCol/ForwardHcPre); GLM-5.3 has no hc_head parameter, so the head is a
+ * plain mean over the hcMult streams, y[m, j] = (1/hcMult) * Σ_h x[m, h*hidden
+ * + j] — the unweighted counterpart of hc_pre. Accumulation is fp32 (matching
+ * PyTorch's bf16 .mean() upcast); 1/hcMult folds into the Axpy accumulator
+ * (dst = dst + src*scalar) so no separate Muls pass. invHcMult is host-computed
+ * (CCE forbids uint->float cast inside aicore).
  *
  * Synchronization: single (non-ping-pong) in/out UB buffers with self-contained
- * per-iteration set/wait pairs (mirrors indexer_kcache_store_glm5). This is
- * hang-free for any m >= 1 (including the small warmup batches where ping-pong
- * tail drains would deadlock). Two intra-iter syncs (MTE2->V before V reads
- * inDtype; V->MTE3 before MTE3 stores outDtype) and two inter-iter syncs at the
- * end of each iteration (MTE3->MTE2 protects next iter's inDtype load;
- * MTE3->V protects next iter's outDtype write) -each set is immediately
- * consumed by a wait in the same iteration, so no flags carry over and no tail
- * drain is needed.
+ * per-iteration set/wait pairs — hang-free for any m >= 1 (ping-pong tail
+ * drains would deadlock on small warmup batches). Each set is consumed by a
+ * wait in the same iteration, so no flag carries over and no tail drain.
  *
- * Layouts:
- *   xResid: [m, hcMult*hidden]  (Dtype, row-major; stream h at offset h*hidden)
- *   yOut:   [m, hidden]         (Dtype)
- *   Registered dtypes: bfloat16_t, float16_t (input is the model hidden-state
- *   dtype; fp32 hidden state is not a supported run config — ConvertInput/
- *   ConvertOutput have no float specialization).
+ * Layouts: xResid [m, hcMult*hidden] (Dtype, stream h at offset h*hidden);
+ * yOut [m, hidden] (Dtype). Registered dtypes: bfloat16_t, float16_t (fp32
+ * hidden state unsupported — ConvertInput/ConvertOutput have no float
+ * specialization).
  */
 #pragma once
 #include "kernel_macro.h"
@@ -53,11 +41,10 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
     const uint64_t residFp32Len = ROUND_UP(hcMult * hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
     const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
 
-    // UB layout keeps the legacy 0-based byte-offset plan (segment sizes rounded up to
-    // 32B); the segments stay raw __ubuf__ pointers and views are bound at each use
-    // site via UbView (kernel_macro.h) so the tensor position stays compile-time (the
-    // GM operands keep their __gm__ parameter pointers with GmView addressing).
-    // Sub-windows use operator[] element-offset views.
+    // UB layout: 0-based byte offsets, segment sizes rounded to 32B; segments
+    // stay raw __ubuf__ pointers with UbView bindings at each use site so the
+    // tensor position stays compile-time (GM operands keep their __gm__
+    // parameter pointers with GmView addressing); sub-windows use operator[].
     const uint32_t residElems = (uint32_t)(residDtypeLen / sizeof(Dtype));
     const uint32_t yElems = (uint32_t)(yDtypeLen / sizeof(Dtype));
     const uint32_t residF32Elems = (uint32_t)(residFp32Len / sizeof(float));
@@ -101,10 +88,9 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
         }
         PipeBarrier<PIPE_V>();
 
-        // V: yCalc = 0, then yCalc = Σ_h invHcMult * xFp32[h]  ==  mean over hcMult streams.
-        // Level-0 under the ambient full window (Init pins it; ConvertInput above
-        // also reads it): count = vecRep x 64-lane envelope (host guarantees
-        // hidden % 64 == 0, so the envelope equals the exact count).
+        // V: yCalc = Σ_h invHcMult * xFp32[h] == mean over hcMult streams.
+        // Level-0 under the ambient full window: count = vecRep x 64-lane
+        // envelope (hidden % 64 == 0, so it is exact).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Duplicate<float, false>(UbView(yCalc, mergeF32Elems), 0.0f, fullMask, (uint8_t)vecRep,
                                 (uint16_t)1, (uint8_t)8);
@@ -116,9 +102,9 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
             PipeBarrier<PIPE_V>();
         }
 
-        // V: fp32 yCalc -> Dtype outDtype. ConvertOutput dispatches the round mode per dtype
-        // (fp16: CAST_NONE, bf16: CAST_RINT) — numerically the same round-to-nearest-even,
-        // split only because dav_c220 implements CAST_NONE for f32->f16 but not f32->bf16.
+        // V: fp32 -> Dtype. ConvertOutput dispatches the round mode per dtype
+        // (fp16: CAST_NONE, bf16: CAST_RINT) — both round-to-nearest-even;
+        // dav_c220 implements CAST_NONE only for f32->f16.
         ConvertOutput(UbView(outDtype, yElems), UbView(yCalc, mergeF32Elems), (uint16_t)vecRep);
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -128,10 +114,9 @@ __aicore__ inline void hc_mean_collapse(__gm__ Dtype *xResid, __gm__ Dtype *yOut
         CopyUbufToGmAligned(GmView(yOut + yRow), UbView(outDtype, yElems), dBytes);
         PipeBarrier<PIPE_MTE3>();
 
-        // Inter-iter handoffs: inDtype (next iter's MTE2 load) and outDtype (next
-        // iter's V write) must both wait for this iter's MTE3 store to finish. The
-        // set+wait is in the same iteration (self-draining), so no flag carries
-        // over -hang-free for m >= 1 and no tail drain required.
+        // Inter-iter handoffs: the next iteration's inDtype load (MTE2) and
+        // outDtype write (V) both wait for this iteration's MTE3 store; the
+        // set+wait is in the same iteration (self-draining).
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);

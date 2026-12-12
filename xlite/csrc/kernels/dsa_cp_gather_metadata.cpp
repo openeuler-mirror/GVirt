@@ -13,9 +13,8 @@ extern "C" __global__ __aicore__ void dsa_cp_gather_metadata(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     SetAtomicNone();
     const uint32_t groupLen = groupEnd - groupBegin;
-    // GM views of the metadata arrays, bound once at entry; scalar accesses go
-    // through GetValue/SetValue, which lower to the same __gm__ dereferences
-    // as the legacy raw pointer arithmetic.
+    // GM views of the metadata arrays, bound once at entry; scalar accesses go through
+    // GetValue/SetValue, which lower to the same __gm__ dereferences as raw pointers.
     GlobalTensor<int32_t> queryStartLocGm;
     queryStartLocGm.SetGlobalBuffer((__gm__ int32_t *)queryStartLoc);
     GlobalTensor<int32_t> queryLensGm;
@@ -30,10 +29,9 @@ extern "C" __global__ __aicore__ void dsa_cp_gather_metadata(
     groupCachedLensGm.SetGlobalBuffer((__gm__ int32_t *)groupCachedLens);
     GlobalTensor<int32_t> groupRequestIdsGm;
     groupRequestIdsGm.SetGlobalBuffer((__gm__ int32_t *)groupRequestIds);
-    // One vector core owns the small metadata arrays, including their cache
-    // lines. The view passed to DataCacheCleanAndInvalid keeps the exact
-    // legacy dcci address and SINGLE_CACHE_LINE mode (the 2-arg intrinsic the
-    // old kernel_macro.h wrapper emitted).
+    // One vector core owns the small metadata arrays, including their cache lines. The
+    // view form keeps the same dcci address and SINGLE_CACHE_LINE mode the raw wrapper
+    // emitted.
     for (uint32_t i = 0; i < batch; i += 8) {
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryStartLocGm[i]);
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(queryLensGm[i]);

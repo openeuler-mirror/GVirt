@@ -47,7 +47,7 @@ from xlite._C import (
 # allow weight_nz
 torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": True})
 
-# 目标卡可经 XLITE_TEST_DEVICE 指定（等待任意空闲卡时用）
+# target card can be set via XLITE_TEST_DEVICE (use when waiting for any free card)
 dev_id = int(os.environ.get("XLITE_TEST_DEVICE", "0"))
 rt = Runtime(dev_id, size=500)
 torch.npu.set_device(dev_id)
@@ -62,22 +62,22 @@ OP_ORDER = [
     "fused_group_matmul_dequant",
 ]
 
-# m 扫描覆盖 decode(128)/prefill chunk(1024,4096); 可经 XLITE_PERF_M_VALUES 覆盖
-# (如小 m 阈值标定 "8,16,32,64,128"); 共占设备 HBM 紧张时减小 m
+# m sweep covers decode (128) / prefill chunks (1024, 4096); override via
+# XLITE_PERF_M_VALUES (e.g. small-m threshold calibration); shrink m when HBM is tight
 M_VALUES = [int(v) for v in os.environ.get("XLITE_PERF_M_VALUES", "128,1024,4096").split(",")]
 
 # ---- A. GLM MoE TP16 per-rank sizes ----
-# (label, n, k, group_num, calls_per_forward); routed experts 均为动态 W8A8,
-# 每 MoE 层一次 w13 + 一次 w2 (group 算子单调用覆盖全部本地专家).
+# (label, n, k, group_num, calls_per_forward); routed experts are dynamic W8A8,
+# one w13 + one w2 per MoE layer (the group op covers all local experts in one call).
 MODEL_SIZES = [
     ("glm_w13", 4096, 7168, 16, 1),  # n=2*inter(2048), k=hidden(7168)
     ("glm_w2", 7168, 2048, 16, 1),  # n=hidden, k=inter
-    ("glm_w13_h6k", 3072, 6144, 16, 1),  # hidden 6144 / inter 1536 档
+    ("glm_w13_h6k", 3072, 6144, 16, 1),  # hidden 6144 / inter 1536 tier
     ("glm_w2_h6k", 6144, 1536, 16, 1),
 ]
 CONFIGS = MODEL_SIZES
 
-AIC_NUM = 25  # 本机 910B, 与 csrc 运行时 aclGetDeviceCapability 取值一致
+AIC_NUM = 25  # local 910B; must match csrc's aclGetDeviceCapability value
 
 
 def group_fused_safe(m, n, k, g):
@@ -97,8 +97,8 @@ def group_fused_safe(m, n, k, g):
 def run_config(label, m, n, k, g):
     dev = f"npu:{dev_id}"
     x = torch.randn(m, k, dtype=torch.bfloat16, device=dev) * 2.0
-    # 精确求和到 m: m<g 时 torch.full((g,), m//g) 会全零 (sum=0 != m),
-    # 串行/融合两侧都写 0 行, 对比的是两份未初始化内存
+    # Sum must be exactly m: with m < g, torch.full((g,), m//g) yields all zeros
+    # (sum=0 != m) and both arms would write 0 rows, comparing uninitialized memory.
     counts = torch.full((g,), m // g, dtype=torch.int32, device=dev)
     counts[: m % g] += 1
 
@@ -106,18 +106,18 @@ def run_config(label, m, n, k, g):
     deq_scales = []
     for _ in range(g):
         weight_ref = torch.randint(-8, 8, (n, k), dtype=torch.int8, device=dev)
-        # 与模型部署一致: transpose=True + NZ 布局
+        # matches deployment: transpose=True + NZ layout
         y_in = torch_npu.npu_format_cast(weight_ref.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
         weights.append(y_in)
-        # deqscale 从 bf16 转换来的 fp32 可被 fixpipe 无损消费
+        # fp32 converted from bf16 is losslessly consumable by fixpipe
         deq_scale = torch.rand(n, dtype=torch.float32, device=dev) * 0.015 + 0.001
         deq_scale = deq_scale.to(torch.bfloat16).to(torch.float32)
-        # fixpipe 布局: uint64 槽位低 32 位存 fp32
+        # fixpipe layout: the low 32 bits of each uint64 slot hold fp32
         scale = torch.zeros(n * 2, dtype=torch.float32, device=dev)
         scale[0::2] = deq_scale
         deq_scales.append(scale)
 
-    # 动态 W8A8: per-token out_scale 由 quant_dynamic 每轮写入, 两臂共用
+    # dynamic W8A8: quant_dynamic writes the per-token out_scale each round; both arms share it
     out_scale = torch.empty(m, dtype=torch.float32, device=dev)
     xq = torch.empty(m, k, dtype=torch.int8, device=dev)
     serial_tmp = torch.empty(m, n, dtype=torch.float16, device=dev)
@@ -127,15 +127,15 @@ def run_config(label, m, n, k, g):
     torch.npu.synchronize()
     try:
         for rep in range(WARMUP_ROUNDS + REPS):
-            # 两臂共用的量化: quant_dynamic -> (xq, out_scale)
+            # shared quantization: quant_dynamic -> (xq, out_scale)
             quant_dynamic(rt, x, out_scale, xq)
             time.sleep(0.001)
-            # 串行2 基线: group_matmul -> dequant
+            # serial-2 baseline: group_matmul -> dequant
             group_matmul(rt, xq, weights, deq_scales, counts, 0, g, n, k, serial_tmp, True, True)
             time.sleep(0.001)
             dequant(rt, serial_tmp, out_scale, standard, True)
             time.sleep(0.001)
-            # 两段融合 (XliteOpGroupMatmulDeQuant 收益函数命中时的派发目标)
+            # two-segment fusion (dispatch target when XliteOpGroupMatmulDeQuant's benefit function hits)
             fused_group_matmul_dequant(
                 rt, xq, weights, deq_scales, counts, 0, g, n, k, fused_out, out_scale, True, True
             )

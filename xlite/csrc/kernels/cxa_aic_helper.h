@@ -36,9 +36,8 @@ public:
         qkcn0 = dense ? MAX_N0 : compressBlockSizeV;
         qkk0 = 256 / sizeof(Dtype);
         // SV L0b = svn0 * svwkMax * sizeof(Dtype) * PINGPONG_BUF_NUM, svwkMax =
-        // max(swaBlockSize, CXA_SVCK0). At swaBlockSize=128, svn0=256 → 128KB >
-        // 64KB L0b (overflow). Halve svn0 to 128 when swaBlockSize > CXA_SVCK0 so
-        // it fits (64KB).
+        // max(swaBlockSize, CXA_SVCK0). At swaBlockSize=128, svn0=256 would be
+        // 128KB > the 64KB L0b, so halve svn0 when swaBlockSize > CXA_SVCK0.
         svn0 = (swaBlockSize <= CXA_SVCK0) ? 256 : 128;
         svwk0 = swaBlockSize;
         svck0 = CXA_SVCK0;
@@ -136,15 +135,10 @@ public:
         return svck0;
     }
 
-    /*
-     * scores = Q * K
-     *          Q: (queryTokens * nHeads, headDim)
-     *          K: (windowSize + kvLen, headDim)
-     *          m0: XLITE_MAX_M0, n0: qkwn0 qkcn0, k0: qkk0
-     * totalLen bounds the SWA segment (absolute token positions); in dense mode the
-     * compress segment is bounded by compressTotalLen instead (compressed-token count,
-     * i.e. maxSeqLen), while the SWA segment keeps its causal window length.
-     */
+    // scores = Q * K (Q: [queryTokens*nHeads, headDim]; K: [windowSize+kvLen,
+    // headDim]; m0/n0/k0 = XLITE_MAX_M0/qkwn0 qkcn0/qkk0). totalLen bounds the
+    // SWA segment (absolute token positions); dense mode bounds the compress
+    // segment by compressTotalLen instead (maxSeqLen), SWA keeps its window.
     __aicore__ inline void RunAicQK(GlobalTensor<Dtype> q, GlobalTensor<Dtype> swaKCache,
                                     GlobalTensor<Dtype> compressKCache,
                                     __gm__ uint32_t *swaBlockTables,
@@ -176,8 +170,7 @@ public:
         // window [alignStart, windowEnd]. alignStart is windowStart rounded down to a
         // kBlockSize multiple so scores column 0 (= alignStart) keeps every tile's nSize
         // a multiple of kBlockSize: no column straddles a tile boundary, so the SV path
-        // cannot double-count the boundary token. The lead-in columns
-        // [0, windowStart - alignStart) are masked to -inf by RunAivSoftmax.
+        // cannot double-count the boundary token. Lead-in columns masked to -inf.
         int windowStart =
             (int)queryOffset > (int)windowSize - 1 ? (int)queryOffset - (int)windowSize + 1 : 0;
         int windowEnd = queryOffset + queryLen - 1;
@@ -368,14 +361,9 @@ public:
         WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
     }
 
-    /*
-     * output = scores * K(T)
-     *          scores: (queryTokens * nHeads, windowSize + kvLen)
-     *          K: (windowSize + kvLen, headDim)
-     *          m0: XLITE_MAX_M0, n0: svn0, k0: svk0
-     * totalLen bounds the SWA segment; compressTotalLen bounds the compress segment in
-     * dense mode (compressed-token count, see RunAicQK).
-     */
+    // output = scores * K(T) (scores: [queryTokens*nHeads, windowSize+kvLen];
+    // K: [windowSize+kvLen, headDim]; m0/n0/k0 = XLITE_MAX_M0/svn0/svk0).
+    // totalLen bounds SWA; compressTotalLen bounds the dense compress segment.
     __aicore__ inline void RunAicSV(GlobalTensor<Dtype> scores, GlobalTensor<Dtype> swaKCache,
                                     GlobalTensor<Dtype> compressKCache,
                                     __gm__ uint32_t *swaBlockTables,
@@ -393,11 +381,10 @@ public:
         int nBlockNum = svn0 / NBLOCKSIZE;
         int nLoop = DIV_ROUND_UP(headDim, svn0);
 
-        // window [alignStart, windowEnd], matching RunAicQK's SWA segment layout (scores
-        // column 0 = abs pos alignStart). With every tile boundary a kBlockSize multiple,
-        // the [kOffset, kOffset + kBlockPad) spans this loop walks are disjoint; an
-        // unaligned windowStart would make the first tile's kBlockPad overrun the next
-        // tile's first token and double-count it.
+        // window [alignStart, windowEnd], matching RunAicQK's SWA segment layout
+        // (scores column 0 = abs pos alignStart): tile boundaries are kBlockSize
+        // multiples, so the [kOffset, kOffset + kBlockPad) spans this loop walks
+        // are disjoint — an unaligned windowStart would double-count a token.
         int windowStart =
             (int)queryOffset > (int)windowSize - 1 ? (int)queryOffset - (int)windowSize + 1 : 0;
         int windowEnd = queryOffset + queryLen - 1;

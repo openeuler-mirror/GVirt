@@ -19,15 +19,12 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     __gm__ Dtype *z_gm_addr = (__gm__ Dtype *)z;
     // UB layout (dim elements each): [zero template | staging ping | staging
     // pong]. Rows are gathered by token id, so per-row transfers cannot be
-    // merged; the win comes from pipelining: the MTE2 read of row i+1 into one
-    // staging half overlaps the MTE3 write of row i from the other half. The
-    // previous implementation fenced PIPE_ALL between every row's read and
-    // write, serializing the copy engine phases row by row.
-    // Capacity (3 * dim elements <= EMBED_UB_BUDGET, the shared kernel_param.h
-    // constant equal to this arch's UB_SIZE) and dim % 16 == 0 are enforced
-    // host-side in XliteOpEmbed; the assert below is debug-only (NDEBUG compiles
-    // it out), so the host check is the real guard. Kernel and host assert the
-    // same single constant, so the two checks cannot drift apart.
+    // merged; the win is pipelining: the MTE2 read of row i+1 into one staging
+    // half overlaps the MTE3 write of row i from the other (a per-row PIPE_ALL
+    // fence would serialize the copy phases row by row). Capacity (3 * dim <=
+    // EMBED_UB_BUDGET, shared with kernel_param.h) and dim % 16 == 0 are enforced
+    // host-side in XliteOpEmbed — the in-kernel assert is debug-only; both sides
+    // assert the same constant, so the checks cannot drift.
     assert((uint64_t)dim * 3 * sizeof(Dtype) <= EMBED_UB_BUDGET && dim % 16 == 0);
     // Raw __ubuf__ pointers at 0-based byte offsets (row i at dim * sizeof(Dtype)
     // bytes); LocalTensor views over them are pinned at each use site (UbView)
@@ -43,25 +40,19 @@ __aicore__ void embed_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t dim, uint
     uint32_t copyCount = dim;
 
     if (tp_size > 1) {
-        // Count-form Duplicate covers exactly dim elements (the mask counter
-        // is self-set and self-restored, so the entry-pinned full mask is
-        // undisturbed). The legacy CCE vector_dup only covered whole repeats
-        // (floor(dim / VECTOR_MAX_NUM_OF_FP16) * 128 lanes), leaving the
-        // trailing dim % 128 lanes of the zero template uninitialized when
-        // dim % 128 != 0; out-of-interval rows then carried stale UB bytes at
-        // their tails (issue #41). dim <= EMBED_UB_BUDGET / 6, so the int32
-        // count never overflows.
+        // Count-form Duplicate covers exactly dim elements (self-set and
+        // self-restored mask, so the entry-pinned full mask is undisturbed):
+        // whole-repeat-only duplication would leave the trailing dim % 128 lanes
+        // uninitialized when dim % 128 != 0 — stale UB tails on out-of-interval
+        // rows (issue #41); dim <= EMBED_UB_BUDGET / 6 keeps int32 from overflow.
         Duplicate(UbView(zero_ub, dim), (Dtype)0, static_cast<int32_t>(copyCount));
     }
-    // Make the zero template visible to MTE3 once, instead of fencing after
-    // every row like the previous per-row pipe_barrier(PIPE_ALL) loop.
+    // Make the zero template visible to MTE3 once, not after every row.
     PipeBarrier<PIPE_ALL>();
 
-    // Below a few rows per core the ping-pong flag chain costs more per row
-    // than it wins back: there is no subsequent row whose read can overlap
-    // the current write, so the loop degenerates to flag overhead on top of
-    // the same serialized copy phases. Keep the barrier-per-row loop for that
-    // regime (decode batches) and pipeline the rest (prefill / large batches).
+    // Below a few rows per core the ping-pong flag chain costs more than it wins
+    // back (no read can overlap the current write); keep the barrier-per-row
+    // loop for that regime (decode) and pipeline the rest.
     constexpr uint32_t PIPE_MIN_ROWS_PER_CORE = 4;
     if (batch_size < (uint32_t)block_num * PIPE_MIN_ROWS_PER_CORE) {
         for (int index = start; index < (int)batch_size; index += block_num) {

@@ -164,20 +164,14 @@ def check_case(runtime, test_dtype, rope_dim, head_dim, out_interleaved, do_rota
     tag = "CXA" if offset != 0 else "MLA-style"
     rot = "+rotate" if do_rotate else ""
     name = f"rope_complex_and_cache ({tag}, {lay}, rope={rope_dim}, head={head_dim}, {test_dtype}{rot})"
-    # vCache matches reference (whole head per slot).
-    # Note: the op does NOT write back to the input kv tensor in-place
-    # (op.cpp passes output_ptr=nullptr), so only vCache is validated.
+    # The op does NOT write back to the input kv in-place (op.cpp passes
+    # output_ptr=nullptr), so only vCache is validated.
     torch.testing.assert_close(v_cache.cpu(), ref_v_cache.cpu(), atol=1e-5, rtol=1e-3, msg=name)
 
 
 # ----- Sentinel slot test: -1 = "skip KV write" (vllm dummy/keepalive sentinel) -----
-# vllm fills unused slots (execute_dummy_batch keepalive / uniform-decode dummies)
-# with -1; as int32 = 0xFFFFFFFF, the flat-slot pointer arithmetic
-# ((uint64_t)(slot_idx / block_size) * stride) would OOB-write GM (vector-core
-# 507035) without the slot_idx != 0xFFFFFFFF guard in rope_complex_and_cache.h.
-# Pre-fill vCache with NaN so a skipped write is distinguishable from a zero
-# write: the sentinel token's row stays NaN, the real token's row holds its
-# rope output.
+# -1 as int32 = 0xFFFFFFFF: the flat-slot pointer arithmetic would OOB-write GM (507035)
+# without the slot_idx != 0xFFFFFFFF guard; NaN prefill marks a skipped (not real) write.
 def check_sentinel_slot(runtime):
     freqs_cis = precompute_freqs_cis(64, MAX_SEQ_LEN, ROPE_THETA)
     snt_dtype = torch.bfloat16  # V4.1 is a bf16 model
@@ -200,11 +194,8 @@ def check_sentinel_slot(runtime):
     snt_ref_head = torch.cat([snt_ref[..., :-snt_rope_dim], snt_rope_out], dim=-1)
     snt_ref_head = snt_ref_head.view(snt_n_tokens, snt_n_heads, snt_head_dim).float()
 
-    # reference vCache, same shape/prefill as the real one: scatter ONLY token 0's
-    # head into slot 0; the sentinel token 1 (-1) is skipped by the guard, so its row
-    # stays at the NaN prefill. Comparing the whole vCache with equal_nan=True treats
-    # the untouched NaN rows as matching (a skipped write leaves NaN; a real write
-    # overwrites it), and would catch any stray write into the sentinel/unused rows.
+    # reference vCache: scatter ONLY token 0's head into slot 0; comparing the whole
+    # cache with equal_nan=True catches any stray write into sentinel/unused rows.
     snt_ref_v_cache = torch.full((1, snt_block_size, snt_n_heads, snt_head_dim), float("nan"), dtype=snt_dtype)
     snt_ref_v_cache[0, 0, 0] = snt_ref_head[0]  # token 0 -> slot 0 (block 0, row 0)
     snt_ref_v_cache = snt_ref_v_cache.to(snt_dtype)
@@ -228,10 +219,8 @@ def check_sentinel_slot(runtime):
     )
     torch.npu.synchronize()
 
-    # Whole-vCache compare (equal_nan=True): token 0's slot holds its rope output,
-    # the sentinel token 1's row and all unused rows stay NaN (guard skipped the
-    # paged write). A single assertion catches both the real-write correctness and
-    # any stray write into the sentinel/unused rows.
+    # Whole-vCache compare (equal_nan=True): token 0's slot holds its rope output, the
+    # sentinel and unused rows stay NaN — catches both correctness and stray writes.
     torch.testing.assert_close(
         snt_v_cache.cpu(), snt_ref_v_cache.cpu(), atol=1e-5, rtol=1e-3, equal_nan=True, msg="sentinel slot (-1 skip)"
     )

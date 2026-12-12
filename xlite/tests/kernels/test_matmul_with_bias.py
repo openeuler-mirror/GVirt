@@ -23,13 +23,12 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import matmul_with_bias
 
-# Per-dtype comparison tolerances. torch_npu and xlite both accumulate in
-# fp32 but split K differently (K up to 7616 here), so results differ by
-# 1 output ULP (a bf16 ULP is up to 2^-8 relative) and by up to ~1e-3
-# absolute at cancellation-heavy near-zero outputs — the same
-# accumulation-order noise as test_matmul.py, whose fp64 check showed both
-# sides equidistant from the true value. A real operand/layout bug produces
-# O(1)-O(100) garbage and still fails hard.
+# Per-dtype comparison tolerances. torch_npu and xlite both accumulate in fp32
+# but split K differently (K up to 7616 here), so results differ by 1 output ULP
+# (bf16 ULP up to 2^-8 relative) and by ~1e-3 absolute at cancellation-heavy
+# near-zero outputs — the same accumulation-order noise as test_matmul.py (fp64
+# check: both sides equidistant from the true value). A real operand/layout bug
+# produces O(1)-O(100) garbage and still fails hard.
 ATOL_RTOL = {
     torch.float16: (1e-2, 2e-3),
     torch.bfloat16: (1e-2, 1.6e-2),

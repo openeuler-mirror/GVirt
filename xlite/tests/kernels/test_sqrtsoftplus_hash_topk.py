@@ -49,18 +49,14 @@ def ref_gate(scores, bias, input_ids, tid2eid, top_k, scale, use_hash):
 # Coverage: (n_tokens, n_routed_experts, top_k, use_hash). hash=False steers topk by biased
 # scores; hash=True gathers indices from tid2eid[input_ids].
 CONFIGS = [
-    # Below 4 * SORT_BLOCK_SIZE = 128 routed experts, SelectTopK's sort width is padded up to 128
-    # so vmrgsort4's fixed 4-way merge and the `nBlocks - 4` tail loop stay in bounds. 64 is
-    # GLM-4.7-Flash's routed-expert count, and the case that actually exercises PadCalcTail():
-    # CalcScores runs DIV_ROUND_UP(64, VECTOR_MAX_NUM_OF_FP32=64) = 1 repeat, writing lanes
-    # [0,64) only, so the [64,128) padding is never touched by the activation and must be
-    # re-pinned to FLOAT_MIN on every token or vmrgsort4 merges uninitialised lanes into topK.
-    # 96 is the complementary case: DIV_ROUND_UP(96, 64) = 2 repeats already covers all 128
-    # lanes, so it validates the padded sort width and the non-underflowing tail length instead.
-    # NB only hash=False reaches SelectTopK (Run() dispatches hash=True to GatherWeights, which
-    # takes indices from tid2eid and never sorts); the hash=True variants are here because they
-    # still allocate the widened indicesIn/calc (padSortN > padN) and so guard that larger UB
-    # layout against regressions in the non-sorting path.
+    # Below 4*SORT_BLOCK_SIZE=128 routed experts, SelectTopK's sort width is padded up to
+    # 128 so vmrgsort4's 4-way merge and the `nBlocks - 4` tail loop stay in bounds. 64 is
+    # GLM-4.7-Flash's count and the case that exercises PadCalcTail(): CalcScores writes
+    # lanes [0,64) only, so the [64,128) padding must be re-pinned to FLOAT_MIN per token.
+    # 96 is complementary (2 repeats cover all 128 lanes; validates padded width + tail).
+    # NB only hash=False reaches SelectTopK (hash=True dispatches to GatherWeights, never
+    # sorts); the hash=True variants still allocate the widened indicesIn/calc (padSortN >
+    # padN), guarding that larger UB layout.
     (9, 64, 6, False),
     (9, 64, 6, True),
     (9, 96, 6, False),
@@ -139,11 +135,10 @@ def test_sqrtsoftplus_hash_topk(runtime, dtype, config):
     )
     torch.npu.synchronize()
 
-    # Dtype-tiered tolerance, mirroring test_softmax_topk.py: the kernel computes the whole
-    # sqrt(softplus) -> topk -> normalise -> scale chain in fp32 and rounds to bf16 only on
-    # the way out, while the reference rounds through bf16 at every step, so bf16 weights can
-    # sit ~1-2 ULP (rel ~2^-8) apart without anything being wrong. A single 1e-5 tolerance
-    # would flag that pre-existing rounding rather than a real defect.
+    # Dtype-tiered tolerance, as in test_softmax_topk.py: the kernel computes the whole
+    # sqrt(softplus) -> topk -> normalise -> scale chain in fp32 and rounds to bf16 only
+    # on the way out, while the reference rounds through bf16 at every step, so bf16
+    # weights can sit ~1-2 ULP (rel ~2^-8) apart without anything being wrong.
     w_atol = 1e-5 if dtype == torch.float32 else 4e-3
     tag = f"experts={n_routed_experts}, topk={top_k}, hash={use_hash}, dtype={dtype}"
     torch.testing.assert_close(

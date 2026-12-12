@@ -5,7 +5,6 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 #include "kernel_operator.h"
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 #include "softmax_attn_aiv.h"
 #include "ring_sync.h"
@@ -53,10 +52,9 @@ public:
         ringSync.Init(sync);
 
         // MIX_AIC_1_2 kernel: block_idx/block_num stay raw CCE builtins (here
-        // and in the RunAic/RunAiv task split) because the AscendC block-id
-        // API is subblock-flattened on the AIV but raw on the AIC, and swapping them
-        // breaks the task split and the ffts cross-core relay.
-        // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
+        // and in the task split) because the AscendC block-id API is
+        // subblock-flattened on the AIV but raw on the AIC; swapping them breaks
+        // the task split and the ffts relay. GetSubBlockIdx() is safe everywhere.
         this->qk[0] = ((__gm__ Dtype *)qk) + block_idx * XLITE_MAX_M0 * tileSizeOfCachedKV;
         this->qk[1] = ((__gm__ Dtype *)qk) + block_idx * XLITE_MAX_M0 * tileSizeOfCachedKV +
                       block_num * XLITE_MAX_M0 * tileSizeOfCachedKV;
@@ -81,8 +79,7 @@ public:
     __aicore__ inline void RunAic()
     {
         // set_padding/set_nd_para are cube-side matmul config intrinsics with no
-        // AscendC equivalent in CANN 9.1 (same retained surface as the other
-        // flash-family cube entries); kept as-is.
+        // AscendC equivalent in CANN 9.1; kept as-is.
         set_padding(0);
         SetAtomicNone();
         set_nd_para((uint64_t)1);
@@ -97,10 +94,9 @@ public:
 
         int queryTileSize = XLITE_MAX_M0 / headNumInGroup;
         if (queryTileSize == 0) {
-            // headNumInGroup > XLITE_MAX_M0: one query token per tile (mirrors
-            // indexer_scores.h:110). The old `queryTileSize = XLITE_MAX_M0` fallback
-            // packed XLITE_MAX_M0 * headNumInGroup rows into one tile, overrunning every
-            // XLITE_MAX_M0-row buffer.
+            // headNumInGroup > XLITE_MAX_M0: one query token per tile; a wider
+            // tile would pack XLITE_MAX_M0 * headNumInGroup rows, overrunning
+            // every XLITE_MAX_M0-row buffer.
             queryTileSize = 1;
         }
         int needDoSV = 0;
@@ -148,7 +144,6 @@ public:
                 int queryTaskOffset = queryStart + queryTaskStart;
                 int kvHeadOffset = kvHeadIdx * groupMemSize;
 
-                // do queryIdx & kvHeadIdx & kvIdx's QK
                 uint32_t qOffset = queryTaskOffset * headSize * nQKVHeads + kvHeadOffset;
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), kvHeadIdx %u, "
@@ -163,7 +158,6 @@ public:
                 if (needDoSV != 0) {
                     // wait vector softmax done
                     CrossCoreWaitFlag(2);
-                    // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), kvHeadIdx %u, "
                                "kv [%u - %u)} use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
@@ -190,7 +184,7 @@ public:
             queryStart = -1;
         }
 
-        // do last softmax * V
+        // SV of the final tile: no successor QK to overlap with, so it runs here.
         if (needDoSV != 0) {
             CrossCoreWaitFlag(2);
             dbg_printf("block%d: {batch %d, query [%u - %u), kvHeadIdx %u, "
@@ -208,11 +202,9 @@ public:
     __aicore__ inline void RunAiv()
     {
         SetAtomicNone();
-        // Conservative keep: RunAiv itself issues no vector instructions and
-        // the softmax callees re-init at their own entry, but they mix Level-0
-        // masked calls (which only set the mask register, not the mode) with
-        // tree-reduction helpers that read the mask register, so the full-mask
-        // norm state stays pinned here too.
+        // Conservative keep: RunAiv itself issues no vector instructions, but the
+        // softmax callees mix Level-0 masked calls (register set, not mode) with
+        // tree-reduction helpers that read it, so the full-mask norm stays pinned.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -228,10 +220,9 @@ public:
 
         int queryTileSize = XLITE_MAX_M0 / headNumInGroup;
         if (queryTileSize == 0) {
-            // headNumInGroup > XLITE_MAX_M0: one query token per tile (mirrors
-            // indexer_scores.h:110). The old `queryTileSize = XLITE_MAX_M0` fallback
-            // packed XLITE_MAX_M0 * headNumInGroup rows into one tile, overrunning every
-            // XLITE_MAX_M0-row buffer.
+            // headNumInGroup > XLITE_MAX_M0: one query token per tile; a wider
+            // tile would pack XLITE_MAX_M0 * headNumInGroup rows, overrunning
+            // every XLITE_MAX_M0-row buffer.
             queryTileSize = 1;
         }
         int needDoUpdate = 0;
@@ -329,8 +320,6 @@ public:
                         lastQueryTaskOffset + lastQueryTaskLen, lastWorkStart,
                         lastWorkStart + lastWorkCurCore, lastkvHeadIdx, lastKvOffset,
                         lastKvOffset + lastKvLen, last);
-                    // do update with sv[last] & sum[last] & max[last] & prevcore's sum[last] &
-                    // max[last]
                     RunAivSoftmaxUpdate(
                         sv[last] + (uint64_t)lastWorkStart * headSize, max[last] + lastWorkStart,
                         sum[last] + lastWorkStart, output + (uint64_t)lastOutOffset * headSize,
@@ -363,7 +352,7 @@ public:
             queryStart = -1;
         }
 
-        // do last update
+        // Update of the final tile: no successor SV to overlap with, so it runs here.
         if (needDoUpdate != 0) {
             CrossCoreWaitFlag(1);
             if (lastKvOffset != 0) {

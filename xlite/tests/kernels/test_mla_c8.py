@@ -25,14 +25,13 @@ tile_size = 8192
 MAX_SOFTMAX_PINGPONG_LEN = 10496
 MAX_DENSE_QUERY_LEN = 6
 # The dense reference re-gathers the dequantized BF16 cache through the non-C8
-# gather kernel, whose chunk width is 32 (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP):
-# narrower blocks have no dense-mode coverage. The C8 chunk is 16, so a
-# 16-wide block still exercises the pingpong/flash paths below.
+# gather kernel, whose chunk width is 32 (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP) —
+# narrower blocks have no dense-mode coverage; the C8 chunk is 16, so a 16-wide
+# block still exercises the pingpong/flash paths below.
 MIN_DENSE_BLOCK_SIZE = 32
 
 
-# Local copies of the SFA-C8 helper math, formerly imported from the sibling
-# gather_sparse_kv_cache_c8.py script (now test_gather_sparse_kv_cache_c8.py).
+# SFA-C8 helper math shared with test_gather_sparse_kv_cache_c8.py.
 def quantize(latent, pe):
     latent_dim = latent.shape[-1]
     q, scale = torch_npu.npu_dynamic_block_quant(

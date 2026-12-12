@@ -15,8 +15,7 @@
 # the next incremental build with `ld.lld: error: ...: unknown file type`.
 #
 # Run via `cmake -DCLR_DIR=<binary_dir> -P <this script>` before each kernel
-# preprocess ExternalProject (see CMakeLists.txt); deleting them lets the
-# object libraries rebuild them fresh. Fresh builds match nothing (no-op).
+# preprocess ExternalProject (see CMakeLists.txt); fresh builds match nothing.
 #
 # Only the aic/aiv object dirs of the ascendc kernel preprocess projects are
 # scanned, and an object is removed only when its ELF type is not ET_REL, so

@@ -11,25 +11,21 @@
 // expert-walk skeleton (GroupTileWalker) live in group_tile_walker.h — the
 // AIV mirror of fused shells (Dequant::RunGroupExpertTile) consumes both.
 
-// kM: tokens of one expert
-// kN: moe intermediate size
-// kK: hidden size
-// [start_idx, end_idx): Range of expert index involved this time
-// deqScale: uint64_t, 低 32 位 TF32 格式有效, 1 符号位, 8 指数位, 10 尾数位, 后 13 位不参与计算
+// kM: tokens of one expert; kN: moe intermediate size; kK: hidden size.
+// [start_idx, end_idx): range of expert indexes handled this call.
+// deqScale: uint64_t, low 32 bits hold a valid TF32 (1 sign + 8 exponent + 10
+// mantissa bits); the remaining 13 bits are ignored.
 //
-// GroupMatmul walks the experts in [startIdx, endIdx) through the shared
-// GroupTileWalker skeleton (group_tile_walker.h), locating each expert's row
-// segment of x/z by the per-expert counts (read from GM at runtime) and each
-// expert's weight/deqScale by indirect GM pointer arrays. Tile dispatch keeps
-// the phase continuous across experts (the walker's coreOffset), so the global
-// tile index gidx = coreOffset_e + idx_local enumerates every (expert, m-tile,
-// n-tile) exactly once and core `b` owns {gidx ≡ b (mod block_num)}.
+// GroupMatmul walks experts in [startIdx, endIdx) via the shared GroupTileWalker
+// skeleton, locating each expert's x/z row segment by per-expert counts (GM,
+// runtime) and its weight/deqScale by indirect GM pointer arrays. Tile dispatch
+// is continuous across experts (the walker's coreOffset): gidx = coreOffset_e +
+// idx_local enumerates every (expert, m-tile, n-tile) once; core b owns
+// gidx ≡ b (mod block_num).
 //
-// The per-tile C2V raise for fused MIX shells is an explicit SetC2VFlag()
-// call the shell makes after each tile (group_tile_walker.h): the fused shell
-// drives BeginExpert plus its own tile loop, while the standalone kernel uses
-// the built-in loop in RunTiles with no cross-core calls. The AIV mirror
-// drains with the matching WaitC2VFlag().
+// Fused MIX shells raise the per-tile C2V flag via an explicit SetC2VFlag()
+// after each tile (the AIV mirror drains with the matching WaitC2VFlag()); the
+// standalone kernel uses the built-in RunTiles loop.
 template <typename Dtype, typename MatDtype, typename OutDtype>
 class GroupMatmul
 {
@@ -37,14 +33,10 @@ public:
     __aicore__ inline void Init(uint64_t m0, uint64_t n0, uint64_t k0, bool hasDeqScale,
                                 bool transpose, bool nz, uint64_t swizzle)
     {
-        // Resolve the MATMUL_M0_N0_K0_DEFAULT_VALUE sentinel and the n0 clamp
-        // locally — keep in sync with Matmul::Init's resolution. The walker
-        // computes tile counts AHEAD of TaskTilesInit, so members must hold the
-        // effective grid, not the raw sentinel; subOp.Init then receives the
-        // resolved values explicitly, so Matmul's own resolution never fires
-        // for the group path and both sides decode the same grid by
-        // construction. (group_matmul passes hasBias=false, so Matmul's hasBias
-        // clamp can never fire and is not mirrored here.)
+        // Resolve the sentinel and the n0 clamp locally, in sync with
+        // Matmul::Init: the walker computes tile counts ahead of TaskTilesInit,
+        // so members must hold the effective grid; subOp.Init gets the resolved
+        // values, so both sides decode the same grid (no hasBias clamp here).
         int dtypeBits = GetDTypeBits(Dtype);
         if (m0 == (uint64_t)-1) {
             m0 = 128;

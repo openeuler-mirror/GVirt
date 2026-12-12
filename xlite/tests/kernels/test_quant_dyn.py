@@ -43,9 +43,8 @@ CASES = [
     pytest.param(8, 16384, id="m8-n16384"),  # chunked engine, exactly 2 full chunks, no tail
     pytest.param(4096, 8192, id="m4096-n8192"),  # large m, k == K_TILE (chunk-width boundary)
     # ---- m tile boundaries (standalone block_num = min(m, aivNum), aivNum=50) ----
-    # tileRows crosses 1 -> 2 at m = aivNum + 1: m <= 50 takes one-row tiles
-    # (engine rows=1), m > 50 takes multi-row tiles with a ragged tail tile
-    # whenever m is odd
+    # tileRows crosses 1 -> 2 at m = aivNum + 1: m <= 50 takes one-row tiles, m > 50
+    # multi-row tiles with a ragged tail tile whenever m is odd
     pytest.param(49, 2048, id="m49-n2048"),  # tileRows=1, blocks 0..48 each one row
     pytest.param(50, 2048, id="m50-n2048"),  # tileRows=1 boundary exactly at aivNum
     pytest.param(51, 2048, id="m51-n2048"),  # tileRows=2, tail 1-row tile (rows=1 group)

@@ -34,8 +34,8 @@ def prepare_xlite_attnmeta_v2(
     44 entries incl. the trailing MTP phantom 0). When given, the CXA planes
     are overridden (state planes 0/3 -> per-token abs pos; indexer_k plane 1
     -> ratio==4 per-block table; compress_kv plane 2 -> per-block slots per
-    distinct ratio, byte-identical to what the C++ runtime used to derive
-    from the same identity table) and per-layer rows are attached — C++ CXA
+    distinct ratio, byte-identical to the C++ runtime's derivation from the
+    same identity table) and per-layer rows are attached — C++ CXA
     consumers read their own row (LayerPlane), the flats stay the V1/Dummy/
     Check/Verify surface. The compress_kv pool is sized to the generic stride
     in init_xlite_kvcache so no ratio overflows. None/empty => no CXA.
@@ -69,8 +69,7 @@ def prepare_xlite_attnmeta_v2(
         block_num = (seqlen + start_pos + bs - 1) // bs
 
         # Persistent-width block table [batch, step]: only the first block_num
-        # columns per row are valid (block_tables[i, k] = i*step + k); the trail
-        # stays stale garbage (in-bounds id 0, points at real data of row 0) that
+        # columns per row are valid; the stale trail (id 0 = row 0's real data)
         # must never be followed.
         block_tables_2d = np.zeros((batch, step), dtype=np.int32)
         block_tables_2d[:, :block_num] = batch_indices * step + np.arange(block_num, dtype=np.int32)
@@ -80,25 +79,20 @@ def prepare_xlite_attnmeta_v2(
         slot_mapping_2d = batch_indices * slot_stride + positions_per_sample
         slot_mapping.append(torch.from_numpy(slot_mapping_2d.reshape(-1)).to(tokens.device, non_blocking=True))
 
-    # Hybrid family-slot contract: block_tables[1] = mamba state descriptors
-    # [batch, C] int32 (block id == state slot, page 0 reserved). C == 1 is the
-    # non-speculative live-page table: kernels read col 0 and the span-final
-    # token commits back to it. MTP callers widen to C >= 5 (see
-    # hybrid_mtp_state_contract.md). The C++ side derives the per-layer paged
-    # GDN operands from this table, cachedLens and queryStartLoc.
-    # NOTE: pybind def_readwrite assignment copies the list in — the table
-    # list must be complete BEFORE assigning meta.block_tables.
+    # Hybrid family-slot contract: block_tables[1] = mamba state descriptors [batch, C]
+    # int32 (block id == state slot, page 0 reserved; C==1 = live page, MTP widens to
+    # C>=5, see hybrid_mtp_state_contract.md). C++ derives the paged GDN operands from
+    # this table, cachedLens and queryStartLoc. Pybind def_readwrite copies the list in:
+    # complete it BEFORE assigning meta.block_tables.
     if gdn_state_pages is not None:
         gdn_table = gdn_state_pages.to(torch.int32).to(tokens.device, non_blocking=True)
         block_tables.append(gdn_table.reshape(batch, -1))
     meta.block_tables = block_tables
     meta.slot_mapping = slot_mapping
 
-    # CXA (DeepSeek-V4): per-plane overrides + per-layer rows. compress_ratios
-    # is the PER-LAYER ratio list. Uniform identity pools make every layer's
-    # row able to reference the same tensors; only the per-block planes'
-    # content/length depends on the layer's ratio. Plane order matches the C++
-    # CXA enum: INDEXER_STATE=0, INDEXER_K=1, COMPRESS_KV=2, STATE=3, SWA_KV=4.
+    # CXA (DeepSeek-V4): per-plane overrides + per-layer rows from the PER-LAYER
+    # ratio list; uniform identity pools let every layer reference the same tensors.
+    # Plane order matches the C++ CXA enum: INDEXER_STATE=0..SWA_KV=4.
     if compress_ratios and 4 in compress_ratios and len(slot_mapping) >= 5:
         comp_bs = block_sizes[2]
         empty = torch.zeros(0, dtype=torch.int32, device=tokens.device)
@@ -110,13 +104,9 @@ def prepare_xlite_attnmeta_v2(
         slot_mapping[0] = state_slot
         slot_mapping[3] = state_slot
 
-        # Indexer-K (plane 1, ratio==4 layers only): per-block identity table.
-        # slot = bt1[b][row//bs]*bs + row%bs == b*comp_rows_stride + row under
-        # the identity layout (comp_rows_stride = comp_blocks_per_req*bs).
-        # Ceil to pair with deepseek_v4.py's ceil-sized indexer-K pool: a floor
-        # stride lets the partial tail block (row == stride when the floor rows
-        # divide idx_bs exactly) land on the next request row 0 for
-        # max_seq_len % r != 0. This CXA branch is V4-only among the importers.
+        # Indexer-K (plane 1, ratio==4 layers only): per-block identity table; slot
+        # = b*comp_rows_stride + row. Ceil-paired with v4's ceil-sized pool: a floor
+        # stride puts the partial tail block on the next request's row 0.
         r = 4
         idx_bs = block_sizes[1]
         rows_per_req = (max_seq_len + r - 1) // r
@@ -134,12 +124,9 @@ def prepare_xlite_attnmeta_v2(
         bt_2d = batch_indices * np.int32(comp_blocks_per_req) + bt_k
         block_tables[1] = torch.from_numpy(bt_2d.astype(np.int32)).to(tokens.device, non_blocking=True)
 
-        # Compress_kv plane (2): per-block write slots per distinct ratio —
-        # byte-identical to the slots the C++ runtime used to derive from the
-        # same generic identity block_tables[2] (stride ceil(max_seq_len/
-        # comp_bs)): slot = bt2[b][row//comp_bs]*comp_bs + row%comp_bs
-        #        == b*stride2*comp_bs + row. Its numel must equal the
-        # C++-derived positions count (XliteOpCompressor checks).
+        # Compress_kv plane (2): per-block write slots per distinct ratio, byte-
+        # identical to the C++ runtime's derivation from the generic identity
+        # block_tables[2]: slot = b*stride2*comp_bs + row (numel checked).
         stride2 = (max_seq_len + comp_bs - 1) // comp_bs
         comp_sm = {}
         for ratio in sorted({x for x in compress_ratios if x > 0}):
@@ -153,11 +140,9 @@ def prepare_xlite_attnmeta_v2(
             else:
                 comp_sm[ratio] = empty
 
-        # Per-layer rows: ratio==0 layers keep only the swa plane (planes they
-        # never consume stay _empty); ratio>0 layers share their ratio's row
-        # (all pools identically laid out, so one row of references serves the
-        # whole group). The trailing MTP phantom layer (ratio==0, beyond
-        # n_layers) gets an all-_empty row C++ never consumes.
+        # Per-layer rows: ratio==0 layers keep only the swa plane; ratio>0 layers
+        # share their ratio's row (pools identically laid out). The trailing MTP
+        # phantom (ratio==0, beyond n_layers) gets an all-_empty row.
         bt_rows, sm_rows = [], []
         for ratio in compress_ratios:
             if ratio == 0:

@@ -65,8 +65,8 @@ def torch_ref_refactored(
 ):
     # In-kernel fp32 math: beta = sigmoid(b); per-k decay (per head h a [kd] row):
     #   g = lowerBound * sigmoid(exp(aLog[h]) * (g1[h] + dtBias[h])); state[h,k,:] *= exp(g)
-    # beta_b: [vh] raw; g1_b: [kh, kd] raw gate row group.
-    # Kernel reads bf16/fp16-rounded activations from GM; mirror that rounding.
+    # beta_b: [vh] raw; g1_b: [kh, kd] raw gate row group. Kernel reads bf16/fp16-
+    # rounded activations from GM; mirror that rounding.
     old = ref_state[page].float()  # [vh, vd, kd]
     decay = lower_bound * torch.sigmoid(
         a_log_cpu.float().exp()[:, None] * (g1_b.to(dtype).float() + dt_bias_cpu.float())

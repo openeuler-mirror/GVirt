@@ -28,7 +28,6 @@ GROUP_NUM = 8
 
 
 def make_counts():
-    # Generate random counts that sum to m
     counts = torch.ones(GROUP_NUM, dtype=torch.int32)
     remaining = M - GROUP_NUM
     if remaining > 0:
@@ -125,7 +124,7 @@ def test_group_matmul_int4(runtime, weight_nz, transpose):
 
         deq_scale = torch.randn(n, dtype=torch.bfloat16)
         deq_scale = deq_scale.to(torch.float32).contiguous().clone()
-        # fixpipe硬件要求：以uint64_t存储fp32，高位为0，低位为fp32格式的二进制值
+        # fixpipe hardware contract: fp32 stored in the low 32 bits of a uint64 slot, high bits zero
         scale = torch.zeros(n * 2, dtype=torch.float32)
         scale[0::2] = deq_scale[0::1]
         deq_scales.append(deq_scale)
@@ -145,11 +144,9 @@ def test_group_matmul_int4(runtime, weight_nz, transpose):
         w_for_pack = weight.contiguous()
         if weight_nz:
             if nz_tag_ok:
-                # sentinel-protected cast; the kernel judges NZ by the tag
-                # of the tensor it receives — the int4pack output
-                # (csrc/_C.cpp's GroupMatmul, keyword
-                # IsNpuNzFormat(weights[0])) — so the tag check sits
-                # after the pack below
+                # the kernel judges NZ by the tag of the tensor it receives — the
+                # int4pack output (csrc/_C.cpp GroupMatmul, IsNpuNzFormat(weights[0]))
+                # — so the tag check sits after the pack below
                 w_for_pack = nd2nz_or_skip(
                     w_for_pack,
                     f"group_matmul_dequant_int4 (int4, transpose={transpose}, nz={weight_nz})",
@@ -167,8 +164,7 @@ def test_group_matmul_int4(runtime, weight_nz, transpose):
                     )
                     if nz_tag_ok:
                         weights_packed.append(packed)
-            # when nz_tag_ok is False the remaining experts share the
-            # environment and the case-level skip below drops the case
+            # nz_tag_ok False: remaining experts share the environment; the case-level skip drops it
         else:
             weights_packed.append(torch_npu.npu_convert_weight_to_int4pack(w_for_pack))
 

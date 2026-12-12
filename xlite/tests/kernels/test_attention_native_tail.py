@@ -64,10 +64,9 @@ def test_attention_native_tail(runtime, dtype, flash, lengths):
 
     k_before, v_before = k.clone(), v.clone()
     output = torch.empty(batch, HEADS * DIM, dtype=dtype)
-    # Block tables are [batch, blocks] (see attention's binding docs): row b
-    # lists batch b's cache blocks. A flat 1-D table is read as a single row
-    # with element stride, so batch b would fetch blocks [b, b + blocks) and
-    # hit another batch's NaN tail whenever blocks > 1.
+    # Block tables are [batch, blocks] (see attention's binding docs): a flat
+    # 1-D table would be read as one row with element stride, so batch b would
+    # fetch blocks [b, b + blocks) and hit another batch's NaN tail when blocks > 1.
     block_tables = torch.arange(batch * blocks, dtype=torch.int32).view(batch, blocks)
 
     torch.npu.synchronize()

@@ -17,10 +17,9 @@ template <typename dtype>
 class Dequant
 {
 public:
-    // The out side is a fixed bfloat16_t bitstream while the template parameter
-    // types only the input side, and the ping-pong UB budget is 2+4+2 B/elem
-    // (see DEQUANT_N_TILE above): a non-2-byte dtype mismatches the in/out copy
-    // lengths, and one wider than 2 bytes also overflows the 192KB UB.
+    // The out side is a fixed bfloat16_t bitstream while the template types only
+    // the input, and the ping-pong UB budget is 2+4+2 B/elem (see
+    // DEQUANT_N_TILE): non-2-byte dtypes mismatch copy lengths and overflow UB.
     static_assert(sizeof(dtype) == 2,
                   "Dequant outputs a fixed bfloat16_t bitstream and budgets its ping-pong UB "
                   "layout at 2+4+2 bytes per element; instantiate only with 2-byte dtypes");
@@ -40,11 +39,9 @@ public:
         this->m0 = m0;
         this->n0 = n0;
 
-        // UB holds six ping-pong segments (in dtype + f32 tmp + bf16 out, two
-        // each) laid out from byte offset 0 as raw __ubuf__ pointers (a
-        // runtime-indexed LocalTensor array washes the tensor position); use
-        // sites rebind nTile-element views via UbView (kernel_macro.h). No
-        // TPipe.
+        // UB holds six ping-pong segments (in dtype + f32 tmp + bf16 out, two each)
+        // at byte offset 0 as raw __ubuf__ pointers (a runtime-indexed LocalTensor
+        // array washes the tensor position); use sites rebind views via UbView.
         uint32_t inBytes = this->nPad * sizeof(dtype);
         uint32_t tmpBytes = this->nPad * sizeof(float32_t);
         uint32_t outBytes = this->nPad * sizeof(bfloat16_t);
@@ -132,16 +129,12 @@ public:
                 actualRows, localCols);
     }
 
-    // Row-batched tile processing (any tile: strided or full-width). Column
-    // chunks of at most nTile elements; inside a chunk, rows are batched: one
-    // 2D DMA per group moves [r, colChunk] — r bursts of colChunk elements,
-    // gaps skipping the GM row stride (n - colChunk) and the UB row pad
-    // (colsPad - colChunk). Full 256B-aligned chunks have no pad and
-    // back-to-back bursts, i.e. one long contiguous transfer. The pad aligns
-    // every per-row vector operand to 256B and lets repeats round up over it
-    // (pad garbage is converted and scaled but never stored: the store gap
-    // skips it). Burst lengths and gaps are byte-granular, so colChunk and
-    // (n - colChunk) must be 32B-aligned (all producer shapes are).
+    // Row-batched tile processing. Column chunks of at most nTile elements;
+    // inside a chunk, rows are batched: one 2D DMA per group — r bursts of
+    // colChunk elements, gaps skipping the GM row stride (n - colChunk) and the
+    // UB row pad (colsPad - colChunk). The pad aligns per-row vector operands
+    // to 256B; pad garbage is converted/scaled but never stored. Burst fields
+    // are byte-granular, so colChunk and (n - colChunk) must be 32B-aligned.
     __aicore__ inline void RunTile(const GlobalTensor<dtype> &tileInGm,
                                    const GlobalTensor<float32_t> &tileScaleGm,
                                    const GlobalTensor<bfloat16_t> &tileOutGm, uint32_t localRows,
@@ -168,10 +161,8 @@ public:
             uint32_t kRepeats = colsPad / VECTOR_MAX_NUM_OF_FP32;
             uint32_t numGroups = DIV_ROUND_UP(localRows, rows);
             // The 2D bursts below stay inline on purpose: both gaps are only
-            // expressible through DataCopyParams fields (blockCount = r bursts,
-            // blockLen = row bytes, src/dst gap in 32B blocks), which the
-            // contiguous Copy* helpers cannot carry. colChunk and (n -
-            // colChunk) must stay 32B-expressible (the %16 contract above).
+            // expressible through DataCopyParams fields (blockCount/row bytes/
+            // 32B-block gaps), which the contiguous Copy* helpers cannot carry.
             uint32_t strideGap = (this->n - colChunk) * sizeof(dtype) / BLOCK_SIZE;  // GM row gap
             uint32_t padGap = (colsPad - colChunk) * sizeof(dtype) / BLOCK_SIZE;     // UB row pad
             for (uint32_t g = 0; g < numGroups; g++) {
@@ -251,15 +242,13 @@ public:
     }
 
     // Grouped-matmul fused mirror, one tile: dequant this AIV's half-row-block
-    // of the parent AIC's m0 tile handed out by the shared GroupTileWalker
-    // (group_tile_walker.h). The fused shell drives the expert/tile loops and
-    // drains the parent's per-tile C2V flag (WaitC2VFlag) BEFORE this call, so
-    // the empty-tail skips inside still consume one wait per handed-out tile,
-    // matching the AIC's set count. Preconditions: TaskTilesInit has bound the
-    // GM buffers and the row stride (n = kN; its flat grid is unused), and the
-    // walker was seeded with walkBlockIdx = block_idx (parent AIC of
-    // the MIX_AIC_1_2 pair), m0 = the AIC m-tile and n0 = this->n0. The row
-    // half is sub = GetSubBlockIdx().
+    // of the parent AIC's m0 tile handed out by the shared GroupTileWalker.
+    // The fused shell drives the expert/tile loops and drains the parent's
+    // per-tile C2V flag BEFORE this call, so the empty-tail skips inside still
+    // consume one wait per handed-out tile, matching the AIC's set count.
+    // Preconditions: TaskTilesInit bound the GM buffers and row stride (n = kN);
+    // the walker seeded walkBlockIdx = block_idx (the parent AIC), m0 = the AIC
+    // m-tile, n0 = this->n0; row half = sub = GetSubBlockIdx().
     __aicore__ inline void RunGroupExpertTile(GroupTileWalker &w)
     {
         int64_t parentM0 = w.m0;
@@ -267,10 +256,9 @@ public:
         int64_t n0 = static_cast<int64_t>(this->n0);
         int64_t kN = static_cast<int64_t>(this->n);
         int64_t sub = GetSubBlockIdx();
-        // Signed locals: localRows goes negative on tail half-blocks
-        // (kM < midx*parentM0 + sub*halfM0 + 1) and must clamp to a skip —
-        // as an unsigned it would wrap to a huge row count and the
-        // halfM0 clamp would pass it through as an out-of-bounds GM access.
+        // Signed locals: localRows goes negative on tail half-blocks and must
+        // clamp to a skip — as an unsigned it would wrap to a huge row count
+        // and pass the halfM0 clamp as an out-of-bounds GM access.
         int64_t rowOffset = w.off + w.midx * parentM0 + sub * halfM0;
         int64_t colOffset = w.nidx * n0;
         int64_t localRows = w.kM - w.midx * parentM0 - sub * halfM0;
@@ -291,9 +279,8 @@ public:
     }
 
     // Rows per tile. Aim for ~4 tiles per block (grid-stride balance), capped
-    // at groupRows — the rows one full 2D batch holds (nTile / colsPad) — so a
-    // full tile is exactly one full batch. TP-sharded widths (128..768) give
-    // groupRows 16..96, far above what any fixed cap could serve.
+    // at groupRows (rows per full 2D batch, nTile / colsPad) so a full tile is
+    // exactly one full batch; TP-sharded widths give groupRows 16..96.
     static __aicore__ inline uint64_t PickM0(uint64_t m, uint64_t n)
     {
         constexpr uint64_t colAlign = VECTOR_MAX_BYTESIZE / sizeof(dtype);
@@ -317,8 +304,7 @@ private:
     int eventId = 0;
     // GM row addressing goes through GmView views over the raw __gm__ members;
     // the UB members below are raw __ubuf__ pointer arrays (a runtime-indexed
-    // LocalTensor array washes the tensor position) rebound at each use site
-    // via UbView (kernel_macro.h).
+    // LocalTensor array washes the tensor position) rebound via UbView.
     __gm__ dtype *inGmBuf = nullptr;
     __gm__ float32_t *scaleGmBuf = nullptr;
     __gm__ bfloat16_t *outGmBuf = nullptr;

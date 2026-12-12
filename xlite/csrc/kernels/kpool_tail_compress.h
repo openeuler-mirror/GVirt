@@ -129,15 +129,10 @@ public:
                                            const LocalTensor<float> &src, int repeat)
     {
         // One repeat-bounded call covers the whole row (repeat = headDim / 64
-        // <= VECTOR_MAX_REPEAT for the host-accepted headDim; the assert fails
-        // loudly if that bound ever changes). Rounds to nearest even for both
-        // fp16 and bf16 outputs (legacy f322f16r / f322bf16r), so one
-        // CAST_RINT Cast serves both dtypes. Level-0 under the ambient full
-        // window (Init pins it; no vector op in this kernel re-programs the
-        // register): drops the count form's per-call mask dance. Kept local
-        // rather than ConvertOutput: its fp16 spelling is CAST_NONE - the same
-        // rounding on dav_c220, but the explicit CAST_RINT states the rounding
-        // uniformly for both dtypes.
+        // <= VECTOR_MAX_REPEAT for the host-accepted headDim). CAST_RINT rounds
+        // to nearest even for both fp16 and bf16, so one Cast serves both dtypes;
+        // kept local rather than ConvertOutput, whose fp16 spelling is CAST_NONE
+        // (same rounding on dav_c220, less uniform). Level-0, ambient full window.
         assert(repeat <= VECTOR_MAX_REPEAT);
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Cast<Dtype, float, false>(dst, src, RoundMode::CAST_RINT, fullMask, (uint8_t)repeat,
@@ -147,8 +142,7 @@ public:
 
     // Single-burst GM->UB copy in the DataCopyParams block form (nBurst=1,
     // lenBurst in 32B blocks, no gaps) bundled with the MTE2->V sync every
-    // caller needs; kept local because CopyGmToUbufAligned is copy-only and
-    // takes a byte count while callers hold 32B block counts.
+    // caller needs; kept local because CopyGmToUbufAligned takes a byte count.
     __aicore__ inline void LoadFloatVec(const LocalTensor<float> &dst,
                                         const GlobalTensor<float> &src, uint32_t nBlocks)
     {
@@ -228,11 +222,9 @@ public:
     // Expects kF/gF already gathered ([kpool, headDim] FP32 each) and apeF loaded.
     __aicore__ inline void CompressAndStore(int64_t slot)
     {
-        // Repeat envelope: headRepeat x 64 fp32 lanes (== headDim; the host
-        // validates headDim % 64 == 0, so the envelope is exact). Level-0
-        // isSetMask=false forms under the ambient full window (Init pins it;
-        // no vector op in this kernel re-programs the register): the count
-        // forms re-emitted the mask dance per call.
+        // Repeat envelope: headRepeat x 64 fp32 lanes (== headDim; host validates
+        // headDim % 64 == 0, so exact). Level-0 false forms under the ambient
+        // full window (Init pins it; nothing here re-programs the register).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const uint8_t rep = (uint8_t)headRepeat;
         for (uint32_t p = 0; p < kpool; ++p) {

@@ -9,7 +9,6 @@
 #include "kernel_macro.h"
 #include "kernel_param.h"
 #include "kernel_operator.h"
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 #include "softmax_attn_aiv.h"
 #include "cxa_aic_helper.h"
@@ -29,21 +28,23 @@
 //     XLITE_SMALL_PREFILL_THRESHOLD) are both supported, gated by the model.
 //
 // Inputs:
-//   q:    [totalQ, nLocalHeads, headDim]    query
-//   swaKCache:    [block, swaBlockSize, headDim]    sliding-window KV cache
-//   compressKCache:    [block, compressBlockSize, headDim]    compressed KV cache
-//   swaBlockTables:    [batch, swaBlockTableStride] int32    block table for sliding-window cache
-//   compressBlockTables:    [batch, compressBlockTableStride] int32    block table for compressed
-//   cache attnSink:    [nHeads] fp32    per-head attention sink bias scores:    [aicNum *
-//   XLITE_MAX_M0 * 2, swaSegWidth + kvSize]    workspace for QK scores
-//              where swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B (0 when
-//              windowSize is 0) is a fixed host/device contract (see Init).
-//   queryStartLoc:    [batch] int32    cumulative query start offsets
-//   lens:    [batch] int32    query lengths per batch
-//   cachedLens:    [batch] int32    cached lengths per batch
-//   topkIndices:    [totalQ, indexTopK] int32 (optional)    top-k indices in compressed cache
+//   q: [totalQ, nLocalHeads, headDim] query
+//   swaKCache: [block, swaBlockSize, headDim] sliding-window KV cache
+//   compressKCache: [block, compressBlockSize, headDim] compressed KV cache
+//   swaBlockTables: [batch, swaBlockTableStride] int32 block table (SWA cache)
+//   compressBlockTables: [batch, compressBlockTableStride] int32 block table
+//     (compressed cache)
+//   attnSink: [nHeads] fp32 per-head attention sink bias
+//   scores: [aicNum * XLITE_MAX_M0 * 2, swaSegWidth + kvSize] QK-scores workspace,
+//     where swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B (0 when
+//     windowSize is 0) is a fixed host/device contract (see Init)
+//   queryStartLoc: [batch] int32 cumulative query start offsets
+//   queryLens: [batch] int32 query lengths per batch
+//   cachedLens: [batch] int32 cached lengths per batch
+//   topkIndices: [totalQ, indexTopK] int32 (optional) top-k indices in the
+//     compressed cache
 // Outputs:
-//   output:    [totalQ, nLocalHeads, headDim]     attention output
+//   output: [totalQ, nLocalHeads, headDim] attention output
 template <typename Dtype>
 class CXA
 {
@@ -101,12 +102,10 @@ public:
         this->swaSegWidth = windowSize == 0 ? 0 : windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
         this->qkStride = swaSegWidth + kvSize;
 
-        // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2
-        // kernel and Init runs on both the AIC and the AIV, where the AscendC
-        // block-id API differs (subblock-flattened on the AIV vs. raw block
-        // id on the AIC), so the AscendC form would desynchronize the
-        // ping-pong scores split and the CrossCore (ffts) handshake.
-        // GetSubBlockIdx() is 1:1 with get_subblockid() and safe everywhere.
+        // block_idx/block_num stay raw CCE builtins: Init runs on both the AIC and
+        // the AIV (MIX_AIC_1_2), where the AscendC block-id API differs
+        // (subblock-flattened on the AIV), which would desynchronize the
+        // ping-pong scores split and CrossCore (ffts); GetSubBlockIdx() is safe.
         this->scores[0] = (__gm__ Dtype *)scores + block_idx * XLITE_MAX_M0 * qkStride;
         this->scores[1] = (__gm__ Dtype *)scores + block_idx * XLITE_MAX_M0 * qkStride +
                           block_num * XLITE_MAX_M0 * qkStride;
@@ -120,8 +119,7 @@ public:
     __aicore__ inline void RunAic()
     {
         // set_padding/set_nd_para are cube-side matmul/fixpipe config primitives
-        // with no AscendC equivalent in CANN 9.1 (same
-        // retained surface as indexer_topk/attention/mla_v2), kept as-is.
+        // with no AscendC equivalent in CANN 9.1; kept as-is (cf. mla_v2).
         set_padding(0);
         SetAtomicNone();
         set_nd_para((uint64_t)1);
@@ -158,19 +156,16 @@ public:
                                         batchIdx * compressBlockTableStride * sizeof(uint32_t));
             }
 
-            // dense mode: each query token has its own dense cache row, so tile one
-            // query token at a time (queryTileSize = m0 / nHeads = 1 -> m0 = nHeads).
-            // Sparse mode fits m0 to the head count so queryTileSize stays >= 1
-            // (and clamps to XLITE_MAX_M0) even when nHeads exceeds XLITE_MAX_M0.
+            // dense mode: each query token has its own cache row, so tile one query
+            // token at a time (m0 = nHeads). Sparse mode fits m0 to the head count
+            // so queryTileSize stays >= 1 even when nHeads exceeds XLITE_MAX_M0.
             uint32_t m0 =
                 dense ? nHeads : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads);
             int queryTileSize = m0 / nHeads;
             if (queryTileSize == 0) {
-                // nHeads > XLITE_MAX_M0: one query token per tile (mirrors
-                // indexer_scores.h:110). The old `queryTileSize = m0` fallback packed
-                // m0 * nHeads rows into one tile, overrunning the XLITE_MAX_M0-row L1 A
-                // buffers and the qk workspace, and colliding with the softmax
-                // scratch parked at rows [m0, m0 + 4). See XliteFitM0ToHeads.
+                // nHeads > XLITE_MAX_M0: one query token per tile; a wider tile
+                // would overrun the XLITE_MAX_M0-row L1 A buffers, the qk
+                // workspace, and the softmax scratch at rows [m0, m0 + 4).
                 queryTileSize = 1;
             }
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
@@ -194,7 +189,6 @@ public:
                     dense ? compressKCache + (uint64_t)queryTaskOffset * compressKCacheStride
                           : compressKCache;
 
-                // do queryIdx & (0, nHeads)'s QK
                 uint32_t mhOffset = queryTaskOffset * nHeads * headDim;
 
                 dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
@@ -210,7 +204,6 @@ public:
                 if (needDoSV != 0) {
                     // wait vector softmax done
                     CrossCoreWaitFlag(1);
-                    // do softmax * V
                     dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
                                " use %d temp buf: SV\n",
                                block_idx, lastBatchIdx, lastQueryTaskOffset,
@@ -241,7 +234,7 @@ public:
             cachedLen = -1;
         }
 
-        // do last softmax * V
+        // SV of the final tile: no successor QK to overlap with, so it runs here.
         if (needDoSV != 0) {
             CrossCoreWaitFlag(1);
             dbg_printf("block%d: {batch %d, query [%u - %u), headIdx [0 - %u)}"
@@ -258,12 +251,9 @@ public:
     __aicore__ inline void RunAiv()
     {
         SetAtomicNone();
-        // The raw mask init stays (conservative keep): the softmax callees
-        // (softmax_attn_aiv.h) mix Level-0 masked calls, which only set the
-        // mask register without restoring the mode, with tree-reduction
-        // helpers (ReduceMaxV2/ReduceSumV2) that read the mask register, so
-        // the entry state stays pinned at norm + full mask (the callees
-        // re-init identically at their own entries).
+        // The softmax callees (softmax_attn_aiv.h) mix Level-0 masked calls, which
+        // set the mask register without restoring the mode, with tree-reduction
+        // helpers that read it, so pin norm + full mask at entry (callees re-init).
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // Cross-core handshake (AIV side), inner-group mode 2: flag 1 = softmax
@@ -281,19 +271,16 @@ public:
                 cachedLen = cachedLens[batchIdx];
             }
 
-            // dense mode: each query token has its own dense cache row, so tile one
-            // query token at a time (queryTileSize = m0 / nHeads = 1 -> m0 = nHeads).
-            // Sparse mode fits m0 to the head count so queryTileSize stays >= 1
-            // (and clamps to XLITE_MAX_M0) even when nHeads exceeds XLITE_MAX_M0.
+            // dense mode: each query token has its own cache row, so tile one query
+            // token at a time (m0 = nHeads). Sparse mode fits m0 to the head count
+            // so queryTileSize stays >= 1 even when nHeads exceeds XLITE_MAX_M0.
             uint32_t m0 =
                 dense ? nHeads : XliteFitM0ToHeads(GetOptimalM0(queryLen, cachedLen), nHeads);
             int queryTileSize = m0 / nHeads;
             if (queryTileSize == 0) {
-                // nHeads > XLITE_MAX_M0: one query token per tile (mirrors
-                // indexer_scores.h:110). The old `queryTileSize = m0` fallback packed
-                // m0 * nHeads rows into one tile, overrunning the XLITE_MAX_M0-row L1 A
-                // buffers and the qk workspace, and colliding with the softmax
-                // scratch parked at rows [m0, m0 + 4). See XliteFitM0ToHeads.
+                // nHeads > XLITE_MAX_M0: one query token per tile; a wider tile
+                // would overrun the XLITE_MAX_M0-row L1 A buffers, the qk
+                // workspace, and the softmax scratch at rows [m0, m0 + 4).
                 queryTileSize = 1;
             }
             int queryNum = DIV_ROUND_UP(queryLen, queryTileSize);
@@ -324,11 +311,10 @@ public:
                 }
                 uint32_t qkOffset = nWorkStart * qkStride;
                 uint32_t calcSoftmaxLen = cachedLen + queryTaskStart + 1;
-                // winCalcLen: exclusive end of the causally visible SWA columns for this
-                // tile's FIRST query row, in scores columns. scores column 0 = abs pos
-                // alignStart = ROUND_DOWN(windowStart, kBlockSize) (see RunAicQK), so
-                // winCalcLen = calcSoftmaxLen - alignStart; when the window is sliding
-                // this exceeds windowSize by the lead-in (< 16).
+                // winCalcLen: exclusive end of the causally visible SWA columns for
+                // this tile's first query row; scores column 0 = abs pos
+                // ROUND_DOWN(windowStart, K_BLOCK_SIZE_2B) (see RunAicQK), so
+                // winCalcLen = calcSoftmaxLen - alignStart (15 lead-in when sliding).
                 int winStart = calcSoftmaxLen > (int)windowSize
                                    ? (int)calcSoftmaxLen - (int)windowSize
                                    : 0;  // this tile's causal window start (abs coords)
@@ -346,7 +332,6 @@ public:
                 // wait aic qk done
                 CrossCoreWaitFlag(0);
 
-                // do softmax
                 int dbgBlockIdx = block_idx;
                 dbg_printf("block%d subblock%u: {batch %d, query [%u - %u) "
                            "query x head group [%u - "

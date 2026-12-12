@@ -26,7 +26,8 @@
 
 输出: 终端一张 per-op 汇总表(wall/device 的 med/min/max + launch+sync); 单个
      CSV OUT_DIR/xlite_ops_<ts>.csv: 逐调用明细为主体(pandas 可直接读), 尾部
-     # 注释行附每算子汇总(pd.read_csv(comment='#') 只读明细), CSV 始终保留.
+     # comment lines carry per-op summaries (pd.read_csv(comment='#') reads the
+     # detail rows only); the CSV is always kept.
      KEEP_PROF_DIR=False(默认): 运行结束清理 CANN profiling 落盘目录
      export_only_prof_dir/; 置 True 保留供排查.
 
@@ -70,77 +71,74 @@ try:
 except ImportError:
     PROFILER_OK = False
 
-# ============================== 配置区: 所有实验变量在这里改 ==============================
+# ============================== config region: all experiment knobs live here ==============================
 
-DEVICE_TIME = True  # 采集 device kernel time(torch_npu.profiler, 约 +3s 解析开销)
-EXCLUDE_FIRST_CALL = False  # 每算子首次调用含 lazy init(模块加载/descriptor 建立等),
-# True 时汇总统计剔除首调(明细 CSV 仍保留)
-EXCLUDE_OPS = set()  # 不 patch 不计时的算子名(如只想关注部分算子)
-OUT_DIR = "xlite_prof_results"  # CSV 结果目录(始终保留)
-KEEP_PROF_DIR = False  # False(默认): 运行结束清理 CANN profiling 落盘目录
-# export_only_prof_dir/(profiler 原始数据, 跨运行累积);
-# True: 保留该目录供排查
-MAX_ARG_REPR = 96  # 明细 CSV 入参描述截断长度(64 会截掉 bench_mte 尾部的
-# bytes/iters/block_num 裸标量, --analyze [8] 段要解析它们)
+DEVICE_TIME = True  # collect device kernel time (torch_npu.profiler, ~+3s parse overhead)
+EXCLUDE_FIRST_CALL = False  # the first call per op includes lazy init (module
+# load, descriptor setup); True drops it from summaries (per-call CSV keeps it)
+EXCLUDE_OPS = set()  # op names to skip patching/timing (e.g. to focus on a subset)
+OUT_DIR = "xlite_prof_results"  # CSV output dir (always kept)
+KEEP_PROF_DIR = False  # remove the CANN profiling scratch dir export_only_prof_dir/
+# at exit (raw profiler data, accumulates across runs); True keeps it for debugging
+MAX_ARG_REPR = 96  # per-call CSV arg-repr truncation (64 would cut the trailing
+# bytes/iters/block_num scalars of bench_mte, which --analyze [8] parses)
 
-# ---- device 归因参数(见 attribute_device 注释) ----
-# 实测 torch_npu chrome trace 中 kernel 事件的 ts 系统性偏晚 ~30us(疑似 profiler
-# 侧时间戳而非真正设备执行时刻), 紧窗口下纯 ts 包含归因会失败/串到下一调用窗口,
-# 故采用: 就近窗口(容忍 ATTR_GAP_US) → 按 kernel 名多数投票 + kernel/op 名共享
-# 前缀校验 → 同名 kernel 按时间序与调用序一一配对(单 stream 按序执行).
-ATTR_GAP_US = 200  # kernel ts 晚于窗口结束多少 us 内仍认 belong 该窗口
-ATTR_VOTE_MIN = 0.8  # name→op 多数票接受阈值
-ATTR_PREFIX_MIN = 5  # kernel 名与 op 名共享前缀最小长度(防串扰, 如 aclnn* → op)
+# ---- device attribution parameters (see attribute_device) ----
+# torch_npu chrome traces show kernel ts systematically ~30us late (profiler-
+# side, not device), so strict window containment fails; hence nearest window
+# (ATTR_GAP_US tolerance) -> name majority vote + prefix check -> time pairing.
+ATTR_GAP_US = 200  # a kernel ts may lag the window end by up to this many us and still belong
+ATTR_VOTE_MIN = 0.8  # name->op majority-vote acceptance threshold
+ATTR_PREFIX_MIN = 5  # minimum shared kernel/op-name prefix (anti-cross-talk, e.g. aclnn* -> op)
 KERNEL_OP_OVERRIDES = (
-    {  # 手工指定 kernel 名 → op 名(优先于自动发现), 键为全名或前缀
-        # bench_timed 的 kernel 名按变体派生(scalar_add_aiv_timed 等), 与 op 名
-        # 无共享前缀, 自动归因的步骤 2 必拒; 手工指回统一入口
+    {  # manual kernel-name -> op-name map (wins over auto discovery); keys are full names or prefixes
+        # bench_timed kernel names derive per variant (scalar_add_aiv_timed, ...)
+        # and share no prefix with the op name, so auto step 2 rejects them; map them back
         f"scalar_{op}_{ct}_timed": "bench_timed"
         for op in ("add", "xor", "mul", "div", "fadd", "add_unroll4")
         for ct in ("aiv", "aic")
     }
     | {
-        # bench_scalar 同理: untimed 变体名指回统一入口
+        # bench_scalar likewise: untimed variant names map back to the single entry point
         f"scalar_{op}_{ct}": "bench_scalar"
         for op in ("add", "xor", "mul", "div", "fadd", "add_unroll4")
         for ct in ("aiv", "aic")
     }
     | {
-        # bench_empty 同理
+        # bench_empty likewise
         f"empty_{ct}": "bench_empty"
         for ct in ("aiv", "aic", "mix")
     }
     | {
-        # bench_mte 同理: mte_read_aiv 等变体派生名指回统一入口
+        # bench_mte likewise: mte_read_aiv-style derived names map back
         f"mte_{op}_aiv": "bench_mte"
         for op in ("read", "write", "copy", "chase")
     }
     | {
-        # bench_vec 同理: vec_add_f32_aiv 等变体派生名指回统一入口
+        # bench_vec likewise: vec_add_f32_aiv-style derived names map back
         f"vec_{op}_aiv": "bench_vec"
         for op in ("add_f32", "mul_f32", "add_i32", "add_f16", "sqrt_f32", "exp_f32")
     }
     | {
-        # mla_v2(dense=True) 内部发射 gather_sparse_kv_cache + mla_v2 两个算子;
-        # gather kernel 名与 mla_v2 无共享前缀, 自动归因会丢弃, 导致 device_us
-        # 不含 gather 开销. 手工指回 mla_v2, 使 device_us = gather + mla (不含
-        # einsum, 但 einsum 在融合和串行路径都有, 可抵消). 仅当 mla_v2 在本次
-        # profile 有调用窗口时生效(attribute_device 内守卫): 单独剖析 gather
-        # 时不参与映射, 走自动归因.
+        # mla_v2(dense=True) internally launches gather_sparse_kv_cache + mla_v2;
+        # the gather kernel shares no prefix with mla_v2, so auto attribution drops
+        # it and device_us misses the gather cost — map it to mla_v2 (einsum appears
+        # in both arms and cancels); guarded on mla_v2 having a window (Step 2).
         "gather_sparse_kv_cache": "mla_v2",
         "flash_mla_v2": "mla_v2",
-        # fused gather_mla_v2 kernel 同理: 指回 gather_mla_v2 op, 使其 device_us
-        # 含融合核自身的全部设备时间 (serial 对照组的 mla_v2 已含其 gather).
+        # the fused gather_mla_v2 kernel likewise maps to the gather_mla_v2 op so
+        # its device_us covers the full fused device time (serial mla_v2 already
+        # includes its gather).
         "gather_mla_v2": "gather_mla_v2",
     }
 )
 
-# 归因防串扰: 名字明显非 xlite 的 device 事件(调用窗口后紧跟的 torch kernel 拖尾
-# 执行会就近落到刚结束的窗口), 不参与投票与归因, 仅计数
+# Anti-cross-talk: device events with clearly non-xlite names (trailing torch
+# kernels after a window land in the just-ended window) don't vote, only count
 NON_XLITE_KERNEL_PATTERNS = ("aten::", "Memcpy", "Memset", "Distribution", "TransData", "aclnn")
 
-# torch_npu profiler 会把 CANN 原始数据落在 cwd 下 export_only_prof_dir/, 结束后
-# 不自动清理且跨运行累积; 默认整目录移除(KEEP_PROF_DIR=True 时保留)
+# torch_npu profiler drops raw CANN data into export_only_prof_dir/ under cwd
+# and never cleans it (accumulates across runs); removed by default.
 _PROF_SCRATCH_ROOT = "export_only_prof_dir"
 
 # =========================================================================================
@@ -154,7 +152,7 @@ class Call:
     args: str
     error: str = ""
     device_us: float = 0.0
-    kernels: list = field(default_factory=list)  # [(kernel 名, dur_us)]
+    kernels: list = field(default_factory=list)  # [(kernel name, dur_us)]
 
 
 CALLS: list[Call] = []
@@ -174,7 +172,7 @@ def describe_args(args, kwargs):
             shape = "x".join(str(d) for d in a.shape)
             parts.append(f"{shape}:{str(a.dtype).removeprefix('torch.')}")
         elif isinstance(a, str):
-            parts.append(repr(a))  # 如 bench_timed 的 variant, 分析时按名分组
+            parts.append(repr(a))  # e.g. bench_timed's variant; analysis groups by name
         elif isinstance(a, (bool, int, float)):
             parts.append(str(a))
         else:
@@ -196,8 +194,8 @@ def make_wrapper(orig, name):
         err = ""
         try:
             if DEVICE_TIME:
-                # 标注窗口 = orig 调用全程; 算子内建 Synchronize 保证其 kernel
-                # 生命周期落在窗口内, trace 解析时据此归因 device 时间
+                # The annotation window covers the whole orig call; the op's built-in
+                # Synchronize keeps its kernels inside the window for device attribution.
                 with record_function(f"xlite::{name}"):
                     return orig(*args, **kwargs)
             return orig(*args, **kwargs)
@@ -285,9 +283,9 @@ def attribute_device(anns, devs):
         win_key.append((op, op_ann_idx[op]))
         op_ann_idx[op] += 1
 
-    # 步骤 1: 就近投票
-    votes = {}  # kernel 名 -> Counter(op)
-    near_owner = []  # (dev 事件, 就近窗口下标 or None), 与 devs 等长
+    # step 1: nearest-window voting
+    votes = {}  # kernel name -> Counter(op)
+    near_owner = []  # (dev event, nearest window index or None), len == devs
     for name, ts, _dur in devs:
         i = _nearest_window(anns_sorted, starts, ts)
         near_owner.append(i)
@@ -299,11 +297,9 @@ def attribute_device(anns, devs):
             continue
         votes.setdefault(name, Counter())[win_key[i][0]] += 1
 
-    # 步骤 2: name→op 映射. KERNEL_OP_OVERRIDES 优先, 但仅当其目标 op 在本次
-    # profile 有调用窗口时生效: "gather_sparse_kv_cache"→"mla_v2" 只服务融合
-    # A/B(串行臂 mla_v2 内部发射 gather); 单独剖析 gather 时没有 mla_v2 窗口,
-    # 该重定向若全局生效会把全部 gather kernel 指向 0 窗口的 mla_v2, 数量不
-    # 匹配退回后就近归因全部落空 -- 此时回落自动投票即可正确归因.
+    # Step 2: name->op mapping. KERNEL_OP_OVERRIDES wins, but only when the target
+    # op has a window in this profile: with no mla_v2 window, a global gather->
+    # mla_v2 redirect misattributes every gather kernel; the auto vote handles it.
     active_overrides = {k: v for k, v in KERNEL_OP_OVERRIDES.items() if op_ann_idx[v] > 0}
     name_to_op = {}
     for name, counter in votes.items():
@@ -317,11 +313,11 @@ def attribute_device(anns, devs):
         else:
             diag["vote_failed"][name] += cnt
 
-    # 步骤 3: 归并到 op 后按时间序与调用序配对. 同一算子按 dtype 派生多个 kernel 名
-    # (如 matmul → matmul_float16_t_4 / matmul_bfloat16_t_4), 须合并计数后配对;
-    # 每次调用恰一个 kernel 时总数 == 调用数, zip 精确; 不匹配则退回逐事件就近.
+    # Step 3: merge to op, then pair by time order with call order. An op derives
+    # multiple kernel names by dtype (matmul -> matmul_float16_t_4 / ..._bfloat16_t_4);
+    # exact when 1 kernel/call, else per-event nearest-window fallback.
     per_call = {}
-    by_op = {}  # op -> [(ts, dur, name, devs 下标)]
+    by_op = {}  # op -> [(ts, dur, name, devs index)]
     for idx, (name, ts, dur) in enumerate(devs):
         op = name_to_op.get(name)
         if op is not None:
@@ -332,7 +328,7 @@ def attribute_device(anns, devs):
             for k, (_ts, dur, name, _idx) in enumerate(sorted(evs)):
                 per_call.setdefault((op, k), []).append((name, dur))
         else:
-            # 数量不匹配(每次调用多个 kernel, 或混入杂散/漏采事件): 退回逐事件就近
+            # count mismatch (several kernels per call, or stray/missed events): per-event fallback
             diag["count_mismatch"].append(f"{op}: {len(evs)} kernels vs {n_calls} calls")
             for _ts, dur, name, idx in evs:
                 i = near_owner[idx]
@@ -394,7 +390,7 @@ def print_summary():
                 line += f"{fmt_us(d_med):>11}{fmt_us(d_max):>11}{fmt_us(w_med - d_med):>10}"
             line += "  " + ", ".join(f"{n}x{cnt}" for n, cnt in kers.most_common())
         print(line)
-        # 归因完整性: wall 调用数 vs 归因到 kernel 的调用数
+        # attribution completeness: wall calls vs calls with attributed kernels
         n_attr = len([c for c in calls if c.kernels])
         if DEVICE_TIME and n_attr < len(calls):
             print(
@@ -481,12 +477,12 @@ def main():
             prof = npu_profile(activities=[NpuActivity.CPU, NpuActivity.NPU])
             prof.start()
         sys.argv = [script]
-        sys.path.insert(0, os.path.dirname(script))  # 测试脚本 import 同目录 helper 用
+        sys.path.insert(0, os.path.dirname(script))  # test scripts import same-dir helpers
         try:
             runpy.run_path(script, run_name="__main__")
         except SystemExit as e:
             status = f"exit({e.code})"
-        except BaseException as e:  # 测试抛错也要出结果, 输出完再重抛
+        except BaseException as e:  # produce results even when the test raises; re-raise after output
             status = f"{type(e).__name__}: {str(e).splitlines()[0]}"
             test_exc = e
     finally:
@@ -519,7 +515,7 @@ def main():
         print(f"[prof] csv: {write_csv()}")
 
     if not KEEP_PROF_DIR and os.path.isdir(_PROF_SCRATCH_ROOT):
-        # CANN profiling 原始落盘目录, 不自动清理且跨运行累积, 默认整目录清理
+        # raw CANN profiling dir: never auto-cleaned, accumulates across runs
         shutil.rmtree(_PROF_SCRATCH_ROOT, ignore_errors=True)
         print(f"[prof] 已清理 {_PROF_SCRATCH_ROOT}/ (保留请置 KEEP_PROF_DIR=True)")
     with contextlib.suppress(OSError):

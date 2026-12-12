@@ -9,7 +9,6 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -37,8 +36,8 @@ public:
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         // The members hold raw __gm__/__ubuf__ pointers; the fp32-gated paths read
         // A_log/dt_bias/g as float through reinterpret casts of the same bases.
-        // Views are bound at each use site via UbView/GmView (kernel_macro.h) so the
-        // tensor position stays compile-time.
+        // Views are bound at each use site (UbView/GmView) so positions stay
+        // compile-time.
         this->b = reinterpret_cast<__gm__ Dtype *>(b);
         this->a = reinterpret_cast<__gm__ Dtype *>(a);
         this->A_log = reinterpret_cast<__gm__ Dtype *>(A_log);
@@ -94,9 +93,8 @@ public:
         int lanesPerRepeat = VECTOR_MAX_BYTESIZE / sizeof(float);
         int onesCount = DIV_ROUND_UP(num_v_heads, lanesPerRepeat) * lanesPerRepeat;
         // The dtype<->fp32 casts use non-canonical symmetric repeat strides (8/8
-        // instead of the canonical 8/4): the Level-2 Cast auto-strides would change
-        // behavior for repeat>1, so the Casts below stay in the Level-0 form with
-        // the strides passed verbatim under a full mask.
+        // instead of 8/4): the Level-2 Cast auto-strides would change behavior for
+        // repeat>1, so the Casts stay Level-0 with the strides passed verbatim.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // Level-0 under the ambient full window (kernel entry pins it; no
         // partial-window op runs in this kernel).
@@ -131,19 +129,16 @@ public:
             }
 
             // sigmoid chain in Level-0 under the ambient full window: the count
-            // forms re-emitted the mask dance per call (envelope = castRepeat x
-            // 64 lanes).
-            // -x
+            // forms would re-emit the mask dance per call (envelope = castRepeat
+            // x 64 lanes).
             Muls<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), (float)-1.0,
                                fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
-            // e^-x
             Exp<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), fullMask,
                               castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
-            // 1 + e^-x
             Adds<float, false>(UbView(b_buf, bufElems), UbView(b_buf, bufElems), (float)1.0,
                                fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
@@ -163,8 +158,7 @@ public:
             } else {
                 // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for
                 // the lossy f32->f16/bf16 conversions; the per-dtype pick exists
-                // because dav_c220 implements the CAST_NONE spelling only for
-                // f32->f16 (no f32->bf16 CAST_NONE instruction).
+                // because dav_c220 implements CAST_NONE only for f32->f16.
                 constexpr RoundMode kRound = std::is_same<Dtype, float16_t>::value
                                                  ? RoundMode::CAST_NONE
                                                  : RoundMode::CAST_RINT;
@@ -255,20 +249,18 @@ public:
             }
 
             // softplus chain in Level-0 under the ambient full window: the count
-            // forms re-emitted the mask dance per call (envelope = castRepeat x
-            // 64 lanes).
+            // forms would re-emit the mask dance per call (envelope = castRepeat
+            // x 64 lanes).
             // x = a + dt_bias
             Add<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems),
                               UbView(dt_bias_buf, bufElems), fullMask, castRepeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
 
-            // e^x
             Exp<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems), fullMask,
                               castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 
-            // 1 + e^x
             Adds<float, false>(UbView(a_buf, bufElems), UbView(a_buf, bufElems), (float)1.0,
                                fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();

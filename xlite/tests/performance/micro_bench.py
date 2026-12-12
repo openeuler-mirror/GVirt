@@ -19,8 +19,8 @@
   python tests/performance/micro_bench.py [--quick] [--mte-sizes 64k,1m,...] [--mte-only] \
                                          [--vec-sizes 64,256,...] [--vec-only] \
                                          [--cube-sizes 128,128,128;...] [--cube-only]
-  # --quick: 缩减重复次数/规模档位, 约 1/4 时间跑完全部实验(精度降低, 适合冒烟验证)
-  # device 口径(profiler 包一层, 产出 CSV)后看分析报告:
+  # --quick: fewer repeats/size tiers (~1/4 time, lower precision, smoke use).
+  # For device-side numbers (profiler wrapper, CSV output) then analysis:
   python tests/performance/perf_xlite_ops.py tests/performance/micro_bench.py
   python tests/performance/micro_bench.py --analyze xlite_prof_results/<csv>
 
@@ -44,21 +44,23 @@ from xlite._C import (  # noqa: F401
     bench_scalar,
 )
 
-# ==================== 公共设施(全实验共用) ====================
+# ==================== common infrastructure (shared by all experiments) ====================
 
-# bench_timed / bench_mte / bench_vec 仅在 XLITE_BENCH_TIMED=ON 构建中编译
-# (默认构建连 *_timed kernel 与 host 入口都不存在), 默认构建下相应实验自动跳过.
+# bench_timed / bench_mte / bench_vec / bench_cube exist only in XLITE_BENCH_TIMED=ON
+# builds (default builds lack the kernels and host entry points); those
+# experiments skip themselves in a default build.
 bench_timed = getattr(_C, "bench_timed", None)
 bench_mte_raw = getattr(_C, "bench_mte", None)
 bench_vec_raw = getattr(_C, "bench_vec", None)
 bench_cube_raw = getattr(_C, "bench_cube", None)
 
-REPS = 5  # 每配置重复次数, 取中位
-BENCH_CYCLES_PER_US = 50  # SYS_CNT 固定 50MHz: cycles/50 = us
+REPS = 5  # repetitions per config; the median is reported
+BENCH_CYCLES_PER_US = 50  # SYS_CNT runs at a fixed 50 MHz: cycles/50 = us
 U32 = 1 << 32
 
-# kernel 侧 BENCH_MTE_STRIDE: 每 block 的标量输出(ticks/acc)独占一条 64B GM line
-# (跨核标量 GM store 同线互踩, 见 microbench.h)。MTE/VEC 两家族共用此布局。
+# Kernel-side BENCH_MTE_STRIDE: each block's scalar outputs (ticks/acc) occupy
+# their own 64B GM line (cross-core stores to the same line interfere; see
+# microbench.h). Shared by the MTE and VEC families.
 MTE_STRIDE = 64
 
 
@@ -89,7 +91,7 @@ def _mte_ticks_us(ticks, nblock):
     """ticks 前 nblock 组(每 block 3 槽 t0/t1/t2, MTE_STRIDE 字节步距) ->
     [(issue, complete, drain)] us. MTE/VEC 两家族共用。"""
     v = ticks.cpu().tolist()
-    w = MTE_STRIDE // 8  # 每 block 占的 int64 槽数
+    w = MTE_STRIDE // 8  # int64 slots occupied per block
     out = []
     for b in range(nblock):
         t0, t1, t2 = v[w * b : w * b + 3]
@@ -122,9 +124,9 @@ def bench_cube(rt, variant, a, b, c, ticks, m0, n0, k0, block_num=0):
     return bench_cube_raw(rt, variant, a, b, c, ticks, m0, n0, k0, block_num=block_num)
 
 
-# ==================== 实验 1: 空算子 launch floor ====================
+# ==================== Experiment 1: empty-op launch floor ====================
 
-EMPTY_ITERS = 5  # 每核型下发次数
+EMPTY_ITERS = 5  # launches per core type
 
 
 def run_empty(rt):
@@ -142,19 +144,19 @@ def run_empty(rt):
         print(f"   {name:<10s}{block_num:>9d}{_med_us(walls):>12.1f}")
 
 
-# ==================== 实验 2: 标量依赖链(2a 核对/2b wall/2c SYS_CNT) ====================
+# ==================== Experiment 2: scalar dependency chains (2a check / 2b wall / 2c SYS_CNT) ====================
 
-INT_SEED = 3  # 奇数: mul 链不会立刻塌缩到 0
-FADD_SEED = 1e-30  # 1e6 次累加后仍远小于 fp32 上限
-VERIFY_ITERS = 1000  # 小规模先核对数值, 确认测的不是被优化掉的循环
+INT_SEED = 3  # odd: the mul chain does not collapse to 0 immediately
+FADD_SEED = 1e-30  # still far below the fp32 limit after 1e6 additions
+VERIFY_ITERS = 1000  # verify at small scale first: the loop must not be optimizable away
 ITERS_LIST = [10_000, 100_000, 1_000_000]
 
 
-# 标量参考模型: 与 kernel 逐位等价的 Python 实现(核对测量有效性用)
+# Scalar reference model: bit-exact Python reimplementation (validates the measurement).
 
 
 def ref_add(seed, iters):
-    # acc += (seed ^ i): 操作数与计数器纠缠, 无闭式解, 须逐次模拟
+    # acc += (seed ^ i): the operand is entangled with the counter, no closed form
     acc = seed
     for i in range(iters):
         acc = (acc + (seed ^ i)) % U32
@@ -188,7 +190,7 @@ def ref_fadd(seed, iters):
 
 
 def ref_add_unroll4(seed, iters):
-    # 每圈 4 个加法, 操作数为 seed ^ (4t+k), iters = 总加法数
+    # 4 additions per unrolled round; iters counts total additions
     acc = seed
     for j in range(iters):
         acc = (acc + (seed ^ j)) % U32
@@ -215,7 +217,7 @@ def run_scalar(rt, out_i32, out_f32):
     """实验2: 2a 数值核对 / 2b wall 粗测 / 2c bench_timed 核内计时。"""
     print(f"[实验2] 标量依赖链({len(OPS)} 变体 x {len(ITERS_LIST)} 规模 x {REPS} 次, block=1)")
 
-    # 2a 数值核对(顺带吸收进程级 lazy init, 让后面的计时调用落在稳态)
+    # 2a numeric check (also absorbs process-level lazy init so timed calls hit steady state)
     for name, variant, kind, ref, seed in OPS:
         out = out_f32 if kind == "f32" else out_i32
         bench_scalar(rt, variant, out, seed=seed, iters=VERIFY_ITERS)
@@ -226,7 +228,7 @@ def run_scalar(rt, out_i32, out_f32):
         assert got == expected, f"{name}: got {got}, expected {expected}"
     print(f"   2a) 数值核对(iters={VERIFY_ITERS}): {len(OPS)}/{len(OPS)} 与参考模型逐位一致")
 
-    # 2b wall 粗测
+    # 2b wall-clock rough measurement
     print("   2b) wall 粗测(含 host 下发+同步; device 口径见 --analyze [2])")
     for name, variant, kind, _, seed in OPS:
         out = out_f32 if kind == "f32" else out_i32
@@ -242,13 +244,13 @@ def run_scalar(rt, out_i32, out_f32):
         sizes = " / ".join(f"{m:.0f}us@{i // 1000}K" for i, m in zip(ITERS_LIST, meds))
         print(f"   {name:26s} block={block_num}  {sizes}")
 
-    # 2c bench_timed 核内 SYS_CNT 计时(ticks 预分配, 核内采样, 无需 profiler)
+    # 2c in-kernel SYS_CNT timing via bench_timed (preallocated ticks, no profiler needed)
     print("   2c) bench_timed 核内 SYS_CNT 计时")
     if bench_timed is None:
         print("       (本构建未编译: cmake -DXLITE_BENCH_TIMED=ON 全量重编后可用)")
         return
     ticks = torch.zeros(3, dtype=torch.int64, device="npu:0")
-    # 2c 先核对: timed kernel 的累加结果须与 untimed 参考逐位一致
+    # verify first: the timed kernel's accumulated result must match the untimed reference
     for name, variant, kind, ref, seed in OPS:
         out = out_f32 if kind == "f32" else out_i32
         bench_timed(rt, variant, out, ticks, seed=seed, iters=VERIFY_ITERS)
@@ -258,8 +260,8 @@ def run_scalar(rt, out_i32, out_f32):
         expected = ref(seed, VERIFY_ITERS)
         assert got == expected, f"bench_timed {variant}: got {got}, expected {expected}"
     print(f"       数值核对: {len(OPS)}/{len(OPS)} 与 untimed 参考逐位一致")
-    # 2c 计时: t0=区域起点, t1=循环下发完, t2=PIPE_ALL 排空后(真实完成);
-    # compl(=t2-t0) 为主口径, drain(=t2-t1) 为在飞排空
+    # 2c timing: t0 = region start, t1 = loop issue done, t2 = after PIPE_ALL
+    # drain (true completion); compl (=t2-t0) is primary, drain (=t2-t1) in-flight.
     i_big = ITERS_LIST[-1]
     i_small = ITERS_LIST[0]
 
@@ -293,12 +295,12 @@ def run_scalar(rt, out_i32, out_f32):
         print(f"       {variant:<16s}{ib:>12.2f}{cbm:>12.2f}{nsop_b:>10.3f}{db:>10.2f}{nsop_s:>11.3f}")
 
 
-# ==================== 实验 3: MTE 访存(3a 核对/3b 反消解/3c 带宽/3d 时延) ====================
+# ==================== Experiment 3: MTE access (3a check / 3b anti-DCE / 3c bw / 3d latency) ====================
 
-MTE_TILE = 98304  # kernel 侧 BENCH_MTE_TILE(=UB_SIZE/2), 须同步
+MTE_TILE = 98304  # kernel-side BENCH_MTE_TILE (= UB_SIZE/2); keep in sync
 MTE_VARIANTS = ("read", "write", "copy")
-MTE_CHASE_ITERS = 2048  # chase 每次调用的追逐步数
-MTE_TARGET_BYTES = 64 << 20  # iters 自适应目标: 总搬运量恒定, 小 size 多重复
+MTE_CHASE_ITERS = 2048  # chase steps per call
+MTE_TARGET_BYTES = 64 << 20  # iters target: total bytes moved is constant, small sizes repeat more
 MTE_SIZES_DEFAULT = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20]
 
 
@@ -331,7 +333,7 @@ def _parse_mte_sizes(spec):
 
 
 def _mte_iters(size):
-    # 总搬运量目标恒定(MTE_TARGET_BYTES): 小工作集多重复, 拉长计时窗口
+    # total-bytes target is constant: small working sets repeat more, lengthening the window
     return max(1, min(4096, MTE_TARGET_BYTES // size))
 
 
@@ -339,16 +341,16 @@ def _mte_ring(size, rng):
     """构造 chase 工作集: n = size/64 个 64B 块, 块首 u32 = 后继块的字节偏移,
     后继关系为随机单一环置换(全块成环) -> 每步依赖上一步数据, 无法预取。"""
     if size > (1 << 32) - 64:
-        # 块偏移以 u32 存于块首, 超 4GB 的环无法表示(read/write/copy 不受限)
+        # block offsets are u32 at each block head; a ring over >4GB cannot be represented
         raise ValueError(f"chase 工作集须 < 4GB(块偏移为 u32): {size}")
     n = size // 64
     perm = rng.permutation(n)
     succ = np.empty(n, dtype=np.uint32)
     succ[perm[:-1]] = perm[1:]
     succ[perm[-1]] = perm[0]
-    succ_off = succ * 64  # 块 i 首 u32 = 64 * succ[i]
+    succ_off = succ * 64  # block i's first u32 = 64 * succ[i]
     buf = np.zeros(size, dtype=np.uint8)
-    buf.view(np.uint32)[::16] = succ_off  # 每 64B 块的第 0 个 u32
+    buf.view(np.uint32)[::16] = succ_off  # the 0th u32 of every 64B block
     return buf, succ_off
 
 
@@ -497,8 +499,8 @@ def _mte_bw_sweep(rt, sizes, b_full):
                         f"write {size} B={n}: 平铺不符"
                     )
                 else:
-                    # read 的期望依赖 MTE2 同目标有序完成, 大规模下仅告警不中断
-                    # (3a 已对基础形态硬校验)
+                    # the read expectation assumes in-order MTE2 completion to the
+                    # same target; at large scales this only warns (3a hard-checks the base)
                     got = _mte_accs(dst_i32, n)
                     if got != exp_read:
                         print(
@@ -537,7 +539,7 @@ def _mte_lat_sweep(rt, sizes):
 
 def run_mte(rt, sizes):
     """实验3: MTE 访存微基准(bench_mte), lmbench 风格带宽/时延 vs size。"""
-    b_full = bench_empty(rt, "aiv")  # 空算子仅下发, 返回值即满核 AIV block 数
+    b_full = bench_empty(rt, "aiv")  # empty launch; return = full-core AIV block count
     print(f"[实验3] MTE 内存微基准(bench_mte), 满核 AIV = {b_full}")
     _mte_check(rt, b_full)
     _mte_anti_dce(rt)
@@ -545,7 +547,7 @@ def run_mte(rt, sizes):
     _mte_lat_sweep(rt, sizes)
 
 
-# ==================== 实验 4: 向量指令(4a 核对/4b 反消解/4c 吞吐 sweep) ====================
+# ==================== Experiment 4: vector instructions (4a check / 4b anti-DCE / 4c sweep) ====================
 
 VEC_VARIANTS = ("add_f32", "mul_f32", "add_i32", "add_f16", "sqrt_f32", "exp_f32")
 VEC_TORCH = {
@@ -557,11 +559,11 @@ VEC_TORCH = {
     "exp_f32": torch.float32,
 }
 VEC_ITEM_BYTES = {"add_f32": 4, "mul_f32": 4, "add_i32": 4, "add_f16": 2, "sqrt_f32": 4, "exp_f32": 4}
-VEC_REP_BYTES = 256  # kernel 侧 VECTOR_MAX_BYTESIZE: 一条指令一个 repeat 搬 256B
-VEC_UB_BYTES = 196608  # kernel 侧 UB_SIZE; 2*elems*sz + 65280(超越函数
-# scratch tile, BENCH_VEC_TMP_BYTES) <= UB, 三侧同步
-VEC_REPS_DEFAULT = (1, 4, 16, 64, 256)  # 默认 elems 档位 = repeats 阶梯 x 每 repeat 元素数
-VEC_TARGET_ELEMS = 8 << 20  # iters 自适应目标: 总元素量恒定, 小向量多迭代
+VEC_REP_BYTES = 256  # kernel-side VECTOR_MAX_BYTESIZE: one instruction/repeat moves 256B
+VEC_UB_BYTES = 196608  # kernel-side UB_SIZE; 2*elems*sz + 65280 (transcendental
+# scratch tile, BENCH_VEC_TMP_BYTES) <= UB — keep the three sides in sync
+VEC_REPS_DEFAULT = (1, 4, 16, 64, 256)  # default elems tiers = reps ladder x elements per repeat
+VEC_TARGET_ELEMS = 8 << 20  # iters target: total elements constant, small vectors iterate more
 VEC_ITERS_MAX = 131072
 
 
@@ -588,13 +590,13 @@ def _parse_vec_sizes(spec):
 
 
 def _vec_quantum(variant):
-    # 一条全掩码指令一个 repeat 搬 256B: 4B dtype 64 元素/repeat, 2B(f16) 128
+    # one full-mask instruction moves 256B per repeat: 64 elements for 4B dtypes, 128 for f16
     return VEC_REP_BYTES // VEC_ITEM_BYTES[variant]
 
 
 def _vec_max_elems(variant):
-    # host 侧 UB 预算(与 op.cpp 同式): 2*elems*sz + 65280 <= 196608
-    # 并向下对齐到 repeat 量子(elems 须为整 repeat, 否则 host 校验拒绝)
+    # host-side UB budget (same formula as op.cpp): 2*elems*sz + 65280 <= 196608,
+    # aligned down to the repeat quantum (whole repeats only, else the host rejects)
     m = (VEC_UB_BYTES - 65280) // (2 * VEC_ITEM_BYTES[variant])
     return m - m % _vec_quantum(variant)
 
@@ -615,8 +617,9 @@ def _vec_sizes(variant, sizes):
 
 
 def _vec_iters(elems):
-    # 总元素量目标恒定(VEC_TARGET_ELEMS): 小向量多迭代, 拉长计时窗口;
-    # 同一 elems 下所有变体 iters 相同 -> sqrt/exp 与 mul_f32 的差分有效
+    # total-elements target is constant: small vectors iterate more, lengthening
+    # the window; identical iters across variants at the same elems keeps the
+    # sqrt/exp vs mul_f32 differential valid
     return max(1, min(VEC_ITERS_MAX, VEC_TARGET_ELEMS // elems))
 
 
@@ -625,7 +628,7 @@ def _vec_inputs(variant, elems, rng):
     常量操作数向量. 常量按变体选取, 保证满 iters 累计后有界, 且超越函数载体
     满足 op(c)=1(sqrt: c=1.0, exp: c=0.0) -> dst 逐位不变。"""
     if variant == "add_i32":
-        # x0 限 ±2^30, c=3: 满迭代漂移 < 2^20, 不回绕(折叠与硬件逐位一致)
+        # x0 within ±2^30, c=3: full-iteration drift < 2^20, no wraparound (fold stays bit-exact)
         x0 = rng.integers(-(1 << 30), 1 << 30, size=elems, dtype=np.int64).astype(np.int32)
         c = np.full(elems, 3, dtype=np.int32)
     else:
@@ -681,7 +684,7 @@ def _vec_check(rt, b_full):
                 ticks = torch.zeros((MTE_STRIDE // 8) * B, dtype=torch.int64, device="npu:0")
                 bench_vec(rt, f"{variant}_aiv", src, out, ticks, elems, iters, block)
                 got = out.cpu().numpy().reshape(B, elems)
-                # np.array_equal 严格比较 shape(不广播), expect 须先广播到 (B, elems)
+                # np.array_equal compares shape strictly (no broadcast); expect must be broadcast to (B, elems)
                 expect_b = np.broadcast_to(expect, (B, elems))
                 if variant == "exp_f32":
                     assert np.allclose(got, expect_b, rtol=1e-5, atol=1e-6), f"exp_f32 elems={elems} B={B}: 折叠不符"
@@ -725,8 +728,8 @@ def _vec_perf_sweep(rt, sizes, b_full):
     差分表: sqrt/exp 的边际成本 = 同 elems/iters 下 (变体 - mul_f32)。"""
     print(f"   4c) 吞吐 sweep({len(VEC_VARIANTS)} 变体 x elems 档位 x block={{1,满核}}):")
     rng = np.random.default_rng(13)
-    nse_b1 = {}  # (variant, elems) -> B=1 的 ns/elem
-    mul_base = {}  # elems -> mul_f32 的 ns/elem(差分基线)
+    nse_b1 = {}  # (variant, elems) -> B=1 ns/elem
+    mul_base = {}  # elems -> mul_f32 ns/elem (differential baseline)
     for variant in VEC_VARIANTS:
         dt_t = VEC_TORCH[variant]
         q = _vec_quantum(variant)
@@ -760,8 +763,9 @@ def _vec_perf_sweep(rt, sizes, b_full):
                     nse_b1[(variant, elems)] = nse
                     if variant == "mul_f32":
                         mul_base[elems] = nse
-    # 差分口径注意: 是"在 mul 依赖链存在的前提下加一条超越函数指令"的边际成本
-    # (op 不在链上, 可与 mul 重叠), 不是孤立的 vsqrt/vexp 吞吐。
+    # Differential caveat: this is the marginal cost of one extra transcendental
+    # instruction on top of the mul chain (the op is off-chain and overlaps with
+    # mul), not the isolated vsqrt/vexp throughput.
     print("\n       超越函数差分(vs mul_f32 同 elems/iters, B=1, ns/elem):")
     print(f"       {'elems':>7s}{'sqrt-mul':>10s}{'exp-mul':>10s}")
     for elems in _vec_sizes("sqrt_f32", sizes):
@@ -778,25 +782,25 @@ def _vec_perf_sweep(rt, sizes, b_full):
 
 def run_vec(rt, sizes):
     """实验4: 向量指令微基准(bench_vec), 纯向量吞吐 vs 向量长度。"""
-    b_full = bench_empty(rt, "aiv")  # 空算子仅下发, 返回值即满核 AIV block 数
+    b_full = bench_empty(rt, "aiv")  # empty launch; return = full-core AIV block count
     print(f"[实验4] 向量指令微基准(bench_vec), 满核 AIV = {b_full}")
     _vec_check(rt, b_full)
     _vec_anti_dce(rt)
     _vec_perf_sweep(rt, sizes, b_full)
 
 
-# ==================== 实验 5: cube matmul 吞吐(5a 核对/5b 反消解/5c tile sweep) ====================
+# ==================== Experiment 5: cube matmul throughput (5a check / 5b anti-DCE / 5c sweep) ====================
 
-# kernel 侧 Matmul::Init 的 tile 预算公式(Matmul<half,float,half>, 与 op.cpp 同式, 须同步):
-#   L0A = 4*m0*k0 <= 64KB; L0B = 4*n0*k0 <= 64KB; L0C = 4*m0*n0 <= 64KB; L1 = (8*m0+4*n0)*k0*4 <= 512KB
-#   (half: dtypeSize=2B, 即 2 乒乓 × (m0*8*k0 + n0*4*k0) × 2B; k0 即单次 Mmad 的 K 量程, kLoop=1)
-# m0/n0/k0 须为 16 的倍数。tile = (m0, n0, k0), matmul 为 A[m0,k0] @ B[n0,k0].T -> C[m0,n0]
+# Kernel-side Matmul::Init tile budget (Matmul<half,float,half>, same formula
+# as op.cpp — keep in sync): L0A=4*m0*k0, L0B=4*n0*k0, L0C=4*m0*n0 (each
+# <= 64KB); L1=(8*m0+4*n0)*k0*4 <= 512KB. m0/n0/k0 must be multiples of 16;
+# tile=(m0,n0,k0), matmul is A[m0,k0] @ B[n0,k0].T -> C[m0,n0].
 CUBE_TILES_DEFAULT = [(128, 128, 32), (128, 128, 64), (64, 128, 64), (128, 64, 64), (64, 256, 64)]
-CUBE_TICK_SLOTS = 8  # kernel 每 block 写 3 槽 + 5 空位(步距 8 int64)
-CUBE_WARMUP_ITERS = 10  # 反消解/吞吐测量前的 host 下发预热次数
-CUBE_LAUNCH_ITERS = 200  # 反消解/吞吐测量的 host 下发次数
-CUBE_ANTI_DCE_RATIO_LO = 1.6  # iters 翻倍 wall 时间比值下界
-CUBE_ANTI_DCE_RATIO_HI = 2.4  # iters 翻倍 wall 时间比值上界
+CUBE_TICK_SLOTS = 8  # kernel writes 3 slots + 5 padding per block (stride 8 int64)
+CUBE_WARMUP_ITERS = 10  # host launches to warm up before anti-DCE/throughput measurement
+CUBE_LAUNCH_ITERS = 200  # host launches per anti-DCE/throughput measurement
+CUBE_ANTI_DCE_RATIO_LO = 1.6  # lower bound of the wall-time ratio when iters double
+CUBE_ANTI_DCE_RATIO_HI = 2.4  # upper bound of the wall-time ratio when iters double
 
 
 def _cube_l0_l1_bytes(m0, n0, k0):
@@ -853,7 +857,7 @@ def _cube_check(rt):
     for m0, n0, k0 in CUBE_TILES_DEFAULT:
         a_np = rng.standard_normal((m0, k0)).astype(np.float16)
         b_np = rng.standard_normal((n0, k0)).astype(np.float16)
-        # kernel: C = A @ B.T (B 布局为 [n0, k0], 即 B^T 传入)
+        # kernel: C = A @ B.T (B is laid out [n0, k0], i.e. B^T is what is passed)
         expect = (a_np.astype(np.float32) @ b_np.T.astype(np.float32)).astype(np.float16)
         a = torch.from_numpy(a_np).to("npu:0")
         b = torch.from_numpy(b_np).to("npu:0")
@@ -881,7 +885,7 @@ def _cube_anti_dce(rt):
     for tag, iters in (("I", CUBE_LAUNCH_ITERS), ("2I", 2 * CUBE_LAUNCH_ITERS)):
         walls = []
         for _ in range(REPS):
-            # 预热: 先下发 CUBE_WARMUP_ITERS 次吸收 lazy init
+            # warmup: CUBE_WARMUP_ITERS launches first to absorb lazy init
             for _w in range(CUBE_WARMUP_ITERS):
                 bench_cube(rt, "cube_mmad_aic", a, b, c, ticks, m0, n0, k0, 0)
             torch.npu.synchronize()
@@ -915,11 +919,10 @@ def _cube_tile_sweep(rt, tiles):
         b = torch.from_numpy(rng.standard_normal((n0, k0)).astype(np.float16)).to("npu:0")
         c = torch.zeros(m0 * n0, dtype=torch.float16, device="npu:0")
         ticks = torch.zeros(CUBE_TICK_SLOTS, dtype=torch.int64, device="npu:0")
-        # 预热
         for _w in range(CUBE_WARMUP_ITERS):
             bench_cube(rt, "cube_mmad_aic", a, b, c, ticks, m0, n0, k0, 0)
         torch.npu.synchronize()
-        # wall 口径
+        # wall-clock measurement
         walls = []
         for _ in range(REPS):
             t0 = time.perf_counter()
@@ -928,7 +931,7 @@ def _cube_tile_sweep(rt, tiles):
             torch.npu.synchronize()
             walls.append((time.perf_counter() - t0) * 1e6)
         wall_per = _med_us(walls) / CUBE_LAUNCH_ITERS
-        # SYS_CNT 口径(单次)
+        # SYS_CNT measurement (single launch)
         issues, compls, drains = [], [], []
         for _ in range(REPS):
             bench_cube(rt, "cube_mmad_aic", a, b, c, ticks, m0, n0, k0, 0)
@@ -948,14 +951,14 @@ def _cube_tile_sweep(rt, tiles):
 
 def run_cube(rt, tiles):
     """实验5: cube matmul 微基准(bench_cube), 单次 Matmul::Run() + host 多次下发计时。"""
-    b_full = bench_empty(rt, "aic")  # 满核 AIC block 数(实验 5 仅用 1 block)
+    b_full = bench_empty(rt, "aic")  # full-core AIC block count (experiment 5 uses 1 block)
     print(f"[实验5] cube matmul 微基准(bench_cube), 满核 AIC = {b_full}")
     _cube_check(rt)
     _cube_anti_dce(rt)
     _cube_tile_sweep(rt, tiles)
 
 
-# ==================== 编排与分析 ====================
+# ==================== orchestration and analysis ====================
 
 
 def run_bench(mte_sizes=None, mte_only=False, vec_sizes=None, vec_only=False, cube_tiles=None, cube_only=False):
@@ -964,7 +967,7 @@ def run_bench(mte_sizes=None, mte_only=False, vec_sizes=None, vec_only=False, cu
     out_i32 = torch.zeros(1, dtype=torch.int32, device="npu:0")
     out_f32 = torch.zeros(1, dtype=torch.float32, device="npu:0")
 
-    # 设备预热(原生 torch_npu 算子, 不经 xlite, 不计入结果)
+    # device warmup (native torch_npu op, not via xlite, not counted)
     x = torch.ones(64, dtype=torch.float16, device="npu:0")
     _ = x * 2
     torch.npu.synchronize()
@@ -1002,7 +1005,7 @@ def run_bench(mte_sizes=None, mte_only=False, vec_sizes=None, vec_only=False, cu
         run_cube(rt, cube_tiles if cube_tiles else CUBE_TILES_DEFAULT)
 
 
-FIT_MIN = 10_000  # 拟合/分析只取 >= 该值 的调用(更小规模截距占比大)
+FIT_MIN = 10_000  # analysis uses only iters >= this (smaller sizes are intercept-dominated)
 
 
 def analyze(csvs):
@@ -1035,10 +1038,10 @@ def analyze(csvs):
     else:
         print("    (本 CSV 无 empty 算子数据, 跳过)")
 
-    # [2] 每操作成本表 + 线性拟合
+    # [2] per-op cost table + linear fit
     sc = df[is_scalar & (df.iters >= FIT_MIN)]
     if sc.empty:
-        # --mte-only/--vec-only 的 profile 只含单一家族, 标量段整体跳过
+        # an --mte-only/--vec-only profile holds a single family; skip the scalar section
         print("\n[2]-[7] 标量家族分析: 本 CSV 无 scalar 数据, 跳过")
     else:
         slope, intercept = {}, {}
@@ -1057,7 +1060,7 @@ def analyze(csvs):
             n100 = med.loc[name, 100_000] * 1000.0 / 100_000
             print(f"    {name:<26s}{n100:>8.3f}{ns1m[name]:>8.3f}{slope[name]:>10.3f}{intercept[name]:>10.2f}")
 
-        # [3] 槽模型: 以 add 链 = 3 槽为基准, 看其余运算是否落在整数槽上
+        # [3] slot model: benchmark the add chain = 3 slots; check the rest land on integer slots
         slot = ns1m["scalar_add_aiv"] / 3.0
         print("\n[3] 槽模型 -- 以 add 链 = 3 槽定基准槽宽, 其余运算折合槽数(接近整数")
         print(f"    则说明所有成本同为该槽宽的整数倍; 槽宽 = {slot:.4f} ns (~{1.0 / slot:.2f} G 槽/s, 由时序反推)")
@@ -1075,7 +1078,7 @@ def analyze(csvs):
             print(f"    {base:<12s} aiv={va:.3f}  aic={vc:.3f}  ({diff:+.1f}%)")
         print(f"    最大差异 {max_diff:.1f}%")
 
-        # [5] 三方程分解
+        # [5] three-equation decomposition
         print("\n[5] 循环开销分解 -- s1=add, sx=xor, s4=unroll4 联立解 b/a/o")
         for ct in ["aiv", "aic"]:
             s1 = ns1m[f"scalar_add_{ct}"]
@@ -1086,7 +1089,7 @@ def analyze(csvs):
             a = s1 - b - o
             print(f"    {ct}: b(循环控制)={b:.3f}  o(xor)={o:.3f}  a(add)={a:.3f} ns")
 
-        # [6] bench_timed 的 profiler 外部视角(timed kernel device 时间, 对照 untimed)
+        # [6] bench_timed from the profiler's view (timed kernel device time, vs untimed)
         bt = df[df.op == "bench_timed"].copy()
         print("\n[6] bench_timed 外部视角 -- profiler 计的 timed kernel device 时间")
         if len(bt):
@@ -1123,7 +1126,7 @@ def analyze(csvs):
         else:
             print("    (本 CSV 无 bench_timed 数据, 跳过)")
 
-        # [7] 自动结论
+        # [7] automatic conclusions
         print("\n[7] 自动结论")
         lin_dev = 0.0
         for name, _, _, _, _ in OPS:
@@ -1145,17 +1148,16 @@ def analyze(csvs):
             print(f"    - launch floor: 拟合截距 {lo:.1f}~{hi:.1f} us, 与 [1] empty 实测互相印证")
         print(f"    - 槽模型: add/xor/mul=3 槽, fadd=4 槽, div=8 槽, 槽宽 {slot:.3f} ns")
 
-    # [8] bench_mte 外部视角
+    # [8] bench_mte from the profiler's view
     bm = df[df.op == "bench_mte"].copy()
     print("\n[8] bench_mte 外部视角 -- profiler 计的 mte kernel device 时间")
     if len(bm):
         bm["variant"] = bm.args.str.extract(r"'(\w+)'", expand=False)
         recs = []
         for _, row in bm.iterrows():
-            # args 形如 "Runtime, 'read_aiv', 1048576:int8, ..., 1048576, 1, 1":
-            # 裸整数依次为 bytes/iters/block_num("shape:dtype" 形态不匹配);
-            # 结尾必须用前瞻 (?=,|$) 而非吞掉逗号 -- 否则相邻裸整数每隔一个
-            # 被吞掉的 ", " 跳过, 3 个数只能捕到 2 个
+            # args look like "Runtime, 'read_aiv', 1048576:int8, ..., 1048576, 1, 1":
+            # bare integers are bytes/iters/block_num in order ("shape:dtype" tokens
+            # don't match); a comma-consuming lookahead skips every other one.
             nums = re.findall(r"(?:^|, )(\d+)(?=,|$)", str(row.args))
             if len(nums) >= 3 and row.device_us > 0:
                 recs.append((row.variant, int(nums[0]), int(nums[2]), row.device_us))
@@ -1173,16 +1175,16 @@ def analyze(csvs):
     else:
         print("    (本 CSV 无 bench_mte 数据, 跳过)")
 
-    # [9] bench_vec 外部视角
+    # [9] bench_vec from the profiler's view
     bvec = df[df.op == "bench_vec"].copy()
     print("\n[9] bench_vec 外部视角 -- profiler 计的 vec kernel device 时间")
     if len(bvec):
         bvec["variant"] = bvec.args.str.extract(r"'(\w+)'", expand=False)
         recs = []
         for _, row in bvec.iterrows():
-            # args 形如 "Runtime, 'add_f32_aiv', 128:float, ..., 1024, 512, 1":
-            # 裸整数依次为 elems/iters/block_num("shape:dtype" 形态不匹配);
-            # 结尾前瞻 (?=,|$) 同 [8] 的坑(吞逗号会隔个跳过相邻裸整数)
+            # args look like "Runtime, 'add_f32_aiv', 128:float, ..., 1024, 512, 1":
+            # bare integers are elems/iters/block_num ("shape:dtype" tokens don't
+            # match); the (?=,|$) lookahead avoids the [8] comma pitfall.
             nums = re.findall(r"(?:^|, )(\d+)(?=,|$)", str(row.args))
             if len(nums) >= 1 and row.device_us > 0:
                 recs.append(

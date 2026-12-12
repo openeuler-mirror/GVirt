@@ -25,10 +25,10 @@ Two independent, idempotent patches:
    STATUS register's overflow bits into it (each launch gets its own
    buffer so the overflowing operator can be identified). The host never
    reads it back -- the stock stub frees it right after the launch call
-   returns. Per review feedback (#619) the per-launch device malloc/free
-   is pure launch-path overhead for that debug facility, so the patch
-   passes null instead: the kernel-side write is null-guarded, which
-   merely turns overflow-status reporting off until it is needed again.
+   returns. The per-launch device malloc/free is pure launch-path overhead
+   for that debug facility, so the patch passes null instead: the
+   kernel-side write is null-guarded, which merely turns overflow-status
+   reporting off until it is needed again.
    The slot stays in the launch-argument struct -- its layout is part of
    the host/device ABI the generator lays out on both sides -- but it is
    set to null and never allocated. Real out-of-bounds access remains an
@@ -70,11 +70,9 @@ OVERFLOW_ALLOC_ONLY = (
 
 OVERFLOW_FREE_LINE = "    FreeAscendMemDevice(__ascendc_args.__ascendc_overflow);\n"
 
-# Replacement: the buffer is removed entirely. The argument slot stays (its
-# layout is part of the generator's host/device ABI) but is set to null: the
-# CCE-compiled operator null-checks the pointer at its exit and only writes
-# the overflow status when it is non-null, so passing null just disables the
-# debug-only overflow-status reporting (see the module docstring).
+# Replacement: the slot stays (its layout is part of the host/device ABI) but is
+# set to null — the operator null-checks the pointer at its exit, so this only
+# disables the debug-only overflow-status reporting (see the module docstring).
 OVERFLOW_REMOVED_ASSIGN = (
     "    __ascendc_args.__ascendc_overflow = nullptr; "
     "/* xlite: overflow-status buffer removed (debug-only,\n"
@@ -84,9 +82,8 @@ OVERFLOW_REMOVED_ASSIGN = (
 # Marker proving the file already carries the removal (idempotency).
 OVERFLOW_MARKER = "overflow-status buffer removed"
 
-# Legacy epoch declarations (v2 weak function / v3 weak data symbol) that
-# earlier versions of this script inserted at file scope: stripped when an
-# old cache block is upgraded to the removal.
+# Legacy epoch declarations (v2 weak function / v3 weak data symbol) at file
+# scope: stripped when an old cache block is upgraded to the removal.
 OVERFLOW_EPOCH_DECL = (
     "/* xlite: overflow-cache generation counter, defined by libxlite\n"
     " * (weak data symbol, read-only in the stub); see\n"
@@ -101,8 +98,7 @@ OVERFLOW_V2_EPOCH_DECL = (
     "__attribute__((weak));\n"
 )
 
-# v1 of this patch (magic-static init, no epoch validation): upgraded when
-# found, e.g. in a build dir patched before this version.
+# v1 cache block (magic-static init, no epoch validation): upgraded when found.
 OVERFLOW_V1_BLOCK = (
     "    /* Cached overflow-status buffer: host-side write-only scratch, the\n"
     "     * stock stub frees it right after launch without reading it back.\n"
@@ -115,8 +111,8 @@ OVERFLOW_V1_BLOCK = (
     "    __ascendc_args.__ascendc_overflow = __ascendc_overflow_cache;\n"
 )
 
-# v2 of this patch (epoch check via a weak-symbol FUNCTION call): upgraded
-# when found, together with its file-scope declaration above.
+# v2 cache block (epoch check via a weak-symbol function call): upgraded
+# when found, with its file-scope declaration above.
 OVERFLOW_V2_CACHE_BLOCK = (
     "    /* Cached overflow-status buffer: host write-only scratch, the stock\n"
     "     * stub frees it right after launch without reading it back, so one\n"
@@ -144,9 +140,8 @@ OVERFLOW_V2_CACHE_BLOCK = (
     "    __ascendc_args.__ascendc_overflow = __ascendc_overflow_cache;\n"
 )
 
-# v3 of this patch (epoch check via a weak DATA symbol, no call in the hot
-# path): upgraded when found, together with its file-scope declaration
-# above.
+# v3 cache block (epoch check via a weak data symbol, no hot-path call):
+# upgraded when found, with its file-scope declaration above.
 OVERFLOW_CACHE_BLOCK = (
     "    /* Cached overflow-status buffer: host write-only scratch, the stock\n"
     "     * stub frees it right after launch without reading it back, so one\n"

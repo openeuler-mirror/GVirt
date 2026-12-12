@@ -30,11 +30,10 @@ SHAPES = [
     (41, 2048),
     (16, 4096),
     (64, 128),
-    # Non-calcPad-aligned dims exercise the tail chunk: dim=2000 leaves a
-    # 16-element tail (32B, whole-block tail copy); dim=1992 leaves an
-    # 8-element tail (16B, b16 byte-exact tail copy in CopyGmToUbufAligned/
-    # CopyUbufToGmAligned). Covers the fused-add tail path too (add uses
-    # the same transfer shape as attn).
+    # Non-calcPad-aligned dims exercise the tail chunk: dim=2000 leaves a 16-element
+    # tail (32B whole-block tail copy); dim=1992 an 8-element tail (16B byte-exact
+    # b16 tail copy in CopyGmToUbufAligned/CopyUbufToGmAligned); fused-add uses the
+    # same transfer shape as attn, so its tail path is covered too.
     (3, 2000),
     (3, 1992),
 ]

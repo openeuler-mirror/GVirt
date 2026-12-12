@@ -267,12 +267,9 @@ static EplbTableArgs ResolveEplbTable(const XTensor &scores, const XTensor &outW
     return args;
 }
 
-// Pick how many AIV blocks to launch for a byte-wise copy kernel (concat/split)
-// based on the total bytes. Each block processes ~tilePerCore bytes in series,
-// so for small data we launch only a few blocks (avoids the multi-core launch +
-// pipe_barrier sync overhead that dominates tiny transfers), while large data
-// saturates all aivNum cores. tilePerCore ~= 2 MB keeps the per-block work
-// (~tens of us) well above the launch cost (~2 us).
+// AIV block count for byte-wise copy kernels (concat/split): each block processes ~tilePerCore
+// bytes in series, so small data launches only a few blocks (multi-core launch + pipe_barrier
+// sync dominates tiny transfers); tilePerCore ~2 MB keeps per-block work above the launch cost.
 static inline uint32_t CopyKernelBlockNum(const XRuntime &rt, uint64_t totalBytes,
                                           uint64_t tilePerCore = 2 * 1024 * 1024)
 {
@@ -415,7 +412,6 @@ void XliteOpAllGather(XRuntime &rt, XTensor &in, XTensor &out, enum commType typ
             }
         }
 
-        // call correct allreduce kernel
         uintptr_t count;
         KERNEL_PTR_TYPE(allgather) * launchKernel;
         switch (in.dtype) {
@@ -547,7 +543,6 @@ void XliteOpReduceScatter(XRuntime &rt, XTensor &in, XTensor &out, enum commType
         }
 
         KERNEL_PTR_TYPE(reduce_scatter) * launchKernel;
-        // call correct allreduce kernel
         switch (in.dtype) {
             case FP16:
                 launchKernel = aclrtlaunch_reduce_scatter_float16_t;
@@ -660,7 +655,6 @@ void XliteOpAllReduceSum(XRuntime &rt, XTensor &in, XTensor &out, enum commType 
             }
         }
 
-        // call correct allreduce kernel
         KERNEL_PTR_TYPE(allreduce) * launchKernel;
         switch (in.dtype) {
             case FP16:
@@ -740,11 +734,9 @@ void XliteOpEmbed(XRuntime &rt, XTensor &in, XTensor &embed, uint32_t start, uin
         throw std::runtime_error(DBG_PREFIX + XT_STR(in) + " embed ids must be INT32 (got dtype " +
                                  std::to_string(static_cast<int>(in.dtype)) + ")");
     }
-    // The kernel's UB layout is [zero template | ping | pong], dim elements each,
-    // with per-row bursts of dim/16 32B blocks; both require dim % 16 == 0, and
-    // 3 rows must fit the UB budget (EMBED_UB_BUDGET in kernels/kernel_param.h,
-    // shared with the in-kernel assert so the two checks cannot drift; the
-    // assert compiles out under NDEBUG so the host check is the only real guard).
+    // Kernel UB layout is [zero template | ping | pong], dim elements each, with per-row bursts
+    // of dim/16 32B blocks: dim % 16 == 0 and 3 rows <= EMBED_UB_BUDGET (kernel_param.h). The
+    // in-kernel assert compiles out under NDEBUG, so this host check is the only real guard.
     const uint32_t dim = embed.shape[1];
     // 64-bit arithmetic: a huge dim would wrap a 32-bit dim * 6 and slip past
     // the check.
@@ -841,21 +833,17 @@ void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out)
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // The kernel stages whole rows with block-aligned GM/UB DMA windows: a
-    // row width (in1.shape[1]) that is not a 32B multiple misaligns both the
-    // GM row addresses and the t2_out UB window, which the device rejects
-    // with a vector-core 507035 (verified: legacy and current builds both
-    // fault identically). No host check existed, so reject here instead of
-    // letting the kernel die on the device.
+    // The kernel stages whole rows with block-aligned GM/UB DMA windows: a row width that is
+    // not a 32B multiple misaligns both the GM row addresses and the t2_out UB window, which
+    // the device rejects with a vector-core 507035. Reject here instead of dying on the device.
     if (in1.shape[1] % 16 != 0) {  // 32B / 2B dtype = 16 elements
         throw std::runtime_error(std::string(__func__) +
                                  ": row width (in1.shape[1]) must be a multiple of 16 (32B) for "
                                  "fp16/bf16 rows");
     }
-    // The kernel computes each row as a whole 64-lane fp32 repeat envelope
-    // with a uint8 repeat count: a row wider than 255 repeats wraps the count
-    // to zero and silently corrupts the output (the pre-migration kernel had
-    // the same hardware field limit). Reject at the host instead.
+    // The kernel computes each row as a whole 64-lane fp32 repeat envelope with a uint8 repeat
+    // count: a wider row wraps the count to zero and silently corrupts the output, so reject
+    // here instead.
     if (in1.shape[1] > ADD_MAX_ROW_ELEMS) {
         throw std::runtime_error(
             std::string(__func__) +
@@ -955,10 +943,9 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     } else if (EachXDtype(INT8, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int8_t;
 #ifndef XLITE_DISABLE_INT4_MATMUL
-        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not
-        // compiled (see matmul_int4b_t.cpp) and the aclrtlaunch symbol does not
-        // exist. Leave the branch out; INT4 requests hit the "not supported"
-        // error below instead of a link failure.
+        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
+        // the aclrtlaunch symbol does not exist. Leave the branch out; INT4 requests hit the
+        // "not supported" error below instead of a link failure.
     } else if (EachXDtype(INT4, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int4b_t;
 #endif
@@ -1027,10 +1014,9 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
         std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(out);
         throw std::runtime_error(err_str + "not supported!");
     }
-    // The templated fp16/fp32 kernels stage a whole hidden slice (dim *
-    // sizeof(CalType) bytes) in one UB piece; a wider slice zeroes
-    // tokens_per_tile and hangs the tile loop (issue #40), so fail fast here
-    // (XliteOpAdd precedent). The bf16 variant splits wide rows, exempt.
+    // The templated fp16/fp32 kernels stage a whole hidden slice (dim * sizeof(CalType) bytes)
+    // in one UB piece; a wider slice zeroes tokens_per_tile and hangs the tile loop (issue #40).
+    // The bf16 variant splits wide rows and is exempt.
     if ((in.dtype == FP16 || in.dtype == FP32) &&
         out.shape[1] * (XDtypeBit(in.dtype) / 8) > SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) {
         throw std::runtime_error(
@@ -1176,7 +1162,8 @@ void XliteOpUnpermutation(XRuntime &rt, XTensor &in, XTensor &unpIdx, XTensor &r
                  unpIdx.ptr, weights.ptr, out.shape[0], in.shape[1], weights.shape[1], start, end);
 }
 
-// deqScales: uint64_t, 低 32 位 TF32 格式有效, 1 符号位, 8 指数位, 10 尾数位, 后 13 位不参与计算
+// deqScales: uint64_t, low 32 bits hold a TF32 value (1 sign / 8 exp / 10 mantissa bits); the
+// trailing 13 low bits and the upper 32 bits do not participate in computation.
 void XliteOpGroupMatmul(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &deqScales,
                         XTensor &counts, uint32_t start, uint32_t end, XDtype weightDtype,
                         long outDim, long inDim, XTensor &output, bool weightNZ, bool transpose)
@@ -1194,9 +1181,8 @@ void XliteOpGroupMatmul(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &de
     } else if (in.dtype == INT8 && weightDtype == INT8 && output.dtype == FP16) {
         launchKernel = aclrtlaunch_group_matmul_int8_t;
 #ifndef XLITE_DISABLE_INT4_MATMUL
-        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not
-        // compiled (see group_matmul_int4b_t.cpp) and the aclrtlaunch symbol does
-        // not exist. Leave the branch out; INT4 requests hit the "not supported"
+        // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled
+        // and the aclrtlaunch symbol does not exist; INT4 requests hit the "not supported"
         // error below instead of a link failure.
     } else if (in.dtype == INT4 && weightDtype == INT4 && output.dtype == FP16) {
         launchKernel = aclrtlaunch_group_matmul_int4b_t;
@@ -1266,10 +1252,9 @@ void XliteOpAttention(XRuntime &rt, XTensor &qkv, XTensor &kCache, XTensor &vCac
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // attention.h tiles the query dimension per KV group as mSize = queryTaskLen *
-    // (nHeads / nKvHeads) rows into an XLITE_MAX_M0-row L1 A buffer / qk workspace
-    // (see XliteFitM0ToHeads), so one query token's heads within a KV group must
-    // already fit one tile.
+    // attention.h tiles the query dimension per KV group as queryTaskLen * (nHeads / nKvHeads)
+    // rows into an XLITE_MAX_M0-row L1 A buffer / qk workspace (see XliteFitM0ToHeads), so one
+    // token's heads within a KV group must already fit one tile.
     if (nKvHeads == 0 || nHeads % nKvHeads != 0) {
         throw std::runtime_error(std::string(__func__) + ": nHeads (" + std::to_string(nHeads) +
                                  ") is not a multiple of nKvHeads (" + std::to_string(nKvHeads) +
@@ -1342,13 +1327,9 @@ void XliteOpFlashAttention(XRuntime &rt, XTensor &qkv, XTensor &kCache, XTensor 
                  rt._attnZeroBuffer.ptr);
 }
 
-// attnSink contract (cxa.h): [nHeads] fp32, one bias per head. The softmax
-// kernels gate the sink path on a non-null GM pointer and read
-// attnSink.GetValue(headIdx) for headIdx in [0, nHeads) (softmax_attn_aiv.h),
-// so an under-length sink with non-null storage reads past its allocation
-// into the softmax denominator (issue #52). Returns the sink to launch with:
-// a null or empty sink normalizes to the null tensor (kernel no-sink path);
-// a numel in (0, nHeads) fails fast.
+// attnSink contract (cxa.h): [nHeads] fp32, one bias per head. The softmax kernels gate the
+// sink path on a non-null GM pointer and read one bias per head, so an under-length sink with
+// non-null storage reads past its allocation (issue #52); a null/empty sink means no sink path.
 static XTensor NormalizeAttnSink(const XTensor &attnSink, uint32_t nHeads, const char *op)
 {
     if (attnSink.ptr == nullptr || attnSink.numel == 0) {
@@ -1374,28 +1355,10 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // vllm's DP-idle keepalive pass (NPUWorker.execute_dummy_batch -> _dummy_run with
-    // uniform_decode=True, routed through xlite forward_v2 in real-forward mode, NOT
-    // XDummyRuntime, per xlite_model_runner.py:158-160) hands over a synthetic 1-token
-    // request whose block table is the null block (block_id == 0, see vllm
-    // block_pool.py:184 "placeholder block with block_id=0" + block_table.py:119
-    // `block_ids = [0]`). The kernel's paged walk (cxa_aic_helper.h:195/287) reads
-    // swaKCache/compressKCache at `block * stride` with no null-block skip, so it
-    // dereferences GM at offset 0 -> vector core OOB (507035). The dummy's output is
-    // discarded by the caller, so zero-fill it and return without launching the kernel.
-    //
-    // Discriminator: a DP dummy batch is the only forward that carries a single token
-    // with no cached KV (maxTotalLens == 1, cachedLensHost[0] == 0). Real forwards
-    // never match both: decode step k has cachedLens == k-1 >= 1 (mtl == k+1 >= 2),
-    // and prefill has maxTotalLens == prompt length (>= 2 for any real prompt). A
-    // hypothetical real 1-token prefill (mtl == 1, cl == 0) would carry an *allocated*
-    // block (>= 1), so the kernel would not fault on it anyway -- but V4.1 never
-    // produces one (prompts are multi-token), so this guard cannot drop a real forward.
-    // TODO(kernel): the production-correct fix is a null-block skip in cxa_aic_helper.h
-    // (mirror vllm indexer.py:782 `has_block = own_block != 0`); this host guard unblocks
-    // D1b/D2 verification first. Native V4.1 never hit this: it runs DP=1 (gate_run_v41
-    // native XLITE_DP default 1), and vllm only fires execute_dummy_batch when a DP
-    // group has idle ranks (core.py:2363).
+    // vllm's DP-idle keepalive submits a 1-token request on the null block (id 0); the paged
+    // walk has no null-block skip and would fault (507035), so zero-fill and return — only
+    // dummy batches hit maxTotalLens==1 with cachedLens==0, so no real forward is dropped.
+    // TODO(kernel): null-block skip in cxa_aic_helper.h (mirror vllm indexer.py has_block).
     if (rt._maxTotalLens == 1 && !rt._cachedLensHost.empty() && rt._batch > 0 &&
         rt._cachedLensHost[0] == 0) {
         // One-shot: the guard fires on every DP dummy batch; log once so a
@@ -1440,13 +1403,9 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
     // swaSegWidth mirrors cxa.h Init (windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B).
     const uint32_t swaSegWidth = windowSize == 0 ? 0 : windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
     if (windowSize != 0) {
-        // The topK>0 path runs RunAivSoftmaxPingPong with an inTopK buffer of
-        // topK + swaSegWidth elements; keep the SWA segment inside the
-        // MAX_SWA_SEG_WIDTH budget (see kernel_param.h). The row width itself
-        // (swaSegWidth + per-row compress len) is enforced by the Python layer
-        // (tests/kernels/test_cxa.py max_row <= MAX_SOFTMAX_PINGPONG_LEN) and
-        // cannot be checked here (per-row, lens-dependent); topK==0 rows go
-        // through the row-tolerant RunAivSoftmaxLong instead.
+        // The topK>0 path runs RunAivSoftmaxPingPong with an inTopK buffer of topK + swaSegWidth
+        // elements; keep the SWA segment inside the MAX_SWA_SEG_WIDTH budget. The per-row width
+        // is lens-dependent, so only the Python layer (test_cxa.py) enforces it.
         if (swaSegWidth > MAX_SWA_SEG_WIDTH) {
             throw std::runtime_error(std::string(__func__) + ": windowSize (" +
                                      std::to_string(windowSize) + ") needs swaSegWidth (" +
@@ -1454,11 +1413,9 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
                                      std::to_string(MAX_SWA_SEG_WIDTH) + ")");
         }
     }
-    // RunAivSoftmaxLong capacity, sink path (issue #36): topK==0 rows (dense
-    // mode always; sparse when the kernel's effective indexTopK is 0) run the
-    // long softmax path, whose sink slot leaves no UB room at 127 sub-blocks
-    // (SOFTMAX_LONG_SINK_MAX_N). Per-tile outN is lens-dependent but never
-    // exceeds the scores row width, so guard on that.
+    // RunAivSoftmaxLong capacity, sink path (issue #36): topK==0 rows run the long softmax
+    // path, whose sink slot leaves no UB room at 127 sub-blocks (SOFTMAX_LONG_SINK_MAX_N).
+    // Per-tile outN is lens-dependent but never exceeds the scores row width, so guard on that.
     if (sink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
         swaSegWidth + kvSize > SOFTMAX_LONG_SINK_MAX_N) {
         throw std::runtime_error(
@@ -1493,10 +1450,9 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
                  dense ? 1u : 0u, rt._attnZeroBuffer.ptr);
 }
 
-// Unified MLA decode kernel entry. dense=false walks the paged KV cache via
-// blockTables (with optional top-k token selection); dense=true reads a
-// per-batch contiguous KV cache (gathered by gather_sparse_kv_cache), where
-// maxSeqLen == indexTopK and blockTables/topK are unused.
+// Unified MLA decode kernel entry. dense=false walks the paged KV cache via blockTables (with
+// optional top-k token selection); dense=true reads a per-batch contiguous KV cache (gathered by
+// gather_sparse_kv_cache), where maxSeqLen == indexTopK and blockTables/topK are unused.
 void XliteOpMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,
                   XTensor &qk, XTensor &oAbsorb, XTensor &queryStartLoc, XTensor &lens,
                   XTensor &cachedLens, XTensor &blockTables, uint32_t nHeads, uint32_t ropeHeadDim,
@@ -1609,10 +1565,9 @@ void XliteOpFlashMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCa
     }
 }
 
-// Flash (online-softmax) variant of CXA. Mirrors XliteOpFlashMLAV2: tiles the
-// compress-token dimension into tileSizeOfCachedKV chunks merged with online
-// softmax, for long prefill rows / topK rows exceeding the PingPong UB budget.
-// Sparse (paged) path only; dense decode uses the non-flash cxa kernel.
+// Flash (online-softmax) variant of CXA: tiles the compress-token dimension into
+// tileSizeOfCachedKV chunks merged with online softmax, for long prefill/topK rows exceeding
+// the PingPong UB budget. Sparse (paged) path only; dense decode uses the non-flash cxa kernel.
 void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressKCache,
                      XTensor &swaBlockTables, XTensor &compressBlockTables, uint32_t swaBlockSize,
                      uint32_t compressBlockSize, XTensor &attnSink, XTensor &qk, XTensor &sv,
@@ -1640,11 +1595,9 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
                                  std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
     }
     if (windowSize != 0) {
-        // Tile 0 runs RunAivSoftmaxPingPong over the full [SWA | compress]
-        // row (outN = swaSegWidth + compress tile width, host-checked tile
-        // above), so the row must stay within MAX_SOFTMAX_PINGPONG_LEN and
-        // the SWA segment within MAX_SWA_SEG_WIDTH (see kernel_param.h);
-        // wider tiles must be shrunk by the caller.
+        // Tile 0 runs RunAivSoftmaxPingPong over the full [SWA | compress] row (outN =
+        // swaSegWidth + compress tile width), so the row must stay within
+        // MAX_SOFTMAX_PINGPONG_LEN and the SWA segment within MAX_SWA_SEG_WIDTH.
         uint32_t swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
         if (swaSegWidth > MAX_SWA_SEG_WIDTH) {
             throw std::runtime_error(std::string(__func__) + ": windowSize (" +
@@ -1722,10 +1675,9 @@ void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &pe
     uint32_t aivNum = PickMinBlockNum(
         rt.aivNum, static_cast<uint64_t>(batch) *
                        DIV_ROUND_UP(indexTopK, GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
-    // Pure-parameter checks that used to live in kernel-side asserts: the
-    // identity dense-row template maps a whole chunk onto one physical block
-    // (blockSize must cover the chunk width), and a per-token channel row must
-    // be 32B-aligned in UB (bf16 element count % 16 == 0).
+    // The identity dense-row template maps a whole chunk onto one physical block (blockSize
+    // must cover the chunk width), and a per-token channel row must be 32B-aligned in UB
+    // (bf16 element count % 16 == 0).
     const uint32_t chunkTokens =
         c8 ? GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP : GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP;
     const uint32_t elemsPer32B = UB_BLOCK_SIZE / (XDtypeBit(BF16) / 8);
@@ -1750,11 +1702,9 @@ void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &pe
                                  std::to_string(elemsPer32B) + " bf16 elements (32B UB row)");
     }
     if (c8) {
-        // Fail-loud on what the C8 kernel consumes; same-kind conditions are
-        // merged. The numel lower bounds match the kernel's GM reads (per-token
-        // scale/PE rows, slot upper bound = kCache token count): an under-sized
-        // scale/PE cache would read past its allocation. NoPE-C8 rope shapes
-        // stay caller-contract territory.
+        // Fail-loud on what the C8 kernel consumes. The numel lower bounds match the kernel's
+        // GM reads (per-token scale/PE rows; slot upper bound = kCache token count): an
+        // under-sized scale/PE cache would read past its allocation.
         if (kDenseCache.ptr == nullptr || peDenseCache.ptr == nullptr ||
             !EachXDtype(BF16, kDenseCache, peDenseCache, peCache) || !kCache.IsContiguous() ||
             !kDenseCache.IsContiguous() || !peDenseCache.IsContiguous() ||
@@ -1936,24 +1886,18 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     if (indexTopK == 0) {
         throw std::runtime_error(std::string(__func__) + ": indexTopK must be > 0");
     }
-    // indexTopK must stay within MAX_TOPK_NUM: the fused AIV softmax's UB
-    // layout derives from maxSeqLen and must leave room for the gather slots
-    // (the device asserts the fit); stricter than the serial dense route
-    // (XliteOpMLAV2 has no indexTopK ceiling); see op.h for who routes around
-    // this throw.
+    // indexTopK must stay within MAX_TOPK_NUM: the fused AIV softmax's UB layout derives from
+    // maxSeqLen and must leave room for the gather slots (the device asserts the fit) — stricter
+    // than XliteOpMLAV2, which has no indexTopK ceiling; see op.h for who routes around this.
     if (indexTopK > MAX_TOPK_NUM) {
         throw std::runtime_error(std::string(__func__) +
                                  ": indexTopK should be less than or "
                                  "equal to " +
                                  std::to_string(MAX_TOPK_NUM));
     }
-    // The SV softmax fetches each qk row with 32B-block-aligned GM reads; a
-    // row whose calcLen tops out at maxSeqLen (== indexTopK) tail-fetches
-    // past the row end (past the tensor on the last row) unless the width is
-    // 16-aligned. The in-tensor tail itself is covered by the softmax's
-    // [calcLen, outN) zero-fill writeback (poison-locked in
-    // tests/kernels/test_gather_mla_v2.py); the serial dense route shares the
-    // exposure with no host guard (poison-verified via topk=72).
+    // The SV softmax fetches each qk row with 32B-block-aligned GM reads; a row whose calcLen
+    // tops out at maxSeqLen (== indexTopK) tail-fetches past the row end unless the width is
+    // 16-aligned. The tail is covered by the softmax's [calcLen, outN) zero-fill writeback.
     if (indexTopK % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0) {
         throw std::runtime_error(std::string(__func__) + ": indexTopK (" +
                                  std::to_string(indexTopK) + ") must be a multiple of " +
@@ -1961,12 +1905,9 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  " (bf16 elements per 32B DMA block): the block-aligned "
                                  "QK read would otherwise cross the qk row end");
     }
-    // Fusion geometry contract: the gather emits indexTopK uncompressed dense
-    // tokens per query, and QK calcLen matches that width only when
-    // compressRatio == 1 -- both kernel consumers fold by the ratio otherwise
-    // (the softmax's compress-token causal masking, the gather's candidate
-    // counting), silently computing wrong geometry. Production and tests are
-    // always 1 (the op.h default); compressed gather belongs to the cxa route.
+    // Fusion geometry contract: the gather emits indexTopK uncompressed dense tokens per
+    // query, and QK calcLen matches that width only when compressRatio == 1 — both kernel
+    // consumers fold by the ratio otherwise, silently computing wrong geometry.
     if (compressRatio != 1) {
         throw std::runtime_error(std::string(__func__) +
                                  ": compressRatio must be 1 on the fused path (uncompressed "
@@ -1978,12 +1919,9 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  std::to_string(blockSize) + ") must be a multiple of " +
                                  std::to_string(GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
     }
-    // The fused kernel binds K/PE positionally (no host-side channel swap),
-    // so kvLoraRank >= ropeHeadDim (a device assert, compiled out under
-    // NDEBUG) is enforced host-side, fail-closed. The serial route swaps
-    // channels and still runs such configs.
-    // 32B-aligned UB rows, the same contract the serial gather op enforces
-    // (the fused path drives the same GatherSparseKVCache class).
+    // The fused kernel binds K/PE positionally (no host-side channel swap), so
+    // kvLoraRank >= ropeHeadDim (a device assert, compiled out under NDEBUG) is enforced
+    // host-side, fail-closed. 32B-aligned UB rows, as the serial gather op enforces.
     if (kvLoraRank % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0 ||
         ropeHeadDim % (UB_BLOCK_SIZE / sizeof(uint16_t)) != 0) {
         throw std::runtime_error(std::string(__func__) + ": channel rank should be a multiple of " +
@@ -2003,10 +1941,9 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  ") > XLITE_MAX_M0 (" + std::to_string(XLITE_MAX_M0) +
                                  "): one cube M0 tile cannot hold every head of a query token");
     }
-    // The only enforcement of ROW_TILE*nHeads + 4 <= XLITE_MAX_M0 (the
-    // softmax's expBuf parks at qk rows [nHeads, nHeads+4); a wider tile
-    // would let later rows' QK overwrite it -- silent wrong results). See
-    // op.h for who routes around this throw.
+    // The only enforcement of ROW_TILE*nHeads + 4 <= XLITE_MAX_M0: the softmax's expBuf parks
+    // at qk rows [nHeads, nHeads+4), and a wider tile would let later rows' QK overwrite it
+    // (silent wrong results). See op.h for who routes around this throw.
     if (XLITE_GATHER_MLA_ROW_TILE * nHeads + 4 > XLITE_MAX_M0) {
         throw std::runtime_error(std::string(__func__) + ": XLITE_GATHER_MLA_ROW_TILE (" +
                                  std::to_string(XLITE_GATHER_MLA_ROW_TILE) + ") * nHeads (" +
@@ -2038,20 +1975,9 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
         compressRatio, burstCopySize, rt._attnZeroBuffer.ptr);
 }
 
-// DSA sparse-gather attention, one call (see op.h). Large prefill fuses
-// whenever eligible (per-row work amortizes the launch); small prefill
-// (decode/MTP) only at/above XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD --
-// forced-fusion decode A/B measured the fused kernel behind serial at small
-// batch (b1 0.77-0.86x, b4 0.92-0.99x wall), the gather/softmax overlap
-// cannot pay off at low row counts. Per-row softmax independence makes the
-// fused kernel line-for-line identical to the serial math (bit-exact A/B +
-// poison lock in tests/kernels/test_gather_mla_v2.py). No qk/kDense/peDense
-// zero-fill on either route: poison-verified redundant (the softmax's
-// outN = ROUND_UP(calcLen, 4*svk0) writeback zeroes RunAicSV's block-padded
-// overread; gather calcLen == indexTopK row-for-row). Workspaces allocate in
-// the same order on both routes (kDense, peDense, then qk -- pool block cost
-// is request-order sensitive); the sub-ops self-gate on IsDummyRuntime, so
-// the pool-sizing probes see the same allocations.
+// DSA sparse-gather attention, one call (see op.h). Large prefill fuses whenever eligible;
+// small prefill/decode only at/above XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD (at small batch
+// the fused kernel measured behind serial, b1 0.77-0.86x). Fused math is bit-exact vs serial.
 void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache,
                       XTensor &peCache, XTensor &topkIndices, XTensor &blockTables,
                       XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
@@ -2061,11 +1987,9 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
                       const XTensor &kScaleCache)
 {
     const bool c8 = kCache.dtype == INT8;
-    // maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD is a tautology for large
-    // prefill here: ForwardAttnMLAV2 only routes a large prefill into the
-    // gather family when the fused kernel is eligible AND the cost model pays
-    // (GatherMlaLargePrefillFusedPays), so this arm only distinguishes the
-    // small-prefill/decode batch split.
+    // maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD is a tautology for large prefill here:
+    // ForwardAttnMLAV2 only routes a large prefill into the gather family when the fused
+    // kernel is eligible AND the cost model pays, so this arm only splits small prefill/decode.
     const bool fused =
         !c8 && GatherMlaV2FusedEligible(indexTopK, nHeads, kvLoraRank, ropeHeadDim, blockSize) &&
         (maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD ||
@@ -2102,13 +2026,9 @@ void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCac
     }
 }
 
-// MLA attention without Top-K gather (see op.h): paged when the whole cached KV
-// fits one tile, flash otherwise. Large-DSA chunked prefill reaches the flash
-// route when the fused gather kernel is ineligible or the cost-model walk
-// (maxCachedLen + maxQueryLen/2) stays below the fused break-even (see the
-// part-specific WALK_EQUIV macros in auto_tuner.h) -- flash's QK/SV walk the
-// whole paged KV with a post-hoc topk mask, so device time grows linearly
-// with the cached length.
+// MLA attention without Top-K gather (see op.h): paged when the whole cached KV fits one tile,
+// flash otherwise. Chunked prefill goes flash when the fused gather kernel is ineligible or the
+// WALK_EQUIV cost walk (auto_tuner.h) stays below break-even — device time grows with length.
 void XliteOpMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, XTensor &peCache,
                 XTensor &oAbsorb, XTensor &sync, XTensor &queryStartLoc, XTensor &queryLens,
                 XTensor &cachedLens, XTensor &blockTables, uint32_t topkWidth,
@@ -2256,11 +2176,9 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         if (attnQkvc.shape[0] == 0) {
             return;
         }
-        // UB capacity envelope (issue #46): the kernel sizes its ping-pong
-        // layout from (latentDim, ropeDim) and only asserts the fit in debug
-        // builds, so the supported shape is pinned in kernel_param.h
-        // (compile-time verified against the layout by the static_assert in
-        // mla_prepare_c8.h) and rejected here before the launch.
+        // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
+        // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
+        // shape is pinned in kernel_param.h and rejected here before the launch.
         if (kvLoraRank > MLA_PREPARE_C8_MAX_LATENT_DIM || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
             throw std::runtime_error(
                 "mla_prepare_c8: latentDim (" + std::to_string(kvLoraRank) + ") / ropeDim (" +
@@ -2315,11 +2233,9 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
         kScaleCache.numel < cache.numel / 128) {
         throw std::invalid_argument("mla_cache_c8: expected INT8 K, BF16 PE and FP32 scale caches");
     }
-    // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout
-    // from (latentDim, ropeDim) and only asserts the fit in debug builds, so
-    // the supported shape is pinned in kernel_param.h (compile-time verified
-    // against the layout by the static_assert in mla_cache_c8.h) and rejected
-    // here before the launch.
+    // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
+    // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
+    // shape is pinned in kernel_param.h and rejected here before the launch.
     if (latentDim > MLA_CACHE_C8_MAX_LATENT_DIM || ropeDim > MLA_C8_MAX_ROPE_DIM) {
         throw std::runtime_error(
             "mla_cache_c8: latentDim (" + std::to_string(latentDim) + ") / ropeDim (" +
@@ -2438,12 +2354,9 @@ void XliteOpIndexerPrepare(XRuntime &rt, XTensor &kw, const XTensor &kNorm,
         return;
     }
 
-    // The float path stages whole kw rows through 32B-aligned DMA windows
-    // addressed by indexHeadDim + indexNHeads: a width that is not a 32B
-    // multiple misaligns the row addresses and reads past the row end
-    // (device 507035). Reject here instead of letting the kernel die on the
-    // device. The C8 path needs no check: its row loads go through DataCopyPad
-    // with a byte-granular row gap.
+    // The float path stages whole kw rows through 32B-aligned DMA windows addressed by
+    // indexHeadDim + indexNHeads: a width that is not a 32B multiple misaligns the row
+    // addresses and reads past the row end (device 507035). C8 needs no check (DataCopyPad).
     if ((indexHeadDim + indexNHeads) % 16 != 0) {  // 32B / 2B dtype = 16 elements
         throw std::runtime_error(std::string(__func__) +
                                  ": kw row width (indexHeadDim + indexNHeads) must be a "
@@ -2610,16 +2523,9 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     compCheck(kv.numel == score.numel && kv.shape == score.shape, "kv/score shape mismatch");
     compCheck(ape.ptr == nullptr || ape.dtype == FP32, "ape must be fp32");
     compCheck(freqs.ptr == nullptr || freqs.dtype == CPLXF, "freqs must be complex64");
-    // weightedSum dtype contract (issue #42): the instantiation's write side
-    // (dtype conversion + the head_dim*sizeof(Dtype) row write-back) treats
-    // BOTH weightedSum and compressKv as the instantiation dtype. With
-    // compressKv present the instantiation follows compressKv.dtype, so
-    // weightedSum must match it — the pre-fix check pinned weightedSum to
-    // bf16/fp16 while still dispatching the fp32 instantiation, whose 4B
-    // element write-back then crossed the 2B row boundary (total footprint 2x
-    // the allocation). C8 (compressKv null) keeps bf16/fp16: the
-    // instantiation follows weightedSum there and its quant_cache_c8
-    // consumer is 2B.
+    // weightedSum dtype contract (issue #42): with compressKv present the instantiation
+    // follows compressKv.dtype and writes head_dim*sizeof(Dtype) per row, so weightedSum
+    // must match it; C8 (compressKv null) keeps bf16/fp16 (instantiation follows weightedSum).
     compCheck(
         weightedSum.numel == nTotalBlocks * headDim &&
             (compressKv.ptr == nullptr ? (weightedSum.dtype == BF16 || weightedSum.dtype == FP16)
@@ -2656,11 +2562,9 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
               "compressKv must be [blocks, compressBlockSize, 1, headDim]");
     compCheck(ratio == 2 || ratio == 4 || ratio == 128, "ratio must be 2, 4 or 128");
 
-    // C8 mode: compressKv is absent (a Python None leaves the default-constructed
-    // XTensor with ptr == nullptr — the codebase-wide "no tensor" signal), so the
-    // kernel writes no paged cache — it ropes weightedSum in place and the caller
-    // feeds it to XliteOpQuantCacheC8. The instantiation therefore follows
-    // weightedSum instead of compressKv.
+    // C8 mode: compressKv is null (a Python None leaves the default-constructed XTensor with
+    // ptr == nullptr), so the kernel ropes weightedSum in place and the caller feeds it to
+    // XliteOpQuantCacheC8; the instantiation follows weightedSum instead of compressKv.
     KERNEL_PTR_TYPE(compressor) * launchKernel;
     if (compressKv.ptr == nullptr) {
         if (weightedSum.dtype == BF16) {
@@ -2676,9 +2580,8 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
     } else if (compressKv.dtype == BF16) {
         launchKernel = aclrtlaunch_compressor_bfloat16_t;
     } else if (compressKv.dtype == FP32) {
-        // fp32 compressKv + fp32 weightedSum (enforced by the dtype-contract
-        // compCheck above): the write side converts and writes back
-        // head_dim*sizeof(float) per row, on the fp32 rows.
+        // fp32 compressKv + fp32 weightedSum (enforced by the dtype-contract compCheck
+        // above): the write side converts and writes back head_dim*sizeof(float) per row.
         launchKernel = aclrtlaunch_compressor_float;
     } else {
         std::string err_str =
@@ -3086,11 +2989,9 @@ void XliteOpFusedGroupMatmulDequant(XRuntime &rt, XTensor &in, XTensor &weights,
     }
     if (in.dtype == INT8 && weightDtype == INT8 && output.dtype == BF16 &&
         (outScale.ptr == nullptr || outScale.dtype == FP32)) {
-        // The fused shell requires explicit tiling identical on both sides:
-        // resolve the defaults GroupMatmul::Init would apply (m0=128, n0=256,
-        // k0=128*8/bits — the K extent of one Mmad, as Matmul::Init; deqScale
-        // keeps n0<=256) so the AIV mirror walk cannot disagree with the AIC
-        // clamps — the AIV side has no Matmul to resolve the sentinel.
+        // The fused shell requires explicit tiling identical on both sides: resolve the
+        // defaults GroupMatmul::Init would apply (m0=128, n0=256, k0=128*8/bits) so the AIV
+        // mirror walk cannot disagree with the AIC clamps (no Matmul on the AIV side).
         uint64_t weightBits = XDtypeBit(weightDtype);
         uint64_t m0 = 128;
         uint64_t n0 = 256;
@@ -3145,7 +3046,6 @@ void XliteOpConcat(XRuntime &rt, const std::vector<XTensor> &inputs, XTensor &ou
 
     constexpr uint32_t maxInputs = 8;
 
-    // Concat kernel supports up to maxInputs inputs
     if (inputs.size() <= maxInputs) {
         void *ptrs[maxInputs] = {nullptr};
         uint64_t sizes[maxInputs] = {0};
@@ -3258,9 +3158,8 @@ void XliteOpSplitCol(XRuntime &rt, XTensor &in, const std::vector<XTensor> &outp
 
     constexpr uint32_t maxOutputs = 8;
     // Column split == split kernel with numPackets=height: each row (packet) of
-    // totalSize bytes is cut into per-output column chunks of sizes[i] bytes.
-    // Single kernel launch replaces the per-row memcpy storm (and its many
-    // tiny async copy-engine tasks).
+    // totalSize bytes is cut into per-output column chunks of sizes[i] bytes. One kernel
+    // launch replaces the per-row memcpy storm.
     if (outputs.size() <= maxOutputs && height > 0) {
         void *ptrs[maxOutputs] = {nullptr};
         uint64_t s[maxOutputs] = {0};
@@ -3298,7 +3197,6 @@ void XliteOpSplit(XRuntime &rt, XTensor &in, const std::vector<XTensor> &outputs
         return;
     }
 
-    // 计算总大小
     size_t totalSize = 0;
     for (size_t size : sizes) {
         totalSize += size;
@@ -3306,7 +3204,6 @@ void XliteOpSplit(XRuntime &rt, XTensor &in, const std::vector<XTensor> &outputs
 
     constexpr uint32_t maxOutputs = 8;
 
-    // Split kernel supports up to maxOutputs outputs
     if (outputs.size() <= maxOutputs && sizes.size() == outputs.size()) {
         void *ptrs[maxOutputs] = {nullptr};
         uint64_t s[maxOutputs] = {0};
@@ -3384,14 +3281,9 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
                                     ": candidate mode requires an int32 [T, candidateTopkBlocks] "
                                     "buffer, topk_blocks and block_size");
     }
-    // The kernel indexes candidates/relay by absolute query-token row
-    // ((tokenRowBase + idx) * W; tokenRowBase = queryStartLoc[b] + tile offset),
-    // so the buffer must hold one row per query token. Derive the true token
-    // count T from q's 2D layout — C8 flattens q to [T*nHeads, headDim]
-    // (q.shape[1] == headDim), while the non-C8/pybind path keeps
-    // [T, nHeads*headDim] (q.shape[1] == nHeads*headDim). `batch` is the sequence
-    // count (== T only in 1-token/seq decode), and q.shape[0] is T*nHeads under
-    // C8, so neither is a safe bound on its own.
+    // The kernel indexes candidates/relay by absolute query-token row, so the buffer must
+    // hold one row per query token. Derive T from q's 2D layout — C8 flattens q to
+    // [T*nHeads, headDim], non-C8 keeps [T, nHeads*headDim] — since `batch` == T only in decode.
     const uint32_t qRows = !q.shape.empty() ? static_cast<uint32_t>(q.shape[0]) : 0;
     const bool c8Layout = q.shape.size() == 2 && nHeads > 1 && q.shape[1] == headDim;
     const uint32_t queryTokens = c8Layout ? qRows / nHeads : qRows;
@@ -3401,13 +3293,9 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
                                     ": candidates buffer must hold one row per query token and "
                                     "be at least candidateTopkBlocks wide");
     }
-    // Both candidate modes hardcode 8 rows per group in the kernel: the consumer's
-    // mask broadcast maps position p to group p/8 (vbrcb emits 8 lanes per source
-    // element, and the degrade reads isOut across the full 4096-wide chunk), and the
-    // source's candidate scratch borrows the position path's buffers with a layout
-    // sized for 512 groups per chunk. bs must also divide one KV chunk
-    // (MAX_INDEXER_KV_TILE_LEN) so candidate groups never straddle chunk boundaries —
-    // 8 is what the model config and the native vllm kernel both use.
+    // Both candidate modes hardcode 8 rows per group in the kernel: the consumer's mask
+    // broadcast maps position p to group p/8 (vbrcb emits 8 lanes per source element), and
+    // bs must divide one KV chunk so groups never straddle chunk boundaries.
     if (candidateMode > 0 &&
         (candidateBlockSize != 8 || MAX_INDEXER_KV_TILE_LEN % candidateBlockSize != 0)) {
         throw std::invalid_argument(std::string(__func__) +
@@ -3415,13 +3303,9 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
                                     "(the kernel hardcodes 8 rows per group in both the "
                                     "source and consumer paths)");
     }
-    // Mode 1 (source) additionally needs the per-forward relay workspace, and its
-    // accumulation width must fit the kernel's sort machinery: candidateTopkBlocks is
-    // capped by MAX_TOPK_NUM (MrgSort/vmrgsort4 field width and the emit's totalSort
-    // restage slots), and must be a multiple of 8: the VEC scratch bases the emit
-    // places in mrgSortBuf1/totalSort (mrgSortBuf1 + W, +2W; totalSort + 2W, +3W; float
-    // offsets = 4W/8W/8W/12W bytes) must stay 32B-aligned, i.e. 4*W bytes divisible
-    // by 32.
+    // Mode 1 (source) additionally needs the relay workspace width to fit the kernel's sort
+    // machinery: candidateTopkBlocks is capped by MAX_TOPK_NUM and must be a multiple of 8
+    // (the emit's VEC scratch bases must stay 32B-aligned).
     if (candidateMode == 1 &&
         (candidateRelay.shape.size() != 2 || candidateRelay.dtype != INT32 ||
          candidateRelay.shape[0] < queryTokens ||
@@ -3434,18 +3318,14 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
                                     "candidateTopkBlocks <= MAX_TOPK_NUM and a multiple of 8");
     }
     if (candidateMode == 1) {
-        // The block-level candidate topk relays across a tile's KV chunks through
-        // candidateRelay with the same-core GM ping the serial (kvSplit=0) mode already
-        // uses for lastTopk; extending the cross-core ring to a second payload is not
-        // worth it for one source layer per forward, so source mode always runs serial.
+        // The block-level candidate topk relays through candidateRelay with the same-core
+        // GM ping the serial mode uses for lastTopk; extending the cross-core ring to a
+        // second payload is not worth it for one source layer per forward.
         kvSplit = 0;
     }
-    // Mask route (this variant): mode-2 consumer scores ALL KV on cube via the
-    // unmodified score-all path (cube is candidate-unaware), so every [0, kvLen) row
-    // gets a real score before the VEC's RunCandidateMask degrades non-candidates to
-    // NEG_HUGE. No launch-time Memset is needed — score-all writes every row the VEC
-    // will read ([0, validKvLen) ⊆ [0, kvLen)), and the position-sort tail pads are
-    // generated in-UB (FLOAT_MIN).
+    // Mask route (this variant): mode-2 consumer scores ALL KV on cube (candidate-unaware),
+    // so every [0, kvLen) row gets a real score before the VEC degrades non-candidates to
+    // NEG_HUGE. No launch-time Memset: score-all writes every row the VEC reads.
     if (qTile > MAX_INDEXER_Q_TILE_LEN) {
         throw std::runtime_error(std::string(__func__) + ": qTile must be in [0, " +
                                  std::to_string(MAX_INDEXER_Q_TILE_LEN) + "], got " +
@@ -3457,11 +3337,9 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
         throw std::invalid_argument(std::string(__func__) +
                                     ": packTail requires compressRatio >= 2 (kpool)");
     }
-    // packTail output contract: row width = topK*kpool + kpool-1 (block→token
-    // expansion + causal tail), rows padded to a TOPK_RUN_ALIGN-slot stride so
-    // every GM row base is aligned and the AIV softmax sees full 128-slot mask
-    // blocks. Keep the widened row within the softmax/kernel UB carve (the
-    // pool-space topK check above cannot bound the expanded width).
+    // packTail output contract: row width = topK*kpool + kpool-1 (block→token expansion +
+    // causal tail), rows padded to a TOPK_RUN_ALIGN-slot stride so every GM row base is
+    // aligned. Keep the widened row within the UB carve.
     uint32_t outWidth = packTail ? topK * compressRatio + compressRatio - 1 : topK;
     if (packTail && outWidth > MAX_TOPK_RUN_NUM) {
         throw std::invalid_argument(std::string(__func__) + ": packTail output width must be <= " +
@@ -3490,8 +3368,7 @@ void XliteOpIndexerTopK(XRuntime &rt, XTensor &q, XTensor &kCache, XTensor &weig
         if (candidateMode == 1) {
             // The dense template path skips the kernel entirely, so the candidates rows
             // would never be emitted and later consumer layers would read garbage. V4.1
-            // cache capacities are far above topK, so this is a config error, not a
-            // supported regime.
+            // cache capacities are far above topK, so this is a config error.
             throw std::runtime_error(std::string(__func__) +
                                      ": candidate source mode is incompatible with the dense-row "
                                      "path (topK >= cache capacity)");
@@ -3610,11 +3487,9 @@ void XliteOpExpertsCountsSum(XRuntime &rt, XTensor &expertsCountsInput, XTensor 
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // Component-bound envelope, decoupled from the kernel's UB layout (r2
-    // review): experts_counts_sum.cpp static_asserts at compile time that
-    // the envelope corner's UB need fits UB_SIZE (the need is monotone in
-    // both arguments, so component bounds suffice). Deliberately
-    // conservative for unbalanced shapes.
+    // Component-bound envelope, decoupled from the kernel's UB layout: experts_counts_sum.cpp
+    // static_asserts that the envelope corner's UB need fits UB_SIZE (monotone in both
+    // arguments, so component bounds suffice). Deliberately conservative for unbalanced shapes.
     uint32_t epSize = tokensPerEpgroup.shape[0];
     if (nRoutedExperts > EXPERTS_COUNTS_SUM_MAX_EXPERTS ||
         epSize > EXPERTS_COUNTS_SUM_MAX_EP_SIZE) {
@@ -3728,9 +3603,8 @@ void XliteOpConv1dAndSiLUPaged(XRuntime &rt, XTensor &state, XTensor &input, XTe
     CheckGdnPageMetadata(stateIndices, cachedLens, input.shape.at(0), stateBlockSize);
     uint32_t channels = input.shape.at(1);
     uint32_t width = weight.shape.back();
-    // stateLayout 1: split page, per-stream [width-1, channels] rows; 2: vLLM SD
-    // merged page [width-1, 3*channels], q|k|v interleaved per timestep row. With
-    // layout 2, `state` is the full merged page and chanOffset (elements) selects
+    // stateLayout 1: split page, per-stream [width-1, channels] rows; 2: vLLM SD merged page
+    // [width-1, 3*channels], q|k|v interleaved per timestep row, with chanOffset selecting
     // the stream's column slice (kernel: r*stateRowStride + c).
     uint32_t stateRowStride = stateLayout == 2 ? channels * 3u : channels;
     uint32_t stateChannels = stateLayout == 2 ? channels * 3u : channels;
@@ -4060,10 +3934,9 @@ void XliteOpHcAct(XRuntime &rt, XTensor &mixes, const XTensor &hcScale, const XT
                                  " (merge) must be BF16!");
     }
 
-    // Gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult); hcMult == 8
-    // hits the len == typeLen (32 / sizeof(float) == 8) special case and becomes a
-    // full mask, so the gathers would collect 64 lanes instead of 8. Routed configs
-    // use hcMult == 4; reject the special-case value rather than run it wrong.
+    // Gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult); hcMult == 8 hits
+    // the len == typeLen special case and becomes a full mask, so the gathers would collect
+    // 64 lanes instead of 8. Routed configs use hcMult == 4; reject the special-case value.
     if (hcMult == 8) {
         throw std::runtime_error(DBG_PREFIX +
                                  "hcMult == 8 hits the SetMask full-mask special case");
@@ -4085,16 +3958,9 @@ void XliteOpHcPost(XRuntime &rt, XTensor &x, XTensor &post, XTensor &comb, XTens
     }
     if (x.dtype == BF16 && post.dtype == FP32 && comb.dtype == FP32 && residual.dtype == BF16 &&
         y.dtype == BF16) {
-        // hc_post stages the H residual streams as UB rows at a dTile (=
-        // min(hidden, 2048)) element stride. For hidden < 2048 a row stride
-        // that is not a 32B multiple leaves the UB row base (DataCopyPad
-        // requires a 32B-aligned UB destination) misaligned and the device
-        // aborts with 507035; GM-side misaligned rows alone do not fault (the
-        // hidden=2052 probe in the kernel doc passes with unaligned GM row
-        // bases). For hidden >= 2048 the staging stride is whole 4096B rows
-        // and no abort has been observed; the guard still enforces the
-        // issue #53 row contract uniformly instead of carving a hidden <
-        // 2048 exception, rejecting misaligned rows before any launch.
+        // hc_post stages the H residual streams as UB rows at a dTile (= min(hidden, 2048))
+        // element stride: a non-32B row stride misaligns the UB row base (DataCopyPad needs
+        // 32B-aligned) and aborts with 507035. The issue #53 row contract is enforced uniformly.
         if (hidden * (XDtypeBit(x.dtype) / 8) % UB_BLOCK_SIZE != 0) {
             throw std::runtime_error(std::string(__func__) + ": hidden (" + std::to_string(hidden) +
                                      ") * sizeof(" + XDtypeStr(x.dtype) +
@@ -4434,10 +4300,9 @@ uint32_t XliteOpBenchVec(XRuntime &rt, const std::string &variant, const XTensor
         throw std::runtime_error("bench_vec: elems must be a non-zero multiple of " +
                                  std::to_string(quantum) + " (" + op + ")");
     }
-    // UB budget (microbench.h): dst + cst (2 * bytes) plus the transcendental
-    // scratch tile (BENCH_VEC_TMP_BYTES = 255 * 256) must fit in the 196608B
-    // UB. Binary variants never touch the scratch tile, but one uniform cap
-    // keeps the kernel/host/Python contract simple.
+    // UB budget (microbench.h): dst + cst (2 * bytes) plus the transcendental scratch tile
+    // (BENCH_VEC_TMP_BYTES = 255 * 256) must fit in the 196608B UB. Binary variants never
+    // touch the scratch tile, but one uniform cap keeps the kernel/host/Python contract simple.
     const uint64_t bytes = elems * itemBytes;
     if (2 * bytes + 65280 > 196608) {
         throw std::runtime_error("bench_vec: elems too large for UB - max 16384 at 4B dtypes, "
@@ -4505,15 +4370,9 @@ uint32_t XliteOpBenchCube(XRuntime &rt, const std::string &variant, const XTenso
     // That header is device-only (it pulls kernel_operator.h and uses namespace AscendC), so the
     // host build keeps its own copy rather than including it.
     constexpr uint64_t PINGPONG_BUF_NUM = 2;
-    // L0/L1 budget (derived from Matmul::Init for Matmul<half,float,half>;
-    // cube_mmad_body passes the bench k0 to Matmul::Init unchanged as its k0
-    // and runs the GEMM with the same k0 (kLoop=1, a single Mmad), so the
-    // budget formulas below are all in terms of the bench k0):
-    //   L0A = 2 bufs * m0*k0*dtypeSize,  L0B = 2 bufs * n0*k0*dtypeSize,
-    //   each <= 64KB
-    //   L0C = m0*n0*sizeof(fp32/int32 accumulate) <= 64KB
-    //   L1  = 2 bufs * (m0*k8TileSize + n0*k4TileSize)*dtypeSize
-    //       = (8*m0 + 4*n0)*k0*dtypeSize*2 <= 512KB
+    // L0/L1 budget (from Matmul::Init; the bench k0 IS Matmul's k0 with kLoop=1, so the
+    // formulas are in bench k0): L0A/L0B = 2 bufs * {m,n}0*k0*dtypeSize <= 64KB each;
+    // L0C = m0*n0*4 (fp32/int32 accumulate) <= 64KB; L1 = (8*m0 + 4*n0)*k0*dtypeSize*2 <= 512KB.
     uint64_t l0a = m0 * k0 * dtypeSize * PINGPONG_BUF_NUM;
     uint64_t l0b = n0 * k0 * dtypeSize * PINGPONG_BUF_NUM;
     uint64_t l0c = m0 * n0 * 4;  // sizeof(float) or sizeof(int32_t) for the accumulate buffer
@@ -4829,10 +4688,9 @@ void XliteOpRecurrentGatedDeltaRuleKdaPrefillPaged(XRuntime &rt, XTensor &query,
            state.dtype == FP32 ? 1u : 0u, scale, lowerBound, normEps, starts.ptr, initial.ptr,
            tableRowStride, tableColumns, tokens);
 }
-// HcMeanCollapse: y[m,hidden] = (1/hcMult) * Σ_{h} x[m, h*hidden + j]. Weight-free mean over
-// the hcMult MHC streams (GLM-5.3 head has no hc_head param). invHcMult is host-computed and
-// passed as float (CCE forbids uint->float cast inside aicore). Accumulation is fp32 inside the
-// kernel (mirrors PyTorch bf16 .mean() upcast), so only bf16/f16 hidden-state dtypes are wired.
+// HcMeanCollapse: y[m,hidden] = (1/hcMult) * Σ_{h} x[m, h*hidden + j]. invHcMult is
+// host-computed and passed as float (CCE forbids uint->float cast inside aicore); accumulation
+// is fp32 (mirrors PyTorch bf16 .mean() upcast), so only bf16/f16 hidden-state dtypes are wired.
 void XliteOpHcMeanCollapse(XRuntime &rt, XTensor &input, XTensor &output, uint32_t m,
                            uint32_t hcMult, uint32_t hidden)
 {
@@ -4981,8 +4839,8 @@ void XliteOpEngramGate(XRuntime &rt, XTensor &hidden, XTensor &hiddenResidual, X
         return;
     }
     // hidden/out: [T, HC, DIM] bf16; kv: [T, (HC+1)*DIM] bf16; qw/kw: [HC, DIM] bf16;
-    // mask: [T] int32. hiddenResidual: same shape as hidden, or empty (ptr==nullptr)
-    // to alias hidden (unrotated path). All bf16 except mask — V4.1 is a bf16 w8a8 model.
+    // mask: [T] int32. hiddenResidual: same shape as hidden, or empty (ptr==nullptr) to
+    // alias hidden (unrotated path).
     if (hidden.shape.size() != 3 || out.shape.size() != 3 || kv.shape.size() != 2) {
         throw std::runtime_error(std::string(__func__) + ": hidden/out must be 3D, kv 2D");
     }
@@ -5015,10 +4873,9 @@ void XliteOpEngramGate(XRuntime &rt, XTensor &hidden, XTensor &hiddenResidual, X
                                      ": hiddenResidual must match hidden shape/dtype");
         }
     }
-    // The kernel converts in 64-element vector repeats (VECTOR_MAX_NUM_OF_FP32) with
-    // no tail handling and loads each DIM row whole into UB. Mirror the kernel's UB
-    // budget so a non-aligned or oversized dim is diagnosed here instead of corrupting
-    // UB (same pattern as HcMeanCollapse).
+    // The kernel converts in 64-element vector repeats with no tail handling and loads each
+    // DIM row whole into UB. Mirror the kernel's UB budget so a non-aligned or oversized dim
+    // is diagnosed here instead of corrupting UB.
     if (dim % 64 != 0) {
         throw std::runtime_error(std::string(__func__) + ": dim must be a multiple of 64, got " +
                                  std::to_string(dim));

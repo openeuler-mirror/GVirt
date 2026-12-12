@@ -1,13 +1,12 @@
 #!/bin/bash
-# xlite × vllm-ascend 全量特性交互验证 batch runner
-# 顺序: 先 decode-only, 后 full_mode; 特性按分组顺序
-# 每个用例: 启动服务→多场景测试→校验→停服, 由 feat_verify.py 完成
-# 进度写入 feat_verify_batch_progress.txt, 便于中断后跳过已完成项
+# xlite × vllm-ascend feature-interaction batch runner (decode-only group first).
+# Each case: launch → scenarios → verify → stop, driven by feat_verify.py; progress
+# goes to feat_verify_batch_progress.txt so an interrupted run can skip done cases.
 
 set -u
 cd "$(dirname "$0")"
 PROGRESS="feat_verify_batch_progress.txt"
-: > "$PROGRESS"  # 清空进度(新一轮全量)
+: > "$PROGRESS"  # A fresh full pass clears old progress.
 
 PORT=8055
 TP=16
@@ -16,8 +15,7 @@ SEQS=32
 MLEN=20480
 STARTUP_TO=1200
 
-# 待执行用例列表: feature xlite_mode  (顺序即执行顺序)
-# decode-only 组(先)
+# feature xlite_mode pairs, in execution order; decode-only group runs first.
 RUN_LIST=(
   "baseline xlite_decode_only"
   "apc xlite_decode_only"
@@ -53,7 +51,7 @@ RUN_LIST=(
   "speculative_dflash xlite_decode_only"
   "disaggregated_prefill xlite_decode_only"
   "multimodal xlite_decode_only"
-  # full_mode 组(后)
+  # full_mode group.
   "baseline xlite_full_mode"
   "apc xlite_full_mode"
   "async_scheduling xlite_full_mode"
@@ -99,18 +97,18 @@ for entry in "${RUN_LIST[@]}"; do
   echo "================================================================" | tee -a "$PROGRESS"
   echo "[$(date '+%m-%d %H:%M:%S')] 用例 $i/$total: $feat × $mode" | tee -a "$PROGRESS"
   echo "================================================================" | tee -a "$PROGRESS"
-  # 跳过已完成用例(结果表中已存在该 特性×模式 行则跳过)
+  # Skip finished cases (log dir exists).
   mode_cn="decode-only"
   [[ "$mode" == "xlite_full_mode" ]] && mode_cn="full_mode"
   if ls -d feat_verify_logs/${feat}_${mode}_${PORT} >/dev/null 2>&1; then
     echo "[$(date '+%m-%d %H:%M:%S')] 用例 $i/$total 跳过(已完成): $feat × $mode" | tee -a "$PROGRESS"
     continue
   fi
-  # 确保无残留进程
+  # No leftover server processes.
   pkill -9 -f 'vllm.entrypoints' 2>/dev/null || true
   pkill -9 -f 'vllm_ascend' 2>/dev/null || true
   sleep 5
-  # dp×full_mode 显存紧张, 降 max_model_len
+  # dp×full_mode is HBM-tight; lower max_model_len.
   cur_mlen=$MLEN
   if [[ "$feat" == "dp" && "$mode" == "xlite_full_mode" ]]; then
     cur_mlen=16384

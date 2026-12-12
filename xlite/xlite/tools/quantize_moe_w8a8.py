@@ -174,7 +174,6 @@ def main():
             print(f"[quantized] {shard_name} ({len(stats)} expert tensors so far)")
         del tensors, out_tensors
 
-    # ---- report ----
     total = sum(n for _, n, _ in stats)
     mean_rel = sum(e * n for _, n, e in stats) / total
     worst = sorted(stats, key=lambda s: -s[2])[:5]

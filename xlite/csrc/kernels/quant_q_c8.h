@@ -29,9 +29,8 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     SetAtomicNone();
     // The mask pair is required: ConvertInput (isSetMask=false) and the
     // ReduceMax tree helper issue bare vconv/vcmax that read the caller's
-    // global mask state; the other vector ops are Level-0 isSetMask=false
-    // calls reading the same register. Without these two lines the first
-    // ConvertInput would inherit an undefined mask.
+    // global mask state (the other ops are Level-0 calls reading the same
+    // register); without it the first ConvertInput inherits an undefined mask.
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
@@ -41,11 +40,9 @@ __aicore__ inline void quant_q_c8(GM_ADDR q, GM_ADDR headWeight, GM_ADDR q8, GM_
     float descale = rotateScale / float(127);
 
     // UB layout: byte offsets from 0, each segment advanced by its
-    // VECTOR_MAX_BYTESIZE-rounded size. The ping-pong slots are raw __ubuf__
-    // pointer arrays (a runtime-indexed LocalTensor array washes the tensor
-    // position) rebound at each use site via UbView (kernel_macro.h); the
-    // single segments bind constant positions through the (TPosition, addr,
-    // size) ctor.
+    // VECTOR_MAX_BYTESIZE-rounded size. Ping-pong slots are raw __ubuf__ arrays
+    // (a runtime-indexed LocalTensor array washes the position) rebound via
+    // UbView; single segments bind through the (TPosition, addr, size) ctor.
     uintptr_t off = 0;
     __ubuf__ dtype *qRowUb[2];
     qRowUb[0] = reinterpret_cast<__ubuf__ dtype *>(off);

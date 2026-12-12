@@ -31,17 +31,17 @@ MODELS = [
     pytest.param(160, 1, 1, 8, True, id="e160-g1-tg1-k8-bias"),
     pytest.param(256, 8, 4, 8, True, id="e256-g8-tg4-k8-bias"),
     pytest.param(256, 1, 1, 8, True, id="e256-g1-tg1-k8-bias"),
-    # GLM-4.7-Flash: 64 routed experts, no expert groups, top-4, sigmoid scoring and no
-    # e_score_correction_bias. Here nScores == 64 < 4 * SORT_BLOCK_SIZE, which used to underflow
-    # the merge-sort tail length and make vmrgsort4 read/write past its UB scratch buffers, and
-    # the missing bias made the kernel DMA from a null GM address.
+    # GLM-4.7-Flash: 64 routed experts, no expert groups, top-4, sigmoid scoring, no
+    # e_score_correction_bias. nScores == 64 < 4 * SORT_BLOCK_SIZE underflowed the
+    # merge-sort tail length (vmrgsort4 read/wrote past its UB scratch) and the missing
+    # bias made the kernel DMA from a null GM address.
     pytest.param(64, 1, 1, 4, True, id="e64-g1-tg1-k4-bias"),
     pytest.param(64, 1, 1, 4, False, id="e64-g1-tg1-k4-nobias"),
-    # 96 routed experts, nGroup=1: a non-64-multiple below 128. CalcGroupScores' vadd spans
-    # DIV_ROUND_UP(96, 64) = 2 repeats = 128 lanes and rewrites the [96,128) sort padding every
-    # token, so SelectTopK's PadScoresTail() must re-pin those lanes to FLOAT_MIN after the
-    # V-pipe writes (fenced with PIPE_ALL) or vmrgsort4 can merge garbage into the top-K. The
-    # int32 bitmap carrier supports non-64-multiple counts (unlike softmax_topk's int64 carrier).
+    # 96 routed experts, nGroup=1: a non-64-multiple below 128. CalcGroupScores' vadd
+    # spans DIV_ROUND_UP(96, 64) = 2 repeats = 128 lanes and rewrites the [96,128) sort
+    # padding every token, so PadScoresTail() must re-pin those lanes to FLOAT_MIN after
+    # the V-pipe writes (fenced with PIPE_ALL) or vmrgsort4 merges garbage into the
+    # top-K; the int32 bitmap carrier supports non-64-multiple counts (int64 does not).
     pytest.param(96, 1, 1, 8, True, id="e96-g1-tg1-k8-bias"),
 ]
 DTYPES = [torch.bfloat16, torch.float32]
@@ -62,11 +62,11 @@ def test_sigmoid_topk(runtime, dtype, n_routed_experts, n_group, topk_group, top
     xlite_weights_out = torch.empty(N_TOKENS, n_routed_experts, dtype=dtype)
 
     # The kernel converts bf16 scores to fp32 (vconv_bf162f32) and computes the whole
-    # sigmoid / bias-add / select / normalize chain in fp32, only rounding to bf16 on the
-    # way out (vconv_f322bf16r). Computing the reference sigmoid in bf16 instead introduces
-    # a ~1 ULP (0.004 near 0.5) systematic offset, which is enough to flip the ranking of
-    # two experts sitting on the topK boundary -- a spurious mismatch that shows up only for
-    # bf16 and only on some random draws. Match the kernel: fp32 throughout, cast at the end.
+    # sigmoid / bias-add / select / normalize chain in fp32, rounding to bf16 only on the
+    # way out. A bf16 reference sigmoid introduces a ~1 ULP (0.004 near 0.5) systematic
+    # offset, enough to flip the ranking of two experts on the topK boundary — a spurious
+    # mismatch that shows up only for bf16 and only on some draws. Match the kernel: fp32
+    # throughout, cast at the end.
     scores_sigmoid = scores.float().sigmoid()
     standard_sigmoid = (scores_sigmoid + bias) if has_bias else scores_sigmoid
     group_scores = standard_sigmoid.view(-1, n_group, n_routed_experts // n_group).topk(2, dim=-1)[0].sum(dim=-1)

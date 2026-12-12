@@ -146,9 +146,8 @@ src = torch.arange(48, dtype=torch.float32, device="npu:0").reshape(6, 8)
 check_contiguous_guard(src[::2], "pitched all_reduce input")
 check_contiguous_guard(torch.randn(4, 8, dtype=torch.float32, device="npu:0").t(), "transposed all_reduce input")
 
-# The matmul binding rejects a pitched input at the bridge as well; it previously kept
-# the pitched stride at wrap time and only rejected the tensor later, inside the op, at
-# the layout-restricted View guard.
+# The matmul binding rejects a pitched input at the bridge as well, before the
+# op's layout-restricted View guard ever sees it.
 x = torch.arange(48, device="npu:0").to(torch.int32).reshape(6, 8)[::2]
 y = torch.arange(64, device="npu:0").to(torch.int32).reshape(8, 8)
 z = torch.empty(3, 8, dtype=torch.int32, device="npu:0")

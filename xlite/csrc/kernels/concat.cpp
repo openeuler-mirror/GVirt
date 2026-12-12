@@ -10,18 +10,11 @@
 #define XLITE_CONCAT_SPLIT_MAX_INPUTS 8
 #endif
 
-// Unified concat kernel (the mirror of split_kernel): inputs are nInputs
-// tensors each [numPackets, sizes[i]] (row-major, sizes[i] = per-row bytes),
-// out is [numPackets, totalSize] with totalSize = sum(sizes). For each output
-// row (packet) pkt and input i: out[pkt, inOff[i] : inOff[i]+sizes[i]] =
-// inputs[i][pkt, :]. We walk the flat output range and, per sub-segment,
-// decompose the output offset into (pkt, inPkt), find the covering input, and
-// read that input's strided row bytes.
-//
-// Flat concat is the degenerate numPackets=1 case: pkt is always 0 and
-// totalBytes == totalSize, so the source offset reduces to the flat inOff.
-// The plain `concat` entry below just forwards numPackets=1. Single kernel
-// launch replaces the per-row memcpy storm in XliteOpConcatCol.
+// Unified concat kernel (mirror of split_kernel): inputs are nInputs tensors each
+// [numPackets, sizes[i]] (row-major, sizes[i] = per-row bytes), out is [numPackets, sum(sizes)]:
+// for each row pkt and input i, out[pkt, inOff[i]:inOff[i]+sizes[i]] = inputs[i][pkt, :]. Walk
+// the flat output range, decompose each sub-segment offset into (pkt, inPkt), find the covering
+// input, and read its strided row bytes. Flat concat is the degenerate numPackets=1 case.
 __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_ADDR in2,
                                      GM_ADDR in3, GM_ADDR in4, GM_ADDR in5, GM_ADDR in6,
                                      GM_ADDR in7, uint64_t s0, uint64_t s1, uint64_t s2,
@@ -54,13 +47,10 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
         inOff[i] = inOff[i - 1] + sizes[i - 1];
     }
 
-    // Ping-pong UB staging: two halves. Each sub-segment is read into one half
-    // at UB offset 0 (MTE2 writes UB destinations block-aligned, MTE3 reads UB
-    // sources block-aligned, so each segment must start at offset 0 of its
-    // half), then written out while the next segment is read into the other
-    // half. The halves stay raw __ubuf__ pointers (a6d49217 form) with the
-    // tensor view bound at each use site (UbView) so the position stays
-    // compile-time.
+    // Ping-pong UB staging, two halves: MTE2 writes UB destinations block-aligned and MTE3
+    // reads UB sources block-aligned, so each sub-segment must start at offset 0 of its
+    // half — read a segment, write it out while the next loads into the other half. The
+    // halves stay raw __ubuf__ pointers; views bind at each use site (UbView, compile-time).
     constexpr uint32_t PINGPONG = 2;
     uint32_t halfBuf = UB_SIZE / PINGPONG;
     uint32_t segBufSize = halfBuf;  // max bytes per sub-segment
@@ -73,10 +63,9 @@ __aicore__ inline void concat_kernel(GM_ADDR out, GM_ADDR in0, GM_ADDR in1, GM_A
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
-    // Walk the flat output range [0, totalBytes) in sub-segments, each <=
-    // segBufSize and cut on input boundaries. Block-stride so all blocks share
-    // the work. Sub-segment i is read into dataBuf[i%2]; the previous sub-segment
-    // is written out from dataBuf[(i-1)%2] concurrently.
+    // Walk the flat output range [0, totalBytes) in sub-segments, each <= segBufSize and cut
+    // on input boundaries; block-stride so all blocks share the work. Sub-segment i is read
+    // into dataBuf[i%2] while the previous is written out from dataBuf[(i-1)%2].
     uint32_t curr = 0;
     bool hasPending = false;
     uint64_t pendDstOff = 0;  // flat output offset of the sub-segment awaiting write

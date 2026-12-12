@@ -89,8 +89,8 @@ def make_pitched_indexer(dtype):
 def torch_ref_a(tail0, data):
     # Reference = the production CANN path semantics (indexer_kpool.py
     # _forward_cann): the tail pool is the runner's paged view
-    # [blocks, cap, 2*head_dim] fp32, each row holding one pool slot's
-    # [k | gate] pair, read/written row-major.
+    # [blocks, cap, 2*head_dim] fp32, each row one pool slot's [k | gate] pair,
+    # read/written row-major.
     q_ends = data.query_start_loc.tolist()
     tail_new = tail0.clone()
     comp = {}

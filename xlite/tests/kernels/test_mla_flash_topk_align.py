@@ -202,11 +202,9 @@ def run_case(
     qr_xlite = torch.empty(total_query_len, N_HEADS, ROPE, dtype=DTYPE)
     wukT_xlite = wkvb[:, :NOPE].reshape(N_HEADS, NOPE, KV_LORA).contiguous()
     wuv_xlite = wkvb[:, -V_DIM:].transpose(1, 2).contiguous()
-    # Cast the 3-D (h, t, d) view, not a 2-D (h*t, d) reshape: 3-D is the
-    # per-head FRACTAL_NZ contract einsum's per-head RebindGm addresses (see
-    # test_mla.py). nd2nz_or_skip skips on containers without a working cast
-    # instead of crashing (matrix_nd2nz now fails loud on the silent no-op
-    # shape) or faking ND coverage while WEIGHT_NZ says True.
+    # Cast the 3-D (h, t, d) view, not a 2-D reshape: 3-D is the per-head FRACTAL_NZ
+    # contract einsum's per-head RebindGm addresses (see test_mla.py). nd2nz_or_skip
+    # skips instead of crashing or faking ND coverage while WEIGHT_NZ says True.
     wukT_xlite = nd2nz_or_skip(wukT_xlite, f"{name} wukT")
     if wukT_xlite is None:
         pytest.skip("FRACTAL_NZ cast unavailable (wukT)")
@@ -262,9 +260,8 @@ def run_case(
         valid = sample_indices >= 0
         rows = torch.arange(qlen).unsqueeze(1).expand_as(sample_indices)
         hit[rows[valid], sample_indices[valid]] = True
-        # .to(DTYPE): without the legacy torch.set_default_dtype(DTYPE) the
-        # scalar-form where produces float32, which would promote the bf16
-        # scores and break the einsum dtype contract below
+        # .to(DTYPE): the scalar-form where produces float32, which would promote
+        # the bf16 scores and break the einsum dtype contract below
         index_mask = torch.where(hit, 0.0, float("-inf")).to(DTYPE).unsqueeze(0)
 
         cols = torch.arange(total_len).unsqueeze(0)
@@ -339,9 +336,8 @@ def run_case(
         raise AssertionError("\n".join(msg))
 
 
-# The legacy script ran one work case per process: an aicore exception can
-# poison the device for subsequent cases. Under pytest all cases share one
-# process, so a device-level crash aborts the run rather than failing one case.
+# All cases share one pytest process: a device-level aicore exception poisons the
+# device and aborts the run rather than failing one case.
 @pytest.mark.parametrize("top_k,topk_stride", TOPK_CASES)
 @pytest.mark.parametrize("work", WORKS, ids=[w[0] for w in WORKS])
 def test_mla_flash_topk_align(runtime_large, work, top_k, topk_stride):

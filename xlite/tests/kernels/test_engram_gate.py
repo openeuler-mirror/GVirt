@@ -34,10 +34,9 @@ from xlite._C import engram_gate
 
 MASKS = ["all", "partial", "none"]
 
-# V4.1 topology: HC = 4, DIM = 5120 (hidden_size, from the Flash-1017-w8a8
-# checkpoint config). The kernel loads the row whole (no tiling). Cover
-# decode (T = 1), prefill (T = 8, 41), and a small DIM = 128 for reduce sanity.
-# bf16 only -- V4.1 is a w8a8 bf16 model (no fp16 variant).
+# V4.1 topology: HC = 4, DIM = 5120 (Flash-1017-w8a8 checkpoint); the kernel loads
+# the row whole (no tiling). Cover decode (T=1), prefill (T=8/41), and a small
+# DIM=128 for reduce sanity. bf16 only -- V4.1 is a w8a8 bf16 model.
 UNROTATED_CASES = [
     pytest.param(1, 4, 128, id="T1-HC4-D128"),
     pytest.param(8, 4, 128, id="T8-HC4-D128"),
@@ -247,10 +246,9 @@ def test_rotated(runtime, num_tokens, hc_mult, dim, mask_mode):
     run_test_rotated(runtime, num_tokens, hc_mult, dim, torch.bfloat16, msg, mask_mode=mask_mode)
 
 
-# Negative cases: pin the host-side guards (dim % 64, UB budget,
-# hiddenResidual shape/dtype). Removing any guard without a matching
-# expect-throw here would silently re-open the kernel to UB corruption /
-# OOB reads on bad input.
+# Negative cases: pin the host-side guards (dim % 64, UB budget, hiddenResidual
+# shape/dtype). Removing any guard without a matching expect-throw here would
+# silently re-open the kernel to UB corruption / OOB reads.
 NEGATIVE_CASES = [
     # dim not a multiple of 64.
     pytest.param("dim must be a multiple of 64", 100, None, id="dim-not-multiple-64"),

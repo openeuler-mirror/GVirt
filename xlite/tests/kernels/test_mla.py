@@ -21,13 +21,11 @@ reference implementation. The standard loop computes:
   einsum — takes qWithQr + qr + wuk_t + wuv, output is the projected tensor
   (v_head_dim), compared against `output`.
 
-`pe_cache` here is the RoPE'd key slice (shape (batch, max_seq, rope_head_dim))
-— historically named `v_cache`; semantically identical to the mla_v2 op's
-`pe_cache`.
+`pe_cache` here is the RoPE'd key slice (shape (batch, max_seq, rope_head_dim)),
+semantically identical to the mla_v2 op's `pe_cache`.
 
 Collected by the default pytest run; also directly executable:
-``python tests/kernels/test_mla.py``. The legacy ``--dsa-cp`` switch is now the
-separately parametrized ``test_dsa_cp_gather_mla``.
+``python tests/kernels/test_mla.py``.
 """
 
 import math
@@ -56,15 +54,12 @@ MODELS = [
     ("base", 1, 64, 128, 128, 16, torch.bfloat16),
     ("deepseek_v3", 16, 64, 128, 128, 512, torch.bfloat16),
     ("glm5", 8, 64, 192, 256, 512, torch.bfloat16),
-    # GLM-5.3-Flash NoPE sparse MLA: no rope plane at all (rope_head_dim=0,
-    # empty pe slot) — previously only covered via the glm5_next reference model.
+    # GLM-5.3-Flash NoPE sparse MLA: no rope plane at all (rope_head_dim=0, empty pe slot).
     ("glm5flash_nope", 8, 0, 192, 256, 512, torch.bfloat16),
 ]
 
-# work configurations: batch_size, cached_lens, query_lens, [pitched]
-# pitched=True allocates the paged caches as buf[::2] views so each physical
-# block's dim-0 stride is double the contiguous pitch — exercises the
-# stride-aware block addressing in mla_v2 / flash_mla_v2 / gather.
+# work configurations: batch, cached_lens, query_lens, [pitched].
+# pitched=True: caches as buf[::2] views (double dim-0 stride) — exercises stride-aware addressing.
 WORK = [
     (1, [0], [1]),
     (1, [0], [30]),
@@ -101,9 +96,7 @@ WORK = [
 
 
 def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE: int) -> int:
-    """
-    计算 (query_lens[i] + cached_lens[i]) 列表中最大元素，向上整除 BLOCK_SIZE 后的块数。
-    """
+    """Number of BLOCK_SIZE blocks covering max(query_lens[i] + cached_lens[i])."""
     query_lens = list(query_lens)
     cached_lens = list(cached_lens)
     max_sum = max(a + b for a, b in zip(query_lens, cached_lens))
@@ -111,7 +104,6 @@ def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE
 
 
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    # normalize over the last dimension by root-mean-square
     rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
     return x / rms
 
@@ -268,15 +260,9 @@ def check_mla(
     k_cache = rms_norm_last_dim(k_cache)
     pe_cache = torch.randn(batch, max_seq_len, rope_head_dim, dtype=test_dtype)
     pe_cache = rms_norm_last_dim(pe_cache)
-    # WUK must stay zero-mean (fan-in scaled); WUV stays positive so
-    # outputs stay away from zero and rtol remains meaningful. With
-    # WUK also clamped positive, every key points into the positive
-    # orthant and the qk logits share a huge constant offset (~4e3):
-    # the bf16 ulp there (~2.3 after scale, larger than the whole
-    # top-score spread) lets the reference's separate bf16 roundings
-    # of qkc/qkr flip softmax ties against the kernel's single fused
-    # dot, breaking the rtol check on near-tie rows. Zero-mean WUK
-    # keeps the scaled logits ~N(0, 1.7).
+    # WUK stays zero-mean (fan-in scaled): positive-clamped WUK gives all keys a huge offset
+    # whose bf16 ulp (~2.3 after scale, bigger than the top-score spread) flips softmax ties
+    # against the kernel's fused dot; WUV stays positive so rtol stays meaningful.
     wuk = torch.randn(n_heads, nope_head_dim, kv_lora_rank, dtype=test_dtype) / math.sqrt(nope_head_dim)
     wuv = torch.randn(n_heads, v_head_dim, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
     wkvb = torch.cat([wuk, wuv], dim=1).reshape(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank)
@@ -286,7 +272,7 @@ def check_mla(
     for i in range(batch):
         query_len = query_len_list[i]
         cached_len = cached_lens_list[i]
-        # 生成目标掩码：当列索引 >= cached_len + 行索引 时为 -inf，其余为 0
+        # causal mask: -inf where col >= cached_len + row, else 0
         cols = torch.arange(query_len + cached_len).unsqueeze(0)
         rows = torch.arange(query_len).unsqueeze(1)
         mask = torch.where(cols > cached_len + rows, float("-inf"), 0.0).to(test_dtype)
@@ -315,35 +301,23 @@ def check_mla(
     # empty topk_indices placeholder for the top_k=0 path
     topk_indices_empty = torch.zeros(0, dtype=torch.int32)
 
-    # mla_v2 now runs wuk einsum + mla_v2 + wuv einsum in one call;
-    # prepare split wukT / wuv weights + separate v2 output buffers.
-    # wukT shape: (n_heads, nope_head_dim, kv_lora_rank)
-    # wuv  shape: (n_heads, kv_lora_rank, v_head_dim)  — htd layout for einsum
+    # mla_v2 runs wuk einsum + attention + wuv einsum in one call; split weights:
+    # wukT (n_heads, nope_head_dim, kv_lora_rank), wuv (n_heads, kv_lora_rank, v_head_dim).
     wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
     wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
-    # post !703 the kernels detect NZ solely by the format tag; when
-    # the cast silently no-ops, every mla_v2 call below would fake ND
-    # coverage, so skip instead of running green without NZ coverage.
-    # Cast the 3-D (h, t, d) view, NOT a 2-D (h*t, d) reshape: a 3-D cast
-    # yields per-head FRACTAL_NZ fractals concatenated in head order, which is
-    # exactly what einsum's per-head RebindGm (byte offset hIdx * t * d *
-    # sizeof) addresses. The 2-D whole-matrix cast produces a single
-    # column-block-major fractal that only coincides with the per-head layout
-    # when n_heads == 1 (verified: 3-D cast nd-vs-nz max_abs 0.0 vs 39.9 for
-    # 2-D, all four mla_v2 modes).
+    # Cast the 3-D (h,t,d) view, not a 2-D reshape: only 3-D yields per-head NZ fractals in
+    # head order (einsum's per-head RebindGm; 2-D matches only n_heads == 1). If the NZ tag
+    # is unavailable, skip — the kernels detect NZ solely by the format tag.
     wukT_xlite = nd2nz_or_skip(wukT_xlite, f"mla_v2 {label} wukT")
     if wukT_xlite is None:
         pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
-    # second weight only attempted when the first landed: at most
-    # one skip reason per case (same and-shortcut as before); same 3-D cast
+    # second weight only attempted when the first landed (at most one skip reason per case)
     wuv_xlite = nd2nz_or_skip(wuv_xlite, f"mla_v2 {label} wuv")
     if wuv_xlite is None:
         pytest.skip("FRACTAL_NZ tag unavailable (wuv)")
     output_xlite_v2 = torch.zeros(total_query_len, n_heads, v_head_dim, dtype=test_dtype)
 
-    # standard MLA forward: process each sample with its own query_len and cached_len
-    # produces output_standard (with WUV projection).
-    # q_absorb_list is reused as mla_v2 kernel input to avoid recomputing the absorb einsum.
+    # standard MLA forward; q_absorb_list is reused as mla_v2 kernel input (no recomputed einsum).
     outputs = []
     q_absorb_list = []
     qkc_list = []
@@ -353,35 +327,29 @@ def check_mla(
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # slice this sample's flat qWithQr from concatenated qWithQr_standard
         qWithQr_chunk = qWithQr_standard[offset : offset + qlen].unsqueeze(0)
         offset += qlen
 
-        # split into nope and rope parts
         q_nope, q_rope = qWithQr_chunk.split([nope_head_dim, rope_head_dim], dim=-1)
 
-        # q_absorb = q_nope @ WUK[:, :nope_head_dim]
         q_absorb = torch.einsum("bshd,hdc->bshc", q_nope, wkvb[:, :nope_head_dim])
         q_absorb_list.append(q_absorb.squeeze(0))
 
         qkc = torch.einsum("bshc,btc->bsht", q_absorb, k_cache[i : i + 1, : clen + qlen])
         qkc_list.append(qkc)
 
-        # compute QR * KR (KR is pe_cache, the RoPE'd key slice)
+        # KR is pe_cache (the RoPE'd key slice)
         qkr = torch.einsum("bshr,btr->bsht", q_rope, pe_cache[i : i + 1, : clen + qlen])
         qkr_list.append(qkr)
 
-        # combine scores
         scores = qkc + qkr
         scores = scores * scale
 
-        # add per-sample mask if present
         if masks is not None:
             scores = scores + masks[i].unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
 
         scores = torch.softmax(scores, dim=-1)
 
-        # output = o_absorb @ WUV — for mla comparison
         o_absorb = torch.einsum("bsht,btc->bshc", scores, k_cache[i : i + 1, : clen + qlen])
         x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
         outputs.append(x.squeeze(0))
@@ -403,7 +371,6 @@ def check_mla(
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # extract this sample's k/pe
         current_k = k_cache[i : i + 1, : qlen + clen]
         current_pe = pe_cache[i : i + 1, : qlen + clen]
 
@@ -458,81 +425,63 @@ def check_mla(
         output_xlite_v2, output_standard, atol=1e-5, rtol=5e-02, msg=f"mla_v2 dense standard: {label}"
     )
 
-    # Test MLA with topkIndices: verify that MLA with topkIndices produces the same output
-    # as standard MLA with -inf mask applied before softmax
-    # The sparse topkIndices path needs flash attention for long sequences
-    # (the non-flash mla_v2 kernel rejects topK > 0 when max_seq_len >
-    # MAX_SOFTMAX_PINGPONG_LEN); the dense path is independent of flash and
-    # has no sequence-length limit, so it always runs for decode cases.
+    # topkIndices must match the -inf-mask-before-softmax standard. The sparse path
+    # needs flash for long sequences (non-flash rejects topK > 0 when max_seq_len >
+    # MAX_SOFTMAX_PINGPONG_LEN); the dense path has no length limit.
     run_sparse_topk = enable_flash or max_seq_len <= MAX_SOFTMAX_PINGPONG_LEN
     if not run_sparse_topk:
         pytest.skip(f"non-flash kernel rejects topk > 0 when max_seq_len > {MAX_SOFTMAX_PINGPONG_LEN}: {label}")
 
-    # Generate random topk_indices for each sample in the batch
-    # This simulates the indexer output that selects top-k positions
-    # topk_indices is a flattened tensor of shape (total_query_len, topk)
+    # random topk_indices per query, simulating the indexer's top-k selection
     topk_indices_list = []
     for i in range(batch):
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
-        # For each query position, generate topk indices
-        # Each query position q_idx can only attend to positions in [0, clen + q_idx]
-        # due to causal mask constraint
+        # each q_idx attends only to [0, clen + q_idx] (causal)
         for q_idx in range(qlen):
-            valid_len = clen + q_idx + 1  # +1 because q_idx can attend to itself
+            valid_len = clen + q_idx + 1  # +1: q_idx attends to itself
             perm = torch.randperm(valid_len)
             if valid_len < topk:
-                # pad with -1 (the kernel's topk padding contract); padding
-                # with valid_len is out of range for the last query token
-                # (valid_len == total_len) and non-causal otherwise
+                # pad with -1 (kernel's topk padding contract): padding with valid_len
+                # would be out of range for the last token and non-causal otherwise
                 pad = perm.new_full((topk - valid_len,), -1)
                 perm = torch.cat([perm, pad])
             else:
                 perm = perm[:topk]
             topk_indices_list.append(perm)
 
-    # Concatenate topk_indices into a flattened tensor
-    # Shape: (total_query_len, topk)
     topk_indices_tensor = torch.stack(topk_indices_list)  # (total_query_len, topk)
     topk_indices_tensor, _ = torch.sort(topk_indices_tensor, dim=-1)
     topk_indices_tensor = topk_indices_tensor.to(dtype=torch.int32)
 
-    # Standard MLA with topk mask: apply -inf mask before softmax
-    # Produces output_standard_with_topk.
     outputs_with_topk = []
     indices_offset = 0
     for i in range(batch):
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # 复用第一个循环里已算好的 qkc/qkr（按 batch 索引）
+        # reuse qkc/qkr computed in the first loop (indexed by batch)
         qkc = qkc_list[i]
         qkr = qkr_list[i]
         scores = qkc + qkr
         scores = scores * scale
 
-        # Apply topk mask: -inf for positions not in topk_indices, 0 for topk positions
         total_len = clen + qlen
-        # Get indices for this sample: stack indices for all query positions in this sample
         sample_indices = torch.stack(topk_indices_list[indices_offset : indices_offset + qlen])  # (qlen, topk)
         indices_offset += qlen
 
-        # scores shape (1, qlen, heads, total_len), topk_indices shape (qlen, topk)
         index_mask = torch.full((1, qlen, total_len), float("-inf"), dtype=test_dtype)
-        # unmask only real positions: -1 pads stay masked (kernel contract)
-        # and scatter_/indexing reject negative indices
+        # unmask only real positions: -1 pads stay masked (kernel contract; indexing rejects negatives)
         keep = sample_indices >= 0
         q_rows = torch.arange(qlen).unsqueeze(1).expand_as(sample_indices)
         index_mask[0, q_rows[keep], sample_indices[keep]] = 0
 
-        # add per-sample mask if present
         if masks is not None:
             scores = scores + masks[i].unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
 
-        scores = scores + index_mask.unsqueeze(2)  # Add mask to scores
+        scores = scores + index_mask.unsqueeze(2)
 
         scores = torch.softmax(scores, dim=-1)
-        # output = o_absorb @ WUV — for mla comparison
         o_absorb = torch.einsum("bsht,btc->bshc", scores, k_cache[i : i + 1, : clen + qlen])
         x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
         outputs_with_topk.append(x.squeeze(0))
@@ -578,12 +527,9 @@ def check_mla(
         msg=f"mla_v2 with topkIndices: {label}",
     )
 
-    # ----- xlite dense mode: gather the same topk_indices into a
-    # contiguous per-query-token dense cache, then run mla_v2 in dense
-    # mode on it. Supports decode (query_len == 1) and small prefill
-    # (query_len > 1); each query token owns its own dense cache row and
-    # its own topk_indices row (already generated above with the causal
-    # offset valid_len = clen + q_idx + 1).
+    # ----- xlite dense mode: gather the same topk_indices into a contiguous per-
+    # query-token dense cache; decode and small prefill only (each token owns its
+    # dense row and its topk_indices row, generated above with the causal offset). -----
     max_qlen = max(query_len_list)
     if max_qlen > MAX_DENSE_QUERY_LEN:
         # dense mode requires max query_len <= MAX_DENSE_QUERY_LEN; the sparse

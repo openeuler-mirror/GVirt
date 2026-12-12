@@ -49,11 +49,9 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     __gm__ int8_t *inputGm = (__gm__ int8_t *)input;
     __gm__ int8_t *outputGm = (__gm__ int8_t *)output;
 
-    // The offset tables keep raw __ubuf__ pointers for the scalar (S-pipe)
-    // reads/writes; the counts staging load keeps a LocalTensor at the same
-    // address, and the data ping-pong halves stay raw __ubuf__ pointers
-    // (a6d49217 form) with the tensor view pinned at each use site (UbView) so
-    // the position stays compile-time.
+    // The offset tables keep raw __ubuf__ pointers for the scalar (S-pipe) reads/writes;
+    // the counts staging load keeps a LocalTensor at the same address, and the data
+    // ping-pong halves stay raw pointers with views pinned at each use site (UbView).
     uint64_t off = 0;
     __ubuf__ int32_t *countsBuf = (__ubuf__ int32_t *)((uintptr_t)off);
     LocalTensor<int32_t> countsLocal(TPosition::VECCALC, (uint32_t)off,
@@ -106,12 +104,10 @@ __aicore__ inline void reorder_moe_kernel(GM_ADDR input, GM_ADDR output, GM_ADDR
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
-    // Copy engine, split.cpp protocol: sub-chunk k is loaded into dataBuf[k % 2]
-    // and stored one sub-chunk later from dataBuf[(k-1) % 2], so MTE2 (GM->UB)
-    // loads overlap MTE3 (UB->GM) stores. The store is deferred across pair
-    // boundaries too: input is only read and output only written (disjoint GM
-    // tensors), so ordering between a pair's load and an earlier pair's store
-    // is not a hazard — the event flags alone guard UB buffer reuse.
+    // Copy engine, split.cpp protocol: sub-chunk k loads into dataBuf[k % 2] and stores one
+    // sub-chunk later from dataBuf[(k-1) % 2], so MTE2 (GM->UB) loads overlap MTE3 (UB->GM)
+    // stores. The store defers across pair boundaries too: input and output are disjoint GM
+    // tensors, so the event flags alone guard UB buffer reuse.
     uint32_t curr = 0;
     bool hasPending = false;
     uint64_t pendDstOff = 0;

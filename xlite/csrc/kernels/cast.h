@@ -17,10 +17,9 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     uint32_t max_num = MAX_REPEAT_TIMES * VECTOR_MAX_BYTESIZE / sizeof(float);
-    // Two UB segments: t1 stages the source, t2 holds the converted result. The
-    // segments stay raw __ubuf__ pointers; each direction reinterprets them to its
-    // own dtype at the use sites and binds a constant-position view (kernel_macro.h
-    // UbView). The GM operands keep their raw __gm__ pointers with GmView addressing.
+    // Two UB segments: t1 stages the source, t2 holds the converted result;
+    // each direction reinterprets them to its own dtype and binds a
+    // constant-position view (UbView). GM operands keep raw __gm__ pointers.
     __ubuf__ uint8_t *t1 = reinterpret_cast<__ubuf__ uint8_t *>((uintptr_t)0);
     __ubuf__ uint8_t *t2 = reinterpret_cast<__ubuf__ uint8_t *>(
         (uintptr_t)(max_num *
@@ -38,11 +37,9 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
     for (uint32_t process = block_idx; process < process_num; process += uint32_t(block_num)) {
         uint32_t actual_len =
             length - process * tile_size >= tile_size ? tile_size : length - process * tile_size;
-        // The cast spans the full repeat envelope (cast_repeat x 64 fp32 lanes
-        // per 256B repeat), not the exact actual_len: the block-rounded GM store
-        // carries t2 tail lanes beyond actual_len out to GM, and those lanes must
-        // hold converted results of loaded data (the S4 regression case relies on
-        // this).
+        // The cast spans the full repeat envelope, not the exact actual_len:
+        // the block-rounded GM store carries t2 tail lanes beyond actual_len
+        // out to GM, and those lanes must hold converted results.
         uint32_t cast_repeat = DIV_ROUND_UP(actual_len * sizeof(float), VECTOR_MAX_BYTESIZE);
         // bf16 > fp32
         if ((std::is_same<SrcType, bfloat16_t>::value) && (std::is_same<TarType, float>::value)) {
@@ -56,8 +53,7 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
             // Level-0 isSetMask=false: reads the pinned full mask instead of
-            // the count form's per-call set_mask_count + set_vector_mask +
-            // full-mask restore.
+            // the count form's per-call mask dance.
             Cast<float, bfloat16_t, false>(
                 UbView(reinterpret_cast<__ubuf__ float *>(t2), max_num),
                 UbView(reinterpret_cast<__ubuf__ bfloat16_t *>(t1), max_num), RoundMode::CAST_NONE,
@@ -73,12 +69,11 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
 
-        // fp32 > bf16
-        // fp32->bf16 vconv over-reads UB past the GM->UB load; the garbage bf16 would reach
-        // GM whenever the load (ceil-to-8 fp32) is smaller than the block-aligned write
-        // (ceil-to-16 bf16) — i.e. actual_len mod 16 in (0,8]. Load the bf16-block-aligned fp32
-        // count so the garbage lands past the write boundary; a no-op (same block count) for
-        // actual_len mod 16 in (8,16] or ==0, keeping already-correct cases byte-identical.
+        // fp32 > bf16: the vconv over-reads UB past the GM->UB load; the garbage
+        // bf16 would reach GM whenever the load (ceil-to-8 fp32) is smaller than
+        // the block-aligned write (ceil-to-16 bf16), i.e. actual_len mod 16 in
+        // (0,8]. Load the bf16-block-aligned fp32 count so the garbage lands
+        // past the write boundary (no-op when already aligned).
         if ((std::is_same<SrcType, float>::value) && (std::is_same<TarType, bfloat16_t>::value)) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             DataCopy(

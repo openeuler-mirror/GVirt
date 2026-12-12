@@ -16,14 +16,14 @@ public:
     static constexpr uint32_t rope_dim = 64;
     static constexpr uint32_t rows = INDEXER_C8_TILE_ROWS / 2;
     static constexpr float quant_max = 127.0f;
-    // Raw __ubuf__ pointer members (the a6d49217 form): a LocalTensor member
-    // washes the position into a runtime load, which keeps the annotated
-    // wrappers' (DataCopy/Cast/Gather/CompareScalar) position dispatch alive
-    // and arms --cce-auto-sync around every call. Each consumer rebuilds a
-    // constant-position view at its use site (UbView, kernel_macro.h); norm.h's
-    // reduce_sum keeps its CCE __ubuf__* signature and consumes `tmp` directly.
-    // The dtype-twin faces (u32 over the fp32 windows, u8/u64 over `rounded`,
-    // u16 over the scale slots) are derived at their call sites.
+    // Raw __ubuf__ pointer members: a LocalTensor member washes the
+    // position into a runtime load, which keeps the annotated wrappers'
+    // (DataCopy/Cast/Gather/CompareScalar) position dispatch alive and
+    // arms --cce-auto-sync around every call. Each consumer rebuilds a
+    // constant-position view at its use site (UbView); norm.h's
+    // reduce_sum keeps its CCE __ubuf__* signature and consumes `tmp`
+    // directly. The dtype-twin faces (u32 over the fp32 windows, u8/u64
+    // over `rounded`) are derived at their call sites.
     __ubuf__ float *ub_weight;
     __ubuf__ float *ub_bias;
     __ubuf__ float *x;
@@ -147,8 +147,7 @@ public:
             PipeBarrier<PIPE_V>();
         }
         // The bit-decomposed Adds leave their sign window in the register; the
-        // full-window Level-0 calls below read the register, so restore the full
-        // window first (the CCE baseline pinned set_vector_mask(-1, -1) here).
+        // full-window Level-0 calls below read it, so restore full first.
         ResetMask();
         Muls<int32_t, false>(rowIdxI32Ub, roundedUb, int32_t(dim), fullMask, 1,
                              UnaryRepeatParams(1, 1, 8, 8));
@@ -173,9 +172,8 @@ public:
                  UnaryRepeatParams(1, 1, 8, 8));
             Adds(swapIdx, roundedUb, (int32_t(r * dim) - 1) * int32_t(sizeof(float)), oddMask, 1,
                  UnaryRepeatParams(1, 1, 8, 8));
-            // The odd-lane Adds leave the 0xAAAA window in the register; restore
-            // the full window for the next iteration's full-window Adds (CCE
-            // loop-end pin).
+            // The odd-lane Adds leave the 0xAAAA window; restore full for the
+            // next iteration's full-window Adds.
             ResetMask();
         }
         Duplicate<float, false>(ropeSignUb, 1.0f, fullMask, 1, 1, 8);
@@ -185,9 +183,7 @@ public:
         uint64_t ropeOddMask[2] = {0x5555555555555555, 0};
         Duplicate(ropeSignUb, -1.0f, ropeOddMask, 1, 1, 8);
         // Restore the full window: the odd-lane residue must not leak into the
-        // tile loop's isSetMask=false readers (the first Duplicate in
-        // prepare_tile, ConvertInput/ConvertOutput) — the count forms that
-        // used to wash it after this point are converted to Level-0.
+        // tile loop's isSetMask=false readers.
         ResetMask();
         // align_b32 form: byte-granular pad copy regardless of alignment
         // (blockLen/strides in bytes; the 4th DataCopyPadExtParams defaults to the
@@ -222,9 +218,8 @@ public:
         LocalTensor<uint32_t> tmpU32 = UbView((__ubuf__ uint32_t *)this->tmp, rows * dim);
         LocalTensor<uint32_t> rowIndicesUb = UbView(this->row_indices, VECTOR_MAX_NUM_OF_FP32);
         // Repeat envelopes: one repeat covers 64 fp32 lanes, so the Level-0
-        // repeats take repeat * lanes to keep the same lane coverage. The full
-        // envelope calls run isSetMask=false under the caller's pinned full
-        // register.
+        // repeats take repeat * lanes for the same coverage; the full-envelope
+        // calls run isSetMask=false under the caller's pinned full register.
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<float, false>(tmpUb, xUb, 1.0f / dim, fullMask, (uint8_t)(count * norm_repeat),
                            UnaryRepeatParams(1, 1, 8, 8));
@@ -239,10 +234,8 @@ public:
         // Raw UB deref: the V_S pair above orders the Gather result.
         __ubuf__ float *statsPtr = this->stats;
         // The count-form Gather leaves the [0, count) window in the register
-        // (its tail call programs the mask and never restores); the Level-2
-        // count forms this used to feed re-set their own masks, but the
-        // isSetMask=false calls below read the register — restore the full
-        // window first.
+        // (its tail call never restores); the isSetMask=false calls below read
+        // the register — restore the full window first.
         ResetMask();
         for (uint32_t r = 0; r < count; ++r) {
             Adds<float, false>(xUb[r * dim], xUb[r * dim], -statsPtr[r], fullMask,
@@ -283,11 +276,10 @@ public:
                                UnaryRepeatParams(1, 1, 8, 8));
         }
         PipeBarrier<PIPE_V>();
-        // Weight/bias affine: src1 broadcasts across repeats (src1RepStride=0) and
-        // the row-gapped strides (16 vs 8) cannot fold to a count -> Level-0 with
-        // positional strides under the full bit mask. isSetMask=false: the stats
-        // group's trailing ResetMask above re-pinned the full window, and the
-        // false Muls in between do not touch the register.
+        // Weight/bias affine: src1RepStride=0 broadcast and the row-gapped
+        // strides (16 vs 8) cannot fold to a count -> Level-0 positional
+        // strides under the full bit mask (the stats group's ResetMask above
+        // re-pinned it; the false Muls in between do not touch it).
         for (uint32_t half = 0; half < 2; ++half) {
             uint32_t off = half * VECTOR_MAX_NUM_OF_FP32;
             Mul<float, false>(xUb[off], xUb[off], weightUb[off], fullMask, (uint8_t)count,
@@ -335,10 +327,9 @@ public:
         Gather(sinU32, trigU32, sinIndicesUb, 0, fullMask, (uint8_t)trigRows, 8);
         Gather(otherU32, xU32, swapIndicesUb, 0, fullMask, (uint8_t)count, 8);
         PipeBarrier<PIPE_V>();
-        // Row-gapped strides (dstRep 8 vs src0Rep 16, half-row vs row) and the query
-        // broadcast (src1RepStride=0) cannot fold to a count -> Level-0 with
-        // positional strides. isSetMask=false: the full-mask Gathers above left
-        // the full window in the register, so no call re-emits it.
+        // Row-gapped strides (dstRep 8 vs src0Rep 16) and the query broadcast
+        // (src1RepStride=0) cannot fold to a count -> Level-0 positional
+        // strides; the full-mask Gathers above left the full window pinned.
         Mul<float, false>(tmpUb, xUb, cosUb, fullMask, (uint8_t)count,
                           BinaryRepeatParams(1, 1, 1, 8, 16, isKey ? 8 : 0));
         Mul<float, false>(otherUb, otherUb, sinUb, fullMask, (uint8_t)count,
@@ -399,11 +390,9 @@ public:
         Muls<float, false>(scaleUb, statsUb, 1.0f / quant_max, countMask, (uint8_t)1,
                            UnaryRepeatParams(1, 1, 8, 8));
 #if __NPU_ARCH__ != 3510
-        // No ResetMask here: the interim consumers (CompareScalar below is
-        // mask-agnostic, then scalar reads) never read the register, and the
-        // next window programmer overwrites it.
-        // CompareScalar (NE): the API mask argument is discarded by the impl
-        // (mask-agnostic bitmap), repeat/strides unchanged.
+        // No ResetMask here: CompareScalar below is mask-agnostic (its API mask
+        // argument is discarded, repeat/strides unchanged) and the interim
+        // scalar reads never touch the register; the next programmer overwrites.
         CompareScalar(roundedU8Ub, statsUb, 0.0f, CMPMODE::NE, (uint64_t)-1, 1,
                       UnaryRepeatParams(0, 1, 0, 8));
 #endif
@@ -508,8 +497,8 @@ __aicore__ inline void indexer_c8_prepare_tile(GM_ADDR kw, GM_ADDR freqs, GM_ADD
     if (count == 0) {
         return;
     }
-    // Raw __gm__ pointer address book, rebound via GmView at each use site (the
-    // a6d form; `prepared` already arrives as a raw pointer).
+    // Raw __gm__ pointer address book, rebound via GmView at each use site
+    // (`prepared` already arrives as a raw pointer).
     __gm__ bfloat16_t *kwGm = (__gm__ bfloat16_t *)kw;
     __gm__ bfloat16_t *qGm = (__gm__ bfloat16_t *)q;
     __gm__ float *freqsFp32Gm = (__gm__ float *)freqs;
@@ -623,10 +612,9 @@ __aicore__ inline void indexer_c8_store_tile(
         first = (task - keyTiles) % qChunks * INDEXER_C8_TILE_ROWS + rowOffset;
         count = first < heads ? MIN(ub.rows, heads - first) : 0;
     }
-    // Raw UB deref of the query path's position guard: the position row was
-    // loaded (MTE2) and fenced to S by prepare_tile's MTE2_S pair, and nothing
-    // has rewritten it since (the next prepare_tile for this slot runs after
-    // store_tile returns).
+    // Raw UB deref: the position row was loaded (MTE2) and fenced to S by
+    // prepare_tile's MTE2_S pair, and nothing has rewritten it since (the next
+    // prepare_tile for this slot runs after store_tile returns).
     __ubuf__ int64_t *posPtr = ub.position[curr];
     if (count == 0 ||
         (!isKey && (posPtr[0] < 0 || static_cast<uint64_t>(posPtr[0]) >= maxPosition))) {
@@ -642,12 +630,10 @@ __aicore__ inline void indexer_c8_store_tile(
     PipeBarrier<PIPE_V>();
     ub.Quantize(count);
     if (!isKey) {
-        // ConvertInput's Cast runs with isSetMask=false and reads the mask register:
-        // keep the raw SetMask(count) window for the conversion below. The three
-        // calls after it stay under the same [0, count) window (count <= 64: one
-        // repeat, low register) instead of re-running the count-mask dance; the
-        // trailing ResetMask restores the full window the next tile's
-        // ConvertInput reads.
+        // ConvertInput's Cast runs isSetMask=false and reads the register: keep
+        // the raw SetMask(count) window for the conversion below. The three
+        // calls after it stay under the same [0, count) window (one repeat, low
+        // register); the trailing ResetMask restores full for the next tile.
         SetMask(count);
         ConvertInput(UbView(ub.tmp, ub.rows * ub.dim), UbView(ub.head_weight[curr], ub.rows), 1);
         uint64_t countMask[2] = {((uint64_t)1 << count) - 1, 0};
@@ -726,12 +712,11 @@ __aicore__ inline void indexer_prepare_c8(GM_ADDR kw, GM_ADDR weight, GM_ADDR bi
                                           uint32_t maxPosition, uint32_t capacity, bool freqsFp32,
                                           bool isLong, float normEps)
 {
-    // block_idx/block_num stay raw CCE builtins: this is a MIX_AIC_1_2 kernel and
-    // the AscendC block-id API returns a subblock-flattened index on the AIV
-    // (get_block_idx() * get_subblockdim() + get_subblockid()) while the AIC sees the
-    // raw block id - the two sides disagree, the task/workspace/CrossCore* (ffts)
-    // choreography desynchronizes and the cross-core barrier deadlocks. They are only
-    // interchangeable when subblockdim == 1 (pure AIV kernels).
+    // block_idx/block_num stay raw CCE builtins: in a MIX_AIC_1_2 kernel the AscendC
+    // block-id API returns a subblock-flattened index on the AIV
+    // (get_block_idx()*get_subblockdim()+get_subblockid()) while the AIC sees the raw
+    // block id -- the sides disagree and the cross-core barrier deadlocks. Interchangeable
+    // only when subblockdim == 1 (pure AIV kernels).
     uint32_t keyTiles = DIV_ROUND_UP(tokens, INDEXER_C8_TILE_ROWS);
     uint32_t qChunks = DIV_ROUND_UP(heads, INDEXER_C8_TILE_ROWS);
     uint32_t tasks = keyTiles + (isLong ? tokens * qChunks : 0);

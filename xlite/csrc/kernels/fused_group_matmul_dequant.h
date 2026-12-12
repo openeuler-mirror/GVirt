@@ -13,12 +13,11 @@ using namespace AscendC;
 
 // Tile-walk code of this kernel: 0 = linear (carries the weight-strip L2
 // refetch penalty W); nonzero = blocked serpentine on both arms (>>8 = count,
-// &0xFF = direction 0 Zn / 1 Nz, odd blocks reversed). Global 0x601 (nz6):
-// removes W, neutral on W=0/small-m (max +0.10%), bitwise-safe (pure
-// bijection).
+// &0xFF = direction 0 Zn / 1 Nz, odd blocks reversed). Global 0x601 (nz6)
+// removes W, neutral on W=0/small-m (max +0.10%), bitwise-safe (pure bijection).
 #define FUSION_GROUP_MATMUL_DQ_LINEAR_SWIZZLE 0x601ULL
 
-// V2C backpressure batching, the !654 dense-side calibration: the AIVs ack
+// V2C backpressure batching, the dense-side calibration: the AIVs ack
 // every V2C_SYNC_INTERVAL tiles (flag 9 rides PIPE_MTE2 behind the batch's GM
 // loads) and the AIC waits on the ack every V2C_SYNC_INTERVAL tiles, one sync
 // period behind (FUSION_PIPELINE_DEPTH), so its C2V set stream stays within
@@ -42,8 +41,8 @@ using namespace AscendC;
 // dispatch permutation-quant hoist), so the AICs may start the matmul walk
 // immediately — the in-kernel hand-offs are the per-tile C2V flag the AIC
 // raises after each tile's CopyToGm for the paired AIVs to dequant, plus the
-// V2C backpressure ack (every V2C_SYNC_INTERVAL tiles) that caps how far the
-// AIC's C2V sets may run ahead of the AIVs' waits.
+// V2C backpressure ack (every V2C_SYNC_INTERVAL tiles) capping how far the
+// AIC's C2V sets may run ahead.
 template <typename Dtype, typename MatDtype, typename OutDtype>
 class FusedGroupMatmulDequant
 {
@@ -53,8 +52,7 @@ public:
     {
         // Both arms must walk the same grid: the CUBE branch resolves the
         // (uint64_t)-1 tiling sentinel and clamps n0<=256 under deqScale, the
-        // VEC branch consumes m0/n0 raw — the host must pass resolved values
-        // (XliteOpFusedGroupMatmulDeQuant fixes m0=128/n0=256).
+        // VEC branch consumes m0/n0 raw — the host passes resolved values.
         assert(m0 != (uint64_t)-1 && (!hasDeqScale || n0 <= 256));
         this->parentM0 = m0;
         this->aivN0 = n0;
@@ -84,8 +82,7 @@ public:
             while (w.NextTile()) {
                 // Backpressure: wait for the paired AIVs' ack every
                 // V2C_SYNC_INTERVAL tiles, one sync period behind, so the
-                // per-tile C2V sets cannot overrun the AIVs' waits on large
-                // walks (tile count spans experts; the counter never resets).
+                // per-tile C2V sets cannot overrun the AIVs' waits on large walks.
                 if (tilesProcessed % V2C_SYNC_INTERVAL == 0 &&
                     tilesProcessed >= FUSION_PIPELINE_DEPTH * V2C_SYNC_INTERVAL) {
                     WaitV2CFlag();

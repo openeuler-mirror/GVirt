@@ -9,7 +9,6 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 
-// #define XLITE_KERNEL_DEBUG
 #include "debug.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -32,10 +31,9 @@ public:
                                 uint32_t dim2)
     {
         SetAtomicNone();
-        // TransDataTo5HD lowers to the bare scatter_vnchwconv instruction
-        // (Level-0 form: the instruction takes no mask parameter and nothing in
-        // the call chain manages the mask), so it depends on the global mask
-        // state established here.
+        // TransDataTo5HD lowers to the bare scatter_vnchwconv instruction (no
+        // mask parameter, nothing in the chain manages the mask), so it depends
+        // on the global mask state established here.
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         this->input.SetGlobalBuffer((__gm__ half *)input);

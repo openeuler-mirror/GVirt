@@ -180,10 +180,9 @@ class DatasetSpec:
     row_filter: tuple[str, str]  # (dataset, metric) regexes selecting the summary rows to average
     metric_name: str  # metric label used in reports
     downloader: Callable[[Path, str], None]  # populates the dataset under ais_bench_dir
-    # accuracy judgment for the nightly report: `min_accuracy` is the absolute floor for the
-    # xlite backends, `gap_threshold` the max tolerated drop vs the aclgraph baseline (which
-    # itself is never threshold-checked). Floors sit well below typical published open-model
-    # scores — the nightly is a reference signal, and aclgraph is the real regression baseline.
+    # Accuracy judgment: `min_accuracy` is the absolute floor for xlite backends,
+    # `gap_threshold` the max drop vs the aclgraph baseline (never threshold-checked
+    # itself). Floors sit well below published scores — aclgraph is the real baseline.
     min_accuracy: float
     gap_threshold: float
     merge_ds: bool = True  # whether `--merge-ds` may be passed to ais_bench
@@ -196,13 +195,9 @@ class DatasetSpec:
     download_url: str = ""  # primary source URL (zip/TSV/git repo); "" = nothing to download (bfcl ships via pip)
 
 
-# Threshold rationale: ceval 80/4 measured stable across nightlies and matches the
-# published low-80s of the GLM/Qwen class served here; gsm8k floors 10 points under the
-# ~95.5 the Qwen3 models report; the multimodal floors trail the Qwen3-VL numbers
-# (MMMU ~75, MMStar ~72, TextVQA ~84, RealWorldQA ~74) by ~20-30 points because these
-# run on prompt subsets (mmmu:256) where sampling noise alone is ~±5; BFCL v3 spans
-# ~69-78 on recent open models but its multi-turn categories are volatile over an API
-# harness. Gap thresholds get 6 on the noisy subsets vs 4 on ceval/gsm8k.
+# Thresholds: ceval 80/4 measured stable across nightlies (matches published low-80s);
+# gsm8k floors 10 under ~95.5 reports; multimodal floors trail Qwen3-VL by ~20-30 (small
+# subsets, noise ±5); BFCL multi-turn is volatile. Gaps: 6 on noisy subsets, 4 elsewhere.
 DATASETS: dict[str, DatasetSpec] = {
     # text-only datasets
     "ceval": DatasetSpec(

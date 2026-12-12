@@ -181,10 +181,9 @@ def check_combined(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleave
     scaled_nope = q.view(NUM_TOKENS, N_LOCAL_HEADS, q_dim)[..., :nope_dim]
     full = torch.cat([scaled_nope, rope_out], dim=-1)
 
-    # Strict bounds: the reference mirrors the kernel's exact rounding
-    # structure (FP32 rotation + FP32 scale, one final dtype round), so
-    # agreement should be bitwise. Bounds loose enough to absorb a bf16
-    # ULP would also mask a kernel regression to double rounding.
+    # Strict bounds: the reference mirrors the kernel's exact rounding structure
+    # (FP32 rotation + FP32 scale, one final dtype round), so agreement should be
+    # bitwise; looser bounds would mask a double-rounding regression.
     torch.testing.assert_close(full_ref, full, atol=1e-5, rtol=1e-3)
 
 

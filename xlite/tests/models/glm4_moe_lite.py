@@ -90,11 +90,9 @@ class ModelArgs:
     beta_slow: int = 1
     mscale: float = 1.0
     rope_type: str = "yarn"
-    # w8a8 / w4a8: whole-checkpoint quantization (attention + MoE), norm biases on.
-    # w8a8_moe: mixed quantization — routed experts W8A8_DYNAMIC (int8 weight +
-    # per-channel scale, dynamic activation quant), attention / dense mlp /
-    # shared experts / norms stay bf16. Checkpoints are produced offline by
-    # xlite/tools/quantize_moe_w8a8.py.
+    # w8a8/w4a8: whole-checkpoint quantization (attention + MoE), norm biases on.
+    # w8a8_moe: routed experts W8A8_DYNAMIC only (int8 + per-channel scale, dynamic
+    # activation quant); attention/dense mlp/shared experts/norms stay bf16.
     quantization: Literal["none", "w8a8", "w4a8", "w8a8_moe"] = "none"
     moe_ep_size: int = 1
     moe_tp_size: int = 1
@@ -139,13 +137,9 @@ class ModelArgs:
             self.route_scale = config.get("routed_scaling_factor", self.route_scale)
             self.norm_topk_prob = config.get("norm_topk_prob", self.norm_topk_prob)
 
-            # GLM-4.7-Flash ships "rope_scaling": null, i.e. plain unscaled RoPE, but the
-            # ModelArgs default above is "yarn". precompute_freqs_cis() and
-            # Attention.__init__() only skip the YaRN branch while
-            # max_seq_len <= original_seq_len (both 4096), so the default context length
-            # happens to work by accident; any longer context would silently rescale
-            # freqs_cis with rope_factor=40 and produce garbage logits. Derive the real
-            # rope type from the checkpoint instead of relying on that coincidence.
+            # GLM-4.7-Flash ships "rope_scaling": null (plain RoPE) but the ModelArgs
+            # default is "yarn", working only by accident while max_seq_len <=
+            # original_seq_len; longer context would silently rescale -> garbage logits.
             rope_scaling = config.get("rope_scaling", None)
             if rope_scaling is None:
                 self.rope_type = "default"
@@ -243,14 +237,13 @@ def _unpack_int4_weight_i32(w_packed: torch.Tensor) -> torch.Tensor:
 def _pack_w4a8_weight_for_xlite(weight_packed: torch.Tensor) -> torch.Tensor:
     """int8 packed [N//2, K] -> xlite int4pack int32 (NZ layout, C++ View(INT4)).
 
-    Mirrors the verified pack recipe in test_msd_merge_ep.py:94:
-      int8 packed -> unpack to int4 values int32 [K, N] (low=even col, high=odd col,
-        >=8 subtract 16, signed) -> npu_format_cast(29, FRACTAL_NZ) ->
-        npu_convert_weight_to_int4pack.
+    Pack recipe: int8 packed -> unpack to int4 values int32 [K, N] (low=even col,
+    high=odd col, >=8 subtract 16, signed) -> npu_format_cast(29, FRACTAL_NZ) ->
+    npu_convert_weight_to_int4pack.
     The returned tensor has dtype=int32; C++ (_C.cpp:730) detects INT32 and calls
     View(INT4), so moeREUpGate[layer].dtype == INT4 routes the expert through
-    ForwardMoEMSD (model.cpp:1357,1368) instead of the W8A8 GroupMatmulDeQuant path
-    (which would ignore scale_bias and produce garbage).
+    ForwardMoEMSD instead of the W8A8 GroupMatmulDeQuant path (which would ignore
+    scale_bias and produce garbage).
 
     int8 packed param is N-first [N//2, K]; transpose to [K, N//2] then unpack to
     [K, N] for matmul(x[m,k], W[k,n]).
@@ -267,7 +260,7 @@ def w4a8_msd_linear(
     """W4A8 MSD single-expert linear: QuantDyn(x) → int4 matmul → merge+dequant.
 
     Implements the Mixture-of-Sum-Decomposition pipeline for one expert weight
-    (kept FP32 throughout the mid-stage, per the bf16-precision-amplification fix):
+    (kept FP32 throughout the mid-stage to avoid bf16 amplification):
 
       1. QuantDyn:   bf16 x [m, k] → int8 [m, k] + per_token_scale [m, 1] (fp32)
       2. Unpack x:   int8 → high4 = x>>4, low4 = (x & 0x0F)  (floor split, [-8,7] semantics)
@@ -292,19 +285,15 @@ def w4a8_msd_linear(
     x_i8 = torch.round(x_fp32 / per_token).clamp(-128.0, 127.0).to(torch.int8)
 
     # --- Step 2: unpack activation into high/low 4-bit (floor split, signed) ---
-    # Matches xlite unpack_activation (unpack_activation.h): low_nibble = (int8 & 0x0F) - 8,
-    # high_nibble = (int8 >> 4) (sign-extended to [-8,7] for signed int8).
-    # Use float32 for the matmul (NPU Cube does not support int32 matmul; the torch
-    # reference path trades exact int accumulation for device compatibility).
+    # Must match xlite unpack_activation: low = (int8 & 0x0F) - 8, high = (int8 >> 4)
+    # (sign-extended to [-8,7]); fp32 matmul (NPU Cube has no int32 matmul).
     x_i = x_i8.to(torch.int32)
     high4 = (x_i >> 4).to(torch.float32)  # [-8, 7] fp32
     low4 = ((x_i & 0x0F) - 8).to(torch.float32)  # [-8, 7] fp32 (matches unpack_activation)
 
     # --- Step 3: unpack weight (signed int4 values, float32 for Cube) ---
-    # weight_packed stored as [N_packed, K] (output-first, matches Linear param layout
-    # [out//2, in]); transpose to [K, N_packed], unpack → [K, N] for matmul(x[m,k], W[k,n]).
-    # Chunked over K to bound peak memory (full [K,N] fp32 = 8× packed size; 256 experts
-    # × 78 layers would OOM if materialized all at once).
+    # weight_packed [N_packed, K] (matches Linear [out//2, in]) -> transpose/unpack to
+    # [K, N]; chunked over K to bound peak memory (full [K,N] fp32 = 8× packed).
     W_packed_t = weight_packed.t().contiguous()  # [K, N_packed]
 
     # --- Step 4: chunked matmul (fp32 accumulate) → × per-channel deq_scale ---
@@ -322,9 +311,9 @@ def w4a8_msd_linear(
         y_high = yh if y_high is None else y_high + yh
         del W_chunk
 
-    # --- Step 5: merge + scale_bias + per_token (FP32 mid; see §0.5 约束2) ---
-    # Keep mid FP32 to avoid bf16 amplification through silu+quant. Set the env
-    # var XLITE_W4A8_MID_DTYPE=bf16 to compare against the old bf16-drop path.
+    # --- Step 5: merge + scale_bias + per_token (FP32 mid) ---
+    # Keep mid FP32 to avoid bf16 amplification through silu+quant;
+    # XLITE_W4A8_MID_DTYPE=bf16 switches it for A/B comparison.
     sb = scale_bias.reshape(1, -1).float()  # [1, n]
     mid = (y_high * 16.0 + y_low + sb) * per_token  # [m, n] fp32
     if os.getenv("XLITE_W4A8_MID_DTYPE", "fp32") == "bf16":
@@ -713,8 +702,7 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     hidden_size = x.size(-1)
     scale = hidden_size**-0.5
 
-    # Simple identity transformation as fallback
-    # In production, this should use fast_hadamard_transform for better performance
+    # Identity fallback only; production uses fast_hadamard_transform for speed.
     return x * scale
 
 
@@ -825,10 +813,9 @@ class MLA(nn.Module):
         self.has_dsa_indexer = args.model_type == "deepseek_v32" or args.model_type == "glm5"
         self.full_indexer = args.index_full_mask[layer_id] if args.index_full_mask and layer_id != 0 else True
 
-        # 根据 args.quantization 决定是否使用静态量化
-        # - w8a8: 静态量化 (static_quant, 有 input_scale/offset/quant_bias/deq_scale)
-        # - w4a8: 混合量化模型里 attention 是 W8A8_DYNAMIC (有 weight_scale/offset, 无静态四元组),
-        #         用 dynamic int8 (static_quant=False), 走 weight_dequant + F.linear 路径
+        # w8a8: static quantization (input_scale/offset/quant_bias/deq_scale).
+        # w4a8: attention is W8A8_DYNAMIC in the mixed-quant model (weight scale only,
+        # no static tuple) -> dynamic int8, weight_dequant + F.linear path.
         if args.quantization == "w8a8":
             self.wqkv_a = Linear(
                 self.dim,
@@ -853,7 +840,7 @@ class MLA(nn.Module):
             self.wo = RowParallelLinear(self.n_heads * self.v_head_dim, self.dim)
         self.q_norm = RMSNorm(self.q_lora_rank, args.norm_eps, bias=args.quantization in ("w8a8", "w4a8"))
         self.kv_norm = RMSNorm(self.kv_lora_rank, args.norm_eps, bias=args.quantization in ("w8a8", "w4a8"))
-        # wkv_b 保持 FLOAT（根据 quant_model_description.json）
+        # wkv_b stays FLOAT (per quant_model_description.json)
         self.wkv_b = ColumnParallelLinear(self.kv_lora_rank, self.n_heads * (self.qk_nope_head_dim + self.v_head_dim))
         self.softmax_scale = self.qk_head_dim**-0.5
         if args.rope_type == "yarn" and args.max_seq_len > args.original_seq_len:
@@ -1059,15 +1046,9 @@ class Gate(nn.Module):
         self.route_scale = args.route_scale
         self.norm_topk_prob = args.norm_topk_prob
         self.weight = nn.Parameter(torch.empty(args.n_routed_experts, args.dim, dtype=torch.float32))
-        # GLM-4.7-Flash ships a non-zero e_score_correction_bias for every MoE layer
-        # (verified in model.safetensors.index.json: layers 1..46, [64] F32) and HF's
-        # Glm4MoeLiteTopkRouter ALWAYS adds it to the sigmoid scores before top-K
-        # selection (scores_for_choice = scores + bias) while gathering the routing
-        # weights from the un-biased sigmoid. The dim-based heuristic inherited from
-        # deepseek_v3.py (dim == 7168/6144) never fires for this model (dim == 2048),
-        # which silently dropped the bias and mis-routed experts. Mirror HF: always
-        # allocate the bias (zero-initialized, so a checkpoint without it degrades to
-        # an exact no-op) and load the real values from e_score_correction_bias.
+        # GLM-4.7-Flash ships a non-zero e_score_correction_bias on every MoE layer; HF
+        # adds it to the sigmoid scores for top-K selection only (routing weights come
+        # from the un-biased sigmoid). Zero-init keeps it a no-op when the ckpt lacks it.
         self.bias = nn.Parameter(torch.zeros(args.n_routed_experts, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1135,11 +1116,9 @@ class Expert(nn.Module):
             self.w13 = Linear(dim, inter_dim * 2, dtype=torch.int8)
             self.w2 = Linear(inter_dim, dim, dtype=torch.int8)
         elif args.quantization == "w8a8_moe":
-            # Mixed quantization: routed experts W8A8_DYNAMIC — int8 weight with
-            # per-channel scale and dynamic per-token activation quant. Attention,
-            # dense MLP and shared experts stay bf16, so unlike the whole-model
-            # "w8a8" mode there are no norm biases and no static-quant tuples.
-            # Checkpoint produced by xlite/tools/quantize_moe_w8a8.py.
+            # Mixed quantization: routed experts W8A8_DYNAMIC only; attention/dense
+            # MLP/shared experts stay bf16 (no norm biases, no static-quant tuples,
+            # unlike whole-model "w8a8").
             self.w13 = Linear(dim, inter_dim * 2, dtype=torch.int8)
             self.w2 = Linear(inter_dim, dim, dtype=torch.int8)
         else:
@@ -1358,11 +1337,9 @@ class GLM4MoELite(nn.Module):
         global world_size, rank, global_rank, global_world_size
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if dist.is_initialized() else 0
-        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively
-        # in C++ (passed via self.global_rank/tp_size/dp_size); torch_npu does NOT
-        # support DP (asserted in generate.py). Dense runs pure-TP.
-        # global_rank/global_world_size stay at the pre-rebind full-world values for
-        # MoE EP placement (Block builds attn+MoE together, so can't reorder).
+        # DP deployment: world_size = tp_size * dp_size. xlite handles DP natively in
+        # C++; torch_npu does NOT support DP. global_* keep pre-rebind full-world values
+        # for MoE EP placement (Block builds attn+MoE together, so can't reorder).
         global_rank = rank
         global_world_size = world_size
         self.global_rank = rank
@@ -1596,11 +1573,9 @@ class GLM4MoELite(nn.Module):
                 name = "model." + name
 
             # ---- W4A8 routed-expert weights (gate/up → w13, down → w2) ----
-            # int4 weight: checkpoint [out_logical, in] int8 (2×int4 packed along out,
-            # i.e. physical [out_logical//2, in]); param [out_logical//2, in] int8.
-            # scale_bias: checkpoint [out_logical, 1] (gate/up) or [out_logical, 16] (down);
-            #   param [out_logical, 1]; down's [.,16] summed to [out_logical] on load.
-            # gate/up scale_bias must be fused into w13.scale_bias [2*inter, 1] (gate first).
+            # int4 weight: ckpt/param both [out//2, in] int8 (2×int4 packed along out). scale_bias:
+            # ckpt [out,1] (gate/up) or [out,16] (down, summed to [out] on load); gate/up fuse
+            # into w13.scale_bias [2*inter,1] (gate first).
             if args.quantization == "w4a8" and "experts" in name and "shared_experts" not in name:
                 _is_w13_w4a8 = "gate_proj" in name or "up_proj" in name
                 _is_w2_w4a8 = "w2" in name and "gate_proj" not in name and "up_proj" not in name
@@ -1733,7 +1708,7 @@ class GLM4MoELite(nn.Module):
                     continue
                 param = param_dict[param_name]
                 shard_size = param.shape[0] // 2
-                # shared_experts 不切分，每个 rank 加载完整权重
+                # shared_experts are not sharded; every rank loads the full weights
                 if "shared_experts" in name:
                     param_slice = param.data[shard_size * stride_id : shard_size * (stride_id + 1)]
                     loaded_weight = convert_pyslice_to_tensor(loaded_weight)
@@ -2013,10 +1988,8 @@ class GLM4MoELite(nn.Module):
         self.xlite_model.mlp_up_gate = [self.layers[i].ffn.w13.weight for i in range(args.n_dense_layers)]
         self.xlite_model.mlp_down = [self.layers[i].ffn.w2.weight for i in range(args.n_dense_layers)]
         self.xlite_model.gate = [self.layers[i].ffn.gate.weight for i in range(args.n_dense_layers, args.n_layers)]
-        # gate.bias is now always allocated (see Gate.__init__); the None fallback is
-        # kept only as a safety net. A real [n_routed_experts] fp32 bias reaches the
-        # sigmoid_topk kernel, which adds it to the selection scores (Bug A's nullptr
-        # guard still covers the empty-tensor case).
+        # gate.bias is always allocated (see Gate.__init__); the None fallback is just
+        # a safety net. The bias reaches sigmoid_topk, which adds it to selection scores.
         self.xlite_model.gate_bias = [
             self.layers[i].ffn.gate.bias
             if self.layers[i].ffn.gate.bias is not None
@@ -2040,10 +2013,9 @@ class GLM4MoELite(nn.Module):
             for j in range(self.layers[i].ffn.experts_start_idx, self.layers[i].ffn.experts_end_idx)
         ]
         if args.quantization in ("w8a8", "w4a8"):
-            # deq_scale (fixpipe xlite_scale) + norm_bias binding is shared by w8a8 and
-            # w4a8: in the mixed-quant GLM-5.1-w4a8 model, attention / dense mlp /
-            # shared_experts are W8A8_DYNAMIC (int8 weight + per-channel scale, dynamic
-            # activation quant).
+            # deq_scale + norm_bias binding shared by w8a8 and w4a8: in mixed-quant
+            # w4a8, attention/dense mlp/shared_experts are W8A8_DYNAMIC (int8 + channel
+            # scale, dynamic activation quant).
             for i in range(self.args.n_layers):
                 if self.layers[i].attn.indexer is not None and self.layers[i].attn.full_indexer:
                     self.layers[i].attn.indexer.wq_b.weight.xlite_scale[0::2] = self.layers[
@@ -2063,11 +2035,9 @@ class GLM4MoELite(nn.Module):
             self.xlite_model.norm_bias = self.norm.bias
             self.xlite_model.attn_norm_bias = [layer.attn_norm.bias for layer in self.layers]
             self.xlite_model.mlp_norm_bias = [layer.ffn_norm.bias for layer in self.layers]
-            # Static-quant tuples (input_scale/input_offset/quant_bias) only exist under
-            # w8a8 (Linear static_quant=True). w4a8 attn/dense/shared are W8A8_DYNAMIC
-            # (static_quant=False) — these attrs don't exist, and C++ falls back to
-            # DYNAMIC_QUANT from the absence of inputScale. Bind empty lists so C++
-            # InitMatmulWeight skips them (weightLayer < iScale.size() == 0).
+            # Static-quant tuples exist only under w8a8 (static_quant=True); w4a8's
+            # W8A8_DYNAMIC layers have none, and C++ falls back to DYNAMIC_QUANT when
+            # inputScale is absent. Empty lists make InitMatmulWeight skip them.
             if args.quantization == "w8a8":
                 self.xlite_model.index_q_b_input_scale = [
                     indexer_w(layer, lambda i: i.wq_b.weight.input_scale.reciprocal()) for layer in self.layers
@@ -2138,12 +2108,9 @@ class GLM4MoELite(nn.Module):
                 for j in range(self.layers[i].ffn.experts_start_idx, self.layers[i].ffn.experts_end_idx)
             ]
         if args.quantization == "w8a8_moe":
-            # Mixed quantization (experts-only W8A8_DYNAMIC): mirror the routed-expert
-            # half of the w8a8 binding above — fill the fixpipe xlite_scale from the
-            # per-channel scale and expose re_{up,down}_* deq_scale lists. Attention /
-            # dense mlp / shared experts keep their bf16 weights and get no deq_scale
-            # lists, so C++ InitMatmulWeight skips their quant bindings (weightLayer
-            # >= iScale.size() == 0) and runs them in bf16.
+            # Mixed quantization (experts-only W8A8_DYNAMIC): routed-expert half of the
+            # w8a8 binding (fixpipe xlite_scale + re_{up,down}_* deq_scale). Attention/
+            # dense/shared keep bf16 and no deq_scale, so C++ runs them in bf16.
             for i in range(args.n_dense_layers, args.n_layers):
                 for j in range(self.layers[i].ffn.experts_start_idx, self.layers[i].ffn.experts_end_idx):
                     self.layers[i].ffn.experts[j].w13.weight.xlite_scale[0::2] = (

@@ -101,7 +101,6 @@ class ModelArgs:
         self.max_num_batched_tokens = self.max_seq_len * self.max_batch_size
         if self.head_dim is None:
             self.head_dim = self.dim // self.n_heads
-        # Compute rotary dimension
         self.rotary_dim = int(self.head_dim * self.partial_rotary_factor)
 
 
@@ -877,7 +876,6 @@ class Qwen3_5(nn.Module):
                         value_dim = self.args.linear_num_value_heads * self.args.linear_value_head_dim
                         loaded_weight_tensor = convert_pyslice_to_tensor(loaded_weight)
 
-                        # Extract shards from each component
                         local_key_dim = key_dim // world_size
                         local_value_dim = value_dim // world_size
 
@@ -913,7 +911,6 @@ class Qwen3_5(nn.Module):
                     local_key_dim = key_dim // world_size
                     local_value_dim = value_dim // world_size
 
-                    # Extract shards from each component
                     loaded_weight_tensor = convert_pyslice_to_tensor(loaded_weight)
                     q_shard = loaded_weight_tensor[local_key_dim * rank : local_key_dim * (rank + 1), :]
                     k_shard = loaded_weight_tensor[

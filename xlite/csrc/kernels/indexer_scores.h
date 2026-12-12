@@ -39,14 +39,9 @@ public:
         this->blockTableStride = blockTableStride;
         this->maxNumBlock = maxNumBlock;
 
-        /*
-         * scores = k * q
-         *     m: cachedTokens, n: queryLen * nHeads, k: headDim
-         *     m0: blockSize, n0: MAX_N0, k0: MAX_K0
-         * index_scores = weights * scores
-         *     m: queryLen, n: cachedTokens, k: nHeads
-         *     m0: 16, n0: blockSize, k0: MAX_K0
-         */
+        // scores = k * q: m = cachedTokens, n = queryLen * nHeads, k = headDim
+        // (m0/n0/k0 = blockSize/MAX_N0/MAX_K0); index_scores = weights * scores:
+        // m = queryLen, n = cachedTokens, k = nHeads (16/blockSize/MAX_K0).
         constexpr uint32_t k0 = 256 / sizeof(Dtype);
         uint64_t off = 0;
         assert(blockSize <= MAX_M0);
@@ -143,10 +138,7 @@ public:
             int kvNum = DIV_ROUND_UP(totalLen, blockSize);
             int taskNum = queryNum * kvNum;
 
-            // do queryTileSize's QK^T * weight
             for (int idx = 0; idx < taskNum; idx++, totalIdx++) {
-                // AIC-only TU (KERNEL_TYPE_AIC_ONLY): block_idx/block_num are
-                // the raw block values.
                 if (totalIdx % block_num != block_idx) {
                     continue;
                 }
@@ -200,9 +192,8 @@ public:
                 WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
                 CalMmad(l0cBuf, l0aBuf[curr], l0bBuf[curr], mBlockPad, nBlockPad, headDim, true);
                 // Serialize L0C write-read between consecutive Mmads for small
-                // tiles (same small-tile Cube-scheduler hazard as matmul.h). The
-                // M pipe exists only on the cube core, so the barrier is
-                // AIC-only (see AicPipeBarrier).
+                // tiles (same Cube-scheduler hazard as matmul.h); the M pipe is
+                // cube-only, so the barrier is AIC-only (see AicPipeBarrier).
                 if (mBlockNum * nBlockNum < 10) {
                     AicPipeBarrier<PIPE_M>();
                 }

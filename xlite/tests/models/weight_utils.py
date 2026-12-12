@@ -25,7 +25,7 @@ ACL_FORMAT_FRACTAL_NZ = 29
 
 
 def _hbm_trace(tag: str, start_pos: int = 0):
-    """Per-forward HBM 占用打点"""
+    """Per-forward HBM usage trace point."""
     alloc = torch.npu.memory_allocated()
     reserved = torch.npu.memory_reserved()
     free, total = torch.npu.mem_get_info()
@@ -53,10 +53,9 @@ _ge_paths_probed = False
 def _ensure_cann_ge_paths():
     """Restore te/tbe importability; `PYTHONPATH=<repo>` invocations strip the CANN python dirs."""
     global _ge_paths_probed
-    # find_spec, never an actual import: te/__init__ pulls CANN shared libs and
-    # a sick install raises (OSError/RuntimeError), which would crash the bare
-    # matrix_nd2nz callers in the model tests. One attempt per process: model
-    # loads call matrix_nd2nz per layer/expert.
+    # find_spec, never an actual import: te/__init__ pulls CANN shared libs and a
+    # sick install raises, crashing bare matrix_nd2nz callers. One attempt per
+    # process: model loads call matrix_nd2nz per layer/expert.
     if _ge_paths_probed or importlib.util.find_spec("te") is not None:
         _ge_paths_probed = True
         return
@@ -83,32 +82,18 @@ def matrix_nd2nz(matrix, strict=False):
     # torch_npu 2.9 leaves ALLOW_INTERNAL_FORMAT unset (casts silently no-op).
     _ensure_cann_ge_paths()
     torch.npu.config.allow_internal_format = True
-    # torch_npu 2.10.post7 regression: npu_format_cast on a tensor derived via
-    # a view/reshape/contiguous() chain -- even a .contiguous() result with
-    # _base=None and storage_offset 0 -- builds a TransData whose lazily-deferred
-    # build fails ("groups should be greater than 1, but now is 1", EZ3002);
-    # the error pops at the next unrelated H2D copy and, once popped, poisons
-    # every later cast/copy in the process. No clone defense here (same
-    # exposure as master, not a PR regression); on 2.10.post7 pass tensors
-    # that are not view-derived, or clone before calling.
+    # torch_npu 2.10.post7: npu_format_cast on a view/reshape-derived tensor
+    # builds a TransData whose deferred build fails (EZ3002) at the NEXT unrelated
+    # H2D copy, then poisons every later cast in the process. Clone before calling.
     out = torch_npu.npu_format_cast(matrix, ACL_FORMAT_FRACTAL_NZ)
-    # strict=True fails loudly on the silent-no-op shape: post !703 the
-    # kernels detect NZ solely by the format tag, so a no-op cast would fake
-    # ND coverage while the caller's weight_nz says True (the kernels still
-    # run correctly on the mistagged ND tensor -- the failure is coverage,
-    # not correctness). strict=True is for coverage-sensitive callers
-    # (nd2nz_or_skip); the default keeps the historical permissive behavior
-    # for the model weight-load paths (llama/qwen3_moe/...): those would
-    # otherwise crash at load time on containers where the cast no-ops.
-    # Failure inventory (when matrix_nd2nz(strict=True) fails and what you
-    # will see):
-    #   1. te/tbe not importable (PYTHONPATH stripped the CANN python dirs):
-    #      RuntimeError AclSetCompileopt ... 500001 raised AT the cast.
-    #   2. torch_npu >= 2.10.post7 casting a reshape/transpose view: deferred
-    #      EZ3002 "TransData groups should be greater than 1" popping at the
-    #      next unrelated H2D copy (misleading stack).
-    #   3. npu_format_cast silently no-ops (returns input, tag stays ND):
-    #      this RuntimeError right here.
+    # strict=True fails loudly on the silent no-op: kernels detect NZ solely by
+    # the format tag, so a no-op cast fakes ND coverage (correct but uncovered).
+    # Use strict from coverage-sensitive callers (nd2nz_or_skip); the default stays
+    # permissive so model weight loads don't crash where the cast no-ops.
+    # strict failure modes: te/tbe unimportable -> AclSetCompileopt 500001 at the
+    # cast; torch_npu >= 2.10.post7 view-derived tensor -> deferred EZ3002 at the
+    # next unrelated H2D copy (misleading stack); silent no-op -> the RuntimeError
+    # below.
     if strict and not is_nz_format(out):
         raise RuntimeError(
             "matrix_nd2nz unavailable: npu_format_cast silently no-oped (FRACTAL_NZ tag"
@@ -126,9 +111,8 @@ def is_nz_format(tensor):
     return torch_npu.get_npu_format(tensor) == ACL_FORMAT_FRACTAL_NZ
 
 
-# One-shot NPU SoC-name probe. Cached per process so a whole pytest session
-# queries the driver once. torch_npu itself gates its test suite on this name
-# (torch_npu/testing/common_utils.py's SupportedDevices), so the string is the
+# One-shot SoC-name probe, cached per process (a whole pytest session queries the
+# driver once). torch_npu gates its own test suite on this string, so it is the
 # stable cross-version contract: 'Ascend910_9382', 'Ascend950PR_9599', ...
 _npu_soc_name: str | None = None
 _npu_soc_name_probed = False
@@ -188,16 +172,9 @@ def require_nz_format(tensor, context):
     return False
 
 
-# One-shot matrix_nd2nz availability sentinel. Two environment shapes leave
-# an "NZ" case unable to actually cover NZ: npu_format_cast either silently
-# no-ops (caught per case by is_nz_format) or, with the GE op-compile
-# infrastructure missing (te/tbe not importable), raises RuntimeError
-# (AclSetCompileopt ... error code 500001) for every dtype x option
-# combination — before any tag probe could run. The sentinel probes that
-# second shape lazily, once per process, with a dedicated small tensor whose
-# only failure mode is environmental; per-case casts after a passing sentinel
-# are deliberately NOT wrapped, so genuine non-compile exceptions still
-# propagate.
+# One-shot matrix_nd2nz sentinel: probes the te/tbe-unimportable shape (cast
+# raises RuntimeError 500001 before any tag probe) once per process; the silent
+# no-op shape is caught per case by is_nz_format. Genuine exceptions propagate.
 _nd2nz_unavailable_reason: str | None = None
 _nd2nz_probe_done = False
 
@@ -313,7 +290,6 @@ def convert_bin_to_safetensor_file(
     os.makedirs(dirname, exist_ok=True)
     save_file(loaded, sf_filename, metadata={"format": "pt"})
 
-    # check file size
     sf_size = os.stat(sf_filename).st_size
     pt_size = os.stat(pt_filename).st_size
     if (sf_size - pt_size) / pt_size > 0.01:
@@ -322,7 +298,6 @@ def convert_bin_to_safetensor_file(
          - {pt_filename}: {pt_size}
          """)
 
-    # check if the tensors are the same
     reloaded = load_file(sf_filename)
     for k in loaded:
         pt_tensor = loaded[k]
@@ -338,7 +313,6 @@ def prepare_hf_model_weights(
     fall_back_to_pt: bool = True,
     revision: str | None = None,
 ) -> tuple[str, list[str], bool]:
-    # Download model weights from huggingface.
     is_local = os.path.isdir(model_name_or_path)
     if use_safetensors:
         allow_patterns = ["*.safetensors"]

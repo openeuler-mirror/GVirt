@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""xlite × vllm-ascend 特性交互验证自动化脚本.
+"""Automated xlite x vllm-ascend feature-interaction verification.
 
-按用例(特性 × xlite 模式)启动 vllm 服务, 轮询就绪, 内部直接发起请求,
-校验输出精度, 停服务, 把结果追加写入结果表格(Markdown + CSV). 每个用例
-独立 port + log, 用完即停, 显式等待 NPU 显存释放.
+Per case (feature x xlite mode): launch the vllm server, poll for readiness, fire requests
+directly, check output quality, stop the server, and append the result to the Markdown + CSV
+tables. Each case gets its own port + log, is stopped right after use, and explicitly waits
+for NPU HBM to be released.
 
-用法:
+Usage:
   python3 feat_verify.py --feature baseline --xlite-mode xlite_decode_only --port 8055
 """
 
@@ -27,63 +28,63 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOG_ROOT = os.path.join(HERE, "feat_verify_logs")  # 每个用例一个子目录
-RESULT_MD = os.path.join(LOG_ROOT, "feat_verify.md")  # 结果表统一放入 feat_verify_logs/
+LOG_ROOT = os.path.join(HERE, "feat_verify_logs")  # one subdir per case
+RESULT_MD = os.path.join(LOG_ROOT, "feat_verify.md")
 RESULT_CSV = os.path.join(LOG_ROOT, "feat_verify_results.csv")
 
 MODEL_DEFAULT = "/mnt/nvme0n1/models/GLM-5.2-w8a8"
 SERVED_NAME = "qwen"
 
-# 一个有意义的、答案相对确定的问题, 便于人工判断输出是否"有意义且相关"
+# A question with a fairly deterministic answer, so a human can judge relevance.
 TEST_PROMPT = "请用中文简要介绍一下如何保持良好的睡眠质量, 列出三点建议。"
 
 
 @dataclass
 class FeatureSpec:
-    """单个用例(特性)的配置: 启动参数/环境变量覆盖 + 备注."""
+    """Config for one case (feature): launch arg/env overrides + note."""
 
-    name: str  # --feature 取值
-    label: str  # 结果表显示名
-    extra_config: dict = field(default_factory=dict)  # 合并入 additional_config
-    extra_cli: list = field(default_factory=list)  # 追加的 CLI 参数
-    extra_env: dict = field(default_factory=dict)  # 追加的环境变量
+    name: str  # value of --feature
+    label: str  # display name in the result table
+    extra_config: dict = field(default_factory=dict)  # merged into additional_config
+    extra_cli: list = field(default_factory=list)  # extra CLI flags
+    extra_env: dict = field(default_factory=dict)  # extra env vars
     prefix_caching: str = "off"  # "on"=--enable-prefix-caching, "off"=--no-enable-prefix-caching
     disable_chunked_prefill: bool = False  # True=--no-enable-chunked-prefill
-    tp_override: int = 0  # 0=用命令行 --tp
-    model_override: str = ""  # ""=用命令行 --model
-    max_model_len_override: int = 0  # 0=用命令行值
-    max_model_len_full_override: int = 0  # 仅 full_mode 覆盖; 0=不覆盖
-    max_num_batched_tokens_override: int = 0  # 0=用命令行值; full_mode 下缩 xlite pool
-    gpu_memory_utilization_override: float = 0  # 0=用默认 0.93
-    cudagraph_mode_override: str = ""  # ""=用默认 FULL_DECODE_ONLY
-    disable_expert_parallel: bool = False  # True=不加 --enable-expert-parallel
-    disable_quantization: bool = False  # True=不加 --quantization ascend
-    multimodal: bool = False  # True=用图片场景测试
-    needs_multi_instance: bool = False  # 需多实例/多节点, 脚本无法自动起
-    note: str = ""  # 备注(写入结果表)
-    skip_reason: str = ""  # 非空则跳过实测(原因)
-    scenario_input_override: dict = field(default_factory=dict)  # {场景: 输入词数}
-    # --- PD 分离等多实例相关 ---
-    instances: list = field(default_factory=list)  # 非空→走多实例分支; list[InstanceSpec]
-    proxy_port: int = 0  # >0→起 load_balance_proxy; 请求发此 port
-    proxy_script: str = ""  # proxy 脚本路径
-    needs_kv_transfer: bool = False  # True→build_launch_cmd 加 --kv-transfer-config
-    kv_pool: str = ""  # 非空("mooncake")→单实例 run_case 起外部 KV 池服务(AscendStoreConnector)
+    tp_override: int = 0  # 0 = use the CLI --tp
+    model_override: str = ""  # "" = use the CLI --model
+    max_model_len_override: int = 0  # 0 = use the CLI value
+    max_model_len_full_override: int = 0  # full_mode only; 0 = no override
+    max_num_batched_tokens_override: int = 0  # 0 = CLI value; shrinks the xlite pool in full_mode
+    gpu_memory_utilization_override: float = 0  # 0 = default 0.93
+    cudagraph_mode_override: str = ""  # "" = default FULL_DECODE_ONLY
+    disable_expert_parallel: bool = False  # True = omit --enable-expert-parallel
+    disable_quantization: bool = False  # True = omit --quantization ascend
+    multimodal: bool = False  # True = test with image scenarios
+    needs_multi_instance: bool = False  # needs multi-instance/multi-node; this script can't launch it
+    note: str = ""  # note (goes into the result table)
+    skip_reason: str = ""  # non-empty skips the live run (reason)
+    scenario_input_override: dict = field(default_factory=dict)  # {scenario: input word count}
+    # --- PD disaggregation / multi-instance ---
+    instances: list = field(default_factory=list)  # non-empty -> multi-instance branch; list[InstanceSpec]
+    proxy_port: int = 0  # >0 -> start load_balance_proxy; requests go to this port
+    proxy_script: str = ""
+    needs_kv_transfer: bool = False  # True -> build_launch_cmd adds --kv-transfer-config
+    kv_pool: str = ""  # non-empty ("mooncake") -> run_case starts the external KV pool (AscendStoreConnector)
 
 
 @dataclass
 class InstanceSpec:
-    """PD 分离的单个 vllm serve 实例描述(producer/consumer)."""
+    """One vllm serve instance of PD disaggregation (producer/consumer)."""
 
     role: str  # "kv_producer" / "kv_consumer"
-    cards: str  # ASCEND_RT_VISIBLE_DEVICES, 如 "0,1,2,3,4,5,6,7"
+    cards: str  # ASCEND_RT_VISIBLE_DEVICES, e.g. "0,1,2,3,4,5,6,7"
     port: int  # HTTP --port
-    kv_port: str  # mooncake kv_port (TP=N 时占 kv_port..kv_port+N-1)
+    kv_port: str  # mooncake kv_port (TP=N occupies kv_port..kv_port+N-1)
     engine_id: str  # "0" producer / "1" consumer
 
 
 FEATURES = {
-    # --- 基线/调度/缓存类 ---
+    # --- baseline / scheduling / caching ---
     "baseline": FeatureSpec(
         "baseline",
         "基线(最小默认)",
@@ -98,8 +99,8 @@ FEATURES = {
     "async_scheduling": FeatureSpec(
         "async_scheduling",
         "Async Scheduling",
-        # vLLM 默认开 async_scheduling(生成式模型默认 True); 显式 --async-scheduling 与默认无差,
-        # 故改测 --no-async-scheduling 关闭路径才有独立测试意义。
+        # vLLM enables async_scheduling by default for generative models, so the explicit flag adds
+        # nothing; testing the --no-async-scheduling path is the only independent coverage.
         extra_cli=["--no-async-scheduling"],
         note="vLLM 默认开 async_scheduling; 本用例 --no-async-scheduling 关闭, 测非异步调度与 xlite 交互"
         "(该特性交互测试测试的是关闭的场景)",
@@ -107,12 +108,9 @@ FEATURES = {
     "chunked_prefill_off": FeatureSpec(
         "chunked_prefill_off",
         "Chunked Prefill(关闭)",
-        # enable_chunked_prefill vLLM 默认 True(scheduler.py 数据类默认); 显式开与默认无差,
-        # per "默认就开启→测关闭" 原则, 改测 --no-enable-chunked-prefill 关闭路径才有独立测试意义。
-        # 关闭后长输入须整段进单次 prefill(≤max_num_batched_tokens=8192), 不能分块;
-        # SchedulerConfig 校验要求 max_num_batched_tokens >= max_model_len, 故 max_model_len
-        # 须同步降至 <= 8192(默认 20480 会触发 validation error); long_single 降至 4096,
-        # 4096+2048(output)=6144 < 8192, multi_batch 5120+1024=6144 < 8192, 均可整段进 prefill。
+        # enable_chunked_prefill defaults to True, so test the off path. Without chunking a long input
+        # must fit a single prefill (<= max_num_batched_tokens), and SchedulerConfig requires
+        # max_num_batched_tokens >= max_model_len, so max_model_len drops to 8192 and inputs shrink to fit.
         disable_chunked_prefill=True,
         max_model_len_override=8192,
         scenario_input_override={"long_single": 4096},
@@ -123,8 +121,8 @@ FEATURES = {
     "short_request_first": FeatureSpec(
         "short_request_first",
         "Short Request First",
-        # 短请求优先: prefill 阶段让 num_prompt_tokens<=threshold 的请求优先, 减少队头阻塞;
-        # 配置嵌套于 scheduler_config, 不需 recompute_scheduler_enable。
+        # Short-request-first: prefill prioritizes requests with num_prompt_tokens <= threshold to
+        # cut head-of-line blocking; nested under scheduler_config, no recompute_scheduler_enable.
         extra_config={
             "scheduler_config": {
                 "short_request_first_config": {"enabled": True, "threshold": 256, "long_max_wait_ms": 2000}
@@ -136,8 +134,8 @@ FEATURES = {
     "balance_scheduling": FeatureSpec(
         "balance_scheduling",
         "Balance Scheduling",
-        # enable_balance_scheduling 代码默认 False; 显式开启才是独立测试意义(baseline 不开)。
-        # 顶层 additional_config 即可(ascend_config 先查 scheduler_config 再查 additional_config 顶层)。
+        # enable_balance_scheduling defaults to False, so enabling it is the independent test.
+        # Top-level additional_config suffices (ascend_config checks scheduler_config first).
         extra_config={"enable_balance_scheduling": True},
         note="enable_balance_scheduling=True; 代码默认 False, baseline 不开, 本用例显式开启 "
         "测负载均衡调度与 xlite 交互",
@@ -145,15 +143,9 @@ FEATURES = {
     "kv_cache_pool": FeatureSpec(
         "kv_cache_pool",
         "KV Cache Pool",
-        # AscendStoreConnector(kv_both, PD-Mixed 单实例) + mooncake backend: vllm 经
-        # MOONCAKE_CONFIG_PATH/MOONCAKE_MASTER env 连接外部 mooncake_master 池服务。
-        # 对标 vllm-ascend tests/e2e/cases/features/kv_pool/test_qwen3_30b_acc.py 的
-        # MooncakeLauncher + 单实例 kv_both 路径(kv_both 既是 producer 又是 consumer,
-        # 单实例 prefill 存/decode 取, 无需 producer+consumer 双实例)。
-        # use_layerwise=False → requires_piecewise_for_cudagraph 返回 False, 不强制 PIECEWISE,
-        # full_mode 的 FULL_DECODE_ONLY cudagraph 路径不受影响。
-        # kv-transfer-config JSON 本身静态(无端口); mooncake_master 端口经 mooncake.json
-        # (MOONCAKE_CONFIG_PATH 指向) + MOONCAKE_MASTER env 下发, 故 run_case 运行时起服务。
+        # AscendStoreConnector (kv_both, single instance: prefill stores, decode reads) + mooncake
+        # backend via MOONCAKE_CONFIG_PATH/MOONCAKE_MASTER. use_layerwise=False avoids forcing
+        # PIECEWISE (full_mode FULL_DECODE_ONLY unaffected); the JSON stays static, ports from mooncake.json.
         kv_pool="mooncake",
         extra_cli=[
             "--kv-transfer-config",
@@ -178,13 +170,9 @@ FEATURES = {
     "kv_cache_cpu_offload": FeatureSpec(
         "kv_cache_cpu_offload",
         "KV Cache CPU Offload",
-        # OffloadingConnector + NPUOffloadingSpec: 不活跃 KV 块异步卸载到 CPU, miss 时加载回 NPU;
-        # kv_role=kv_both 单实例可起, 无需多节点/外部服务。
-        # gpu_memory_utilization: 用统一默认 0.93(初版设 0.5 意在压小 NPU KV 池激活卸载, 但 GLM-5.2 单卡权重 47 GiB,
-        # 0.5×61.27=30.6 GiB 连权重都装不下 → KV=-19.27 GiB 启动失败; @0.93 实测 KV 转正成功, 权重 47.02 GiB 可装下)。
-        # 但 vllm-ascend npu.py import 路径与当前 vllm 版本不兼容(vllm 上游重构 v1/kv_offload:
-        # abstract→base, mediums/spec/worker 移除), worker 报 No module named 'vllm.v1.kv_offload.abstract',
-        # 启动仍失败。需 vllm-ascend 适配上游新结构, 非配置问题, 暂 skip。
+        # OffloadingConnector + NPUOffloadingSpec: inactive KV blocks offload to CPU asynchronously;
+        # kv_both runs single-instance. Keep the default 0.93 utilization: at 0.5 even the 47 GiB
+        # weights don't fit (0.5*61.27=30.6 GiB). Skipped: vllm's kv_offload import break (skip_reason).
         skip_reason="vllm-ascend/vllm 版本兼容: vllm_ascend/kv_offload/npu.py:7 import "
         "'from vllm.v1.kv_offload.abstract import ...' 但 vllm 上游已重构该模块(abstract→base, "
         "mediums/spec/worker 移除), worker 报 No module named 'vllm.v1.kv_offload.abstract'; "
@@ -206,7 +194,7 @@ FEATURES = {
         ],
         note="OffloadingConnector + NPUOffloadingSpec; kv_role=kv_both 单实例无外部服务",
     ),
-    # --- 图模式类 ---
+    # --- graph modes ---
     "piecewise": FeatureSpec(
         "piecewise",
         "ACLGraph Piecewise",
@@ -214,7 +202,7 @@ FEATURES = {
         note="cudagraph_mode=PIECEWISE(合法值); effective mode 可能由 platform/backend 按注意力后端兼容性调整, "
         "以启动日志 effective cudagraph_mode 为准验证",
     ),
-    # --- 并行类 ---
+    # --- parallelism ---
     "dp": FeatureSpec(
         "dp",
         "Data Parallel(单机2×8)",
@@ -277,7 +265,7 @@ FEATURES = {
         "shared_expert_dp",
         "Shared Expert DP",
         extra_config={"enable_shared_expert_dp": True},
-        # full_mode tp=16 下 KV cache 仅 2.0GiB, 需降 max_model_len
+        # full_mode tp=16 leaves only 2.0GiB KV cache, so max_model_len must drop.
         max_model_len_full_override=16384,
         scenario_input_override={
             "long_single": 14016,
@@ -286,17 +274,13 @@ FEATURES = {
         "full_mode KV cache 仅2.0GiB, max_model_len 降至 16384; "
         "long_single input=14016(+2048out+chat template≈256=16320<=16384, 避免 input-too-long 400)",
     ),
-    # --- MoE/专家类 ---
+    # --- MoE / experts ---
     "eplb": FeatureSpec(
         "eplb",
         "Eplb(动态专家负载均衡 MRV2)",
-        # 上游 EPLB(Model Runner V2, --enable-eplb): 每 step_interval 步按 xlite 录制的 expert load
-        # 重排并在原地迁移权重/刷新 expert_replica_routing_table(xlite 零拷贝绑定, 捕获图内保持生效,
-        # 启动日志 "xlite: EPLB active")。legacy V1 eplb_config(DYNAMIC_EPLB/expert_map_path)已被
-        # platform 拒绝, 不再提供场景。step_interval 调小使测试窗口内必发生一次 rearrangement,
-        # 校验重排后表+权重 liveness(重排跨步精度不回退)。模型取 BF16 MoE(Qwen3-30B-A3B, 同
-        # speculative_eagle3 的 target): 量化模型动态重排后 packed deq scale 有已知滞后(后端 P1),
-        # 严格等值门控只在 BF16 上成立。
+        # Upstream EPLB (MRV2, --enable-eplb): every step_interval steps, rearrange experts by the loads
+        # xlite records and migrate weights in place (zero-copy binding keeps captured graphs valid);
+        # step_interval is small so a rearrangement surely lands in-window (BF16: quantized has a deq-scale lag).
         model_override="/mnt/nvme0n1/models/Qwen3-30B-A3B-Instruct-2507",
         tp_override=8,
         disable_quantization=True,
@@ -319,9 +303,9 @@ FEATURES = {
     "eplb_static": FeatureSpec(
         "eplb_static",
         "Eplb(Static 绑定不重排 MRV2)",
-        # 同 eplb 但 step_interval 极大(测试窗口内不执行 rearrangement): 表/权重/录制照常绑定,
-        # 只验证静态 EPLB(物理槽位扩容 + 逻辑→物理重映射)不改变精度 — 对所有量化精度精确。
-        # 默认模型(GLM-5.2-w8a8)即量化路径: 静态 EPLB 不执行重排, 量化精度必须无损。
+        # Like eplb but step_interval is huge (no rearrangement within the window): tables/weights/recording
+        # still bind, verifying static EPLB (slot expansion + logical->physical remap) is lossless -- exact
+        # for every quantization, including the default quantized GLM-5.2-w8a8.
         extra_cli=[
             "--enable-eplb",
             "--eplb-config",
@@ -335,7 +319,7 @@ FEATURES = {
     "multistream_moe": FeatureSpec(
         "multistream_moe",
         "Multistream Moe",
-        # multistream_overlap_shared_expert 代码默认 False; 显式开启才是独立测试意义(baseline 不开)。
+        # multistream_overlap_shared_expert defaults to False; enabling it is the independent test.
         extra_config={"multistream_overlap_shared_expert": True},
         note="multistream_overlap_shared_expert=True; 代码默认 False, baseline 不开, 本用例显式开启 "
         "测 MoE 多流共享专家重叠与 xlite 交互",
@@ -343,34 +327,34 @@ FEATURES = {
     "dsv4_dsa_overlap_off": FeatureSpec(
         "dsv4_dsa_overlap_off",
         "Dsv4 Dsa Overlap(关闭)",
-        # multistream_dsv4_dsa_overlap 代码默认 True(ascend_config.py, GLM-5.2 走 dsa_v1 注意力路径,
-        # 该开关在 decode/prefill 多处直接判定非仅 compress_ratio=4 分支); per "默认就开启→测关闭" 原则,
-        # 显式关闭才是独立测试意义(baseline 走默认 True 不显式配置)。
+        # multistream_dsv4_dsa_overlap defaults to True on the GLM-5.2 DSA attention path (checked at
+        # several decode/prefill sites, not just the compress_ratio=4 branch), so testing the off path
+        # is the independent coverage.
         extra_config={"multistream_dsv4_dsa_overlap": False},
         note="multistream_dsv4_dsa_overlap=False; 代码默认 True(ascend_config.py, GLM-5.2 DSA 注意力路径), "
         "baseline 不显式配置(走默认 True), 本用例显式关闭测 DSA 非多流重叠路径与 xlite 交互"
         "(该特性交互测试测试的是关闭的场景)",
     ),
-    # --- 通信/优化类 ---
+    # --- comm / optimization ---
     "flashcomm1": FeatureSpec(
         "flashcomm1",
         "Flashcomm1",
-        # enable_flashcomm1 代码默认 False; 显式开启才是独立测试意义(baseline 不开)。
+        # enable_flashcomm1 defaults to False; enabling it is the independent test.
         extra_config={"enable_flashcomm1": True},
         note="enable_flashcomm1=True; 代码默认 False, baseline 不开, 本用例显式开启",
     ),
     "mlapo": FeatureSpec(
         "mlapo",
         "Mlapo",
-        # enable_mlapo 代码默认 True; 显式设 True 与默认无差, 故改测关闭路径。
+        # enable_mlapo defaults to True, so the off path is the independent test.
         extra_config={"enable_mlapo": False},
         note="enable_mlapo 代码默认 True; 本用例改测关闭路径 enable_mlapo=False(该特性交互测试测试的是关闭的场景)",
     ),
     "cpu_binding": FeatureSpec(
         "cpu_binding",
         "Cpu Binding",
-        # enable_cpu_binding 代码默认 True; 但 baseline 默认显式关闭(避免绑核影响其他用例对照),
-        # 故本用例显式开启测 CPU 绑核路径与 xlite 交互(baseline 走关闭, 本用例走开启, 形成对照)。
+        # enable_cpu_binding defaults to True, but baseline explicitly disables it (core pinning would
+        # skew comparisons), so this case enables it to form the contrast pair.
         extra_config={"enable_cpu_binding": True},
         note="enable_cpu_binding=True; 代码默认 True, baseline 显式关闭, 本用例显式开启测 CPU 绑核路径与 xlite 交互"
         "(该特性交互测试测试的是开启的场景)",
@@ -378,8 +362,8 @@ FEATURES = {
     "fuse_muls_add_off": FeatureSpec(
         "fuse_muls_add_off",
         "Fuse Muls Add(关闭)",
-        # fuse_muls_add 代码默认 True(AscendFusionConfig.fuse_muls_add kwargs 默认 True); per
-        # "默认就开启→测关闭" 原则, 显式关闭才是独立测试意义(baseline 走默认 True 不显式配置)。
+        # fuse_muls_add defaults to True (AscendFusionConfig kwargs), so testing the off path is the
+        # independent coverage.
         extra_config={"fuse_muls_add": False},
         note="fuse_muls_add=False; 代码默认 True, baseline 不显式配置(走默认 True), "
         "本用例显式关闭测非融合 muls+add 路径与 xlite 交互(该特性交互测试测试的是关闭的场景)",
@@ -387,16 +371,16 @@ FEATURES = {
     "npugraph_ex_off": FeatureSpec(
         "npugraph_ex_off",
         "Npugraph Ex(关闭)",
-        # enable_npugraph_ex 代码默认 True(AscendCompilationConfig 构造参数默认 True; 仅 310P 强制 False);
-        # per "默认就开启→测关闭" 原则, 显式关闭才是独立测试意义.
-        # 嵌套于 ascend_compilation_config, 经 extra_config 提供整个子 dict 覆盖(同 quant_w8a8 等结构)。
+        # enable_npugraph_ex defaults to True (only 310P forces False); nested under
+        # ascend_compilation_config, supplied as a whole sub-dict like other nested cases.
+        # enable_static_kernel depends on it (not enabled here, so no assert conflict).
         extra_config={"ascend_compilation_config": {"enable_npugraph_ex": False}},
         note="ascend_compilation_config.enable_npugraph_ex=False; 代码默认 True(仅 310P 强制 False), "
         "baseline 不显式配置(走默认 True), 本用例显式关闭测无 npugraph_ex 路径"
         "(该特性交互测试测试的是关闭的场景); "
         "注: enable_static_kernel 依赖 npugraph_ex, 本用例未开 static_kernel 故无 assert 冲突",
     ),
-    # --- 量化类 ---
+    # --- quantization ---
     "quant_w8a8": FeatureSpec(
         "quant_w8a8",
         "Quantization W8A8",
@@ -415,8 +399,8 @@ FEATURES = {
     "weight_nz0": FeatureSpec(
         "weight_nz0",
         "Weight NZ(关闭 mode=0)",
-        # weight_nz_mode 代码默认 1(量化模型开 NZ, 即默认开启); per "默认就开启→测关闭" 原则, 本用例测关闭路径。
-        # additional_config 优先级高于 env(见 ascend_config._get_config_value), 故经 extra_config 下发。
+        # weight_nz_mode defaults to 1 (NZ on for quantized models), so test the off path.
+        # additional_config outranks env (ascend_config._get_config_value), hence extra_config.
         extra_config={"weight_nz_mode": 0},
         note="weight_nz_mode=0; 代码默认 1(量化开 NZ, 默认开启), baseline 不显式配置(走默认 1), "
         "本用例显式关闭测无 NZ 路径与 xlite 量化交互(该特性交互测试测试的是关闭的场景)",
@@ -424,12 +408,12 @@ FEATURES = {
     "weight_nz2": FeatureSpec(
         "weight_nz2",
         "Weight NZ(mode=2)",
-        # mode=2 非"关闭路径", 而是 online_api_server.sh 生产配置(BF16/FP16 也开 NZ); 保留以验证生产路径。
+        # mode=2 is not an off path: it matches the online_api_server.sh production config (NZ even for BF16/FP16).
         extra_config={"weight_nz_mode": 2},
         note="weight_nz_mode=2; 代码默认 1(仅量化), mode=2 = BF16/FP16 也开 NZ, "
         "即 online_api_server.sh 生产配置(非默认启用更多路径); 保留验证生产 NZ 路径",
     ),
-    # --- 投机解码类 ---
+    # --- speculative decoding ---
     "speculative_mtp": FeatureSpec(
         "speculative_mtp",
         "Speculative Decoding(MTP)",
@@ -441,11 +425,9 @@ FEATURES = {
     "speculative_eagle3": FeatureSpec(
         "speculative_eagle3",
         "Eagle3",
-        # target=Qwen3-30B-A3B-Instruct-2507(BF16 MoE, hidden_size=2048, 48 layers, arch Qwen3MoeForCausalLM).
-        # draft=Qwen3-a3B_eagle3(arch LlamaForCausalLMEagle3 → Eagle3LlamaForCausalLM,
-        # hidden_size=2048, 1 layer, draft_vocab_size=32000). 旧式 eagle3(非 speculators 接口).
-        # draft_tensor_parallel_size=1(draft 小, 单卡); target TP=8(BF16 30B 需多卡).
-        # BF16 无 quant_model_description.json → 不加 --quantization ascend(disable_quantization=True).
+        # target=Qwen3-30B-A3B-Instruct-2507 (BF16 MoE, TP=8: a 30B BF16 needs multiple cards; no
+        # quant_model_description.json, hence no --quantization ascend). draft=Qwen3-a3B_eagle3
+        # (legacy eagle3, not the speculators interface; single card, draft_tp=1).
         model_override="/mnt/nvme0n1/models/Qwen3-30B-A3B-Instruct-2507",
         tp_override=8,
         disable_quantization=True,
@@ -470,8 +452,8 @@ FEATURES = {
     "speculative_extract_hidden_states": FeatureSpec(
         "speculative_extract_hidden_states",
         "ExtractHiddenStates",
-        # extract_hidden_states 无需独立 draft model(self.model="extract_hidden_states" 轻量 drafter),
-        # use_aux=True → target 走 SupportsEagle3 接口返回 (h,[aux...]); drafter 用 target aux hidden states 预测.
+        # extract_hidden_states needs no separate draft model (a lightweight drafter); use_aux=True makes
+        # the target return (h, [aux...]) via SupportsEagle3, and the drafter predicts from those aux states.
         model_override="/mnt/nvme0n1/models/Qwen3-30B-A3B-Instruct-2507",
         tp_override=8,
         disable_quantization=True,
@@ -493,8 +475,8 @@ FEATURES = {
     "speculative_dspark": FeatureSpec(
         "speculative_dspark",
         "DSpark",
-        # DSpark: use_aux=True → target 走 SupportsEagle3 接口返回 (h,[aux...]); draft=Qwen3DSparkModel
-        # 用 target 的 aux hidden states 预测. draft config 的 target_layer_ids=[1,9,17,25,33]→aux layers +1=[2,10,18,26,34].
+        # DSpark: use_aux=True -> the target returns (h, [aux...]) via SupportsEagle3; the draft's
+        # target_layer_ids=[1,9,17,25,33] map to aux layers +1 = [2,10,18,26,34].
         model_override="/mnt/nvme0n1/models/Qwen3-8B",
         tp_override=2,
         disable_expert_parallel=True,
@@ -514,7 +496,7 @@ FEATURES = {
     "speculative_dflash": FeatureSpec(
         "speculative_dflash",
         "DFlash",
-        # DFlash: use_aux=False(只用 last-layer hidden state, 非 aux); draft=Qwen3-8B-DFlash-b16.
+        # DFlash: use_aux=False (last-layer hidden state only); draft=Qwen3-8B-DFlash-b16.
         model_override="/mnt/nvme0n1/models/Qwen3-8B",
         tp_override=2,
         disable_expert_parallel=True,
@@ -530,23 +512,23 @@ FEATURES = {
         note="DFlash: use_aux=False(只用 last-layer hidden state, 非 aux); draft=Qwen3-8B-DFlash-b16"
         "(DFlashDraftModel, block_size=16, target_layer_ids=[1,9,17,25,33]);",
     ),
-    # --- Disaggregated 类 ---
+    # --- disaggregated ---
     "disaggregated_prefill": FeatureSpec(
         "disaggregated_prefill",
         "Disaggregated Prefill",
         model_override="/mnt/nvme0n1/models/Qwen3-30B-A3B-Instruct-2507",
         tp_override=8,
-        disable_quantization=True,  # BF16 无 quant_model_description.json
-        max_model_len_override=8192,  # PD 显存紧张(同 dp/lmhead_tp 做法)
-        scenario_input_override={"long_single": 4096},  # 适配 max_model_len=8192
+        disable_quantization=True,  # BF16: no quant_model_description.json
+        max_model_len_override=8192,  # PD is memory-tight (like dp/lmhead_tp)
+        scenario_input_override={"long_single": 4096},  # fits max_model_len=8192
         needs_kv_transfer=True,
-        # instances.port 为相对主 port 的偏移(run_case_multi_instance 里 +port 求实际);
-        # kv_port ≥ 36000 规避 16 卡 Mooncake AscendDirectTransport 随机占 [20000,36000).
+        # instance ports are offsets added to the main port (run_case_multi_instance); kv_port >= 36000
+        # dodges the 16-card Mooncake AscendDirectTransport random range [20000,36000).
         instances=[
             InstanceSpec("kv_producer", "0,1,2,3,4,5,6,7", 1, "36000", "0"),
             InstanceSpec("kv_consumer", "8,9,10,11,12,13,14,15", 2, "36100", "1"),
         ],
-        proxy_port=0,  # 相对主 port 偏移 0 = 主 port 本身作 proxy port
+        proxy_port=0,  # offset 0 = the main port itself serves as the proxy port
         proxy_script=(
             "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
         ),
@@ -562,12 +544,12 @@ FEATURES = {
         "GLM-5.2-w8a8单机TP=8装不下(721GB/8>61GB)故换Qwen3-30B-A3B(BF16); "
         "max_model_len=8192+long_single降至4096适配显存",
     ),
-    # --- 多模态类 ---
+    # --- multimodal ---
     "multimodal": FeatureSpec(
         "multimodal",
         "Multimodal Inputs",
-        # Qwen3-VL-32B-Instruct(dense) 不存在, 改用 Qwen3-VL-30B-A3B-Instruct(MoE);
-        # 替代模型为 MoE, 不再禁用 expert_parallel(dense 才须禁用)
+        # Qwen3-VL-32B-Instruct (dense) doesn't exist; Qwen3-VL-30B-A3B (MoE) stands in, so
+        # expert_parallel stays enabled (only dense models must disable it).
         model_override="/mnt/nvme0n1/models/Qwen3-VL-30B-A3B-Instruct",
         tp_override=8,
         multimodal=True,
@@ -591,14 +573,14 @@ FEATURES = {
 
 
 def case_dir(tag: str) -> str:
-    """获取/创建某个用例的日志子目录 feat_verify_logs/<tag>/."""
+    """Get/create the log subdirectory feat_verify_logs/<tag>/."""
     d = os.path.join(LOG_ROOT, tag)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def base_env_init() -> dict:
-    """环境变量初始化(vllm-ascend 特性开关走 additional_config, 不在此)."""
+    """Base env init (vllm-ascend feature switches go through additional_config, not here)."""
     env = os.environ.copy()
     env["VLLM_USE_V1"] = "1"
     env["TASK_QUEUE_ENABLE"] = "1"
@@ -606,25 +588,26 @@ def base_env_init() -> dict:
     env["HCCL_OP_EXPANSION_MODE"] = "AIV"
     env["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
     env["OMP_PROC_BIND"] = "false"
-    # XCCL: NPU-SMI >=25.3 不禁用
+    # XCCL stays enabled for NPU-SMI >= 25.3.
     env.setdefault("XLITE_DISABLE_XCCL", "False")
     return env
 
 
 def build_additional_config(mode: str, spec: FeatureSpec) -> dict:
-    """构建 additional_config.
+    """
+    Build additional_config.
 
-    最小默认(baseline): xlite_graph_config(模式相关) + enable_cpu_binding=False.
-    enable_cpu_binding 代码默认 True, 但 CPU 绑核会改变调度/性能基线,
-    故 baseline 默认显式关闭, 避免影响其他用例的对照; 仅 cpu_binding 用例
-    经 extra_config 覆盖开启, 测绑核路径与 xlite 交互.
+    Minimal baseline: xlite_graph_config (mode-dependent) + enable_cpu_binding=False.
+    enable_cpu_binding defaults to True in code, but core pinning shifts scheduling and
+    performance baselines, so the baseline turns it off explicitly to keep other cases
+    comparable; only the cpu_binding case re-enables it via extra_config.
     """
     base = {}
     if mode != "none":
         base["xlite_graph_config"] = {"enabled": True}
         if mode == "xlite_full_mode":
             base["xlite_graph_config"]["full_mode"] = True
-    # 默认关闭: spec.extra_config 可覆盖(如 cpu_binding 用例显式开启).
+    # Off by default; spec.extra_config can override (e.g. the cpu_binding case enables it).
     base["enable_cpu_binding"] = False
     if spec.extra_config:
         base.update(spec.extra_config)
@@ -652,10 +635,10 @@ def build_launch_cmd(
     if spec.max_model_len_override:
         max_model_len = spec.max_model_len_override
     gpu_mem_util = spec.gpu_memory_utilization_override or 0.93
-    # full_mode 专用覆盖优先(显存紧张时仅 full_mode 需降)
+    # full_mode-only override wins (only full_mode needs the reduction when memory-tight).
     if mode == "xlite_full_mode" and spec.max_model_len_full_override:
         max_model_len = spec.max_model_len_full_override
-    # cudagraph_capture_sizes 对齐 online_api_server.sh
+    # cudagraph_capture_sizes aligned with online_api_server.sh.
     cudagraph_sizes = [1, 4, 8, 12, 16, 24, 32, 48, 64, 96]
     cli = [
         "python",
@@ -690,8 +673,8 @@ def build_launch_cmd(
         "--port",
         str(port),
     ]
-    # 显式 --async-scheduling(同 online_api_server.sh; vLLM 默认即开, 显式仅为对齐).
-    # async_scheduling 用例经 extra_cli 加 --no-async-scheduling 测关闭路径, 跳过此默认避免 flag 冲突.
+    # --async-scheduling matches online_api_server.sh (vLLM defaults it on; the flag is alignment only).
+    # The async_scheduling case adds --no-async-scheduling via extra_cli, so skip to avoid a conflict.
     if "--no-async-scheduling" not in spec.extra_cli:
         cli.append("--async-scheduling")
     if spec.prefix_caching == "on":
@@ -708,12 +691,11 @@ def build_launch_cmd(
             with open(config_file) as f:
                 if any(k in f.read() for k in ("num_experts", "moe_intermediate_size")):
                     cli.append("--enable-expert-parallel")
-    # quant_model_description.json 存在则加 --quantization ascend
+    # Add --quantization ascend when quant_model_description.json exists.
     if not spec.disable_quantization and os.path.exists(os.path.join(model_path, "quant_model_description.json")):
         cli += ["--quantization", "ascend"]
-    # PD 分离: 多实例模式下注入 --kv-transfer-config(MooncakeConnectorV1 P2P, 非 layerwise,
-    # 与 feature_matrix "kv connector 仅支持非 layerwise" 一致; 无 mooncake_master).
-    # kv_port ≥ 36000 规避 16 卡 Mooncake AscendDirectTransport 随机占 [20000,36000).
+    # PD disaggregation: inject --kv-transfer-config (MooncakeConnectorV1 P2P, non-layerwise,
+    # no mooncake_master). kv_port >= 36000 dodges the AscendDirectTransport random range [20000,36000).
     if instance is not None:
         kv_cfg = {
             "kv_connector": "MooncakeConnectorV1",
@@ -730,16 +712,16 @@ def build_launch_cmd(
 
 
 def wait_for_server(port: int, timeout: int, log_path: str, proc: subprocess.Popen = None) -> tuple:
-    """轮询 /v1/models; 返回 (ok, detail). 若 proc 已退出则提前返回失败."""
+    """Poll /v1/models; returns (ok, detail). Fails early if proc already exited."""
     url = f"http://127.0.0.1:{port}/v1/models"
     deadline = time.time() + timeout
     last_err = ""
     dead_count = 0
     while time.time() < deadline:
-        # 若服务进程已退出, 不必等到超时; 但启动初期会 fork 子进程, 给点宽限
+        # A dead parent process shouldn't wait out the timeout, but early forks need a grace period.
         if proc is not None and proc.poll() is not None:
             dead_count += 1
-            if dead_count >= 3:  # 连续3次检测到主进程退出(约45s)才认定
+            if dead_count >= 3:  # 3 consecutive dead polls (~45s) before calling it
                 return False, "服务进程已退出(启动失败)"
         else:
             dead_count = 0
@@ -756,23 +738,24 @@ def wait_for_server(port: int, timeout: int, log_path: str, proc: subprocess.Pop
 @dataclass
 class Scenario:
     name: str
-    num_requests: int = 1  # 并发请求数
-    max_tokens: int = 32  # 最大输出 token
-    input_length: int = 0  # 输入填充到指定词数(0=不填充)
-    randomize: bool = False  # 加随机 seed system 消息, 避免前缀缓存
-    same_length: bool = False  # randomize 时保持 seed 长度一致
-    system_prompt: bool = False  # 是否加 system prompt
-    image: str = ""  # 多模态图片路径; 空=纯文本
+    num_requests: int = 1  # concurrent requests
+    max_tokens: int = 32  # max output tokens
+    input_length: int = 0  # pad input to this word count (0 = no padding)
+    randomize: bool = False  # random-seed system message, defeating prefix caching
+    same_length: bool = False  # with randomize, keep the seed length equal
+    system_prompt: bool = False  # add a system prompt
+    image: str = ""  # multimodal image path; empty = text-only
 
 
-# 测试场景: 短/长输入 × 单/多 batch, 覆盖 chunked prefill / 并发 / 前缀缓存规避
+# Scenarios: short/long input x single/multi batch, covering chunked prefill, concurrency,
+# and prefix-cache avoidance.
 TEST_SCENARIOS = [
     Scenario("short_single", num_requests=1, max_tokens=128, input_length=200),
     Scenario("long_single", num_requests=1, max_tokens=2048, input_length=16548),
     Scenario("multi_batch", num_requests=7, max_tokens=1024, input_length=5120, randomize=True, same_length=True),
 ]
 
-# 多模态场景: 图片+文字, 单请求与多并发
+# Multimodal scenarios: image+text, single request and concurrent.
 MM_TEST_IMAGE = "/mnt/nvme1n1/models/DeepSeek-V3.2/assets/benchmark.png"
 MM_TEST_SCENARIOS = [
     Scenario("mm_single", num_requests=1, max_tokens=256, system_prompt=True, image=MM_TEST_IMAGE),
@@ -793,13 +776,15 @@ VERDICT_RANK = {"PASS": 0, "SUSPECT": 1, "FAIL": 2}
 def send_requests(
     port: int, model: str, prompt: str, sc: Scenario, temperature: float = 0.3, timeout: float = 900.0
 ) -> tuple:
-    """向服务并发发送 sc.num_requests 个 chat 请求(纯标准库 urllib + 线程池).
+    """
+    Send sc.num_requests chat requests concurrently (stdlib urllib + thread pool).
 
-    返回 (blocks, error): blocks 为 [(idx, total, prompt, in_tok, out_tok, result), ...];
-    error 非空表示整体超时(已完成的块仍返回). 单个请求异常记为 out_tok=0 的块.
+    Returns (blocks, error): blocks are [(idx, total, prompt, in_tok, out_tok, result), ...];
+    a non-empty error means overall timeout (completed blocks still return). A failed single
+    request becomes a block with out_tok=0.
     """
     total = sc.num_requests
-    padded = prompt  # 填充到目标词数
+    padded = prompt  # padded up to the target word count
     if sc.input_length > 0:
         p_len = len(prompt.strip().split())
         if p_len < sc.input_length:
@@ -880,7 +865,7 @@ def send_requests(
 
 
 def run_one_scenario(port: int, sc: Scenario, tag: str, prompt: str = TEST_PROMPT) -> tuple:
-    """跑单个场景: 并发发请求, 回复写入 reply_<name>.log; 返回 (blocks, error)."""
+    """Run one scenario: fire requests, save replies to reply_<name>.log; returns (blocks, error)."""
     cdir = case_dir(tag)
     out_path = os.path.join(cdir, f"reply_{sc.name}.log")
     blocks, error = send_requests(port, SERVED_NAME, prompt, sc, temperature=0.3, timeout=900.0)
@@ -907,7 +892,7 @@ def run_one_scenario(port: int, sc: Scenario, tag: str, prompt: str = TEST_PROMP
 
 
 def run_test_scenarios(port: int, tag: str, spec: FeatureSpec = None, scenario: str = None) -> tuple:
-    """跑测试场景; scenario 指定则只跑该场景, 否则全部; 返回 (all_ok, list_of (scenario, verdict, evidence))."""
+    """Run test scenarios; a given scenario runs alone, else all; returns (all_ok, [(scenario, verdict, evidence), ...])."""
     results = []
     all_ok = True
     is_mm = bool(spec and spec.multimodal)
@@ -916,7 +901,7 @@ def run_test_scenarios(port: int, tag: str, spec: FeatureSpec = None, scenario: 
     for sc in scenarios:
         if scenario and sc.name != scenario:
             continue
-        # 显存受限时缩短长输入, 避免 input-too-long
+        # Shrink long inputs when memory-tight to avoid input-too-long.
         if spec and spec.scenario_input_override and sc.name in spec.scenario_input_override:
             sc = replace(sc, input_length=spec.scenario_input_override[sc.name])
             print(f"[场景 {sc.name}] 输入长度覆盖为 -L {sc.input_length}")
@@ -936,7 +921,7 @@ def run_test_scenarios(port: int, tag: str, spec: FeatureSpec = None, scenario: 
 
 
 def aggregate_verdicts(results: list) -> tuple:
-    """综合多场景结果取最差 verdict; 返回 (总verdict, 汇总evidence)."""
+    """Aggregate scenarios into the worst verdict; returns (overall verdict, combined evidence)."""
     if not results:
         return "FAIL", "无场景结果"
     worst = "PASS"
@@ -944,27 +929,28 @@ def aggregate_verdicts(results: list) -> tuple:
         if VERDICT_RANK.get(v, 2) > VERDICT_RANK.get(worst, 0):
             worst = v
     parts = [f"{n}:{v}({ev[:40]})" for n, v, ev in results]
-    # 用 / 分隔场景, 避免 | 与 markdown 表格列符冲突
+    # '/' separates scenarios so '|' won't break the markdown table columns.
     return worst, " / ".join(parts)
 
 
-# 退化检测阈值: 依据 396 块历史 multi_batch 日志标定, 落在正常/退化分离带内.
-# n-gram 限定含中文字符: 排除纯数字串(随机种子场景重复种子数字属正常), 聚焦语义重复.
+# Degeneration thresholds calibrated on 396 historical multi_batch logs, inside the
+# normal/degenerate separation band. n-grams must contain a CJK char: pure digit strings
+# (repeated random-seed numbers) are normal, not degeneration.
 _DEGEN_NGRAM_N = 6
-_DEGEN_FULL_REPEAT = 12  # 全文中文 n-gram 重复次数 FAIL 阈值
-_DEGEN_TAIL_REPEAT = 8  # 尾部 n-gram 重复次数 FAIL 阈值
-_DEGEN_TAIL_REPEAT_SOFT = 6  # 尾部 n-gram 重复次数(联合低多样性)
-_DEGEN_TAIL_DIVERSITY = 0.15  # 尾部字符多样性(联合阈值)
-_DEGEN_TAIL_FRACTION = 1 / 3  # 退化多发于长输出尾部, 单独考察后 1/3
+_DEGEN_FULL_REPEAT = 12  # full-text n-gram repeat count FAIL threshold
+_DEGEN_TAIL_REPEAT = 8  # tail n-gram repeat count FAIL threshold
+_DEGEN_TAIL_REPEAT_SOFT = 6  # tail repeat count (joint with low diversity)
+_DEGEN_TAIL_DIVERSITY = 0.15  # tail char diversity (joint threshold)
+_DEGEN_TAIL_FRACTION = 1 / 3  # degeneration concentrates in the tail; examine the last third
 
 
 def _cn_ngrams(text: str, n: int = _DEGEN_NGRAM_N) -> list:
-    """text 中含至少一个中文字符的 n-gram 列表."""
+    """n-grams of text containing at least one CJK character."""
     return [text[i : i + n] for i in range(len(text) - n + 1) if any("一" <= c <= "鿿" for c in text[i : i + n])]
 
 
 def _top_ngram(text: str, n: int = _DEGEN_NGRAM_N) -> tuple:
-    """返回 (最频繁中文 n-gram, 次数); 无中文 n-gram 时返回 ("", 0)."""
+    """Returns (most frequent CJK n-gram, count); ("", 0) when none."""
     grams = _cn_ngrams(text, n)
     if not grams:
         return "", 0
@@ -973,10 +959,11 @@ def _top_ngram(text: str, n: int = _DEGEN_NGRAM_N) -> tuple:
 
 
 def _detect_degeneration(text: str) -> tuple:
-    """检测输出退化; 返回 (reason, detail), reason 空串表示未检出.
+    """
+    Detect output degeneration; returns (reason, detail), empty reason = none.
 
-    字符级 n-gram 补齐原跨行检查的漏检: 原按句号换行切分片段, 对"一行内
-    短语重复 N 次"整行计作单一片段而漏检.
+    Character-level n-grams complement the cross-line check below, which splits on periods
+    and newlines and would treat an in-line phrase repeated N times as a single segment.
     """
     full_g, full_c = _top_ngram(text)
     if full_c >= _DEGEN_FULL_REPEAT:
@@ -998,25 +985,25 @@ def _detect_degeneration(text: str) -> tuple:
 
 
 def _judge_block(block: tuple, multimodal: bool = False) -> tuple:
-    """校验单个响应块; block=(idx, total, prompt, in_tok, out_tok, result); 返回 (verdict, evidence)."""
+    """Judge one response block; block=(idx, total, prompt, in_tok, out_tok, result); returns (verdict, evidence)."""
     _, _, _, _, out_tok, result_text = block
-    preview = result_text[:60].replace("\n", " ").replace("\r", " ")  # 折叠换行避免拆断表格行
+    preview = result_text[:60].replace("\n", " ").replace("\r", " ")  # fold newlines to keep table rows intact
     if out_tok == 0:
         return "FAIL", "输出0 token"
     if not result_text:
         return "FAIL", "未提取到结果文本"
-    # 乱码: 非可打印字符占比高
+    # Garbled output: high non-printable ratio.
     non_printable = sum(1 for c in result_text if not c.isprintable() and c not in "\n\t ")
     if non_printable / max(len(result_text), 1) > 0.1:
         return "FAIL", "疑似乱码, 非可打印字符占比高"
     reason, detail = _detect_degeneration(result_text)
     if reason:
         return "FAIL", f"疑似{reason}: {detail}; 前60字: {preview}"
-    # 单行退化重复: 字符种类过少
+    # Single-line degeneration: too few distinct chars.
     for ln in result_text.splitlines():
         if len(ln) > 12 and len(set(ln)) < max(len(ln) // 10, 3):
             return "FAIL", f"疑似单行退化重复: {ln[:50]}"
-    # 跨行退化重复: 句号/换行切分片段重复>=5次
+    # Cross-line degeneration: segments (split on ./newline) repeated >= 5 times.
     segs = []
     for line in result_text.splitlines():
         for s in line.replace("。", "\n").split("\n"):
@@ -1027,7 +1014,7 @@ def _judge_block(block: tuple, multimodal: bool = False) -> tuple:
         most_seg, most_cnt = collections.Counter(segs).most_common(1)[0]
         if most_cnt >= 5:
             return "FAIL", f"疑似退化重复: 片段重复{most_cnt}次: {most_seg[:40]}"
-    # 主题相关性关键词
+    # Topic-relevance keywords.
     if multimodal:
         kw = [
             "图",
@@ -1072,11 +1059,12 @@ def _judge_block(block: tuple, multimodal: bool = False) -> tuple:
 
 
 def check_output_quality(blocks: list, multi: bool = False, multimodal: bool = False) -> tuple:
-    """校验输出是否有意义(非乱码/非空/与主题相关).
+    """
+    Check whether the output is meaningful (not garbled/empty, on-topic).
 
-    multi=True 时多块逐个校验, 取最差 verdict.
-    blocks 为 [(idx, total, prompt, in_tok, out_tok, result), ...].
-    返回 (verdict, evidence). verdict: PASS/SUSPECT/FAIL
+    With multi=True every block is judged and the worst verdict wins.
+    blocks are [(idx, total, prompt, in_tok, out_tok, result), ...].
+    Returns (verdict, evidence). verdict: PASS/SUSPECT/FAIL
     """
     if not blocks:
         return "FAIL", "无响应块"
@@ -1098,9 +1086,11 @@ def check_output_quality(blocks: list, multi: bool = False, multimodal: bool = F
 
 
 def _procs_alive(patterns) -> bool:
-    """检查任一目标进程是否仍存活(pgrep -f 命中即返回 True).
+    """
+    Whether any target process is still alive (pgrep -f hit -> True).
 
-    pgrep 不存在时保守返回 True, 由调用方的超时上限兜底, 避免假性提前退出.
+    Without pgrep, conservatively returns True and lets the caller's timeout cap apply,
+    avoiding a false early exit.
     """
     for pat in patterns:
         try:
@@ -1113,7 +1103,7 @@ def _procs_alive(patterns) -> bool:
 
 
 def kill_server(proc: subprocess.Popen, port: int):
-    """停服务: 先 SIGTERM 主进程组, 再杀占用端口的残留进程."""
+    """Stop the server: SIGTERM the process group first, then kill residual processes."""
     if proc.poll() is None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -1124,18 +1114,18 @@ def kill_server(proc: subprocess.Popen, port: int):
         if proc.poll() is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    # 残留 vllm worker 进程清理
+    # Clean residual vllm worker processes.
     time.sleep(5)
     subprocess.run("pkill -9 -f 'vllm.entrypoints.openai.api_server' || true", shell=True)
     subprocess.run("pkill -9 -f 'vllm_ascend' || true", shell=True)
-    # DP 场景会残留 VLLM::DPCoordinator / VLLM::EngineCore_DP* 等进程,
-    # 进程名不含 vllm.entrypoints, 需单独清理, 否则占用显存致下个用例 OOM
+    # DP runs leave VLLM::DPCoordinator / VLLM::EngineCore_DP* processes that don't match the
+    # entrypoint patterns; clean them or the next case OOMs on the leftover HBM.
     subprocess.run("pkill -9 -f 'VLLM::' || true", shell=True)
     subprocess.run("pkill -9 -f 'multiprocessing.resource_tracker' || true", shell=True)
     subprocess.run("pkill -9 -f 'multiprocessing.spawn' || true", shell=True)
-    # 等待残留进程完全退出(替代固定 120s 盲等): 轮询目标进程, 全部退出即提前结束;
-    # 保留 120s 上限兜底, 兼顾 kill -9 后 NPU HBM 异步释放.
-    # pattern 须与上方 pkill 列表保持一致.
+    # Poll residual processes instead of a blind 120s sleep (all gone -> exit early), keeping
+    # 120s as the ceiling for NPU HBM's asynchronous release after kill -9. Patterns must
+    # match the pkill list above.
     residual_patterns = (
         "vllm.entrypoints.openai.api_server",
         "vllm_ascend",
@@ -1151,7 +1141,7 @@ def kill_server(proc: subprocess.Popen, port: int):
 
 
 def _find_free_port() -> int:
-    """获取一个本机可用 TCP 端口(bind 0 后取端口)."""
+    """Get a free local TCP port (bind 0, read back)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", 0))
@@ -1161,12 +1151,13 @@ def _find_free_port() -> int:
 
 
 def start_mooncake_pool(cdir: str, ready_timeout: int = 60) -> tuple:
-    """启动单节点 mooncake_master 作为 AscendStoreConnector(mooncake backend) 的 KV 池服务.
+    """
+    Start a single-node mooncake_master as the KV pool service for AscendStoreConnector.
 
-    对标 vllm-ascend test_qwen3_30b_acc.py 的 MooncakeLauncher + 单实例 kv_both 路径:
-    mooncake_master 作外部池服务, vllm 经 MOONCAKE_CONFIG_PATH(指向 mooncake.json)/
-    MOONCAKE_MASTER env 连接。mooncake.json 端口运行时分配, 故 kv-transfer-config 保持静态。
-    返回 (proc, env_dict, detail): proc=None 表示启动失败; env_dict 供 vllm 进程继承。
+    mooncake_master runs as the external pool; vllm connects via MOONCAKE_CONFIG_PATH (pointing
+    at mooncake.json) and the MOONCAKE_MASTER env. mooncake.json assigns ports at runtime, so
+    the kv-transfer-config stays static.
+    Returns (proc, env_dict, detail): proc=None means startup failed; env_dict is inherited by vllm.
     """
     master_port = _find_free_port()
     metrics_port = _find_free_port()
@@ -1195,8 +1186,8 @@ def start_mooncake_pool(cdir: str, ready_timeout: int = 60) -> tuple:
         "--default_kv_lease_ttl",
         "11000",
     ]
-    # mooncake Python 包目录(含 libmooncake_*.so): 加入 LD_LIBRARY_PATH 供 master/worker 加载。
-    # find_spec 不触发 import 副作用; 包不存在则留空(master 二进制仍可能经自身 RPATH 找到 lib)。
+    # The mooncake package dir (with libmooncake_*.so) joins LD_LIBRARY_PATH; find_spec avoids import
+    # side effects, and a missing package leaves it empty (the binary may find libs via its RPATH).
     mooncake_dir = ""
     try:
         import importlib.util
@@ -1224,7 +1215,7 @@ def start_mooncake_pool(cdir: str, ready_timeout: int = 60) -> tuple:
         f"[kv_pool] mooncake_master PID={proc.pid} port={master_port} metrics={metrics_port} (config={cfg_path})",
         flush=True,
     )
-    # 等待 master 端口就绪(TCP 连通即就绪)
+    # Wait for the master port (TCP reachability = ready).
     deadline = time.time() + ready_timeout
     ready = False
     while time.time() < deadline:
@@ -1244,7 +1235,7 @@ def start_mooncake_pool(cdir: str, ready_timeout: int = 60) -> tuple:
         "MOONCAKE_MASTER": master_addr,
         "ASCEND_AUTO_CONNECT": "1",
         "ASCEND_ENABLE_USE_FABRIC_MEM": "1",
-        # mooncake ascend 直连传输超时(P2P 握手/建链), 对齐 test_qwen3_30b_acc env
+        # mooncake ascend direct-transfer timeouts (P2P handshake), matching the upstream e2e env
         "ASCEND_CONNECT_TIMEOUT": "10000",
         "ASCEND_TRANSFER_TIMEOUT": "10000",
     }
@@ -1254,14 +1245,14 @@ def start_mooncake_pool(cdir: str, ready_timeout: int = 60) -> tuple:
 
 
 def start_kv_pool(backend: str, cdir: str) -> tuple:
-    """按 backend 启动 KV 池外部服务; 返回 (proc, env_dict, detail)."""
+    """Start the external KV pool service for a backend; returns (proc, env_dict, detail)."""
     if backend == "mooncake":
         return start_mooncake_pool(cdir)
     return None, {}, f"不支持的 kv_pool backend: {backend}(当前仅支持 mooncake)"
 
 
 def stop_kv_pool(proc):
-    """停止 KV 池外部服务(进程组 SIGTERM→SIGKILL, backend 无关)."""
+    """Stop the external KV pool service (process-group SIGTERM then SIGKILL; backend-agnostic)."""
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -1288,14 +1279,13 @@ def append_result(
     note_extra: str,
     log_subdir: str = "",
 ):
-    # Markdown
     md_header = "# xlite × vllm-ascend 特性交互验证结果\n\n"
     md_header += "| 特性 | xlite模式 | 启动是否成功 | 输出精度校验 | 问题表现/备注 | 日志目录 | 耗时(分钟) |\n"
     md_header += "|---|---|---|---|---|---|---|\n"
     mode_cn = {"xlite_decode_only": "decode-only", "xlite_full_mode": "full_mode", "none": "none(无xlite)"}[mode]
     log_ref = os.path.relpath(log_subdir, HERE) if log_subdir else ""
     if quality_verdict == "SKIP":
-        # 环境不支持/需多实例, 标为跳过
+        # Environment-unsupported / needs multi-instance -> mark skipped.
         qual = "N/A(跳过)"
         prob = evidence[:300]
         start_col = "⏭️跳过"
@@ -1309,7 +1299,7 @@ def append_result(
         if note_extra:
             prob = (prob + "; " + note_extra) if prob != "无" else note_extra
         start_col = "✅成功"
-    # markdown 表格 cell 不能含裸换行/|: 转义避免拆断表格行/列
+    # Escape raw newlines/'|': markdown cells must not break rows or columns.
     prob = prob.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
     row = f"| {spec.label} | {mode_cn} | {start_col} | {qual} | {prob} | {log_ref} | {elapsed / 60:.1f} |\n"
     os.makedirs(os.path.dirname(RESULT_MD), exist_ok=True)
@@ -1319,7 +1309,6 @@ def append_result(
     else:
         with open(RESULT_MD, "a", encoding="utf-8") as f:
             f.write(row)
-    # CSV
     new = not os.path.exists(RESULT_CSV)
     with open(RESULT_CSV, "a", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
@@ -1341,20 +1330,20 @@ def run_case_multi_instance(
     startup_timeout: int,
     scenario: str = None,
 ):
-    """多实例启动分支(PD 分离等).
+    """
+    Multi-instance launch branch (PD disaggregation etc.).
 
-    逐实例 build_launch_cmd(注入 --kv-transfer-config)→ Popen(ASCEND_RT_VISIBLE_DEVICES
-    按实例隔离)→ wait_for_server; 全部就绪后起 load_balance_proxy(若 proxy_port>0);
-    请求发 proxy_port(或首个实例 port); 复用 run_test_scenarios 跑场景 + 精度校验;
-    kill_server 逐实例停 + proxy 停.
+    Per instance: build_launch_cmd (injecting --kv-transfer-config) -> Popen (ASCEND_RT_VISIBLE_DEVICES
+    isolated per instance) -> wait_for_server; once all are ready, start load_balance_proxy (when
+    proxy_port>0); requests go to proxy_port (or the first instance port); run_test_scenarios is
+    reused for scenarios + quality checks; kill_server stops each instance and the proxy.
     """
     print(f"\n{'=' * 70}\n[用例-多实例] {spec.label} × {mode} (proxy_port={port})\n{'=' * 70}")
     tag = f"{spec.name}_{mode}_{port}"
     cdir = case_dir(tag)
-    # 实例实际 port = 主 port + instance.port 偏移; proxy_port = 主 port + spec.proxy_port 偏移
+    # Actual instance port = main port + instance.port offset; proxy likewise.
     proxy_port = port + spec.proxy_port
     inst_specs = [replace(i, port=port + i.port) for i in spec.instances]
-    # 写实例配置概览到 launch_cmd.txt
     with open(os.path.join(cdir, "launch_cmd.txt"), "w", encoding="utf-8") as f:
         f.write(f"[多实例 PD] proxy_port={proxy_port}\n")
         for i in inst_specs:
@@ -1366,18 +1355,15 @@ def run_case_multi_instance(
     evidence = ""
     quality = "N/A"
     try:
-        # 逐实例启动(producer 先, consumer 后)
+        # Start instances one by one (producer first, consumer last).
         for idx, inst in enumerate(inst_specs):
             name = "prefill" if inst.role == "kv_producer" else "decode"
             env = base_env_init()
             env.update(spec.extra_env)
             env["ASCEND_RT_VISIBLE_DEVICES"] = inst.cards
-            # xlite_rt 的 InitHcclComm 用 XSock(TCP, bind (127.0.0.1, XLITE_DEFAULT_PORT=10266),
-            # SO_REUSEADDR 非 SO_REUSEPORT)broadcast rootInfo. PD 多实例下 prefill+decode 的 rank0
-            # 都 bind 同 (127.0.0.1, 10266) → 竞态冲突(connect reset by peer); pool 越大两进程
-            # init_tensor_pool 越同步越易触发(full_mode 519MB 必撞, decode-only 97MB 侥幸错峰).
-            # per-instance XLITE_PORT 隔离(GetNodeIps 读此 env 覆盖 _port), 间隔 1000 > offset 范围
-            # (tp0/dp200/ep300/ccl400/portOffset500). 单实例用例不走此分支, 默认 10266 不受影响.
+            # xlite_rt's InitHcclComm broadcasts rootInfo over XSock bound to (127.0.0.1, 10266) with
+            # SO_REUSEADDR only; in PD both rank0s bind that tuple and race (connect reset; larger pools
+            # sync the two and guarantee the clash), so isolate via per-instance XLITE_PORT (spacing 1000).
             env["XLITE_PORT"] = str(10266 + idx * 1000)
             cmd = build_launch_cmd(
                 spec,
@@ -1401,7 +1387,6 @@ def run_case_multi_instance(
                 f"cards={inst.cards} port={inst.port} kv_port={inst.kv_port}",
                 flush=True,
             )
-        # 等待所有实例就绪
         print(f"[等待] {len(inst_specs)} 实例就绪 (timeout={startup_timeout}s)...", flush=True)
         for inst in inst_specs:
             name = "prefill" if inst.role == "kv_producer" else "decode"
@@ -1411,8 +1396,8 @@ def run_case_multi_instance(
                 fatal = extract_fatal(log_paths[name])
                 evidence = f"{name}启动失败: {fatal or detail}"[:300]
                 raise RuntimeError(evidence)
-        startup_ok = True  # 全部实例就绪
-        # 起 proxy(若配置): 请求经 proxy 转发到 prefill/decode; 否则直发首个实例
+        startup_ok = True
+        # Start the proxy when configured (it forwards to prefill/decode); else hit instance 0.
         target_port = inst_specs[0].port
         if spec.proxy_script:
             print(
@@ -1447,8 +1432,7 @@ def run_case_multi_instance(
                 evidence = f"proxy启动失败: {detail}"[:300]
                 startup_ok = False
                 raise RuntimeError(evidence)
-            target_port = proxy_port  # 请求经 proxy 转发
-        # 跑测试场景(请求发 target_port)
+            target_port = proxy_port
         print(
             f"[就绪] 全部实例就绪, 启动耗时 {time.time() - start:.0f}s. 跑场景(请求 → port={target_port})", flush=True
         )
@@ -1464,13 +1448,13 @@ def run_case_multi_instance(
     except Exception as e:
         if not evidence:
             evidence = str(e)[:300]
-        # 实例已就绪(startup_ok=True)但后续步骤(proxy/场景)异常: 保留 startup_ok,
-        # quality 记录实际; 实例未就绪的异常: startup_ok=False
+        # Exceptions after readiness keep startup_ok=True (quality records the actual failure);
+        # pre-readiness exceptions set startup_ok=False.
         if not startup_ok:
             quality = "N/A"
     finally:
         elapsed = time.time() - start
-        # 逐实例 + proxy 停服(复用 kill_server: 内部做进程组停 + vllm/VLLM::/proxy 残留清理)
+        # Stop per instance + proxy via kill_server (process-group stop + residual cleanup).
         for name in ("proxy", "decode", "prefill"):
             p = procs.get(name)
             if p is not None:
@@ -1494,7 +1478,7 @@ def run_case(
     print(f"\n{'=' * 70}\n[用例] {spec.label} × {mode} (port={port})\n{'=' * 70}")
     tag = f"{spec.name}_{mode}_{port}"
     cdir = case_dir(tag)
-    # 跳过: 环境不支持/模型缺失/需多实例等(skip_reason 给原因; needs_multi_instance 标多实例)
+    # Skip: unsupported environment/missing model/multi-instance-only (skip_reason carries the why).
     skip_msg = spec.skip_reason
     if not skip_msg and spec.needs_multi_instance:
         skip_msg = "该特性需多实例/多节点部署(producer+consumer 或多 DP rank), 本脚本无法自动起, 待后续手动验证"
@@ -1504,7 +1488,7 @@ def run_case(
         append_result(spec, mode, port, False, "SKIP", skip_msg + "; " + spec.note, 0.0, spec.note, cdir)
         print(f"[跳过] {spec.label}: {skip_msg}")
         return False
-    # 多实例分支(PD 分离等): spec.instances 非空则走多实例启动流程, 不走下方单实例流程.
+    # Multi-instance branch (PD disaggregation etc.): non-empty spec.instances bypasses the flow below.
     if spec.instances:
         return run_case_multi_instance(
             spec,
@@ -1521,8 +1505,8 @@ def run_case(
     log_path = os.path.join(cdir, "server.log")
     env = base_env_init()
     env.update(spec.extra_env)
-    # KV 池外部服务(AscendStoreConnector mooncake backend): vllm 连接此前置启动, vllm 停止后关闭。
-    # 单实例 kv_both 路径, 非 producer+consumer 双实例, 故走单实例 run_case 而非 run_case_multi_instance。
+    # External KV pool service (AscendStoreConnector mooncake backend): started before vllm connects,
+    # stopped after vllm exits; single-instance kv_both, not the producer+consumer pair.
     pool_proc = None
     if spec.kv_pool:
         pool_proc, pool_env, pool_detail = start_kv_pool(spec.kv_pool, cdir)
@@ -1556,7 +1540,7 @@ def run_case(
             startup_ok = True
             evidence = "服务就绪"
         else:
-            # 启动失败/超时, 读取日志关键错误
+            # Startup failure/timeout: pull the key error from the log.
             evidence = extract_fatal(log_path) or detail or "超时/未就绪"
             startup_ok = False
         if startup_ok:
@@ -1566,14 +1550,13 @@ def run_case(
             else:
                 quality = "FAIL"
                 evidence = aggregate_verdicts(results)[1]
-            # 把各场景明细写入用例子目录
             with open(os.path.join(cdir, "scenario_summary.txt"), "w", encoding="utf-8") as f:
                 for name, v, ev in results:
                     f.write(f"[{name}] {v}: {ev}\n")
     finally:
         elapsed = time.time() - start
         kill_server(proc, port)
-        # KV 池外部服务在 vllm 停止后关闭(mooncake_master 等不持 NPU HBM, 仅释放端口/CPU)
+        # Stop the KV pool after vllm (mooncake_master holds no NPU HBM, only ports/CPU).
         if pool_proc is not None:
             stop_kv_pool(pool_proc)
     append_result(spec, mode, port, startup_ok, quality, evidence, elapsed, spec.note, cdir)
@@ -1581,13 +1564,12 @@ def run_case(
 
 
 def extract_fatal(log_path: str) -> str:
-    """从日志提取致命错误信息."""
+    """Extract fatal error messages from a log."""
     try:
         with open(log_path, encoding="utf-8", errors="ignore") as f:
             content = f.read()
     except Exception:
         return ""
-    # 找 Error/Exception/Traceback 片段
     patterns = [
         r"Error[^\n]*",
         r"AssertionError[^\n]*",

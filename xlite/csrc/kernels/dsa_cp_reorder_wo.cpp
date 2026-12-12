@@ -12,17 +12,15 @@ extern "C" __global__ __aicore__ void dsa_cp_reorder_wo(GM_ADDR input, GM_ADDR o
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     SetAtomicNone();
-    // GM bases as raw __gm__ pointers; views are pinned at each use site
-    // (GmView). The staging halves stay raw __ubuf__ pointers (a6d49217 form)
-    // with the tensor view bound at each use site (UbView) so the position
-    // stays compile-time.
+    // GM bases as raw __gm__ pointers; views are pinned at each use site (GmView). The
+    // staging halves stay raw __ubuf__ pointers with the view bound at each use site
+    // (UbView) so the position stays compile-time.
     __gm__ uint8_t *inputGm = (__gm__ uint8_t *)input;
     __gm__ uint8_t *outputGm = (__gm__ uint8_t *)output;
-    // Split UB into two staging halves so the MTE2 (GM->UB) load of task k+1
-    // overlaps the MTE3 (UB->GM) store of task k (split.cpp protocol). NZ
-    // blockBytes is always a whole multiple of 32 bytes (16 rows x 32B column
-    // bytes), and bufBytes is 32B-aligned, so every sub-chunk copy stays on
-    // the block-count DMA path.
+    // Split UB into two staging halves so the MTE2 (GM->UB) load of task k+1 overlaps the
+    // MTE3 (UB->GM) store of task k (split.cpp protocol). NZ blockBytes is always a 32B
+    // multiple (16 rows x 32B column bytes) and bufBytes is 32B-aligned, so every sub-chunk
+    // copy stays on the block-count DMA path.
     const uint32_t bufBytes = ROUND_DOWN(UB_SIZE / 2, BLOCK_SIZE);
     __ubuf__ uint8_t *buffer[2] = {(__ubuf__ uint8_t *)(uintptr_t)0,
                                    (__ubuf__ uint8_t *)(uintptr_t)bufBytes};

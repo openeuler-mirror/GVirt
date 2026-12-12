@@ -10,8 +10,7 @@
 
 // Cube-side QK/SV matmul helper shared by attention / flash_attention.
 // Owns the L1/L0 buffers and lays out their addresses in Init(); the GM KV
-// tensors are passed per-call to RunAicQK/RunAicSV. Instantiated as a member
-// (composition, like RingSync).
+// tensors are passed per-call to RunAicQK/RunAicSV.
 template <typename Dtype>
 class AicHelper
 {
@@ -38,9 +37,8 @@ public:
         qkStride = qkStrideV;
 
         // Shrink the Cube KV tile so 2 * tile * headSize * sizeof(Dtype) fits in
-        // 64KB L0 with pingpong. Not tied to blockSize/headDim — otherwise
-        // headDim=256 & blockSize=128 fills L0 with one buffer and pingpong
-        // overflows (CCU address check).
+        // 64KB L0 with pingpong — not tied to blockSize/headDim, since headDim=256
+        // & blockSize=128 would fill L0 with one buffer and overflow (CCU check).
         const uint64_t dtypeBytes = sizeof(Dtype);
         cubeKvTile = blockSize;
         while (cubeKvTile > static_cast<uint32_t>(NBLOCKSIZE) &&
@@ -97,11 +95,8 @@ public:
 #endif
     }
 
-    /*
-     * m: tokens (queryLen * headNumInGroup)
-     * n: headSize
-     * k: cachedTokens (kvLen, from kvOffset)
-     */
+    // QK matmul: m = tokens (queryLen * headNumInGroup), n = headSize,
+    // k = cachedTokens (kvLen, from kvOffset).
     __aicore__ inline void RunAicQK(GlobalTensor<Dtype> query, GlobalTensor<Dtype> kCache,
                                     int queryLen, int kvHeadIdx, __gm__ uint32_t *blockTable,
                                     int kvOffset, int kvLen, GlobalTensor<Dtype> qk)
@@ -186,13 +181,10 @@ public:
         WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
     }
 
-    /*
-     * m: tokens (queryLen * headNumInGroup)
-     * n: headSize
-     * k: cachedTokens (kvLen, from kvOffset)
-     * gqaScatter: true = attention-style per-query scattered write (dstStride = nHeads*headSize);
-     *             false = flash-style compact write (dstStride = headSize)
-     */
+    // SV matmul: m = tokens (queryLen * headNumInGroup), n = headSize,
+    // k = cachedTokens (kvLen, from kvOffset). gqaScatter: attention-style
+    // per-query scattered write (dstStride = nHeads * headSize) vs flash-style
+    // compact write (dstStride = headSize).
     __aicore__ inline void RunAicSV(GlobalTensor<Dtype> qk, GlobalTensor<Dtype> vCache,
                                     int queryLen, int kvHeadIdx, __gm__ uint32_t *blockTable,
                                     int kvOffset, int kvLen, GlobalTensor<Dtype> out,

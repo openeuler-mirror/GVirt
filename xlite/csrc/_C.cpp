@@ -72,11 +72,9 @@ struct CModelAttnMetaV2 : torch::CustomClassHolder {
     at::Tensor cachedLens;
     at::Tensor queryStartLoc;
     std::vector<at::Tensor> slotMapping;
-    // [rows >= batch, ceil(maxSeqLen/blockSize)] int32 device, per kv cache; entries
-    // beyond this step's lens are stale. Hybrid family slots: [0]=main KV,
-    // [1..]=mamba state descriptors [batch, C] (C==1 non-speculative live page;
-    // C>=5 MTP: col 0 read page, cols 1..C-4 snapshot write pages, col C-3 conv
-    // page (live), cols C-2/C-1 conv readRow/writeRows — see
+    // [rows >= batch, ceil(maxSeqLen/blockSize)] int32 device, per kv cache; entries beyond
+    // this step's lens are stale. Hybrid slots: [0]=main KV, [1..]=mamba state descriptors
+    // [batch, C] (C==1 live page; C>=5 MTP read/snapshot/conv pages — see
     // hybrid_mtp_state_contract.md) [+ KDA tail ring].
     std::vector<at::Tensor> blockTables;
     // TODO: device int32 [num_seqs]; seq i reads block-table row [i] instead of row i
@@ -821,10 +819,9 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                 InitOptionalXTensor(_model->compWGate[i], compWGate[i], DBG_LOC);
                 InitOptionalXTensor(_model->compApe[i], compApe[i], DBG_LOC);
                 InitOptionalXTensor(_model->compNorm[i], compNorm[i], DBG_LOC);
-                // Indexer weights: wq_b/weights_proj bind on the TopK-select
-                // layers (V4: ratio==4; V4.1: index-source). Index-K comes from
-                // a second compressor on V4 (idxComp*), from the shared
-                // compressor latent on V4.1 (wk/k_norm, kv-source layers only).
+                // Indexer weights bind on TopK-select layers (V4: ratio==4; V4.1:
+                // index-source). Index-K: V4 second compressor (idxComp*), V4.1 shared
+                // compressor latent (wk/k_norm, kv-source layers only).
                 const bool v41 = !c.v41Roles.empty();
                 const bool bindIndexer =
                     v41 ? (i < c.v41Roles.size() && c.v41Roles[i].isIndexSource)
@@ -1109,10 +1106,9 @@ void _CModel::Forward(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
             throw std::runtime_error(std::string(__func__) + ": check kv cache failed at layer " +
                                      std::to_string(i));
         }
-        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN
-        // state, MHA/GQA k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed;
-        // LI-C8 writers/readers consume stride[0] directly (K + scales packed
-        // page-strided in one alloc).
+        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN state, MHA/GQA
+        // k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed; LI-C8 readers consume
+        // stride[0] directly (K + scales packed page-strided in one alloc).
         bool allowPitch = IsHybridAttn(attnType) || attnType == XMODEL_ATTN_MHA ||
                           attnType == XMODEL_ATTN_MLA || attnType == XMODEL_ATTN_CXA ||
                           attnType == XMODEL_ATTN_DSA;
@@ -1184,10 +1180,8 @@ void _CModel::ForwardV1(XRuntime &rt, at::Tensor &input, CModelAttnMeta &attnMet
     Forward(rt, input, _attnMeta, kvCache, freqsCisVec, output, currStream);
 }
 
-// Fill per-layer (runtime-layer-major) XTensor rows from the Python-facing
-// at::Tensor rows, deduplicating views that share storage: layers of one ratio
-// share template rows, so each distinct tensor is initialized once and the
-// rest value-copy the cached XTensor.
+// Fill per-layer XTensor rows from Python-facing rows, deduplicating views that share
+// storage: same-ratio layers share template rows, so init each distinct tensor once.
 static void BuildPerLayerXTensorRows(std::vector<std::vector<XTensor>> &dstRows,
                                      const std::vector<std::vector<at::Tensor>> &srcRows)
 {
@@ -1228,11 +1222,9 @@ static void BuildPerLayerXTensorRows(std::vector<std::vector<XTensor>> &dstRows,
     }
 }
 
-// Copy the CXA per-layer (block_tables/slot_mapping) vectors from the
-// Python-facing view (at::Tensor) to the runtime view (XTensor). Shared by all
-// ForwardV2 variants. No-op when the host did not populate them (V1, non-CXA,
-// or DummyRun) — CXA consumers then fall back to the flat
-// blockTables/slotMapping.
+// Copy CXA per-layer block_tables/slot_mapping from the Python view to the runtime view;
+// shared by all ForwardV2 variants. No-op when unpopulated (V1, non-CXA, DummyRun) —
+// consumers fall back to the flat blockTables/slotMapping.
 static void InitAttnMetaV2PerLayer(XModelAttnMeta &dst, const CModelAttnMetaV2 &src)
 {
     BuildPerLayerXTensorRows(dst.blockTablesPerLayer, src.blockTablesPerLayer);
@@ -1427,10 +1419,9 @@ void _CModel::ForwardAndGetLogits(XRuntime &rt, at::Tensor &input, XModelAttnMet
             throw std::runtime_error(std::string(__func__) + ": check kv cache failed at layer " +
                                      std::to_string(i));
         }
-        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN
-        // state, MHA/GQA k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed;
-        // LI-C8 writers/readers consume stride[0] directly (K + scales packed
-        // page-strided in one alloc).
+        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN state, MHA/GQA
+        // k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed; LI-C8 readers consume
+        // stride[0] directly (K + scales packed page-strided in one alloc).
         bool allowPitch = IsHybridAttn(attnType) || attnType == XMODEL_ATTN_MHA ||
                           attnType == XMODEL_ATTN_MLA || attnType == XMODEL_ATTN_CXA ||
                           attnType == XMODEL_ATTN_DSA;
@@ -1544,10 +1535,9 @@ void _CModel::ForwardWithInputsEmbeds(XRuntime &rt, at::Tensor &input, XModelAtt
             throw std::runtime_error(std::string(__func__) + ": check kv cache failed at layer " +
                                      std::to_string(i));
         }
-        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN
-        // state, MHA/GQA k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed;
-        // LI-C8 writers/readers consume stride[0] directly (K + scales packed
-        // page-strided in one alloc).
+        // allowPitch: cache consumers that address a dim-0 pitch (hybrid GDN state, MHA/GQA
+        // k/v, MLA k/pe, CXA, DSA). CXA caches are paged-addressed; LI-C8 readers consume
+        // stride[0] directly (K + scales packed page-strided in one alloc).
         bool allowPitch = IsHybridAttn(attnType) || attnType == XMODEL_ATTN_MHA ||
                           attnType == XMODEL_ATTN_MLA || attnType == XMODEL_ATTN_CXA ||
                           attnType == XMODEL_ATTN_DSA;
@@ -2205,13 +2195,9 @@ uint32_t BenchScalar(XRuntime &rt, const std::string &variant, at::Tensor &outTe
 }
 
 #ifdef MICROBENCH_TIMED
-// Timed scalar micro-benchmarks (SYS_CNT sampling via the BENCH_TICK* macros
-// in csrc/kernels/kernel_macro.h): same dependent
-// chains as the scalar_* family, plus in-kernel SYS_CNT sampling written to
-// the caller-pre-allocated `ticks` int64 tensor as [start, issued, drained]
-// cycles. One entry for the whole timed family; `variant` picks kernel and
-// core type. Callers read `ticks` back after this returns (Synchronize inside).
-// Compiled only in XLITE_BENCH_TIMED=ON builds.
+// Timed scalar micro-benchmarks (SYS_CNT via BENCH_TICK* in kernel_macro.h): same chains
+// as scalar_*, plus per-block [start, issued, drained] cycles to the caller-allocated
+// `ticks` tensor; `variant` picks kernel/core. Read `ticks` after return. XLITE_BENCH_TIMED=ON.
 uint32_t BenchTimed(XRuntime &rt, const std::string &variant, at::Tensor &outTensor,
                     at::Tensor &ticksTensor, double seed, uint32_t iters, uint32_t blockNum)
 {
@@ -2223,13 +2209,9 @@ uint32_t BenchTimed(XRuntime &rt, const std::string &variant, at::Tensor &outTen
     return n;
 }
 
-// MTE memory micro-benchmarks (lmbench-style bandwidth / latency vs size, see
-// the MTE section of csrc/kernels/microbench.h): read / write / copy stream
-// `bytes` per repetition, chase walks a dependent 64B-granular chain. One
-// entry for the whole family; `variant` picks the kernel. Per-block [start,
-// issued, drained] cycles land in the caller-pre-allocated `ticks` int64
-// tensor (3 per block), verification data in `dst`. Compiled only in
-// XLITE_BENCH_TIMED=ON builds.
+// MTE micro-benchmarks (lmbench-style; MTE section of microbench.h): read/write/copy
+// stream `bytes` per rep, chase walks a dependent 64B chain. `variant` picks the kernel;
+// per-block cycles land in `ticks`, verification data in `dst`. XLITE_BENCH_TIMED=ON.
 uint32_t BenchMte(XRuntime &rt, const std::string &variant, at::Tensor &srcTensor,
                   at::Tensor &dstTensor, at::Tensor &ticksTensor, uint64_t bytes, uint32_t iters,
                   uint32_t blockNum)
@@ -2243,13 +2225,9 @@ uint32_t BenchMte(XRuntime &rt, const std::string &variant, at::Tensor &srcTenso
     return n;
 }
 
-// Vector-op micro-benchmarks (vector-pipe throughput vs vector length, see
-// the VEC section of csrc/kernels/microbench.h): a dependent chain of `iters`
-// op applications over `elems` UB-resident elements per block. One entry for
-// the whole family; `variant` picks the kernel. Per-block [start, issued,
-// drained] cycles land in the caller-pre-allocated `ticks` int64 tensor,
-// every block's final chain value in `out`. Compiled only in
-// XLITE_BENCH_TIMED=ON builds.
+// Vector-op micro-benchmarks (VEC section of microbench.h): dependent chain of `iters` ops
+// over `elems` UB elements per block. `variant` picks the kernel; cycles in `ticks`, final
+// chain values in `out`. XLITE_BENCH_TIMED=ON.
 uint32_t BenchVec(XRuntime &rt, const std::string &variant, at::Tensor &srcTensor,
                   at::Tensor &outTensor, at::Tensor &ticksTensor, uint64_t elems, uint32_t iters,
                   uint32_t blockNum)
@@ -2775,17 +2753,12 @@ void GatherSparseKVCache(XRuntime &rt, at::Tensor &kCache, at::Tensor &peCache,
     rt.Synchronize();
 }
 
-// Gather + MLA decode (dense path). Mirrors the MLAV2(..., dense=true) entry so the
-// same inputs feed both for bit-exact A/B comparison: golden = MLAV2(dense=true)
-// (internally XliteOpGatherSparseKVCache + XliteOpMLAV2), test = GatherMLAV2 (this
-// binding is FUSED-ONLY: every batch reaches the tile-level fused kernel, so
-// XliteOpGatherMLAV2's geometry/width guards throw at any batch -- the small-batch
-// serial routing lives in the model call site (ForwardAttnMLAV2) only). Compare via
-// `output` (post wuv einsum); qk is not exposed.
-// compressRatio precondition: this binding reaches the fused kernel, which
-// requires compressRatio == 1 (XliteOpGatherMLAV2 throws otherwise: both
-// kernel consumers fold by the ratio, silently computing wrong geometry).
-// A general-purpose caller of THIS entry must not pass compressed caches.
+// Gather + MLA decode (dense path), fused-only binding. Mirrors MLAV2(..., dense=true) so
+// the same inputs feed both for bit-exact A/B: golden = MLAV2(dense=true) (serial ops),
+// test = this entry — every batch reaches the fused kernel, so its geometry guards throw at
+// any batch; the small-batch serial routing lives only in ForwardAttnMLAV2. Compare via
+// `output` (qk not exposed). compressRatio must be 1 (the fused kernel throws otherwise);
+// callers must not pass compressed caches.
 void GatherMLAV2(XRuntime &rt, at::Tensor &qWithQr, at::Tensor &qr, at::Tensor &kCache,
                  at::Tensor &peCache, at::Tensor &wukT, at::Tensor &wuv, at::Tensor &output,
                  at::Tensor &queryStartLoc, at::Tensor &lens, at::Tensor &cachedLens,
@@ -3531,10 +3504,9 @@ void FusedGroupMatmulDequant(XRuntime &rt, at::Tensor &in, std::vector<at::Tenso
     InitXTensor(_in, in);
     InitXTensor(_counts, counts);
     InitXTensor(_output, output);
-    // Same contract as fused_quant_matmul_dequant's optional tensors: the
-    // std::optional InitXTensor overload is a no-op for nullopt, leaving the
-    // XTensor ptr-null — the kernel's no-per-token-scale (hasScale=false)
-    // path; an explicitly passed empty tensor reaches the same state.
+    // Same contract as fused_quant_matmul_dequant's optional tensors: the optional
+    // InitXTensor overload no-ops on nullopt (ptr-null = hasScale=false path); an explicit
+    // empty tensor reaches the same state.
     InitXTensor(_outScale, outScale);
     XTensor &_weights = rt.GetTensor({num}, INT64, DBG_LOC);
 
@@ -4099,10 +4071,9 @@ void EngramGate(XRuntime &rt, at::Tensor &hidden, at::Tensor &kv, at::Tensor &qW
 
 void SetEngramInputs(XRuntime &rt, const std::vector<at::Tensor> &rowsVec, const at::Tensor &mask)
 {
-    // Per-request state for the ForwardLayersMhcEngram gate: rowsVec carries one
-    // lookup-row set per engram layer (each layer owns its embedding table);
-    // empty ⇒ the gate is skipped. The mask is shared: a pure function of
-    // input_ids, not the tables.
+    // Per-request engram gate state: rowsVec carries one lookup-row set per engram layer
+    // (each owns its table); empty ⇒ gate skipped. The mask is a pure function of input_ids,
+    // shared across layers.
     rt._engramRowsVec.assign(rowsVec.size(), XTensor());
     for (size_t e = 0; e < rowsVec.size(); ++e) {
         if (rowsVec[e].defined() && rowsVec[e].numel() > 0) {
@@ -4237,10 +4208,8 @@ void Conv1dAndSiLUPrefillPaged(XRuntime &rt, at::Tensor &input, at::Tensor &stat
 }
 
 // ===========================================================================
-// Cast<Dst>::go(Src): convert a dispatcher arg (Src) to the op's arg type
-// (Dst). Defined early so hand-written adapters (RuntimeHolder ctor,
-// configureSwizzle, setTaskId, model_init, op wrappers) share the same
-// guarded narrowing as the op<&Fn> path. RuntimeHolder/_rt-dependent
+// Cast<Dst>::go(Src): dispatcher-arg → op-arg conversion. Defined early so the
+// hand-written adapters share op<&Fn>'s guarded narrowing; the _rt-dependent
 // specializations (XRuntime&, const char*) stay further down.
 // ===========================================================================
 template <typename Dst>
@@ -4305,8 +4274,8 @@ struct Cast<float> {
 };
 
 // ===========================================================================
-// Holders for public C++ classes (cannot inherit CustomClassHolder — would
-// leak torch deps into the public headers used by downstream C++ consumers).
+// Holders for public C++ classes: CustomClassHolder would leak torch deps into
+// the public headers downstream C++ consumers use.
 // ===========================================================================
 struct RuntimeHolder : torch::CustomClassHolder {
     std::unique_ptr<XRuntime> rt;
@@ -4384,11 +4353,9 @@ struct RuntimeHolder : torch::CustomClassHolder {
             rt->multiTaskParallel = v;
         }
     }
-    // notify/peerNotify are opaque aclrtNotify (void*) handles: notify is
-    // created in XRuntime::Init, peerNotify is only ever set from Python —
-    // MULTI_TASK_PARALLEL cross-wires them (rt0.peer_notify = rt1.notify).
-    // Expose the raw pointer value as an int64 round-trip; Python has no type
-    // that can hold the handle itself.
+    // notify/peerNotify are opaque aclrtNotify handles: notify is created in XRuntime::Init,
+    // peerNotify only set from Python (MULTI_TASK_PARALLEL cross-wires rt0.peer_notify =
+    // rt1.notify). Round-trip the raw pointer as int64 — Python has no handle type.
     [[nodiscard]] int64_t getNotify() const
     {
         return rt ? reinterpret_cast<int64_t>(rt->notify) : 0;
@@ -4515,11 +4482,9 @@ struct CoreAssignerHolder : torch::CustomClassHolder {
 };
 
 // ===========================================================================
-// Op call bridge: call_op<&Fn>(...) adapts dispatcher-level argument types
-// (intrusive_ptr<RuntimeHolder>, int64_t, double) to the op implementations'
-// types (XRuntime&, uint32_t, float) via the OpWrap template below. The
-// opreg::op<&Fn> adapters and the three hand-written wrappers further down
-// all funnel through this.
+// Op call bridge: call_op<&Fn> adapts dispatcher-level types (RuntimeHolder,
+// int64_t, double) to the ops' types via OpWrap; opreg adapters and the
+// hand-written wrappers all funnel through it.
 // ===========================================================================
 static XRuntime &_rt(c10::intrusive_ptr<RuntimeHolder> &h)
 {
@@ -4562,10 +4527,8 @@ struct RetCast {
     }
 };
 
-// OpWrap<Fn, Idx, DRet>::run(args...) forwards dispatcher args to Fn, casting
-// each arg via Cast<Fn's arg type>::go, and casts the return via RetCast. Dst
-// arg types and Src arg types are both deduced (Dst from &Fn, Src from args),
-// so call sites need no explicit type list.
+// OpWrap<Fn, Idx, DRet>::run forwards dispatcher args to Fn (Cast per arg, RetCast on
+// return); Dst/Src types are both deduced, so call sites need no explicit type list.
 template <auto Fn, typename Idx, typename DRet>
 struct OpWrap;
 template <auto Fn, size_t... I, typename DRet>
@@ -4596,12 +4559,9 @@ auto call_op(A &&...a) -> DRet
         std::forward<A>(a)...);
 }
 
-// Hand-written wrappers for the three ops whose argument prep goes beyond
-// call_op's cast layer: muls remaps the calcNum sentinel (INT64_MAX ->
-// UINT32_MAX), split narrows vector<int64_t> to the vector<uint32_t> that
-// Split mutates in place, and get_tile_size_of_cached_kv narrows int64 lists
-// to the host uint32 vectors GetTileSizeOfCachedKV takes. All other ops
-// register via op<&Fn>.
+// Hand-written wrappers for the three ops whose prep goes beyond casting: muls remaps the
+// calcNum sentinel (INT64_MAX -> UINT32_MAX), split narrows to the mutated vector<uint32_t>,
+// get_tile_size_of_cached_kv narrows int64 lists to host uint32 vectors.
 static void muls_op(c10::intrusive_ptr<RuntimeHolder> rt, at::Tensor input, double scale,
                     at::Tensor output, int64_t calcOffset, int64_t calcNum)
 {
@@ -4621,9 +4581,8 @@ static void split_op(c10::intrusive_ptr<RuntimeHolder> rt, at::Tensor in_,
                      std::vector<at::Tensor> outputs, const std::vector<int64_t> &sizes,
                      int64_t numPackets)
 {
-    // Split takes std::vector<uint32_t>& (lvalue ref, mutated in place); the
-    // dispatcher passes std::vector<int64_t>, so build the narrowed vector here.
-    // Guard the narrowing: pybind11 rejected out-of-range values at the
+    // Split takes vector<uint32_t>& (mutated in place); the dispatcher passes int64s, so
+    // narrow here. Guard the narrowing: pybind11 rejected out-of-range values at the
     // boundary instead of wrapping silently.
     std::vector<uint32_t> sizes32;
     sizes32.reserve(sizes.size());
@@ -4641,10 +4600,9 @@ static int64_t get_tile_size_of_cached_kv_op(const std::vector<int64_t> &cachedL
                                              int64_t headNumInGroup, int64_t nKVHeads,
                                              int64_t blockSize, int64_t aicNum)
 {
-    // GetTileSizeOfCachedKV takes host uint32 vectors; narrow the int64 lists
-    // the Python side passes (pybind11 accepted List[int] directly; torch's
-    // dispatcher passes std::vector<int64_t>). Guard the narrowing like
-    // split_op — pybind11 rejected out-of-range values at the boundary.
+    // Narrow the Python int64 lists to the host uint32 vectors GetTileSizeOfCachedKV takes.
+    // Guard the narrowing like split_op — pybind11 rejected out-of-range values at the
+    // boundary.
     std::vector<uint32_t> cl, ql;
     cl.reserve(cachedLens.size());
     ql.reserve(queryLens.size());
@@ -4666,9 +4624,8 @@ static int64_t get_tile_size_of_cached_kv_op(const std::vector<int64_t> &cachedL
 }
 
 // ===========================================================================
-// Model.forward method adapters (torch::class_ has no overloading — each
-// distinct signature gets its own method; the primary V1 variant keeps the
-// plain `forward` name, the others carry suffixes).
+// Model.forward adapters: torch::class_ has no overloading, so each signature
+// gets its own method; V1 keeps the plain `forward` name, others carry suffixes.
 // ===========================================================================
 // forward (V1, no aux): rt, input, attnMeta, kvCache, freqsCis, output, currStream
 static void model_forward_v1(const c10::intrusive_ptr<_CModel> &self,
@@ -4770,26 +4727,15 @@ static int64_t model_init_tensor_pool_for(const c10::intrusive_ptr<_CModel> &sel
 // Class registration
 // ===========================================================================
 // Op registration in the TORCH_LIBRARY(xlite_sabi, m) block below.
-// opreg::OpDefs(m).def(name, fn, args...) mirrors torch::class_::def's
-// initializer_list<torch::arg> API: argument types and returns are inferred
-// from the registered function's C++ signature, while the optional torch::arg
-// entries supply the two things a signature cannot express — argument names
-// (auto-inferred schemas name them positionally _0, _1, ...) and default
-// values. Types therefore cannot drift from the implementation. The schema is
-// unqualified; the library namespace xlite_sabi is prepended automatically.
-// Leave the arg list out for positional-only ops.
+// opreg::OpDefs(m).def(name, fn, args...) mirrors torch::class_::def's arg API: types and
+// returns infer from the C++ signature; torch::arg entries supply names + defaults, so
+// types cannot drift. Namespace prepended automatically; omit args for positional-only ops.
 namespace opreg
 {
 
-// Builds the registration schema: infers types/returns from the registered
-// function's C++ signature, then applies argument names and defaults from the
-// torch::arg list (the mechanism torch::class_::def uses internally via
-// class_base::withNewArguments). std::optional<T> parameters already infer as
-// `T?`, so None defaults need no type annotation. Return names are dropped
-// (canonical unnamed form, as in hand-written schemas). The arity check
-// doubles as a drift guard: changing the function signature without updating
-// the torch::arg list fails at library load with a clear message instead of
-// registering a mismatched schema.
+// Builds the registration schema: types/returns infer from the C++ signature, names and
+// defaults from the torch::arg list; optional<T> infers as `T?`. The arity check doubles
+// as a drift guard: signature/arg mismatch fails at library load with a clear message.
 template <typename FuncType>
 std::string makeSchema(const char *name, const std::vector<torch::arg> &args)
 {
@@ -4808,14 +4754,9 @@ std::string makeSchema(const char *name, const std::vector<torch::arg> &args)
     patched.reserve(oldArgs.size());
     bool seen_default = false;
     for (size_t i = 0; i < oldArgs.size(); ++i) {
-        // Torch schemas require non-defaulted arguments to precede defaulted
-        // ones (FunctionSchema::checkSchema), but the C++ signatures ported
-        // from pybind11 interleave them (e.g. compressor's required
-        // weighted_sum follows the optional ape/norm/freqs). Keep such
-        // signatures loadable by marking every non-defaulted argument after
-        // the first defaulted one keyword-only — the same exemption
-        // checkSchema gives list-typed arguments. Call sites must pass those
-        // by keyword, which the .pyi stubs document with a `*` marker.
+        // Torch schemas require non-defaulted args before defaulted ones, but the pybind11-
+        // ported signatures interleave them (compressor's required weighted_sum follows
+        // optional ape/norm/freqs). Mark trailing non-defaulted args keyword-only (`*` in .pyi).
         const bool defaulted = all[i].value_.has_value();
         const bool kwonly =
             seen_default && !defaulted && oldArgs[i].type()->kind() != c10::ListType::Kind;
@@ -4855,12 +4796,9 @@ private:
     torch::Library &m_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
 };
 
-// IValue-side type for an op implementation parameter: the dispatcher only
-// carries int64_t/double/bool/std::string/at::Tensor/custom classes, so
-// narrow types widen to their dispatcher forms — the same mapping the
-// hand-written _op wrappers used to encode. Types the dispatcher can
-// represent (at::Tensor, bool, std::string, std::optional/std::vector of
-// tensors) pass through unchanged.
+// IValue-side type for an op parameter: the dispatcher only carries int64/double/bool/
+// string/Tensor/custom classes, so narrow types widen to their dispatcher forms; dispatcher-
+// representable types (Tensor, bool, string, optional/vector of tensors) pass through.
 template <typename T>
 struct IValueArg {
     using D = std::remove_cv_t<std::remove_reference_t<T>>;
@@ -4886,10 +4824,8 @@ struct IValueRet {
                                               int64_t, D>>>;
 };
 
-// op<&Fn> replaces the hand-written xxx_op wrapper functions: a functor whose
-// operator() carries the IValue-mapped signature of Fn (so schema inference
-// yields the same schema the wrappers used to provide), forwarding through
-// call_op, which narrows each argument back to Fn's types.
+// op<&Fn> replaces the hand-written xxx_op wrappers: a functor with Fn's IValue-mapped
+// signature (same schema as the wrappers) forwarding through call_op's narrowing.
 template <auto Fn, typename ArgsTup>
 class OpAdapterT;
 template <auto Fn, typename... Params>
@@ -4933,20 +4869,12 @@ static T &fieldRef(const c10::intrusive_ptr<Holder> &h, T C::*field)
     }
 }
 
-// IValue-side type for a property field: the dispatcher only carries
-// int64_t/double/bool/std::string/at::Tensor and lists of those, so other
-// field types convert at the boundary —
-//   vector<bool>                    <-> ListBool (bool preserved element-wise)
-//   vector<uint32_t>                <-> ListInt (std::vector<int64_t>)
-//   vector<vector<uint32_t>>        <-> ListListInt (per-row conversion)
-//   float                           <-> double
-//   bool                            <-> bool  (before the integral branch)
-//   integral/enum                   <-> int64_t
-// Anything else passes through and must be dispatcher-native (at::Tensor,
-// std::optional<at::Tensor>, std::vector<at::Tensor>, ...); a type IValue
-// cannot hold fails to compile at the def_rw site. vector<bool> stays on the
-// IValue-native List<bool> path so Python sees [True, False, ...] rather than
-// [0, 1, ...].
+// IValue-side type for a property field: the dispatcher only carries int64/double/bool/
+// string/Tensor and lists of those, so other field types convert at the boundary —
+//   vector<bool> <-> ListBool, vector<uint32_t> <-> ListInt (int64),
+//   vector<vector<uint32_t>> <-> ListListInt, float <-> double, integral/enum <-> int64_t.
+// Anything else must be dispatcher-native; a type IValue cannot hold fails to compile at
+// def_rw. vector<bool> stays on List<bool> so Python sees [True, False, ...] not [0, 1, ...].
 template <typename T>
 struct IValueField {
     using type = std::conditional_t<
@@ -4963,12 +4891,9 @@ struct IValueField {
                                                                          int64_t, T>>>>>>;
 };
 
-// Getter/setter for one field. Unlike op<&Fn> (compile-time function pointer
-// as template argument), these capture a runtime pointer-to-member in the
-// returned lambda — the same stateful-functor pattern torch's own
-// class_::def_readwrite uses — which is what lets def_rw take &Class::field
-// instead of a macro token. One instantiation per field type, so all
-// properties of the same type share the functor code.
+// Getter/setter for one field. Unlike op<&Fn> (compile-time fn pointer), these capture a
+// runtime pointer-to-member in the lambda (torch's own def_readwrite pattern), which is
+// what lets def_rw take &Class::field. One instantiation per field type.
 template <typename Holder, typename C, typename T>
 static auto propGetter(T C::*field)
 {
@@ -5012,11 +4937,9 @@ static auto propSetter(T C::*field)
     using D = typename IValueField<T>::type;
     return [field](const c10::intrusive_ptr<Holder> &h, const D &v) {
         auto &f = fieldRef(h, field);
-        // The list/unsigned narrowings below used to be rejected by pybind11's
-        // int->uint32 casters; guard them so out-of-range values fail loudly
-        // instead of wrapping. vector<bool> maps to c10::List<bool> (not
-        // std::vector<bool>) because the boxed-kernel signature only accepts the
-        // IValue-native List<bool>.
+        // Guard the list/unsigned narrowings so out-of-range values fail loudly instead of
+        // wrapping. vector<bool> maps to c10::List<bool> (not std::vector<bool>) because the
+        // boxed-kernel signature only accepts the IValue-native List<bool>.
         if constexpr (std::is_same_v<D, c10::List<bool>>) {
             f.clear();
             for (auto x : v) {
@@ -5054,11 +4977,9 @@ static auto propSetter(T C::*field)
     };
 }
 
-// Chainable property registration, giving custom-class blocks the same
-// .def_rw("name", &Class::field) shape as torch::class_::def_readwrite.
-// def_readwrite only covers IValue-native field types; def_rw routes the
-// numeric/list conversions above. The bound field may live on the holder
-// itself or in ConfigHolder::cfg.
+// Chainable property registration: .def_rw("name", &Class::field) like torch::class_::
+// def_readwrite. def_readwrite covers only IValue-native types; def_rw routes the numeric/
+// list conversions above. The field may live on the holder or in ConfigHolder::cfg.
 template <typename Holder>
 class Props
 {
@@ -5408,15 +5329,10 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def_readwrite("index_weights_proj", &_CModel::indexWeightsProj)
         .def_readwrite("index_kpool_gate", &_CModel::indexKpoolGate)
         .def_readwrite("index_kpool_ape", &_CModel::indexKpoolApe)
-        // Methods. torch::class_ has no overloading, so each forward variant
-        // gets a distinct name; the V1 adapter keeps the plain `forward` name.
-        //
-        // GIL: pybind11 used call_guard<gil_scoped_release> on these (and
-        // CoreAssigner below). torch::class_ has no call_guard, but the invoke
-        // bridge (runAndInsertCall, pybind_utils.h) runs callee.run(stack) under
-        // gil_scoped_release — equivalent; verified by assign_core blocking on
-        // cv.wait without stalling other Python threads. If torch changes that
-        // bridge, blocking methods (assign_core, forward) could hold the GIL.
+        // torch::class_ has no overloading: each forward variant gets a distinct name (V1
+        // keeps `forward`). GIL: torch::class_ has no call_guard, but its invoke bridge
+        // releases the GIL around callee.run (verified via assign_core blocking on cv.wait);
+        // if that bridge changes, blocking methods would hold the GIL.
         .def("init", &model_init, "",
              {torch::arg("config"), torch::arg("rank") = static_cast<int64_t>(0)})
         .def("forward", &model_forward_v1, "",

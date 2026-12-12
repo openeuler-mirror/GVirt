@@ -27,8 +27,8 @@ STATE_DTYPE_PAIRS = [
     for state_dtype in dict.fromkeys((dtype, torch.float32))
 ]
 METADATA_MODES = ["legacy", "none", "align"]
-# The original script runs the second page order against the state left by the
-# first one; keep both the single-order and the chained case explicit.
+# The chained case runs the second page order against the state left by the first,
+# pinning state persistence across runs; the single-order case covers a clean pool.
 ORDER_CHAINS = [
     pytest.param(([6, 2, 3, 0],), id="order0"),
     pytest.param(([6, 2, 3, 0], [2, 6, 4, -1]), id="order0-order1"),

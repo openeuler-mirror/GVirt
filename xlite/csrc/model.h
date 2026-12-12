@@ -169,11 +169,10 @@ struct XModelConfig {
     std::vector<uint32_t> fullAttnLayers;
 };
 
-// Per-layer attention dispatch for hybrid models (empty for non-hybrid).
-// Hybrid GDN alternates by fullAttentionInterval; hybrid KDA derives from the
-// explicit kdaLayers/fullAttnLayers lists (GLM-5.3-Flash), defaulting every
-// layer to FULL. Single source of truth -XModel and the _C.cpp weight checks
-// must agree on layer types.
+// Per-layer attention dispatch for hybrid models (empty for non-hybrid): GDN
+// alternates by fullAttentionInterval; KDA derives from kdaLayers/fullAttnLayers
+// (GLM-5.3-Flash), defaulting every layer to FULL. Single source of truth — XModel
+// and the _C.cpp weight checks must agree on layer types.
 inline std::vector<uint32_t> DeriveLayerTypes(const XModelConfig &c)
 {
     std::vector<uint32_t> layerTypes;
@@ -218,12 +217,9 @@ struct MoEAlltoAllMeta {
 };
 
 // Payload bytes of the largest message each collective can issue, ordered {tp, dp, ep}.
-//
-// Pure arithmetic so it stays testable without loading a model: every input is a plain scalar,
-// and the caller passes the token budget already rounded up to a whole number of TP ranks.
-//   tp: AllReduce/AllGather/ReduceScatter move hidden states, so it is just tokens*hidden*elem
-//   ep: MoE dispatch sends every token to its topK experts, hence the topK factor
-//   dp: all-gather packs activations + gate weights + the BIT1 routing mask, per DP rank
+// Pure arithmetic (no device work, no tensor pool) so callers can size HCCL buffers before
+// creating one. tp: AllReduce/AllGather/ReduceScatter move tokens*hidden*elem; ep: MoE dispatch
+// sends every token to its topK experts; dp: packs activations + gate weights + BIT1 mask.
 std::vector<int64_t> ComputeCollectiveMsgBytes(uint64_t tokens, uint64_t hiddenSize,
                                                uint64_t nRoutedExperts, uint64_t nActExperts,
                                                uint64_t moeEpSize, uint64_t defDpSize,
@@ -265,10 +261,7 @@ public:
     void RegisterForwardHandlers(XRuntime &rt);
     size_t GetTensorPoolSize(int dbg);
     // Payload bytes of the largest message each collective can issue, ordered {tp, dp, ep}.
-    // Pure arithmetic over the model description: no device work, no side effects, and it
-    // needs no tensor pool, so callers can size HCCL buffers before creating one.
     [[nodiscard]] std::vector<int64_t> GetCollectiveMsgBytes() const;
-    // whether to use communication optimization
     void ConfigRtCommOptimize(XRuntime &rt, size_t tokenNum)
     {
         if (_c.hcMult != 0) {
@@ -364,14 +357,11 @@ public:
     std::vector<std::vector<XTensor>> moeREDownDeqScale;
     std::vector<std::vector<XTensor>> moeREUpGateScaleBias;
     std::vector<std::vector<XTensor>> moeREDownScaleBias;
-    // EPLB: per-MoE-layer logical→physical expert table (the upstream
-    // expert_replica_routing_table), [numRows, nRoutedExperts] INT32, zero-captured — upstream
-    // refreshes it in place after each rearrangement, so captured graphs stay live without
-    // rebinding. Token row t remaps through table[t % numRows]; upstream bakes the per-row replica
-    // rotation into the table, so tokens alternate between duplicated experts' replicas instead of
-    // pinning one. nullptr/empty ⟺ non-EPLB layer: the gate writes logical ids directly (remap
-    // skipped, zero overhead). Remap is active iff the table is bound — NOT iff numRedundantExperts
-    // > 0: upstream EPLB permutes experts across ranks even with zero redundancy.
+    // EPLB: per-MoE-layer logical→physical expert table [numRows, nRoutedExperts] INT32,
+    // zero-captured: upstream refreshes it in place after each rearrangement so captured graphs
+    // stay live without rebinding. Row t remaps through table[t % numRows] (per-row replica
+    // rotation baked in). Remap is active iff the table is bound — NOT iff numRedundantExperts > 0
+    // (upstream EPLB permutes experts across ranks even with zero redundancy); empty skips remap.
     std::vector<XTensor> expertReplicaRoutingTable;
     // EPLB: per-MoE-layer expert-load accumulation view [nRoutedExperts+numRedundantExperts]
     // INT32 (the upstream expert_load_view), accumulated in place by the fused gate dispatch
@@ -403,7 +393,7 @@ public:
     std::vector<XTensor> idxCompWGate;
     std::vector<XTensor> idxCompNorm;
 
-    // V4.1 index-K projection on is_kv_source layers; replaces V4 idxComp.
+    // V4.1 index-K projection on is_kv_source layers.
     std::vector<XTensor> idxWK;
     std::vector<XTensor> idxKNorm;
 
