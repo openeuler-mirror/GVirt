@@ -212,6 +212,9 @@ def run_case(
     print(f"[{name}] kv_split={kv_split}: mismatch={n_mismatch} -> {'PASS' if ok else 'FAIL'}")
 
     save = os.environ.get("XLITE_SAVE_CASE")
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    if save and worker_id:
+        save = f"{save}.{worker_id}"
     if save:
         # per-row pool-level sets for offline diff against kernel dumps
         pools_got = sorted(set(int(v) for v in got[got <= (int(causal.max()) // 4) * 4 - 1] // 4))

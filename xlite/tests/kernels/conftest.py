@@ -18,7 +18,8 @@ doc/developer_guide/contributing.md for the migration recipe and the
 flaky/broken/multi_npu/slow opt-in markers.
 
 Device selection follows ASCEND_RT_VISIBLE_DEVICES: fixtures use device 0,
-the first *visible* NPU.
+the first *visible* NPU. With pytest-xdist, every worker is restricted to a
+different visible NPU and continues to address it as logical device 0.
 """
 
 import multiprocessing as mp
@@ -37,6 +38,54 @@ import torch_npu  # noqa: F401
 # the first compile happens.
 if mp.get_start_method(allow_none=True) is None:
     mp.set_start_method("spawn")
+
+
+def _visible_npus():
+    """Return logical IDs without initializing an NPU context."""
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if visible is not None:
+        return [device.strip() for device in visible.split(",") if device.strip()]
+    return [str(device) for device in range(torch.npu.device_count())]
+
+
+def pytest_xdist_auto_num_workers(config):
+    """Size ``pytest -n auto`` from the NPUs visible to this test run."""
+    count = len(_visible_npus())
+    if count == 0:
+        raise pytest.UsageError("pytest -n auto found no visible NPUs for the kernel tests")
+    return count
+
+
+def pytest_configure(config):
+    """Pin each xdist worker to a different NPU before test collection."""
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is None:
+        if config.getvalue("collectonly"):
+            return
+        # xdist resolves -n/--maxprocesses into tx in pytest_cmdline_main, which
+        # runs before this hook. Reject oversubscription once on the controller
+        # instead of crashing every excess worker and restarting it repeatedly.
+        worker_count = len(getattr(config.option, "tx", ())) if config.getoption("dist", "no") != "no" else 0
+        devices = _visible_npus() if worker_count else []
+        if worker_count > len(devices):
+            raise pytest.UsageError(
+                f"pytest-xdist requested {worker_count} workers, but only {len(devices)} NPU(s) are visible. "
+                "Use a smaller -n value or make more NPUs visible."
+            )
+        return
+
+    worker_id = workerinput["workerid"]
+    worker_index = int(worker_id.removeprefix("gw"))
+    devices = _visible_npus()
+    if worker_index >= len(devices):
+        raise pytest.UsageError(
+            f"xdist worker {worker_id} has no NPU: {len(devices)} visible NPU(s) for "
+            f"{worker_index + 1} or more workers. Use '-n {len(devices)}' or fewer workers."
+        )
+
+    # CANN filters its logical device enumeration through this variable. Tests,
+    # session Runtime fixtures, and subprocesses therefore all keep using 0.
+    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = devices[worker_index]
 
 
 @pytest.fixture(scope="session", autouse=True)
