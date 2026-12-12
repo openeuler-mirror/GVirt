@@ -74,8 +74,9 @@ struct CModelAttnMetaV2 : torch::CustomClassHolder {
     std::vector<at::Tensor> slotMapping;
     // [rows >= batch, ceil(maxSeqLen/blockSize)] int32 device, per kv cache; entries beyond
     // this step's lens are stale. Hybrid slots: [0]=main KV, [1..]=mamba state descriptors
-    // [batch, C] (C==1 live page; C>=5 MTP read/snapshot/conv pages — see
-    // hybrid_mtp_state_contract.md) [+ KDA tail ring].
+    // [batch, C] (C==1 non-speculative live page; C>=5 MTP: col 0 read page, cols 1..C-4
+    // snapshot write pages, col C-3 conv page (live), cols C-2/C-1 conv readRow/writeRows —
+    // see hybrid_mtp_state_contract.md) [+ KDA tail ring].
     std::vector<at::Tensor> blockTables;
     // TODO: device int32 [num_seqs]; seq i reads block-table row [i] instead of row i
     std::optional<at::Tensor> blockTablesSeqMapping;
@@ -4756,7 +4757,9 @@ std::string makeSchema(const char *name, const std::vector<torch::arg> &args)
     for (size_t i = 0; i < oldArgs.size(); ++i) {
         // Torch schemas require non-defaulted args before defaulted ones, but the pybind11-
         // ported signatures interleave them (compressor's required weighted_sum follows
-        // optional ape/norm/freqs). Mark trailing non-defaulted args keyword-only (`*` in .pyi).
+        // optional ape/norm/freqs). Mark every non-defaulted arg after the first defaulted
+        // one keyword-only — the same exemption checkSchema gives list-typed arguments (the
+        // ListType::Kind test below) — and call sites pass those by keyword (`*` in .pyi).
         const bool defaulted = all[i].value_.has_value();
         const bool kwonly =
             seen_default && !defaulted && oldArgs[i].type()->kind() != c10::ListType::Kind;
@@ -4872,7 +4875,10 @@ static T &fieldRef(const c10::intrusive_ptr<Holder> &h, T C::*field)
 // IValue-side type for a property field: the dispatcher only carries int64/double/bool/
 // string/Tensor and lists of those, so other field types convert at the boundary —
 //   vector<bool> <-> ListBool, vector<uint32_t> <-> ListInt (int64),
-//   vector<vector<uint32_t>> <-> ListListInt, float <-> double, integral/enum <-> int64_t.
+//   vector<vector<uint32_t>> <-> ListListInt, float <-> double,
+//   bool <-> bool (must stay BEFORE the integral branch — bool is integral; a later
+//   branch would box it as int64 and Python would see 0/1 instead of True/False),
+//   integral/enum <-> int64_t.
 // Anything else must be dispatcher-native; a type IValue cannot hold fails to compile at
 // def_rw. vector<bool> stays on List<bool> so Python sees [True, False, ...] not [0, 1, ...].
 template <typename T>

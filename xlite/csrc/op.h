@@ -188,7 +188,10 @@ inline bool GatherMlaV2FusedEligible(uint32_t indexTopK, uint32_t nHeads, uint32
 // caller-allocated tile-local triple buffer ([3*ROW_TILE*aicNum, topK, dim], O(1) in
 // m). QK/softmax/SV math matches XliteOpMLAV2(dense=true) per query row, so outputs
 // are bit-identical to the serial reference. indexTopK is both gather's output width
-// and the cube's maxSeqLen (dense cache tokens per query).
+// and the cube's maxSeqLen (dense cache tokens per query). The one routing caller is
+// ForwardAttnMLAV2 (model.cpp): ineligible geometry degrades to the serial two-op path
+// first (serial dense has no width ceiling), so the predicate degrades instead of
+// diverging into "batch 11 runs, batch 12 throws"; the _C.cpp binding routes nothing.
 void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pagedKCache,
                         XTensor &pagedPeCache, XTensor &topkIndices, XTensor &blockTables,
                         XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,
@@ -200,7 +203,8 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
 // (XliteOpGatherMLAV2) when eligible, else the serial two-op sequence
 // (XliteOpGatherSparseKVCache -> XliteOpMLAV2 dense) for small batches below
 // XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD or fused-ineligible geometry; INT8 caches
-// use the serial gather/dequant + BF16 MLA route.
+// use the serial gather/dequant + BF16 MLA route. Allocates both routes' workspaces
+// from the runtime pool. Routing contract: exactly one caller, ForwardAttnMLAV2.
 void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache,
                       XTensor &peCache, XTensor &topkIndices, XTensor &blockTables,
                       XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,

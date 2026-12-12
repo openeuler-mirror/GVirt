@@ -19,7 +19,9 @@ class Dequant
 public:
     // The out side is a fixed bfloat16_t bitstream while the template types only
     // the input, and the ping-pong UB budget is 2+4+2 B/elem (see
-    // DEQUANT_N_TILE): non-2-byte dtypes mismatch copy lengths and overflow UB.
+    // DEQUANT_N_TILE): a non-2-byte dtype mismatches the in/out copy lengths,
+    // and one wider than 2 bytes also overflows the 192KB UB (1-byte dtypes do
+    // not overflow — the mismatch is the copy length).
     static_assert(sizeof(dtype) == 2,
                   "Dequant outputs a fixed bfloat16_t bitstream and budgets its ping-pong UB "
                   "layout at 2+4+2 bytes per element; instantiate only with 2-byte dtypes");

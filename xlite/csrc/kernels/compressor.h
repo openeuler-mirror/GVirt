@@ -722,9 +722,11 @@ __aicore__ inline void compressor_blocks_weighted_sum(
                     PipeBarrier<PIPE_V>();
                 }
                 if (hasStateRows && ape != nullptr) {
-                    // Pre-add ape to gmKv rows so softmax can run ape=null (state rows already
-                    // carry it). gmKv rows form a contiguous suffix per half (abs rises with k,
-                    // crossing cachedLen once), so one Add covers [firstGm, halfEnd).
+                    // Pre-add ape to raw gmKv rows (abs>=cached) so softmax runs ape=null
+                    // (state rows already carry it). gmKv rows form a CONTIGUOUS SUFFIX
+                    // within each half-window (abs rises with k, crossing cachedLen at most
+                    // once per half), so one Add covers [firstGm, halfEnd) instead of a
+                    // per-row loop. repeat*rows <= 8*4=32 <= 255.
                     if (overlap) {
                         // Back half [ratio, 2*ratio): row k -> abs = bStart + (k - ratio).
                         uint32_t firstGmBack = cachedLen > bStart ? (cachedLen - bStart) : 0;

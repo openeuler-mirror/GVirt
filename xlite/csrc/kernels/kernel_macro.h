@@ -424,8 +424,9 @@ __aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ u
 // register via Level-0 isSetMask=false calls and the deprecated GatherMask 1:1 form
 // (zero side effects). KmGatherMaskDintlv is the exception: its count-mode squeeze
 // leaves the (0, count) residue, and its trailing full-mask+norm restore is
-// load-bearing. The 1-arg SetVectorMask<T>(len) form is NOT used — it special-cases
-// len>=128 into a full mask, unlike this pure bit-mask computation.
+// load-bearing. The 1-arg SetVectorMask<T>(len) form is NOT used: it special-cases
+// len==typeLen/len>=128 into a full mask (AscendCUtils::SetMask), unlike this
+// pure bit-mask computation.
 
 // make sure that: len != 0
 inline __aicore__ void SetMask(int32_t len)

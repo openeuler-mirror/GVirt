@@ -251,7 +251,9 @@ public:
 
     // ---- cross-core relay (kvSplit=1): software ring over the `sync` GM flags ----
     // The 4B sync scratch reuses the dead totalSort[0] window at UB address 0: callers
-    // drain totalSort to GM (MTE3->S fence) before SetNextCore/ResetPrevCore.
+    // drain totalSort to GM (MTE3->S fence) before SetNextCore/ResetPrevCore, and the
+    // next task rewrites totalSort before reading it — same address, same 4B width as
+    // the legacy pointer.
     __aicore__ inline void SetNextCore()
     {
         LocalTensor<int32_t> val(TPosition::VECCALC, 0, 1);
@@ -569,9 +571,11 @@ public:
             pairRepeat = 2;
         }
 
-        // mrgSortBuf1 is free between this row's score staging and position vbitsort. Layout
-        // (floats): [0, 10*groupsPerChunk) work vectors, sort pairs + MrgSort scratch at
-        // 10*groupsPerChunk; mergeOut overwrites the head once the work vectors die.
+        // mrgSortBuf1 (32KB) is free between this row's score staging and position vbitsort.
+        // Layout (floats): [0, 10*groupsPerChunk) work vectors, sort pairs + MrgSort
+        // scratch at 10*groupsPerChunk; mergeOut overwrites the head once the work vectors
+        // die ((candTopkBlocks+groupsPerChunk)*2 = 10*groupsPerChunk at candBlockSize 8 /
+        // candTopkBlocks 2048 — the op-level gates pin this layout).
         __ubuf__ float *groupMax = mrgSortBuf1;
         __ubuf__ int32_t *idxVec = (__ubuf__ int32_t *)(mrgSortBuf1 + groupsPerChunk);
         __ubuf__ int32_t *rampI = (__ubuf__ int32_t *)(mrgSortBuf1 + 2 * groupsPerChunk);
@@ -878,9 +882,10 @@ public:
     }
 
     // Mode 2: degrade non-candidate scores in mrgSortBuf0 to NEG_HUGE ahead of the position
-    // sort (above the FLOAT_MIN pads, leaking into the top-k as fillers); no-op when every
-    // causal group fits. mrgSortBuf1 (free until the position vbitsort) carries ramps +
-    // accumulators in [0, 5*groupsPerChunk) and the isOut broadcast at 4096.
+    // sort (still above the FLOAT_MIN pads, so they may leak into the top-k as fillers);
+    // no-op when every causal group fits. mrgSortBuf1 (free until the position vbitsort)
+    // carries ramps+accumulators in [0, 5*groupsPerChunk), the isOut broadcast at 4096, and
+    // the degrade temp reuses [0, 4096) once phase-A is dead.
     __aicore__ inline void RunCandidateMask(int idx, int tokenRowBase, int kvOffset, int validKvLen,
                                             int p0)
     {

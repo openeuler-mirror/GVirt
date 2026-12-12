@@ -2325,7 +2325,9 @@ class Transformer(nn.Module):
         self.xlite_model.tid2eid = []
         # shared + routed experts: bind w13 (pre-merged in Expert) + w2 storage-shared
         # (no second copy); the w1/w3 half-view refs are dropped so the only expert
-        # storage is the w13 param aliased into the se_/re_ lists.
+        # storage is the w13 param aliased into the se_/re_ lists. Safe even though
+        # native forward can no longer run afterwards: forward_xlite only needs
+        # xlite_model, not the self.layers weights.
         _dbgf = os.getenv("XLITE_MEM_DEBUG")
         if _dbgf:
             _free, _tot = torch.npu.mem_get_info()
@@ -2388,9 +2390,11 @@ class Transformer(nn.Module):
                 L.engram.k_weight.to(torch.bfloat16).contiguous() for L in engram_layers
             ]
             rot_cfg = args.engram_rotation_config or {}
-            # Bind the rotation whenever it was loaded: native applies it unconditionally,
-            # and config.json has no engram_rotation_config, so the flag below would bind
-            # EMPTY -> gate scores in the rotated basis. eye(32) is a harmless identity.
+            # Bind the rotation whenever it was loaded: native applies it unconditionally.
+            # A gate without the True default would bind EMPTY when config.json (which has
+            # no engram_rotation_config) leaves rot_cfg empty -> the gate scores in the
+            # still-rotated basis and the engram inject blows up ~14x at L1 — the True
+            # default exists precisely to avoid that. eye(32) (file absent) is harmless.
             value_rotated = rot_cfg.get("value_projection_rotated", True)
             if self.engram_rotation is not None and value_rotated:
                 # Must live on NPU: the C++ rotation matmul reads the data pointer as a GM

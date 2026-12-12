@@ -217,9 +217,12 @@ struct MoEAlltoAllMeta {
 };
 
 // Payload bytes of the largest message each collective can issue, ordered {tp, dp, ep}.
-// Pure arithmetic (no device work, no tensor pool) so callers can size HCCL buffers before
-// creating one. tp: AllReduce/AllGather/ReduceScatter move tokens*hidden*elem; ep: MoE dispatch
-// sends every token to its topK experts; dp: packs activations + gate weights + BIT1 mask.
+// Pure arithmetic so it stays testable without loading a model: every input is a plain
+// scalar, and the caller passes the token budget already rounded up to a whole number of
+// TP ranks (the function does not round; unrounded tokens under-size the buffers).
+//   tp: AllReduce/AllGather/ReduceScatter move hidden states: tokens*hidden*elem
+//   ep: MoE dispatch sends every token to its topK experts, hence the topK factor
+//   dp: all-gather packs activations + gate weights + the BIT1 routing mask, per DP rank
 std::vector<int64_t> ComputeCollectiveMsgBytes(uint64_t tokens, uint64_t hiddenSize,
                                                uint64_t nRoutedExperts, uint64_t nActExperts,
                                                uint64_t moeEpSize, uint64_t defDpSize,

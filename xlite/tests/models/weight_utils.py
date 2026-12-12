@@ -82,9 +82,11 @@ def matrix_nd2nz(matrix, strict=False):
     # torch_npu 2.9 leaves ALLOW_INTERNAL_FORMAT unset (casts silently no-op).
     _ensure_cann_ge_paths()
     torch.npu.config.allow_internal_format = True
-    # torch_npu 2.10.post7: npu_format_cast on a view/reshape-derived tensor
-    # builds a TransData whose deferred build fails (EZ3002) at the NEXT unrelated
-    # H2D copy, then poisons every later cast in the process. Clone before calling.
+    # torch_npu 2.10.post7: npu_format_cast on a view/reshape-derived tensor —
+    # even a .contiguous() result (_base=None, storage_offset 0) — builds a
+    # TransData whose deferred build fails (EZ3002) at the NEXT unrelated H2D copy,
+    # then poisons every later cast in the process. .contiguous() is NOT a defense;
+    # clone before calling.
     out = torch_npu.npu_format_cast(matrix, ACL_FORMAT_FRACTAL_NZ)
     # strict=True fails loudly on the silent no-op: kernels detect NZ solely by
     # the format tag, so a no-op cast fakes ND coverage (correct but uncovered).

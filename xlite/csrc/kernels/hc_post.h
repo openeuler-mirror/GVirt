@@ -108,13 +108,14 @@ __aicore__ void hc_post(__gm__ Dtype *x, __gm__ float *post, __gm__ float *comb,
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
             // One unconditional up-cast (lossless, CAST_NONE; the dtype pair is
-            // carried by the tensor types). Counts stay exact dCur (narrower
-            // than ConvertInput's repeat envelope; GM stores below are
-            // byte-exact) — a layout constraint, not a style choice: the UB plan
-            // rounds buffers to 32B only, so a 64-lane envelope would run past
-            // residualFp32's tail into xFp32 (Muls reads polluted lanes) when
-            // hidden % 64 != 0, and Muls/Axpy would spill into the ping-pong
-            // neighbor slots. No Level-0 false forms here (device-verified).
+            // carried by the tensor types). Counts stay exact dCur (narrower than
+            // ConvertInput's repeat envelope; GM stores below are byte-exact, so
+            // tail lanes never leave UB) — a layout constraint, not a style choice:
+            // the UB plan rounds buffers to 32B only, so a 64-lane envelope would
+            // run past residualFp32's tail into xFp32 (Muls reads polluted lanes)
+            // for hidden < 2048 with hidden % 64 != 0, and Muls/Axpy would spill
+            // into the ping-pong neighbor slots. No Level-0 false forms here
+            // (device-verified).
             Cast(UbView(xFp32, fp32Elems), UbView(inXDtypeArr[curr], dtypeElems),
                  RoundMode::CAST_NONE, dCur);
             for (uint32_t h = 0; h < hcMult; h++) {

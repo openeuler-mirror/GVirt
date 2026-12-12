@@ -93,6 +93,7 @@ class ModelArgs:
     # w8a8/w4a8: whole-checkpoint quantization (attention + MoE), norm biases on.
     # w8a8_moe: routed experts W8A8_DYNAMIC only (int8 + per-channel scale, dynamic
     # activation quant); attention/dense mlp/shared experts/norms stay bf16.
+    # Checkpoints are produced offline by xlite/tools/quantize_moe_w8a8.py.
     quantization: Literal["none", "w8a8", "w4a8", "w8a8_moe"] = "none"
     moe_ep_size: int = 1
     moe_tp_size: int = 1
@@ -816,6 +817,7 @@ class MLA(nn.Module):
         # w8a8: static quantization (input_scale/offset/quant_bias/deq_scale).
         # w4a8: attention is W8A8_DYNAMIC in the mixed-quant model (weight scale only,
         # no static tuple) -> dynamic int8, weight_dequant + F.linear path.
+        # Checkpoint produced by xlite/tools/quantize_moe_w8a8.py.
         if args.quantization == "w8a8":
             self.wqkv_a = Linear(
                 self.dim,

@@ -437,7 +437,7 @@ private:
 
         // ---- S pipe: compute scale and scaleRec as scalars ----
         // scale (absmax/127) overwrites s_scaleUbuf[0] for MTE3 DMA (PIPE_S direct
-        // GM writes are unreliable on 910B); scaleRec stays an S-pipe scalar.
+        // GM write is unreliable on 910B for small data); scaleRec stays an S-pipe scalar.
         float absmax = *(this->s_scaleUbuf);
         float scale = absmax / float(127);
         this->s_scaleRec = float(127) / absmax;

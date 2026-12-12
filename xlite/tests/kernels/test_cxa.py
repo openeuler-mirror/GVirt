@@ -394,8 +394,10 @@ def test_cxa(runtime_large, request, model, work):
             topk_indices_op,
         )
         torch.npu.synchronize()
-        # The kernel rounds QK scores / softmax to bf16 while the reference computes in
-        # fp32 end to end: a few bf16 ULP of noise (max |diff| ~1.6e-2), same tolerance
+        # The kernel rounds QK scores and softmax probabilities to bf16 in the scores
+        # workspace and emits bf16 outputs, while the reference computes in fp32 end to
+        # end; the output carries a few bf16 ULP of rounding noise (max |diff| ~1.6e-2
+        # = 1 bf16 ULP at [2, 4), ~2-3% of elements at small |ref|). Same tolerance
         # rationale as attention_native_tail.
         torch.testing.assert_close(output_xlite, output_standard, atol=2e-2, rtol=5e-2, msg=f"{case_desc} sparse")
 

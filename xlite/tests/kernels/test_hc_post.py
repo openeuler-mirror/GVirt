@@ -110,9 +110,11 @@ def run_case(runtime, b, s, hidden):
     torch.npu.synchronize()
 
     tag = f"b={b} s={s} hidden={hidden}"
-    # The kernel folds term1 first and accumulates h-streams with vmuls/vaxpy; torch reduces
-    # the h-sum first. Both are correctly-rounded fp32 orders, so ~1e-5 of elements land on
-    # adjacent bf16 values (1 ULP = 2^-8..2^-7 rel) — the bounds must cover that flip.
+    # The kernel folds term1 first and accumulates the h-streams with vmuls/vaxpy, while
+    # torch reduces the h-sum before adding term1. Both are correctly-rounded fp32 orders,
+    # so a tiny fraction of elements (~1e-5) lands on adjacent bf16 values: 1 output ULP =
+    # 2^-8..2^-7 relative (e.g. 0.03125 at |y|~4). The bounds must cover that 1-ULP flip;
+    # tighter ones can never hold for two independently rounded fp32->bf16 paths.
     torch.testing.assert_close(
         y_ref.cpu(),
         residual_inplace.view(b, s, HC_MULT, hidden).cpu(),

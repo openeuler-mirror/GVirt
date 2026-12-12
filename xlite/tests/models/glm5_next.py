@@ -770,9 +770,10 @@ class Indexer(nn.Module):
             )
 
     def forward(self, x: torch.Tensor, qr: torch.Tensor, start_pos: int, mask) -> torch.Tensor:
-        # kpool indexer contract: one cache entry per kpool tokens (per-dim softmax(gate+ape)
-        # -weighted sum of raw K, NO sigmoid); pool-granular scores (NO relu); top topk//kpool
-        # pools * kpool tokens + trailing incomplete-pool tokens (out width topk+kpool-1, -1).
+        # Mirrors the native vllm-ascend kpool indexer: one cache entry per kpool tokens
+        # (per-dim softmax(gate+ape)-weighted sum of raw K, NO sigmoid); pool-granular
+        # scores (NO relu — the native chain has none); top topk//kpool pools * kpool
+        # tokens + trailing incomplete-pool tokens (out width topk+kpool-1, -1).
         bsz, seqlen, _ = x.shape
         end_pos = start_pos + seqlen
         q = self.wq_b(qr).view(bsz, seqlen, self.n_heads, self.head_dim)

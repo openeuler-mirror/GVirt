@@ -73,7 +73,8 @@ __aicore__ void cast_kernel(GM_ADDR x, GM_ADDR y, uint32_t length)
         // bf16 would reach GM whenever the load (ceil-to-8 fp32) is smaller than
         // the block-aligned write (ceil-to-16 bf16), i.e. actual_len mod 16 in
         // (0,8]. Load the bf16-block-aligned fp32 count so the garbage lands
-        // past the write boundary (no-op when already aligned).
+        // past the write boundary; a no-op (same block count) for actual_len
+        // mod 16 in (8,16] or ==0, keeping already-correct cases byte-identical.
         if ((std::is_same<SrcType, float>::value) && (std::is_same<TarType, bfloat16_t>::value)) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             DataCopy(

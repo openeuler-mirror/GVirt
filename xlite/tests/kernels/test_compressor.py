@@ -38,9 +38,11 @@ K8_FILL = -101
 K16_FILL = -17
 # state cache paged with its own block size; keep == BLOCK_SIZE here.
 STATE_BLOCK_SIZE = 128
-# bf16/fp16 round-trips through fp32 softmax/pool/norm/rope whose accumulation order
-# differs from torch's, so outputs diverge at the dtype ULP level (compress_kv max
-# ~1.56e-2): loose bounds for compress_kv/weightedSum, STRICT for state writes.
+# bf16/fp16 round-trips through fp32 softmax/pool/norm/rope; the kernel's accumulation
+# order differs from torch's, so results diverge at the BF16/FP16 ULP level
+# (compress_kv max ~1.56e-2 = 1 BF16 ULP at |v|~3, spill state ~1e-3). Use the loose
+# bounds for compress_kv/weightedSum (accumulated outputs); STRICT for state writes
+# (kv/score+ape copies, which are bit-exact up to the dtype round).
 STRICT_ATOL = 1e-5
 STRICT_RTOL = 1e-3
 ATOL = 1e-2

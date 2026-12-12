@@ -1363,7 +1363,9 @@ def run_case_multi_instance(
             env["ASCEND_RT_VISIBLE_DEVICES"] = inst.cards
             # xlite_rt's InitHcclComm broadcasts rootInfo over XSock bound to (127.0.0.1, 10266) with
             # SO_REUSEADDR only; in PD both rank0s bind that tuple and race (connect reset; larger pools
-            # sync the two and guarantee the clash), so isolate via per-instance XLITE_PORT (spacing 1000).
+            # sync the two and guarantee the clash), so isolate via per-instance XLITE_PORT
+            # (GetNodeIps reads it over _port; spacing 1000 exceeds the offset envelope
+            # tp 0 / dp 200 / ep 300 / ccl 400 / portOffset 500).
             env["XLITE_PORT"] = str(10266 + idx * 1000)
             cmd = build_launch_cmd(
                 spec,

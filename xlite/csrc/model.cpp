@@ -1056,7 +1056,10 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     const uint32_t kvCapacity = maxNumBlocks * _c.blockSizes[0];
     // Fused-eligibility fold: small prefill (decode/MTP) always enters the gather family
     // (the op degrades to serial internally); large prefill only when the fused kernel pays,
-    // else flash — the throw-set mirror turns violations into degradation, not throws.
+    // else flash — the serial route's [m, topkWidth, dim] workspace does not fit the pool at
+    // chunked-prefill scale. topkWidth is NOT provably <= MAX_TOPK_NUM (the GLM5 kpool packs
+    // topk rows to 2176 slots), so the explicit ceiling stays; the throw-set mirror turns
+    // violations into degradation, not throws.
     bool fusedTopkOk = !c8 && GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
                                                        _c.ropeHeadDim, _c.blockSizes[0]);
     // Fused-route economics for large prefill (auto_tuner): the cost model and
@@ -1381,9 +1384,11 @@ static inline XTensor &LayerPlane(std::vector<std::vector<XTensor>> &rows,
     return flat[plane];
 }
 
-// Paged cache planes carry a per-layer storage block size: V4's equals
-// _c.blockSizes[plane]; V4.1's is per-ratio. Read the actual value from the pool tensor's
-// shape[1]; fall back to config when the plane is empty (consumer-only / 1-D pools).
+// Paged cache planes carry a per-layer storage block size
+// (block_size // tokens_per_state). V4's storage equals _c.blockSizes[plane];
+// V4.1's is per-ratio (block_size // compress_ratio), so read the actual value from the
+// pool tensor's shape[1]; fall back to config when the plane is empty (consumer-only /
+// synthetic 1-D pools).
 static inline uint32_t StorageBlockSize(const XTensor &cache, uint32_t fallback)
 {
     return (cache.ptr != nullptr && cache.shape.size() > 1) ? static_cast<uint32_t>(cache.shape[1])
@@ -3949,9 +3954,12 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
         }
 
         if (IsV41()) {
-            // V4.1 role validation: indexer_state always empty; indexer_k written on owns-k
-            // kv-sources, aliased on consumers; compress_kv written on kv-sources but read by
-            // every ratio>0 layer; state only on ratio-2 kv-sources.
+            // V4.1 role validation: indexer_state always empty (no idxComp); indexer_k
+            // written on owns-k kv-sources, aliased on index-source consumers; compress_kv
+            // written on kv-sources but read by every ratio>0 layer; state only on ratio-2
+            // kv-sources. candidateSourceLayer is otherwise unread by the engine (the mode
+            // derivation consults the role flags); cross-check it here so the adapter-bound
+            // field carries real semantics.
             if (_c.candidateSourceLayer >= 0) {
                 if (static_cast<uint32_t>(_c.candidateSourceLayer) >= _c.v41Roles.size() ||
                     !_c.v41Roles[_c.candidateSourceLayer].isCandidateSource) {

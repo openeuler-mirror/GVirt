@@ -38,9 +38,10 @@ CASES = [
     pytest.param(5230, 4, 128, 512, id="m5230-h4-t128-d512"),
     pytest.param(5230, 4, 512, 128, id="m5230-h4-t512-d128"),
     pytest.param(963, 8, 512, 128, id="m963-h8-t512-d128"),
-    # chunked-traversal coverage (mLoop >= 2): h = 64 makes one core's chunk span
-    # ~2.7 heads (several RebindGm transitions in range), h = 32 with nLoop = 2 the
-    # midx/nidx wrap in a chunk; m = 257 adds a 1-row tail m-tile
+    # chunked-traversal coverage (mLoop >= 2 path): with aicNum = 24 cores,
+    # h = 64 makes one core's contiguous chunk span ~2.7 whole heads (several
+    # RebindGm transitions in range), h = 32 with nLoop = 2 wraps midx/nidx in
+    # a chunk; m = 257 adds a 1-row tail m-tile
     pytest.param(257, 64, 128, 128, id="m257-h64-t128-d128-chunked"),
     pytest.param(257, 32, 128, 512, id="m257-h32-t128-d512-wrapped"),
     # t > 8 * k0 (= 512): the B ping-pong slots cannot hold the whole K range, so

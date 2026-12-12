@@ -1157,7 +1157,8 @@ def analyze(csvs):
         for _, row in bm.iterrows():
             # args look like "Runtime, 'read_aiv', 1048576:int8, ..., 1048576, 1, 1":
             # bare integers are bytes/iters/block_num in order ("shape:dtype" tokens
-            # don't match); a comma-consuming lookahead skips every other one.
+            # don't match); consuming the comma instead of the (?=,|$) lookahead
+            # skips every other bare integer.
             nums = re.findall(r"(?:^|, )(\d+)(?=,|$)", str(row.args))
             if len(nums) >= 3 and row.device_us > 0:
                 recs.append((row.variant, int(nums[0]), int(nums[2]), row.device_us))

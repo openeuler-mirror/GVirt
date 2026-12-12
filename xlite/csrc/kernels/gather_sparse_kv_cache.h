@@ -321,7 +321,9 @@ public:
 private:
     // Dense rows (window <= topK) map identity without topkIndices; sequential
     // rows expand the whole causal cache. The ascending per-core idx lets a
-    // monotone cursor cover the walk (TaskTilesInit must match); false = cnt<=0.
+    // monotone cursor cover the walk (TaskTilesInit must match). Returns false
+    // for tiles the walk passes over or with an exhausted candidate window
+    // (cnt <= 0) — nothing to gather.
     __aicore__ inline bool PrepareTile(int64_t idx, uint32_t &curBatch, uint32_t &offsetInQuery,
                                        uint32_t &offsetInTopk, int32_t &queryStart, bool &denseRow,
                                        int32_t &cnt)

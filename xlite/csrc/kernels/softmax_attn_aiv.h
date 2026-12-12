@@ -41,10 +41,12 @@ static_assert(8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE +
 //   inTopK          ROUND_UP((topK + swaSegWidth) * sizeof(Dtype), VECTOR_MAX_BYTESIZE)
 //   indicesFp32 / topkMask[2] topK-sized fp32 / 2 x topK/8 bitmaps, 256B-rounded
 // len = MAX(outN, topK + swaSegWidth), and both terms can dominate: no-SWA paths are
-// host-checked against MAX_SOFTMAX_PINGPONG_LEN (swaSegWidth = 0); SWA paths' outN =
-// swaSegWidth + compress width, enforced by XliteOpFlashCXA / the Python cxa layer.
-// Both scenarios assert at len = MAX_SOFTMAX_PINGPONG_LEN; they differ only in
-// inTopK (topK vs topK + MAX_SWA_SEG_WIDTH).
+// host-checked against MAX_SOFTMAX_PINGPONG_LEN (swaSegWidth = 0; the standalone softmax
+// op is caller-routed and, with topK=0 and saveMaxSum off, affords wider rows than this
+// all-features bound); SWA paths' outN = swaSegWidth + compress width, enforced by
+// XliteOpFlashCXA / the Python cxa layer. Both scenarios assert at
+// len = MAX_SOFTMAX_PINGPONG_LEN; they differ only in inTopK (topK vs
+// topK + MAX_SWA_SEG_WIDTH).
 static_assert(MAX_TOPK_NUM + MAX_SWA_SEG_WIDTH <= MAX_SOFTMAX_PINGPONG_LEN,
               "len = MAX(outN, topK + swaSegWidth): keep the topK+SWA term within the row bound");
 static_assert(ROUND_UP(MAX_SOFTMAX_PINGPONG_LEN * sizeof(bfloat16_t), VECTOR_MAX_BYTESIZE) * 4 +
@@ -728,8 +730,10 @@ inline __aicore__ void RunAivSoftmaxPingPong(
  * currSv/currMax/currSum are this chunk's softmax*v / local max / exp-sum; output
  * doubles as sv_prev for the next merge; lastMax/lastSum are the global stats;
  * seqHead selects (seq,head) vs (head,seq) layouts; maskOff/maskStride drive the
- * causal mask. Dtype converts to fp32 for precision. Ping-pong UB with event sync
- * across MTE2/V/MTE3 stages: EVENT_ID0/1 input ping-pong, 2/3 output ping-pong,
+ * causal mask; m/nHeads/headSize pick the row/head geometry; isFirstKvTile takes the
+ * fast first-chunk path (no prev stats to merge); actualCalcSoftmaxLen is the causally
+ * masked softmax length. Dtype converts to fp32 for precision. Ping-pong UB with event
+ * sync across MTE2/V/MTE3 stages: EVENT_ID0/1 input ping-pong, 2/3 output ping-pong,
  * 4/5 first-chunk GM sync, 6 V<->S around the newSum scalar read.
  */
 template <typename Dtype>

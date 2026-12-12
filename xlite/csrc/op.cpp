@@ -1356,8 +1356,10 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         return;
     }
     // vllm's DP-idle keepalive submits a 1-token request on the null block (id 0); the paged
-    // walk has no null-block skip and would fault (507035), so zero-fill and return — only
-    // dummy batches hit maxTotalLens==1 with cachedLens==0, so no real forward is dropped.
+    // walk has no null-block skip and would fault (507035), so zero-fill and return.
+    // Discriminator: a DP dummy is the only forward with maxTotalLens==1 && cachedLens==0 —
+    // decode step k has cachedLens == k-1 >= 1, prefill maxTotalLens >= 2, and a hypothetical
+    // real 1-token prefill would carry an allocated block, so no real forward is dropped.
     // TODO(kernel): null-block skip in cxa_aic_helper.h (mirror vllm indexer.py has_block).
     if (rt._maxTotalLens == 1 && !rt._cachedLensHost.empty() && rt._batch > 0 &&
         rt._cachedLensHost[0] == 0) {
@@ -1977,7 +1979,14 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
 
 // DSA sparse-gather attention, one call (see op.h). Large prefill fuses whenever eligible;
 // small prefill/decode only at/above XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD (at small batch
-// the fused kernel measured behind serial, b1 0.77-0.86x). Fused math is bit-exact vs serial.
+// the fused kernel measured behind serial, b1 0.77-0.86x — the gather/softmax overlap cannot
+// pay at low row counts). Fused math is line-for-line identical to serial (bit-exact A/B +
+// poison lock in tests/kernels/test_gather_mla_v2.py). No qk/kDense/peDense zero-fill on
+// either route: poison-verified redundant — the softmax's outN = ROUND_UP(calcLen, 4*svk0)
+// writeback zeroes RunAicSV's block-padded overread, and gather calcLen == indexTopK
+// row-for-row. Workspaces allocate in the same order on both routes (kDense, peDense, then
+// qk — pool block cost is request-order sensitive); the sub-ops self-gate on IsDummyRuntime,
+// so the pool-sizing probes see the same allocations.
 void XliteOpGatherMLA(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache,
                       XTensor &peCache, XTensor &topkIndices, XTensor &blockTables,
                       XTensor &queryStartLoc, XTensor &queryLens, XTensor &cachedLens,

@@ -13,9 +13,9 @@
 // See "XY-Serve" [ASPLOS 2026] for the original kernel design. Rotate x
 // (staged in local_buf as Dtype) against the fp32 cos/sin buffers and
 // leave the fp32 result in local_fp32_buf. COSSIN_FP32=true leaves the
-// single final fp32->Dtype rounding to the caller; COSSIN_FP32=false
-// [LEGACY, bf16 only] emulates torch_npu per-op bf16 rounding via an
-// intermediate round-trip.
+// single final fp32->Dtype rounding to the caller (after its fp32 scale step);
+// COSSIN_FP32=false [LEGACY, bf16 only] emulates torch_npu per-op bf16 rounding
+// via an intermediate round-trip and rounds the result to local_buf.
 template <typename Dtype, bool COSSIN_FP32>
 __aicore__ inline void calc_cossin_cast(
     GlobalTensor<Dtype> gm_buf_loop, const LocalTensor<Dtype> &local_buf,

@@ -5,38 +5,41 @@
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even warranties of any kind.
 # ===============================================================================
-"""xlite 单算子耗时 profiling 工具: 不改测试代码, 抓取现成测试用例中 xlite 算子的执行耗时.
+"""xlite single-op profiling tool: instruments existing test scripts to time xlite op calls
+without touching the tests.
 
-用法(环境须能 import xlite._C; 注意在 xlite 仓库根目录运行会 import 到源码树包,
-若未在源码树构建, 请从其他目录运行):
+Usage (the env must import xlite._C; note running from the xlite repo root imports the
+source-tree package — run from another directory unless the source tree is built):
     python tests/performance/prof_xlite_ops.py tests/kernels/test_dequant.py
 
-以 tests/kernels 单算子测试为设计对象, 任意 python 测试脚本均可套用, 两层口径:
-  1) wall-clock 逐调用: patch xlite._C 全部导出算子, 每次 python 调用计时
-     (含 pybind + host 派发 + launch + kernel + 算子内建 Synchronize), 同时记录
-     入参 shape. 注意 DEVICE_TIME=True 时 wall 还含 profiler 采集开销(实测每调用
-     +100us 量级), 干净的 wall 数字请置 DEVICE_TIME=False 单独跑一遍;
-  2) device kernel time: torch_npu.profiler 采集, 每次调用包一层
-     record_function("xlite::<op>") 标注, 解析 chrome trace 后归因到每次调用
-     (CPU 版 torch 的 torch.profiler CUDA activity 不可用, 必须走
-     torch_npu.profiler). device 口径不受采集开销影响. 归因三步(见
-     attribute_device): 就近窗口投票 → kernel 名/op 名共享前缀校验 → 同名 kernel
-     按时间序与调用序配对; 不依赖 ts 精确包含的原因: 实测 trace 中 kernel ts
-     系统性偏晚 ~30us, 紧窗口下纯包含归因会失败.
+Designed around tests/kernels single-op tests; any python test script works. Two metrics:
+  1) wall-clock per call: patches every xlite._C exported op, times each python call
+     (pybind + host dispatch + launch + kernel + the op's internal Synchronize), and
+     records the input shapes. DEVICE_TIME=True inflates wall with profiler overhead
+     (~100us/call measured); run DEVICE_TIME=False separately for clean wall numbers.
+  2) device kernel time: torch_npu.profiler collection with a
+     record_function("xlite::<op>") wrapper per call, attributed per call from the
+     chrome trace (torch.profiler CUDA activity is unavailable in the CPU torch build;
+     torch_npu.profiler is required). Device numbers are unaffected by collection
+     overhead. Attribution is three steps (see attribute_device): nearest-window vote ->
+     kernel/op name shared-prefix check -> same-name kernels paired by time order to call
+     order; ts containment is not used because trace kernel ts is suspected to sit
+     systematically ~30us late (profiler-side, not device) — tight-window containment
+     attribution would fail.
 
-输出: 终端一张 per-op 汇总表(wall/device 的 med/min/max + launch+sync); 单个
-     CSV OUT_DIR/xlite_ops_<ts>.csv: 逐调用明细为主体(pandas 可直接读), 尾部
-     # comment lines carry per-op summaries (pd.read_csv(comment='#') reads the
-     # detail rows only); the CSV is always kept.
-     KEEP_PROF_DIR=False(默认): 运行结束清理 CANN profiling 落盘目录
-     export_only_prof_dir/; 置 True 保留供排查.
+Output: one per-op summary table (wall/device med/min/max + launch+sync) and a CSV
+     OUT_DIR/xlite_ops_<ts>.csv with per-call detail rows (pandas-ready); trailing
+     # comment lines carry per-op summaries (pd.read_csv(comment='#') reads the detail
+     rows only); the CSV is always kept. KEEP_PROF_DIR=False (default) cleans the CANN
+     profiling dump dir export_only_prof_dir/ at exit; True keeps it for triage.
 
-限制: 单进程/单线程假设(调用与标注窗口按时间序对应); device 归因依赖单 stream
-     按序执行(同名 kernel 事件序 = 调用序)与 xlite kernel 名由算子名派生的约定,
-     若有算子例外可用配置区 KERNEL_OP_OVERRIDES 手工指定; 归因失败会打 warn,
-     wall 口径不受影响.
+Limits: single-process/single-thread assumption (calls and marker windows pair by time
+     order); device attribution assumes single-stream in-order execution (same-name
+     kernel event order == call order) and xlite kernel names derived from op names —
+     exceptions go in KERNEL_OP_OVERRIDES in the config section. Attribution failures
+     warn and leave wall unaffected.
 
-所有实验变量在配置区修改; 命令行只有被测脚本路径.
+All experiment knobs live in the config section; the CLI takes only the target script.
 """
 
 import argparse
@@ -84,9 +87,9 @@ MAX_ARG_REPR = 96  # per-call CSV arg-repr truncation (64 would cut the trailing
 # bytes/iters/block_num scalars of bench_mte, which --analyze [8] parses)
 
 # ---- device attribution parameters (see attribute_device) ----
-# torch_npu chrome traces show kernel ts systematically ~30us late (profiler-
-# side, not device), so strict window containment fails; hence nearest window
-# (ATTR_GAP_US tolerance) -> name majority vote + prefix check -> time pairing.
+# torch_npu chrome traces show kernel ts sitting systematically ~30us late (suspected
+# profiler-side rather than device execution), so strict window containment fails; hence
+# nearest window (ATTR_GAP_US tolerance) -> name majority vote + prefix check -> time pairing.
 ATTR_GAP_US = 200  # a kernel ts may lag the window end by up to this many us and still belong
 ATTR_VOTE_MIN = 0.8  # name->op majority-vote acceptance threshold
 ATTR_PREFIX_MIN = 5  # minimum shared kernel/op-name prefix (anti-cross-talk, e.g. aclnn* -> op)

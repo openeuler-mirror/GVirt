@@ -116,7 +116,7 @@ def check_attention(
     for i in range(batch):
         query_len = query_len_list[i]
         cached_len = cached_lens_list[i]
-        # causal mask: -inf where col >= cached_len + row, else 0
+        # causal mask: -inf where col > cached_len + row, else 0
         cols = torch.arange(query_len + cached_len).unsqueeze(0)
         rows = torch.arange(query_len).unsqueeze(1)
         mask = torch.where(cols > cached_len + rows, float("-inf"), 0.0).to(test_dtype)

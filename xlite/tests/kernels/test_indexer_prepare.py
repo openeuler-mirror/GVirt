@@ -167,8 +167,11 @@ def run_case(
             q = torch.zeros(num_tokens, index_n_heads * index_head_dim, dtype=test_dtype, device="npu")
 
     # ---------------- reference ----------------
-    # block_size>0: the kernel writes LN+RoPE into the paged index_k_cache and does NOT
-    # modify kw in place — kw[:, :index_head_dim] is only the norm input.
+    # When block_size>0 the kernel writes the LayerNorm+RoPE result into the paged
+    # index_k_cache (output_norm_gm = kcache + (slot//block_size)*stride0 +
+    # (slot%block_size)*norm_dim) and does NOT modify kw in place; kw[:,
+    # :index_head_dim] is read as the norm input and is otherwise left untouched.
+    # Build the cache reference accordingly.
     freqs_per_token = torch.view_as_complex(torch.view_as_real(freqs_cis)[position])
 
     # 1) LayerNorm over kw[:, :index_head_dim].
