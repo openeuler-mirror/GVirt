@@ -3082,6 +3082,26 @@ void XModel::FinishMhcOutput(XRuntime &rt, XTensor &residual, XTensor &hidden, X
     }
 }
 
+void XModel::MaybeCaptureAuxHcMean(XRuntime &rt, XTensor &residual, uint32_t layer, uint32_t tokens)
+{
+    // MHC aux capture (native parity: residual.mean(dim=1) before the layer's
+    // updates). The flat-residual loops use MaybeCaptureAuxHidden's memcpy; the
+    // MHC residual is [T, hcMult*hidden], so this is a mean-collapse.
+    if (_auxOutputs.empty() || tokens == 0) {
+        return;
+    }
+    for (size_t k = 0; k < _c.auxLayerIds.size(); ++k) {
+        if (_c.auxLayerIds[k] != layer) {
+            continue;
+        }
+        // Zero-copy row view of the wrapper's aliased [max_m, hidden] buffer.
+        XTensor auxView;
+        auxView.Init({tokens, _c.hiddenSize}, _auxOutputs[k].dtype, _auxOutputs[k].ptr);
+        XliteOpHcMeanCollapse(rt, residual, auxView, tokens, _c.hcMult, _c.hiddenSize);
+        break;
+    }
+}
+
 void XModel::ForwardLayersCommOptimize(XRuntime &rt, XTensor &xPad,
                                        std::vector<std::vector<XTensor>> &kvCache,
                                        std::vector<XTensor> &deepstackInputEmbeds,
@@ -3316,6 +3336,7 @@ void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<
     for (uint32_t i = 0; i < _c.nLayers; i++) {
         XDEBUG_SET_STATE(_rankId == 0 && (i == 0 || i == _c.nDenseLayers));
         XDEBUG_PRINT_X(rt, i == 0 ? x : residual, ("L" + std::to_string(i) + " in").c_str(), 1e6f);
+        MaybeCaptureAuxHcMean(rt, residual, i, static_cast<uint32_t>(x.shape[0]));
         ForwardHcPre(rt, residual, hcAttnFn[i], hcAttnScale[i], hcAttnBase[i], h, post, comb);
         XliteOpRmsNorm(rt, h, attnNorm[i], h, _c.normEps, _c.hiddenSize, true, attnNormBias[i]);
         ForwardMhcAttn(rt, i, kvCache, freqsCis, h);
@@ -3328,6 +3349,8 @@ void XModel::ForwardLayersMhc(XRuntime &rt, XTensor &x, std::vector<std::vector<
         XDEBUG_PRINT_X(rt, h, ("L" + std::to_string(i) + " after ffn").c_str(), 1e6f);
         ForwardHcPost(rt, h, post, comb, residual, residual);
     }
+    // auxLayerIds may name nLayers (final-residual capture, pre-collapse).
+    MaybeCaptureAuxHcMean(rt, residual, _c.nLayers, static_cast<uint32_t>(x.shape[0]));
     // KDA head: mean collapse; other MHC types use ForwardHcPre(head).
     if (_c.attnType == XMODEL_ATTN_HYBRID_KDA) {
         FinishMhcOutput(rt, residual, h, output, false);
@@ -3411,6 +3434,7 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
     for (uint32_t i = 0; i < nLayers; ++i) {
         XDEBUG_SET_STATE(_rankId == 0 && (i == 0 || i == _c.nDenseLayers));
         XDEBUG_PRINT_X(rt, i == 0 ? x : residual, ("L" + std::to_string(i) + " in").c_str(), 1e6f);
+        MaybeCaptureAuxHcMean(rt, residual, i, tokens);
         // --- Engram gate+inject (engram layers only, before attn hc_pre). ---
         // wkv(lookups) → [T,(hcMult+1)*hidden], gate+inject on the residual;
         // empty runtime lookups ⇒ the gate is skipped.
@@ -3468,6 +3492,8 @@ void XModel::ForwardLayersMhcEngram(XRuntime &rt, XTensor &x,
         // point at the two stale slots (overwritten by the next iteration).
     }
 
+    // auxLayerIds may name nLayers (final-residual capture, pre-collapse).
+    MaybeCaptureAuxHcMean(rt, residual, _c.nLayers, tokens);
     XTensor &resView = residual.View({tokens, hcMult, hiddenSize});
     XliteOpHcPre(rt, resView, *preMix, collapsed, tokens, hcMult, hiddenSize);
     residual.ResetView();

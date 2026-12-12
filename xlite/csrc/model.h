@@ -566,6 +566,7 @@ private:
                          bool sp);
     void CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &kvCache);
     void MaybeCaptureAuxHidden(XRuntime &rt, uint32_t layer, XTensor &layerOut);
+    void MaybeCaptureAuxHcMean(XRuntime &rt, XTensor &residual, uint32_t layer, uint32_t tokens);
     [[nodiscard]] bool IsAuxLayer(uint32_t layer) const;
     size_t DummyRun();
     void ForwardLinear(XRuntime &rt, uint32_t layer, XTensor &x, std::vector<MatmulWeight> &weights,
