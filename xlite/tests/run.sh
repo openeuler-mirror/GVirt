@@ -599,6 +599,57 @@ function run_glm5_w4a8()
     rm $test_config_path
 }
 
+function run_glm53_w8a8c8()
+{
+    # GLM-5.3 (glm_moe_dsa; dims field-identical to GLM-5/5.1/5.2, plain rope theta 8e6,
+    # full/shared indexers auto-derived from the checkpoint config's indexer_types) on the
+    # W8A8 checkpoint with the C8 A/B: XLITE_TEST_C8 defaults to 1 inside this leg (LI-C8
+    # on full-indexer layers + SFA-C8 on every layer, see tests/models/deepseek_v3.py);
+    # export XLITE_TEST_C8=0 for the float baseline. Checkpoint:
+    # modelscope Eco-Tech/GLM-5.3-w8a8c8.
+    local _n_layers=${XLITE_N_LAYERS:-78}
+    local _moe_ep_size=${XLITE_MOE_EP_SIZE:-16}
+    local _ckpt_dir=${XLITE_GLM53_W8A8C8_CKPT:-GLM-5.3-w8a8c8}
+    echo '{
+        "vocab_size": 154880,
+        "dim": 6144,
+        "inter_dim": 12288,
+        "moe_inter_dim": 2048,
+        "n_layers": '"$_n_layers"',
+        "n_dense_layers": 3,
+        "n_heads": 64,
+        "norm_eps": 1e-05,
+        "n_routed_experts": 256,
+        "n_shared_experts": 1,
+        "n_activated_experts": 8,
+        "n_expert_groups": 1,
+        "n_limited_groups": 1,
+        "score_func": "sigmoid",
+        "route_scale": 2.5,
+        "q_lora_rank": 2048,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+        "original_seq_len": 4096,
+        "rope_theta": 8000000.0,
+        "rope_type": "default",
+        "max_batch_size": 1,
+        "max_seq_len": 1024,
+        "index_n_heads": 32,
+        "index_head_dim": 128,
+        "index_topk": 2048,
+        "indexer_rope_interleave": true,
+        "quantization": "w8a8",
+        "model_type": "glm5",
+        "dtype": "bfloat16",
+        "moe_ep_size": '"$_moe_ep_size"',
+        "moe_tp_size": 1
+    }' > $test_config_path
+    XLITE_TEST_C8="${XLITE_TEST_C8:-1}" torchrun --nproc_per_node="$_moe_ep_size" --nnodes=1 --node_rank=0 --master_addr=127.0.0.1 tests/generate.py --model glm5 --ckpt-path $models_base_path/$_ckpt_dir/ ${RUN_ARGS[@]}
+    rm $test_config_path
+}
+
 function run_glm53_flash_w8a8()
 {
     # GLM-5.3-Flash (glm5_next): hybrid MHC + linear attention (KDA) + sparse MLA + MoE.
@@ -828,6 +879,7 @@ else
         run_glm5_w8a8
         run_glm5_w4a8
         run_glm53_flash_w8a8
+        #run_glm53_w8a8c8  # needs the GLM-5.3-w8a8c8 checkpoint under $models_base_path
         run_minimax_m2
     fi
 fi

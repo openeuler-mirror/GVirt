@@ -1,6 +1,6 @@
 # GlmMoeDsaForCausalLM Forward 流程图
 
-GLM-5 系列（`model_type=glm_moe_dsa`，HF 架构 `GlmMoeDsaForCausalLM`）在 xlite C++ 侧的前向流程。每层结构为 **MLA 低秩 KV 注意力 + DSA lightning indexer**（`attnType=AttnDSA`，`ForwardAttnMLAV2` 统一承载）+ **sigmoid MoE**（noaux_tc bias 选路、normTopK 归一、routeScale=2.5、shared expert）。GLM-5 系列三个发布版本 GLM-5 / 5.1 / 5.2 在 xlite 侧**完全同构**（checkpoint config 的 dim / 层数 / 专家数 / MLA 与 indexer 维度逐字段一致，均见下表 GLM-5 列），唯一结构差异：GLM-5.2 引入 `indexer_types`（full/shared 交错，DSA topk 跨层共享，见 §2），GLM-5 / 5.1 无该字段（全部层 full indexer）；量化变体 w8a8 / w4a8 / bf16 共用同一图，差异在 `ForwardLinear` 与 MoE expert 的量化分支。GLM-5.2-MTP（`glm_moe_dsa_mtp`）的 draft 层结构与主模型同构，走同一 `Forward`（MTP 部署由 vllm-ascend speculative 侧调度）。**GLM-5.3（非 Flash）architectures 同为 `GlmMoeDsaForCausalLM`**，按本系列对待（repo 内暂无 checkpoint / 测试接入）。**GLM-5.3-Flash 不属本图**（`glm5_next_text`，MHC 多流 + KDA 线性注意力 + 稀疏 MLA，C++ 前向尚未实现）。
+GLM-5 系列（`model_type=glm_moe_dsa`，HF 架构 `GlmMoeDsaForCausalLM`）在 xlite C++ 侧的前向流程。每层结构为 **MLA 低秩 KV 注意力 + DSA lightning indexer**（`attnType=AttnDSA`，`ForwardAttnMLAV2` 统一承载）+ **sigmoid MoE**（noaux_tc bias 选路、normTopK 归一、routeScale=2.5、shared expert）。GLM-5 系列三个发布版本 GLM-5 / 5.1 / 5.2 在 xlite 侧**完全同构**（checkpoint config 的 dim / 层数 / 专家数 / MLA 与 indexer 维度逐字段一致，均见下表 GLM-5 列），唯一结构差异：GLM-5.2 引入 `indexer_types`（full/shared 交错，DSA topk 跨层共享，见 §2），GLM-5 / 5.1 无该字段（全部层 full indexer）；量化变体 w8a8 / w4a8 / bf16 共用同一图，差异在 `ForwardLinear` 与 MoE expert 的量化分支。GLM-5.2-MTP（`glm_moe_dsa_mtp`）的 draft 层结构与主模型同构，走同一 `Forward`（MTP 部署由 vllm-ascend speculative 侧调度）。**GLM-5.3（非 Flash）architectures 同为 `GlmMoeDsaForCausalLM`**，按本系列对待（`run_glm53_w8a8c8` 测试腿接入；checkpoint config 实测与 GLM-5/5.1/5.2 逐字段同构：78 层、`indexer_types` full/shared 交错同 GLM-5.2、plain rope `rope_type=default` theta 8e6 无 YaRN；C8 A/B 由 `XLITE_TEST_C8=1` 驱动，见下文 SFA-C8 节与 issue #63）。**GLM-5.3-Flash 不属本图**（`glm5_next_text`，MHC 多流 + KDA 线性注意力 + 稀疏 MLA，C++ 前向尚未实现）。
 
 **GLM-4.7 系列的区别**：GLM-4.7（`Glm4MoeForCausalLM` → 适配器 `Glm4MoeXliteModel`）是**标准 GQA MHA + MoE**（`attnType=AttnMHA`，不经过本图的任何 MLA 路径；MoE 打分同 sigmoid，见 [tests/run.sh](../../../tests/run.sh) 的 `run_glm4_moe`）；GLM-4.7-Flash（`Glm4MoeLiteForCausalLM`，`run_glm4_moe_flash`）注意力为 **MLA 无 DSA**（`attnType=AttnMLA`，走本图 §2 的 MLA 主干（Step 1 / Step 3）但**不调用 indexer**、无稀疏路径）。两者均与本系列共享 §3.2 的 MoE 结构。
 
@@ -13,6 +13,7 @@ GLM-5 系列（`model_type=glm_moe_dsa`，HF 架构 `GlmMoeDsaForCausalLM`）在
 | GLM-5（bf16） | `run_glm5` / **GLM-5** | TP=1 + EP=16（默认注释：bf16 需 32 NPU） | none | dim=6144, n_heads=64, q_lora_rank=2048, kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64, v_head_dim=256, n_layers=78, n_dense_layers=3, inter_dim=12288, moe_inter_dim=2048, n_routed_experts=256, n_activated_experts=8, n_shared_experts=1, score_func=sigmoid, route_scale=2.5, index_n_heads=32, index_head_dim=128, index_topk=2048, indexer_rope_interleave=true, norm_eps=1e-5, BF16 |
 | GLM-5-w8a8 | `run_glm5_w8a8` / **GLM-5-w8a8** | TP=1 + EP=16 | w8a8 | 同上；MLA 三投影 INT8 STATIC（inputScale/Offset/quantBias/deqScale 四元组），dense MLP / shared / routed expert INT8 动态量化 |
 | GLM-5-w4a8 | `run_glm5_w4a8` / **GLM-5-w4a8** | TP=1 + EP=16 | w4a8 | 同上；routed expert INT4 MSD（W4A8），MLA / dense / shared 保持 INT8 动态量化 |
+| GLM-5.3-w8a8c8 | `run_glm53_w8a8c8` / **GLM-5.3-w8a8c8** | TP=1 + EP=16 | w8a8+c8 | 同 GLM-5-w8a8；plain rope theta 8e6（`rope_type=default`），`indexer_types` 全/shared 交错由 checkpoint config 自动派生；`XLITE_TEST_C8=1`（腿内默认）开启 LI-C8（仅 full-indexer 层）+ SFA-C8（全部层）A/B，`XLITE_TEST_C8=0` 回浮点基线 |
 | GLM-4.7（对照，不属本图） | `run_glm4_moe` / **GLM-4.7** | TP=1 + EP=16 | none | GQA MHA + MoE sigmoid，`attnType=AttnMHA` |
 
 > 下文数值示例以 **GLM-5-w8a8**（`run_glm5_w8a8`，EP=16/TP=1 per-rank 视角）为准。三个 `run_glm5*` 函数共用 `tests/generate.py` 的 `--model glm5` 入口（参考实现在 `tests/models/deepseek_v3.py`，`model_type=glm5` 时启用 DSA indexer），C++ 路径与生产 vllm-ascend 适配器 `DeepseekV32XliteModel`（`_supported_architectures` 含 `GlmMoeDsaForCausalLM`）接入的同一路径一致。
@@ -33,6 +34,9 @@ Indexer scale 使用空张量占位。K 每 token、每 128 维一组量化，PE
 
 当前仅接入 DSA 的常规 TP 路径，暂不支持 `enable_dsa_cp` 与 SFA-C8 同时开启。
 `tests/models/deepseek_v3.py` 的 `ModelArgs.sfa_c8_mask` 可用于 XLite GLM-5.1 模型测试；
+`XLITE_TEST_C8=1`（`run_glm53_w8a8c8` 腿内默认）在 glm5 家族自动派生两路 C8 掩码：
+LI-C8 取 `index_full_mask`（仅 full-indexer 层，引擎要求且与 native INT8_DYNAMIC 白名单一致），
+SFA-C8 全层开启。
 此配置不自动接通 vLLM-Ascend Runner 的缓存适配。
 
 ## 图例与记号

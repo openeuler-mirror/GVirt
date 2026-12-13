@@ -160,6 +160,12 @@ class ModelArgs:
         assert len(self.index_c8_mask) == self.n_layers, "index_c8_mask length mismatch"
         self.sfa_c8_mask = self.sfa_c8_mask or [False] * self.n_layers
         assert len(self.sfa_c8_mask) == self.n_layers, "sfa_c8_mask length mismatch"
+        # C8 A/B (XLITE_TEST_C8=1, glm5 family): LI-C8 only on full-indexer layers —
+        # mirrors the ModelSlim INT8_DYNAMIC layer allowlist, and the engine requires
+        # LI-C8 layers to be full-indexer; SFA-C8 on every runtime layer.
+        if self.model_type == "glm5" and os.getenv("XLITE_TEST_C8") == "1":
+            self.index_c8_mask = list(self.index_full_mask)
+            self.sfa_c8_mask = [True] * self.n_layers
 
 
 class ParallelEmbedding(nn.Module):
