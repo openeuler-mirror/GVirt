@@ -4203,7 +4203,7 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
     }
 }
 
-size_t XModel::DummyRun()
+size_t XModel::DummyRun(int dbg)
 {
     XDummyRuntime rt(0, 0, _rankId, _c.defTpSize, _c.defDpSize, _c.moeTPSize, _c.moeEpSize);
     rt.InitDummyRuntime(1ull << 40);
@@ -4494,72 +4494,26 @@ size_t XModel::DummyRun()
     uint32_t spanMax =
         static_cast<uint32_t>(DIV_ROUND_UP(_c.maxSeqLen, _c.blockSizes[0]) * _c.blockSizes[0]);
 
-    // Prefill pool sizing: the scheduler packs up to maxBatch concurrent requests into
-    // one forward until MNT is filled, so the pool peak depends on both patterns — one
-    // MNT-sized single-seq prompt and maxBatch concurrent short prompts. Measure both.
-    auto runPrefillAs = [&](uint32_t batchSize, uint32_t queryLen,
-                            uint32_t minFirstQueryLen = 0) -> size_t {
-        uint32_t cachedLen = _c.maxSeqLen > queryLen ? _c.maxSeqLen - queryLen : 0;
-        auto attnMeta = buildV2AttnMeta(batchSize, queryLen, cachedLen, 0, minFirstQueryLen);
-        uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
-        // kvCache is sized off blockSizes[0] (matches _attnBlockTables[0].shape[1]).
-        uint32_t maxNumBlocks = DIV_ROUND_UP(queryLen + cachedLen, _c.blockSizes[0]);
-        auto kvCache = buildKvCache(maxNumBlocks);
-        std::vector<XTensor> deepstackInputEmbeds(_c.deepstackNumLevel);
-        for (uint32_t i = 0; i < _c.deepstackNumLevel; i++) {
-            XTensor deepstackEmbed({batchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
-            deepstackInputEmbeds[i] = deepstackEmbed;
-        }
-        XTensor freqsCis({batchedTokens, _c.ropeHeadDim}, embed.dtype, nullptr);
-        std::vector<XTensor> freqsCisVec = {freqsCis};
-        XTensor input({batchedTokens}, INT32, nullptr);
-        XTensor output({batchedTokens, _c.hiddenSize}, embed.dtype, nullptr);
-        XTensor logits({_c.defTpSize, _c.maxBatch, _c.vocabSize / _c.defTpSize}, embed.dtype,
-                       nullptr);
-        rt.PrepareAttn(attnMeta, _c.maxBatchedTokens, _c.maxBatch, _c.maxSeqLen, _c.nHeads,
-                       _c.nKvHeads, _c.blockSizes, _c.hiddenSize, _c.nRoutedExperts, _c.defDpSize,
-                       static_cast<int>(embed.dtype),
-                       (_c.nDenseLayers < _c.nLayers)
-                           ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
-                           : static_cast<int>(embed.dtype),
-                       _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                       _c.indexKpoolCompress, _c.candidateTopkBlocks);
-        Forward(rt, input, attnMeta, kvCache, deepstackInputEmbeds, freqsCisVec, output);
-        XTensor indices;
-        indices.Init({batchSize}, INT32, nullptr);
-        ForwardGetLogits(rt, output, indices, logits);
-        return rt.maxUsedSize();
+    // One scheduler-shaped probe; tag names the forward branch it covers.
+    struct DummyProbeSpec {
+        uint32_t batchSize;
+        uint32_t queryLen;
+        uint64_t tokenBudget;       // 0 -> _c.maxBatchedTokens
+        uint32_t minFirstQueryLen;  // 0 -> none (sfaC8 long-query uses THRESHOLD+1)
+        const char *tag;
     };
 
-    auto runPrefill = [&]() -> size_t {
-        size_t single = runPrefillAs(1u, _c.maxBatchedTokens);
-        // Probe SP and the largest sub-threshold fallback pool profile.
-        if (_c.hcMult > 0 && _c.defTpSize > 1 && rt.mhcCommOptimizeLen > 1 &&
-            rt.mhcCommOptimizeLen - 1 < _c.maxBatchedTokens) {
-            single = std::max(single, runPrefillAs(1u, rt.mhcCommOptimizeLen - 1));
-        }
-        // Multi-seq concurrent prefill: maxBatch seqs each sized to their equal
-        // share of MNT (buildV2AttnMeta clamps the tail so the total stays <= MNT).
-        // Guard maxBatch==0 (e.g. decode-only configs) and queryLen==0 (MNT<maxBatch).
-        if (_c.maxBatch > 0 && _c.maxBatchedTokens > 0) {
-            uint32_t qPerSeq = DIV_ROUND_UP(_c.maxBatchedTokens, _c.maxBatch);
-            if (qPerSeq > 0) {
-                size_t multi = runPrefillAs(static_cast<uint32_t>(_c.maxBatch), qPerSeq);
-                return std::max(single, multi);
-            }
-        }
-        return single;
-    };
-
-    auto runDecodeAs = [&](uint32_t batchSize, uint32_t queryLen,
-                           uint64_t tokenBudget = 0) -> size_t {
+    // maxUsedSize is monotonic, so aggregation is one final read. indices takes the
+    // post-clamp batch: XliteOpEmbed dummy-gates before any shape read.
+    auto runProbe = [&](const DummyProbeSpec &p) {
         uint32_t cachedLen =
-            _c.maxSeqLen > queryLen ? static_cast<uint32_t>(_c.maxSeqLen - queryLen) : 0;
-        auto attnMeta = buildV2AttnMeta(batchSize, queryLen, cachedLen, tokenBudget);
+            _c.maxSeqLen > p.queryLen ? static_cast<uint32_t>(_c.maxSeqLen - p.queryLen) : 0;
+        auto attnMeta =
+            buildV2AttnMeta(p.batchSize, p.queryLen, cachedLen, p.tokenBudget, p.minFirstQueryLen);
         uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
         uint32_t batch = static_cast<uint32_t>(attnMeta.lens.shape[0]);
         // kvCache is sized off blockSizes[0] (matches _attnBlockTables[0].shape[1]).
-        uint32_t maxNumBlocks = DIV_ROUND_UP(queryLen + cachedLen, _c.blockSizes[0]);
+        uint32_t maxNumBlocks = DIV_ROUND_UP(p.queryLen + cachedLen, _c.blockSizes[0]);
         auto kvCache = buildKvCache(maxNumBlocks);
         std::vector<XTensor> deepstackInputEmbeds(_c.deepstackNumLevel);
         for (uint32_t i = 0; i < _c.deepstackNumLevel; i++) {
@@ -4580,18 +4534,39 @@ size_t XModel::DummyRun()
                            : static_cast<int>(embed.dtype),
                        _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
                        _c.indexKpoolCompress, _c.candidateTopkBlocks);
+        const size_t poolBefore = rt.maxUsedSize();
         Forward(rt, input, attnMeta, kvCache, deepstackInputEmbeds, freqsCisVec, output);
         XTensor indices;
         indices.Init({batch}, INT32, nullptr);
         ForwardGetLogits(rt, output, indices, logits);
-        return rt.maxUsedSize();
+        if (_rankId == 0 && dbg) {
+            XDebugStream s(_rankId, "DummyRun");
+            s << "probe " << p.tag << " (m=" << batch << ", tokens=" << batchedTokens << ") pool +"
+              << ToSizeStr(rt.maxUsedSize() - poolBefore) << ", high-water "
+              << ToSizeStr(rt.maxUsedSize()) << std::endl;
+        }
     };
 
-    auto runDecode = [&]() -> size_t {
-        if (_c.maxBatch == 0) {
-            return 0;
+    // Declarative worst-case enumeration: every forward branch owns a tagged row.
+    // Order-independent (monotonic high-water), so guards preserve the probe SET.
+    std::vector<DummyProbeSpec> specs;
+
+    // -- prefill: single MNT-sized prompt, SP-threshold fallback, maxBatch-share multi.
+    specs.push_back({1u, static_cast<uint32_t>(_c.maxBatchedTokens), 0, 0, "prefill:single"});
+    if (_c.hcMult > 0 && _c.defTpSize > 1 && rt.mhcCommOptimizeLen > 1 &&
+        rt.mhcCommOptimizeLen - 1 < _c.maxBatchedTokens) {
+        specs.push_back({1u, rt.mhcCommOptimizeLen - 1, 0, 0, "prefill:sp-fallback"});
+    }
+    if (_c.maxBatch > 0 && _c.maxBatchedTokens > 0) {
+        uint32_t qPerSeq = DIV_ROUND_UP(_c.maxBatchedTokens, _c.maxBatch);
+        if (qPerSeq > 0) {
+            specs.push_back({static_cast<uint32_t>(_c.maxBatch), qPerSeq, 0, 0, "prefill:multi"});
         }
-        // Unset (-1): budget-derived worst case, kept inside the dense-path query gate.
+    }
+
+    // -- decode: spec-decode width (numSpecTokens+1), else budget-derived, capped at
+    //    the small-prefill threshold.
+    if (_c.maxBatch > 0) {
         uint32_t queryLen = 1u;
         if (_c.numSpecTokens >= 0) {
             queryLen = static_cast<uint32_t>(_c.numSpecTokens) + 1;
@@ -4599,90 +4574,91 @@ size_t XModel::DummyRun()
             queryLen = static_cast<uint32_t>(std::min<uint64_t>(XLITE_SMALL_PREFILL_THRESHOLD,
                                                                 _c.maxBatchedTokens / _c.maxBatch));
         }
-        return runDecodeAs(static_cast<uint32_t>(_c.maxBatch), queryLen);
-    };
+        specs.push_back({static_cast<uint32_t>(_c.maxBatch), queryLen, 0, 0, "decode"});
+    }
 
-    auto runDecodeDense = [&]() -> size_t {
-        if (_c.maxBatch == 0 || _c.attnType != XMODEL_ATTN_DSA) {
-            return 0;
-        }
-        if (!_c.enableDsaCp && !hasSfaC8 && _c.numSpecTokens >= XLITE_SMALL_PREFILL_THRESHOLD) {
-            return 0;
-        }
+    // -- DSA dense-MLA fallback: CP/sfaC8 probe widths 1..THRESHOLD at the largest
+    //    eligible batch. Dummy pins _tileSizeOfCachedKV to MAX_KV_TILE_SIZE: compare
+    //    the constant, not the probe-order-dependent member.
+    if (_c.maxBatch > 0 && _c.attnType == XMODEL_ATTN_DSA &&
+        (_c.enableDsaCp || hasSfaC8 || _c.numSpecTokens < XLITE_SMALL_PREFILL_THRESHOLD)) {
         bool hasFullIndexer =
             _c.indexFullMask.empty() ||
             std::any_of(_c.indexFullMask.begin(), _c.indexFullMask.end(), [](bool v) { return v; });
-        if (!hasFullIndexer || spanMax <= _c.indexTopK || spanMax <= XLITE_MLA_DENSE_THRESHOLD) {
-            return 0;
-        }
-        uint32_t batch0 = static_cast<uint32_t>(
-            std::min<uint64_t>(_c.maxBatch, DIV_ROUND_UP(spanMax, XLITE_MLA_DENSE_THRESHOLD) - 1));
-        if (_c.enableDsaCp || hasSfaC8) {
-            // Probe each dense query width at its largest eligible TP batch.
-            // MTP may exceed the small-batch threshold; other queries may not.
-            size_t size = 0;
-            if (spanMax > rt._tileSizeOfCachedKV) {
-                batch0 = static_cast<uint32_t>(_c.maxBatch);
+        if (hasFullIndexer && spanMax > _c.indexTopK && spanMax > XLITE_MLA_DENSE_THRESHOLD) {
+            uint32_t batch0 = static_cast<uint32_t>(std::min<uint64_t>(
+                _c.maxBatch, DIV_ROUND_UP(spanMax, XLITE_MLA_DENSE_THRESHOLD) - 1));
+            if (_c.enableDsaCp || hasSfaC8) {
+                // MTP may exceed the small-batch threshold; other queries may not.
+                if (spanMax > MAX_KV_TILE_SIZE) {
+                    batch0 = static_cast<uint32_t>(_c.maxBatch);
+                }
+                const uint32_t verifyQueryLen =
+                    static_cast<uint32_t>(std::max(_c.numSpecTokens, 0)) + 1;
+                for (uint32_t queryLen = 1; queryLen <= XLITE_SMALL_PREFILL_THRESHOLD; queryLen++) {
+                    if (queryLen > _c.maxSeqLen || queryLen > _c.maxBatchedTokens) {
+                        break;
+                    }
+                    uint64_t tokenBudget = _c.maxBatchedTokens;
+                    if (_c.enableDsaCp && queryLen > verifyQueryLen) {
+                        tokenBudget =
+                            std::min<uint64_t>(tokenBudget, XLITE_DSA_CP_TP_TOKEN_THRESHOLD);
+                    }
+                    uint32_t batch =
+                        std::min<uint64_t>(batch0, DIV_ROUND_UP(tokenBudget, queryLen));
+                    if (batch > 0) {
+                        specs.push_back({batch, queryLen, tokenBudget, 0, "decode:dense"});
+                    }
+                }
+            } else {
+                uint32_t queryLen = _c.numSpecTokens >= 0
+                                        ? static_cast<uint32_t>(_c.numSpecTokens) + 1
+                                        : static_cast<uint32_t>(std::max<uint64_t>(
+                                              std::min<uint64_t>(XLITE_SMALL_PREFILL_THRESHOLD,
+                                                                 _c.maxBatchedTokens / batch0),
+                                              1));
+                specs.push_back({batch0, queryLen, 0, 0, "decode:dense"});
             }
-            const uint32_t verifyQueryLen =
-                static_cast<uint32_t>(std::max(_c.numSpecTokens, 0)) + 1;
-            for (uint32_t queryLen = 1; queryLen <= XLITE_SMALL_PREFILL_THRESHOLD; queryLen++) {
-                if (queryLen > _c.maxSeqLen || queryLen > _c.maxBatchedTokens) {
-                    break;
-                }
-                uint64_t tokenBudget = _c.maxBatchedTokens;
-                if (_c.enableDsaCp && queryLen > verifyQueryLen) {
-                    tokenBudget = std::min<uint64_t>(tokenBudget, XLITE_DSA_CP_TP_TOKEN_THRESHOLD);
-                }
-                uint32_t batch = std::min<uint64_t>(batch0, DIV_ROUND_UP(tokenBudget, queryLen));
-                if (batch > 0) {
-                    size = std::max(size, runDecodeAs(batch, queryLen, tokenBudget));
-                }
-            }
-            return size;
         }
-        uint32_t queryLen = _c.numSpecTokens >= 0
-                                ? static_cast<uint32_t>(_c.numSpecTokens) + 1
-                                : static_cast<uint32_t>(std::max<uint64_t>(
-                                      std::min<uint64_t>(XLITE_SMALL_PREFILL_THRESHOLD,
-                                                         _c.maxBatchedTokens / batch0),
-                                      1));
-        return runDecodeAs(batch0, queryLen);
-    };
+    }
 
-    size_t maxSize = std::max<size_t>({runPrefill(), runDecode(), runDecodeDense()});
+    // -- sfaC8 tails: multi-token decode; one long query forces full BF16 expansion.
     if (hasSfaC8 && _c.maxBatch > 0) {
         if (_c.numSpecTokens > 0 ||
             (_c.numSpecTokens < 0 && _c.maxBatchedTokens / _c.maxBatch > 1)) {
-            maxSize = std::max(maxSize, runDecodeAs(static_cast<uint32_t>(_c.maxBatch), 1));
+            specs.push_back({static_cast<uint32_t>(_c.maxBatch), 1, 0, 0, "sfaC8:decode-1"});
         }
         if (_c.maxBatchedTokens > XLITE_SMALL_PREFILL_THRESHOLD &&
             _c.maxSeqLen > XLITE_SMALL_PREFILL_THRESHOLD) {
-            // One long query selects full BF16 expansion for every request in the batch.
             uint32_t batch = static_cast<uint32_t>(
                 std::min(_c.maxBatch, _c.maxBatchedTokens - XLITE_SMALL_PREFILL_THRESHOLD));
-            uint32_t queryLen = DIV_ROUND_UP(_c.maxBatchedTokens, batch);
-            maxSize =
-                std::max(maxSize, runPrefillAs(batch, queryLen, XLITE_SMALL_PREFILL_THRESHOLD + 1));
+            uint32_t queryLen = static_cast<uint32_t>(DIV_ROUND_UP(_c.maxBatchedTokens, batch));
+            specs.push_back(
+                {batch, queryLen, 0, XLITE_SMALL_PREFILL_THRESHOLD + 1, "sfaC8:long-query"});
         }
     }
+
+    // -- DSA-CP tails: the max prefill probe may take CP; head-TP long history
+    //    covers paged/flash workspaces.
     if (_c.enableDsaCp && _c.maxBatch > 0) {
-        // The largest prefill probe may take CP. Also cover head TP at the
-        // small-batch boundary, with long history for paged/flash workspaces.
-        const uint32_t queryLen =
+        const uint32_t queryLen = static_cast<uint32_t>(
             std::min<uint64_t>({static_cast<uint64_t>(XLITE_DSA_CP_TP_TOKEN_THRESHOLD),
-                                _c.maxBatchedTokens, _c.maxSeqLen});
+                                _c.maxBatchedTokens, _c.maxSeqLen}));
         if (queryLen > 0) {
-            maxSize = std::max(maxSize, runDecodeAs(1, queryLen));
+            specs.push_back({1u, queryLen, 0, 0, "dsacp:prefill-cp"});
         }
-        maxSize = std::max(maxSize, runDecodeAs(static_cast<uint32_t>(_c.maxBatch), 1));
+        specs.push_back({static_cast<uint32_t>(_c.maxBatch), 1, 0, 0, "dsacp:head-tp"});
     }
-    return maxSize;
+
+    for (const DummyProbeSpec &p : specs) {
+        runProbe(p);
+    }
+    return rt.maxUsedSize();
 }
 
 size_t XModel::GetTensorPoolSize(int dbg)
 {
-    size_t size = DummyRun();
+    size_t size = DummyRun(dbg);
 
     if (_rankId == 0 && dbg) {
         XDebugStream s(_rankId, __func__);

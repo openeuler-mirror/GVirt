@@ -561,7 +561,7 @@ private:
     void MaybeCaptureAuxHidden(XRuntime &rt, uint32_t layer, XTensor &layerOut);
     void MaybeCaptureAuxHcMean(XRuntime &rt, XTensor &residual, uint32_t layer, uint32_t tokens);
     [[nodiscard]] bool IsAuxLayer(uint32_t layer) const;
-    size_t DummyRun();
+    size_t DummyRun(int dbg = 0);
     void ForwardLinear(XRuntime &rt, uint32_t layer, XTensor &x, std::vector<MatmulWeight> &weights,
                        XTensor &out, const std::vector<XTensor> &weightBias = {});
 
