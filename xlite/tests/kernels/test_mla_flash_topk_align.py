@@ -84,9 +84,15 @@ TOPK_CASES = [
 ]
 
 # Both sides sit ~2.5% from the fp32 truth on these ill-conditioned elements
-# (bf16 round placement), so the default 5% tolerance is too tight there.
+# (bf16 round placement), so the default 5% tolerance is too tight there. The
+# 2026-12-14 dav_c310 fp64 dump extends the family: kernel and torch ref sit
+# 2~3.5% from fp64 with OPPOSITE signs (kernel high, ref low), summing to
+# ~5.3% disagreement; the kernel is the closer side on 4/6 dumped elements.
 KNOWN_EDGE_RELTOL = {
     "decode-b20-21k-idxtwoblock": 8e-2,
+    "prefill-64q-multitile-negtail": 8e-2,
+    "prefill-64q-multitile-tile1only": 8e-2,
+    "prefill-100q-straddle": 8e-2,
 }
 
 
