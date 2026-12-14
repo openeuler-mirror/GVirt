@@ -39,7 +39,6 @@ gather_sparse_kv_cache(
     kv_heads=1,
     compress_ratio=1,
     burst_copy_size=16 * 1024,
-    k_scale_cache=scale,  # SFA-C8 only: per-token FP32 scales [*, kv_lora_rank // 128]
 )
 ```
 
@@ -75,13 +74,13 @@ gather_sparse_kv_cache_<dtype>(kCache, peCache, blockTables, topkIndices, queryS
 | kCacheStride / peCacheStride | 标量 | - | uint32 | 两通道 paged cache 的 dim-0 跨度(元素数),块基址 = 物理块号 × 跨度;连续时等于 blockSize×kvLoraRank / blockSize×ropeHeadDim,非连续时由宿主传入真实跨距。跨距随通道一同换位;nope 变体仅第一跨距有效,第二跨距传 0 |
 | compressRatio | 标量 | - | uint32 | 压缩比,`>= 1`(host fail-loud 检查);默认 1。cxa dense 模式内部传入实际压缩比;C8 仅支持 1 |
 | burstCopySize | 标量 | - | uint32 | burst 拷入大小上限(字节),`GM_UB_BURST_SIZE` 的运行时替代,只能收紧、不能放大;详见下文 |
-| kScaleCache | 输入(可选;C8 必填) | `[numBlocks, blockSize, 1, kvLoraRank/128]` | FP32 | SFA-C8 每 token 每 128 维组的反量化 scale(动态量化产物,须连续;host 校验 FP32/非空/连续);仅 C8 路径消费,BF16 路径不传 |
+| kCache (SFA-C8) | 输入 | `[numBlocks, blockSize, 1, W]` | INT8 | `W = kvLoraRank + 2*ropeHeadDim + 4*(kvLoraRank/128)`；按行打包 K、PE 和 scale |
 
 任务粒度:总任务数 = `sum(queryLens) * ceil(indexTopK / CNT_ONE_LOOP=32)`(decode 时退化为 `batch * ceil(indexTopK/32)`),每任务处理一个 query token 的 32 个连续 top-k 槽位;launch grid 为 `min(aivNum, batch * ceil(indexTopK/32))`(变长 query 时仅为 grid 提示,总任务可更多),kernel 内 `Run` 以 `block_idx` 为起点、`block_num` 为步进做纯 grid-stride tile 遍历(grid 小于任务数时循环覆盖;线性 idx 经单调 cursor 定位到 (batch, query token, chunk) 三元组,tile 写不相交,核间划分方式不影响输出)。C8 的 grid 同式取 `C8_CNT_ONE_LOOP=16`。
 
 ## 支持的数据类型
 
-SFA-C8 输入为分别连续存放的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank]`、BF16 `peCache[numBlocks, blockSize, 1, ropeHeadDim]` 和 FP32 `kScaleCache[numBlocks, blockSize, 1, kvLoraRank/128]`，输出仍为连续的 BF16 latent 和 PE。`kvLoraRank` 为正且是 128 的整数倍，`ropeHeadDim` 为正且 BF16 字节数按 32 字节对齐。实例化入口为 `gather_sparse_kv_and_dequant_int8_t.cpp`；仅支持 `compressRatio=1`。
+SFA-C8 输入为 [mla_cache_c8](mla_cache_c8.md) 定义的连续打包缓存，`pe_cache` 传空张量，不传 `k_scale_cache`。输出仍为连续的 BF16 latent 和 PE。`kvLoraRank` 为正且是 128 的整数倍，`ropeHeadDim` 为正且 BF16 字节数按 32 字节对齐。实例化入口为 `gather_sparse_kv_and_dequant_int8_t.cpp`；仅支持 `compressRatio=1`。
 
 | dtype | 实例化文件 | kernel 符号 |
 |---|---|---|
@@ -91,7 +90,7 @@ SFA-C8 输入为分别连续存放的 INT8 `kCache[numBlocks, blockSize, 1, kvLo
 
 BF16 分支的 kernel 在 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)`(CANN 双架构向量核守卫)下,非向量核平台为空实现。仅在向量核上 launch。通道选择(host,`XliteOpGatherSparseKVCache`,缺席按 numel 口径判定——指针为空或 `numel == 0` 均算缺席):两通道均缺席时直接返回;任一通道缺席时 launch nope 变体(`XLITE_GATHER_SPARSE_KV_CACHE_NOPE` 编译期裁掉 PE 通道,活动通道作第一通道);两通道都在时若 `kvLoraRank < ropeHeadDim` 则换位调用双通道 kernel;`kCache` 为 INT8 时走 C8 分支 launch `gather_sparse_kv_and_dequant_int8_t`。
 
-**前置条件**:纯参数检查全部在 host(`XliteOpGatherSparseKVCache`,`csrc/op.cpp`)fail-loud:`indexTopK == 0` / `compressRatio == 0`、`blockSize % chunkTokens != 0`(BF16 取 32、C8 取 16)、通道宽非 32B 对齐(按 BF16 元素数 `elemsPer32B = 16` 取模)、非 C8 传空 `topkIndices`(sequential 模式为 C8-only)、`kvHeads != 1`、通道输入/输出空置状态不一致、以及 C8 布局类条件(`unsupported SFA-C8 layout`,`invalid_argument`)。设备侧 `Init` 仅剩布局断言(仅 debug 构建生效,release 由 host 检查 + 调用方保证):`off + BLOCK_SIZE <= UB_SIZE`(窗口公式先扣一个 32B 余量使其对任何形状成立——朴素三等分在 glm5 双通道恰好 `off == UB_SIZE`)与 C8 的 Cast repeatTimes 断言(`tokensPerTask * (kvLoraRank/128) <= VECTOR_MAX_REPEAT`,防 repeatTimes 字段 uint8 静默截断)。`CNT_ONE_LOOP` 与 `GATHER_SPARSE_KV_CACHE_BUF_NUM` 定义于 `csrc/kernels/kernel_param.h`。
+**前置条件**:纯参数检查全部在 host(`XliteOpGatherSparseKVCache`,`csrc/op.cpp`)fail-loud:`indexTopK == 0` / `compressRatio == 0`、`blockSize % chunkTokens != 0`(BF16 取 32、C8 取 16)、通道宽非 32B 对齐(按 BF16 元素数 `elemsPer32B = 16` 取模)、非 C8 传空 `topkIndices`(sequential 模式为 C8-only)、`kvHeads != 1`、非 C8 通道输入/输出空置状态不一致、以及 C8 布局类条件(`unsupported SFA-C8 layout`,`invalid_argument`)。设备侧 `Init` 仅剩布局断言(仅 debug 构建生效,release 由 host 检查 + 调用方保证):`off + BLOCK_SIZE <= UB_SIZE`(窗口公式先扣一个 32B 余量使其对任何形状成立——朴素三等分在 glm5 双通道恰好 `off == UB_SIZE`)与 C8 的 Cast repeatTimes 断言(`tokensPerTask * (kvLoraRank/128) <= VECTOR_MAX_REPEAT`,防 repeatTimes 字段 uint8 静默截断)。`CNT_ONE_LOOP` 与 `GATHER_SPARSE_KV_CACHE_BUF_NUM` 定义于 `csrc/kernels/kernel_param.h`。
 
 ## 实现原理
 
@@ -99,7 +98,7 @@ BF16 分支的 kernel 在 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_V
 
 ### SFA-C8
 
-`csrc/kernels/gather_sparse_kv_and_dequant_int8_t.cpp` 实例化 C8 内核入口，调用 `csrc/kernels/gather_sparse_kv_cache.h` 中的 `gather_sparse_kv_cache<int8_t, bfloat16_t>`，与 BF16 共用请求遍历、索引到物理页的映射和输出写回；反量化和同步仍按类型区分。C8 每个 AIV 任务最多处理 16 个 token，top-k 索引与 BF16 同款逐槽 GM 标量直读后，共用 BF16 的升降序连续段识别，分别搬入 INT8 K、BF16 PE 和 FP32 scale；降序段按升序落位。scale 由末尾可选参数 `k_scale_cache` 传入，GM 中每行 `kvLoraRank/128` 个 FP32 值，在 UB 中按 32 字节补齐行距。按组恢复 `BF16(INT8 × scale)`，合并整组的类型转换和 latent、PE 写回。两套 UB 缓冲交替使用，重叠相邻组的搬运与计算。MTE2→V 后计算，V→MTE3 后写出，同一套缓冲写回结束才复用。K/PE 使用连续 DMA;scale 每次随同一 burst 段取:一次 `DataCopyPad` 多 burst 调用,每 token 一行(groupNum 个 FP32,GM 源行紧排、gap 0)各落一个 32B UB 槽(scaleStride 节距),`KCacheDequant` 按同节距回读——不可退化为单段连续拷贝(GM 行紧排 16B 与 UB 槽 32B 不同距,连续打包会与读端脱节)。每次 burst 的 token 数按 INT8 K 每 token 的字节数(`kvLoraRank`)计算。分组大小保持 16，维度还须满足 UB 容量和向量 repeat 上限，不自动缩小分组。
+`csrc/kernels/gather_sparse_kv_and_dequant_int8_t.cpp` 实例化 C8 内核入口，调用 `csrc/kernels/gather_sparse_kv_cache.h` 中的 `gather_sparse_kv_cache<int8_t, bfloat16_t>`，与 BF16 共用请求遍历、索引到物理页的映射和输出写回；反量化和同步仍按类型区分。C8 每个 AIV 任务最多处理 16 个 token，top-k 索引与 BF16 同款逐槽 GM 标量直读后，共用 BF16 的升降序连续段识别，分别搬入 INT8 K、BF16 PE 和 FP32 scale；降序段按升序落位。`BurstCopyIn` 在同一段上分别按字段做跨行 DMA，源行距为打包行宽，UB 中 K 和 PE 各自连续，scale 行距向上对齐到 32 字节。按组恢复 `BF16(INT8 × scale)`，合并整组的类型转换和 latent、PE 写回。两套 UB 缓冲交替使用，重叠相邻组的搬运与计算。MTE2→V 后计算，V→MTE3 后写出，同一套缓冲写回结束才复用。每次 burst 的 token 数按 INT8 K 每 token 的字节数(`kvLoraRank`)计算。分组大小保持 16，维度还须满足 UB 容量和向量 repeat 上限，不自动缩小分组。
 
 Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀疏行要求索引位于当前 query 的可见范围内；超过有效长度的输出尾部不写。对普通/Flash MLA 的完整展开路径，host 通过内部可选参数传入 `queryLens` 和空索引，按逻辑 token 顺序恢复当前各请求的连续缓存；MLA 连续读取并保留 Top-K 选择，不生成新页表。临时缓存由 Runtime 内存池管理，不作为跨层、跨步的 BF16 副本保留。
 
@@ -127,9 +126,9 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | BF16 双通道占用(B) | C8 占用(B) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `kInt8Bufs`(仅 C8) | (16, 512) int8 + 每 token scale 行(groupNum=4 个 fp32,行距 32B) | int8/fp32 | 2(`EVENT_ID0+curr` 握手) | `ROUND_UP(16*kvLoraRank + 16*scaleStride,256B)` = 8704 B | — | 17408 |
-| `halfBufs`(仅 C8) | (16, 512) | half | 2(同上) | `16*kvLoraRank*sizeof(half)` = 16384 B | — | 32768 |
-| `xBufs`(仅 C8) | (16, 512) | float | 2(同上) | `16*kvLoraRank*sizeof(float)` = 32768 B | — | 65536 |
+| `inputBuf`(仅 C8) | (16, 512) int8 + 每 token scale 行(groupNum=4 个 fp32,行距 32B) | int8/fp32 | 2(`EVENT_ID0+curr` 握手) | `ROUND_UP(16*kvLoraRank + 16*scaleStride,256B)` = 8704 B | — | 17408 |
+| `halfBuf`(仅 C8) | (16, 512) | half | 2(同上) | `16*kvLoraRank*sizeof(half)` = 16384 B | — | 32768 |
+| `xBuf`(仅 C8) | (16, 512) | float | 2(同上) | `16*kvLoraRank*sizeof(float)` = 32768 B | — | 65536 |
 | `kBufs` | (tokensPerTask, kvLoraRank) = (32, 512)/(16, 512) | OutDtype(bf16) | 2(`EVENT_ID0+curr` 握手) | `ROUND_UP(tokensPerTask*perKBytes,32B)` = 32768/16384 B | 65536 | 32768 |
 | `peBufs` | (32, 64)/(16, 64) | OutDtype(bf16) | 2(同上) | `ROUND_UP(tokensPerTask*perPeBytes,32B)` = 4096/2048 B | 8192 | 4096 |
 | queryStartLoc/queryLens/cachedLens 三批元数据窗口 | 各 windowBytes/4 = 10232/3664 个 int32 | int32 | 各 1(EVENT_ID4 两对手续) | `ROUND_DOWN((UB_SIZE-off-32B)/3,32B)` = 40928/14656 B | 122784 | 43968 |
@@ -144,7 +143,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 要点:
 
 - **UB 被设计成吃满**:BF16 双通道数据缓冲 73728 B、C8 缓冲组 152576 B,剩余空间先扣一个 32B 余量再被三批元数据窗口三等分吃干,总占用 196512/196544 B(99.95%/99.97%),余量 96/64 B——该余量使布局断言对任何形状成立(朴素三等分在 glm5 双通道恰好占满 UB,断言将失败);
-- BF16 路径的大头是 `kBufs`(2×32768 = 65536 B,占 33%):每任务 32 槽 × perKBytes=1024 B 的 K 通道暂存;C8 路径的大头是反量化暂存(`xBufs` 2×32768 + `halfBufs` 2×16384 + `kInt8Bufs` 2×8704 = 115712 B);
+- BF16 路径的大头是 `kBufs`(2×32768 = 65536 B,占 33%):每任务 32 槽 × perKBytes=1024 B 的 K 通道暂存;C8 路径的大头是反量化暂存(`xBuf` 2×32768 + `halfBuf` 2×16384 + `inputBuf` 2×8704 = 115712 B);
 - **容量与参数来源是 host fail-loud 检查 + `Init` 布局断言(仅 debug 构建)**:窗口分配公式自带 `− BLOCK_SIZE` 余量,使 `off + BLOCK_SIZE <= UB_SIZE` 对任何形状成立(朴素三等分在 glm5 双通道恰好 off == UB_SIZE;窗口字节数恒 32B 对齐,未对齐长度的续载 DMA 尾部按粒度补齐后仍落在本窗内,不会越界)——断言因此退化为纯不变量,兼防 `(UB_SIZE - off)` 下溢;C8 另断言 Cast repeatTimes 不超 uint8 上限;「通道宽为 16 的倍数」(BF16,`elemsPer32B`)即 perKBytes/perPeBytes 32B 对齐的来源,由 host throw 保证;
 - nope 变体编译期裁掉 PE 通道(`XLITE_GATHER_SPARSE_KV_CACHE_NOPE`),数据缓冲降至 65536 B,窗口扩大到 43680 B/窗,总占用 196576 B(余量 32 B,断言恰压线通过)。
 
@@ -162,9 +161,9 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 
 | 实现点 | AscendC 形式 |
 |---|---|
-| GM 绑定与标量读 | GM 基址绑定为裸 `__gm__` 指针成员(`kCacheGm`/`blockTablesGm`/`topkIndicesGm`/`kDenseGm`/`scaleCacheGm` 等;非 C8 实例化下 scaleCache 为空基址、从不解引用),搬运源/宿在使用处以 `GmView` 包装;标量读分三种——topkIndices 逐槽裸 `__gm__` 下标直读(`topkIndicesGm[...]`,按 kernel 内消费语义绑 `uint32_t`,GM 侧 int32 字节不变)、blockTables 行视图(`GlobalTensor` + `GetValue`)逐元素读(DCache 摊薄重复块不变)、lens 窗口裸 `__ubuf__` 下标直读(见上文「有效长度裁剪」) |
+| GM 绑定与标量读 | GM 基址绑定为裸 `__gm__` 指针成员(`kCacheGm`/`blockTablesGm`/`topkIndicesGm`/`kDenseGm` 等),搬运源/宿在使用处以 `GmView` 包装;标量读分三种——topkIndices 逐槽裸 `__gm__` 下标直读(`topkIndicesGm[...]`,按 kernel 内消费语义绑 `uint32_t`,GM 侧 int32 字节不变)、blockTables 行视图(`GlobalTensor` + `GetValue`)逐元素读(DCache 摊薄重复块不变)、lens 窗口裸 `__ubuf__` 下标直读(见上文「有效长度裁剪」) |
 | GM↔UB 拷贝 | 共享 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(张量签名):字节数 32B 整倍走 count 形态 `DataCopy`(块计数),否则字节粒度 `DataCopyPad`(`DataCopyExtParams.blockLen` 为 uint32 字节) |
-| C8 scale 搬入 | `DataCopyPad`(scale 行首 float 视图, `DataCopyExtParams(iBurst, groupNum*4, 0, 0, 0)`, `DataCopyPadExtParams<float>()`):一次调用落成每 token 一 burst、各占一个 32B 槽(scaleStride 节距,`KCacheDequant` 按同节距回读;GM 源行紧排、gap 0)。blockCount/blockLen/gap 与迁移前 `copy_gm_to_ubuf_align_b32` 多 burst 实参逐位一致——**不可改写为单段连续拷贝**(GM 行紧排 16B 与 UB 槽 32B 不同距,连续打包会与读端脱节) |
+| C8 打包行搬入 | 三次 `DataCopyPad` 分别搬入 K、PE 和 scale，每次读 `iBurst` 行，GM 行间跳过 `W - 字段字节数` 字节；`KCacheDequant` 按 `scaleStride` 读取 UB 中的 FP32 scale |
 | dequant 的 s8→f16(`vconv_s82f16` 单次合并) | 单次 Level-0 `Cast<half, int8_t, false>`(`isSetMask=false` 读取 Init 入口 pin 的全窗掩码,`(uint8_t)(count*groupNum)`,均匀 repeat 步长 `UnaryRepeatParams{1, 1, groupSize*sizeof(half)/32B, groupSize/32B}`;repeatTimes 为 uint8 硬件字段,Init 断言上限) |
 | dequant 的逐组乘 scale(`vmuls`) | `Muls<float, false>(x[valueOffset], x[valueOffset], s, fullMask, groupSize / VECTOR_MAX_NUM_OF_FP32, UnaryRepeatParams(1, 1, 8, 8))`:Level-0 `isSetMask=false` 形式,读取 Init 入口 pin 的全窗掩码(每组 128 连续 fp32 lane = 2 个全 repeat,不再逐组发 count-mode 掩码指令);scale 行经 `input[...].ReinterpretCast<float>()` + `GetValue` 标量读(刻意保留 `GetValue` 的 UB 站点,见上文;前置 `MTE2→S` 手续保证 DMA 可见) |
 | 事件/屏障 | `SetFlag`/`WaitFlag<HardEvent::A_B>`(S↔MTE2、MTE2↔MTE3、MTE3↔MTE2、MTE2↔V、V↔MTE3,配对与迁移前一致);`PipeBarrier<PIPE_V>`(dequant 内各步间,防同管线 RAW);`SetAtomicNone()`,`set_mask_norm`/`set_vector_mask` 为入口 pin(norm 模式 + 全窗掩码),同时服务两处消费者:共享 `ConvertInput`/`ConvertOutput` 发裸向量转换依赖调用方掩码寄存器,且 dequant 的 Level-0 `isSetMask=false` Cast/Muls 直接读该 pin(前序内核可能残留 count-mode/部分掩码且不自恢复) |

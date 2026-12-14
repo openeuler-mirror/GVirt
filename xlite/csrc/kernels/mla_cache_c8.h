@@ -112,8 +112,7 @@ __aicore__ inline void mla_cache_c8_quant(const LocalTensor<float> &x,
 
 template <typename Dtype>
 __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, GM_ADDR cache,
-                                    GM_ADDR peCache, GM_ADDR scaleCache, uint32_t tokens,
-                                    uint32_t latentDim, uint32_t ropeDim)
+                                    uint32_t tokens, uint32_t latentDim, uint32_t ropeDim)
 {
     constexpr uint32_t groupSize = 128;
     uint32_t groupNum = latentDim / groupSize;
@@ -130,8 +129,6 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     __gm__ Dtype *peGm = (__gm__ Dtype *)pe;
     __gm__ int32_t *slotsGm = (__gm__ int32_t *)slots;
     __gm__ int8_t *cacheGm = (__gm__ int8_t *)cache;
-    __gm__ Dtype *peCacheGm = (__gm__ Dtype *)peCache;
-    __gm__ float *scaleCacheGm = (__gm__ float *)scaleCache;
 
     uint32_t inputSize = ROUND_UP(latentDim * sizeof(Dtype), VECTOR_REPEAT_BYTESIZE);
     uint32_t packedSize = ROUND_UP(cacheBytes, VECTOR_REPEAT_BYTESIZE);
@@ -230,16 +227,9 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
 
-        // MTE3: write quantized cache + pe + scale back to GM. latentDim (int8) and
-        // ropeDim * sizeof(Dtype) are 32B multiples -> plain DataCopy; groupNum *
-        // sizeof(float) is byte-granular (< 32B) -> DataCopyPad with blockLen in BYTES.
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + eid);
-        DataCopy(GmView(cacheGm + (uint64_t)slot * latentDim), UbView(packed[eid], packedElems),
-                 latentDim);
-        DataCopy(GmView(peCacheGm + (uint64_t)slot * ropeDim), UbView(peBuf[eid], ropeDim),
-                 ropeDim);
-        DataCopyPad(GmView(scaleCacheGm + (uint64_t)slot * groupNum), UbView(scale[eid], groupNum),
-                    DataCopyExtParams(1, groupNum * sizeof(float), 0, 0, 0));
+        CopyUbufToGmAligned(GmView(cacheGm + (uint64_t)slot * cacheBytes),
+                            UbView(packed[eid], packedElems), cacheBytes);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + eid);
     }
 
@@ -247,19 +237,18 @@ __aicore__ inline void mla_cache_c8(GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, G
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
-#define MLA_CACHE_C8_FUNC_DEFINE(dtype)                                                       \
-    extern "C" __global__ __aicore__ void mla_cache_c8_##dtype(                               \
-        GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, GM_ADDR cache, GM_ADDR peCache,            \
-        GM_ADDR scaleCache, uint32_t tokens, uint32_t latentDim, uint32_t ropeDim)            \
-    {                                                                                         \
-        mla_cache_c8<dtype>(latent, pe, slots, cache, peCache, scaleCache, tokens, latentDim, \
-                            ropeDim);                                                         \
+#define MLA_CACHE_C8_FUNC_DEFINE(dtype)                                            \
+    extern "C" __global__ __aicore__ void mla_cache_c8_##dtype(                    \
+        GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, GM_ADDR cache, uint32_t tokens, \
+        uint32_t latentDim, uint32_t ropeDim)                                      \
+    {                                                                              \
+        mla_cache_c8<dtype>(latent, pe, slots, cache, tokens, latentDim, ropeDim); \
     }
 #else
 #define MLA_CACHE_C8_FUNC_DEFINE(dtype)                                            \
     extern "C" __global__ __aicore__ void mla_cache_c8_##dtype(                    \
-        GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, GM_ADDR cache, GM_ADDR peCache, \
-        GM_ADDR scaleCache, uint32_t tokens, uint32_t latentDim, uint32_t ropeDim) \
+        GM_ADDR latent, GM_ADDR pe, GM_ADDR slots, GM_ADDR cache, uint32_t tokens, \
+        uint32_t latentDim, uint32_t ropeDim)                                      \
     {                                                                              \
     }
 #endif

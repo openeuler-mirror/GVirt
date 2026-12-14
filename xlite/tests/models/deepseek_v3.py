@@ -2178,13 +2178,14 @@ class DeepSeek_V3(nn.Module):
             )
             self.xlite_kv_cache = []
             kv_size = 0
+            packed_width = args.kv_lora_rank + args.qk_rope_head_dim * 2 + (args.kv_lora_rank // 128) * 4
             for mask, c8, sfa_c8 in zip(index_mask, args.index_c8_mask, args.sfa_c8_mask):
                 cache = [
                     torch.zeros(
                         block_num,
                         block_size,
                         head_num,
-                        args.kv_lora_rank,
+                        packed_width if sfa_c8 else args.kv_lora_rank,
                         dtype=torch.int8 if sfa_c8 else torch.get_default_dtype(),
                         device="npu",
                     ),
@@ -2195,7 +2196,9 @@ class DeepSeek_V3(nn.Module):
                         args.qk_rope_head_dim,
                         dtype=torch.get_default_dtype(),
                         device="npu",
-                    ),
+                    )
+                    if not sfa_c8
+                    else torch.empty(0, dtype=torch.bfloat16, device="npu"),
                     torch.zeros(
                         block_num,
                         block_size,
@@ -2209,14 +2212,6 @@ class DeepSeek_V3(nn.Module):
                 ]
                 if c8:
                     cache.append(torch.zeros(block_num, block_size, 1, 1, dtype=torch.float16, device="npu"))
-                if sfa_c8:
-                    if not c8:
-                        cache.append(torch.empty(0, dtype=torch.float16, device="npu"))
-                    cache.append(
-                        torch.zeros(
-                            block_num, block_size, 1, args.kv_lora_rank // 128, dtype=torch.float32, device="npu"
-                        )
-                    )
                 kv_size += sum(t.numel() * t.element_size() for t in cache if t is not _dummy)
                 self.xlite_kv_cache.append(tuple(cache))
         return kv_size

@@ -75,7 +75,9 @@ def run_pair(
     starts = (lens.cumsum(0) - lens).int()
     out = torch.empty(len(q), heads, wuv.shape[-1], dtype=torch.bfloat16)
     expected = torch.empty_like(out)
-    for cache, rope, scale_cache, output in ((k, pe, None, expected), (*caches, out)):
+    packed = torch.cat([t.view(torch.int8) for t in caches], dim=-1)
+    empty = torch.empty(0, dtype=torch.bfloat16)
+    for cache, rope, output in ((k, pe, expected), (packed, empty, out)):
         torch.npu.synchronize()
         mla_v2(
             runtime,
@@ -104,7 +106,6 @@ def run_pair(
             enable_flash_attention=flash,
             tile_size_of_cached_kv=kv_tile,
             dense=dense,
-            k_scale_cache=scale_cache,
         )
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
     assert bool(torch.isfinite(out).all())

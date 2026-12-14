@@ -1343,6 +1343,8 @@ class Model:
                 MLA/DSA k-nope ``[blocks, block_size, n_local_kv_heads, kv_lora_rank]`` +
                 pe ``[blocks, block_size, n_local_kv_heads, rope_head_dim]`` (DSA adds
                 indexer k ``[blocks, block_size, 1, index_head_dim]``);
+                SFA-C8 replaces k-nope and pe with a packed cache (see :func:`mla_cache_c8`)
+                and an empty tensor. LI-C8 independently appends the FP16 indexer scale;
                 HYBRID linear layers hold conv state ``[pages, linear_conv_kernel_dim-1,
                 conv_dim]`` + ssm state ``[pages, n_local_v, linear_value_head_dim,
                 linear_key_head_dim]``; page zero is null and per-layer GDN metadata is required;
@@ -3062,13 +3064,12 @@ def mla_cache_c8(
     pe: torch.Tensor,
     slot_mapping: torch.Tensor,
     cache: torch.Tensor,
-    pe_cache: torch.Tensor,
-    k_scale_cache: torch.Tensor,
 ) -> None:
-    """Quantize BF16 latent[T,D] in groups of 128 and scatter separate K, PE and scale caches.
+    """Quantize BF16 latent[T,D] in groups of 128 and scatter packed SFA-C8 rows.
 
-    ``cache`` is INT8[B,S,1,D], ``pe_cache`` is BF16[B,S,1,R], and
-    ``k_scale_cache`` is FP32[B,S,1,D/128]. D must be a positive multiple of 128 and R of 16.
+    Each INT8[B,S,1,D+2*R+4*(D/128)] row holds D INT8 values, R BF16 RoPE
+    values and D/128 FP32 scales, in byte order. D and R must be positive
+    multiples of 128 and 16 respectively.
     ``pe`` is BF16[T,R]; ``slot_mapping`` is INT32[T], with -1 entries skipped.
     Inputs are already normalized/rotated. Active destination slots must be distinct.
     """
@@ -3096,8 +3097,8 @@ def mla_prepare(
 ) -> None:
     """Fused MLA prepare: two RMSNorm passes followed by rope_complex_and_cache.
 
-    SFA-C8 accepts separate INT8 ``k_cache``, BF16 ``pe_cache`` and FP32 ``k_scale_cache``
-    (see :func:`mla_cache_c8`). A fused kernel prepares and writes all three caches.
+    SFA-C8 writes packed INT8 rows (see :func:`mla_cache_c8`). Pass an empty
+    ``pe_cache`` and omit ``k_scale_cache``.
     The supplied ``norm_eps`` is unchanged.
     SFA-C8 requires a positive ``rope_head_dim`` divisible by 16.
 
@@ -3863,8 +3864,8 @@ def mla_v2(
 ) -> None:
     """Run MLA v2 path as three kernels: wuk einsum + mla_v2 attention + wuv einsum.
 
-    INT8 ``k_cache`` selects SFA-C8 with BF16 ``pe_cache`` and FP32 ``k_scale_cache``
-    (see :func:`mla_cache_c8`).
+    INT8 ``k_cache`` selects packed SFA-C8 (see :func:`mla_cache_c8`).
+    Pass an empty ``pe_cache`` and omit ``k_scale_cache``.
     The selected decode tokens, or the active paged cache for other paths, are
     restored into temporary contiguous BF16 buffers before the existing MLA calculation.
     Full-cache expansion retains top-k selection and does not generate a new page table.
@@ -4130,14 +4131,14 @@ def gather_sparse_kv_cache(
     """Gather sparse KV cache into a contiguous dense cache per query token
     (decode (query length 1) and small prefill; ``index_topk > 0``).
 
-    INT8 ``k_cache`` selects SFA-C8 with BF16 ``pe_cache`` and FP32 ``k_scale_cache``
-    (see :func:`mla_cache_c8`).
+    INT8 ``k_cache`` selects packed SFA-C8 (see :func:`mla_cache_c8`).
+    Pass an empty ``pe_cache`` and omit ``k_scale_cache``.
     Sequential mode: on SFA-C8 an empty/null ``topk_indices`` expands each
     batch's whole causal cache, in logical token order, into a single output
     row (``rows == batch``, one row per batch); empty ``topk_indices`` on the
     BF16 path is rejected (sequential is C8-only).
     Both outputs are BF16; latent scales are restored before rounding to BF16.
-    PE is copied from ``pe_cache``; both output buffers are required.
+    PE is copied from the packed row; both output buffers are required.
     C8 caches and outputs must be contiguous.
     Sparse rows require indices in ``[0, num_candidates)``; dense rows leave suffix slots untouched.
     C8 may reorder sparse rows within consecutive runs, as the BF16 path does.
@@ -4205,9 +4206,8 @@ def gather_sparse_kv_cache(
             ``block_size`` not a multiple of the chunk width (32 BF16 / 16
             SFA-C8), a channel width not a multiple of 16 BF16 elements (32B
             UB row), or empty ``topk_indices`` (sequential) on a non-C8 cache.
-        ValueError: Unsupported SFA-C8 layout (non-BF16 C8 outputs / ``pe_cache``,
-            non-contiguous C8 operands, ``kv_lora_rank % 128 != 0``, missing or
-            non-FP32 ``k_scale_cache``, or ``compress_ratio != 1``).
+        ValueError: Unsupported packed SFA-C8 layout, separate PE/scale inputs,
+            non-BF16 outputs, non-contiguous operands, or ``compress_ratio != 1``.
         A 1-D ``block_tables`` is silently viewed as a
         single ``[1, numel]`` row (no rank/width validation).
     """

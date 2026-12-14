@@ -978,8 +978,6 @@ std::tuple<XTensor &, XTensor &, XTensor &> XModel::ForwardAttnMLACommonV2(
 
     XTensor &kCache = kvCache[layer][0];
     XTensor &peCache = kvCache[layer][1];
-    const XTensor &kScaleCache =
-        !_c.sfaC8Mask.empty() && _c.sfaC8Mask[layer] ? kvCache[layer][4] : XTensor();
     XTensor &attnQkvc =
         rt.GetTensor({hiddenState.shape[0], _c.qLoraRank + _c.kvLoraRank + _c.ropeHeadDim},
                      hiddenState.dtype, DBG_LOC);
@@ -994,7 +992,7 @@ std::tuple<XTensor &, XTensor &, XTensor &> XModel::ForwardAttnMLACommonV2(
     XliteOpMlaPrepare(rt, attnQkvc, mlaQNorm[layer], mlaQNormBias[layer], attnNormQc,
                       mlaKVNorm[layer], mlaKVNormBias[layer], freqsCis, rt._attnPosition,
                       _c.qLoraRank, _c.kvLoraRank, _c.ropeHeadDim, _c.blockSizes[0], kCache,
-                      peCache, rt._attnSlotMapping[0], _c.normEps, XTensor(), kScaleCache);
+                      peCache, rt._attnSlotMapping[0], _c.normEps);
     rt.PutTensor(attnQkvc);
 
     ForwardLinear(rt, layer, attnNormQc, _c.enableDsaCp ? mlaQBDecodeTp : mlaQB, attnQWithQr);
@@ -1019,7 +1017,6 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     XTensor &kCache = kvCache[layer][0];
     XTensor &peCache = kvCache[layer][1];
     const bool c8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[layer];
-    const XTensor &kScaleCache = c8 ? kvCache[layer][4] : XTensor();
     uint32_t nLocalHeads = _c.nHeads / _c.defTpSize;
     const uint32_t maxNumBlocks = rt._attnBlockTables[0].shape[1];
 
@@ -1085,7 +1082,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
                          rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, oAbsorb,
                          hiddenState.shape[0], rt._batch, topkWidth, nLocalHeads, _c.ropeHeadDim,
                          _c.kvLoraRank, _c.nKvHeads, _c.blockSizes[0], rt._maxQueryLen,
-                         _c.softmaxScale, kScaleCache);
+                         _c.softmaxScale);
     } else {
         // The mla family: paged when the whole cached KV fits one tile, flash (online
         // softmax) otherwise. topkIndices stays a sparse mask on both routes (-1 filtered
@@ -1094,7 +1091,7 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
                    rt._attnLens, rt._attnCachedLens, rt._attnBlockTables[0], topkWidth,
                    topkIndices == nullptr ? XTensor() : *topkIndices, nLocalHeads, _c.ropeHeadDim,
                    _c.kvLoraRank, _c.blockSizes[0], rt._batch, kvCapacity, hiddenState.shape[0],
-                   rt._tileSizeOfCachedKV, _c.softmaxScale, kScaleCache);
+                   rt._tileSizeOfCachedKV, _c.softmaxScale);
     }
     rt.PutTensor(qPe);
     rt.PutTensor(qAbsorb);
@@ -3874,36 +3871,14 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                 ": kv cache's shape not match [block_num, block_size, kv_head_num, head_size]");
         }
     } else if (_c.attnType == XMODEL_ATTN_MLA || _c.attnType == XMODEL_ATTN_DSA) {
-        XTensor &kCache = kvCache[0][0];
-        XTensor &vCache = kvCache[0][1];
-        uint32_t expectedKvHeads = std::max(_c.nKvHeads / _c.defTpSize, static_cast<uint32_t>(1));
-        if (kCache.shape[1] != _c.blockSizes[0] || kCache.shape[2] != expectedKvHeads ||
-            kCache.shape[3] != _c.kvLoraRank) {
-            throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                                     ": k nope cache's shape not match [block_num, block_size, "
-                                     "kv_head_num, kv_lora_rank]");
-        }
-        if (vCache.shape[1] != _c.blockSizes[0] || vCache.shape[2] != expectedKvHeads ||
-            vCache.shape[3] != _c.ropeHeadDim) {
-            throw std::runtime_error(
-                std::string(__FILE__) + ":" + std::to_string(__LINE__) +
-                ": pe cache's shape not match [block_num, block_size, kv_head_num, rope_head_dim]");
-        }
         if (_c.attnType == XMODEL_ATTN_DSA) {
             for (uint32_t i = 0; i < _c.nLayers; ++i) {
-                const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
-                if (sfaC8) {
-                    const XTensor &k = kvCache[i][0];
-                    if (kvCache[i].size() != 5 || k.dtype != INT8 || k.shape.size() != 4 ||
-                        k.shape[1] != _c.blockSizes[0] || k.shape[2] != 1) {
-                        throw std::invalid_argument("SFA-C8 cache shape/dtype mismatch");
-                    }
-                }
-                if (_c.indexC8Mask.empty() || !_c.indexC8Mask[i]) {
-                    continue;
-                }
-                if (kvCache[i].size() != (sfaC8 ? 5u : 4u)) {
+                const bool indexC8 = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+                if (kvCache[i].size() != (indexC8 ? 4u : 3u)) {
                     throw std::invalid_argument("DSA cache tuple must match indexC8Mask");
+                }
+                if (!indexC8) {
+                    continue;
                 }
                 if (i < _c.indexFullMask.size() && !_c.indexFullMask[i]) {
                     continue;
@@ -3925,6 +3900,26 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                 throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
                                          ": DSA index k cache's shape not match [block_num, "
                                          "block_size, 1, index_head_size]");
+            }
+        }
+        uint32_t expectedKvHeads = std::max(_c.nKvHeads / _c.defTpSize, static_cast<uint32_t>(1));
+        // A mixed SFA mask can switch the main cache layout at any layer.
+        const uint32_t layers = _c.sfaC8Mask.empty() ? 1 : _c.nLayers;
+        for (uint32_t i = 0; i < layers; ++i) {
+            const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
+            const XTensor &k = kvCache[i][0];
+            const XTensor &pe = kvCache[i][1];
+            if (sfaC8) {
+                if (k.dtype != INT8 || k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
+                    k.shape[2] != 1 ||
+                    k.shape[3] != MlaC8CacheBytes(_c.kvLoraRank, _c.ropeHeadDim) || pe.numel != 0) {
+                    throw std::invalid_argument("SFA-C8 cache shape/dtype mismatch");
+                }
+            } else if (k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
+                       k.shape[2] != expectedKvHeads || k.shape[3] != _c.kvLoraRank ||
+                       pe.shape.size() != 4 || pe.shape[1] != _c.blockSizes[0] ||
+                       pe.shape[2] != expectedKvHeads || pe.shape[3] != _c.ropeHeadDim) {
+                throw std::runtime_error("MLA K/PE cache shape mismatch");
             }
         }
     } else if (_c.attnType == XMODEL_ATTN_CXA) {
@@ -4308,12 +4303,17 @@ size_t XModel::DummyRun(int dbg)
                 kvCache[i] = {kCache, vCache};
             } else if (_c.attnType == XMODEL_ATTN_DSA) {
                 const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
+                const size_t width =
+                    sfaC8 ? MlaC8CacheBytes(_c.kvLoraRank, _c.ropeHeadDim) : _c.kvLoraRank;
                 XTensor kCache(
-                    {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads, _c.kvLoraRank},
+                    {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads, width},
                     sfaC8 ? INT8 : embed.dtype, nullptr);
-                XTensor vCache(
-                    {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads, _c.ropeHeadDim},
-                    embed.dtype, nullptr);
+                XTensor vCache;
+                if (!sfaC8) {
+                    vCache.Init({_c.maxBatch * maxNumBlocks, _c.blockSizes[0], expectedKvHeads,
+                                 _c.ropeHeadDim},
+                                embed.dtype, nullptr);
+                }
                 XTensor indexKCache(
                     {_c.maxBatch * maxNumBlocks, _c.blockSizes[0], 1, _c.indexHeadDim},
                     !_c.indexC8Mask.empty() && _c.indexC8Mask[i] ? INT8 : embed.dtype, nullptr);
@@ -4322,13 +4322,6 @@ size_t XModel::DummyRun(int dbg)
                     kvCache[i].emplace_back(  // Cache for scale
                         std::vector<size_t>{_c.maxBatch * maxNumBlocks, _c.blockSizes[0], 1, 1},
                         FP16, nullptr);
-                }
-                if (sfaC8) {
-                    kvCache[i].resize(4);  // Keep the LI scale slot at index 3.
-                    kvCache[i].emplace_back(
-                        std::vector<size_t>{_c.maxBatch * maxNumBlocks, _c.blockSizes[0], 1,
-                                            _c.kvLoraRank / 128},
-                        FP32, nullptr);
                 }
             } else if (_c.attnType == XMODEL_ATTN_CXA) {
                 uint32_t ratio = _c.compressRatios.empty() ? 0 : _c.compressRatios[i];

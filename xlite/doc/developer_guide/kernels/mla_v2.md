@@ -92,7 +92,7 @@ mla_v2_<dtype>(qAbsorb, qr, kCache, peCache, topkIndices, qk, oAbsorb,
 
 ## 支持的数据类型
 
-SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank]`、BF16 `peCache[numBlocks, blockSize, 1, ropeHeadDim]` 和 FP32 `kScaleCache[numBlocks, blockSize, 1, kvLoraRank/128]`。Decode dense 路径先 gather/dequantize 所选 token；其余路径先恢复各请求的临时连续 BF16 cache，不生成新页表，并保留 Top-K 选择。之后使用同一 BF16 MLA kernel，QK 和 PV 都读取恢复后的 latent。Q、输出及 `scale` 保持原约定，GLM-5.1 的 `scale=1/16`。
+SFA-C8 在 host 接受 [mla_cache_c8](mla_cache_c8.md) 定义的打包 `kCache`（`peCache` 传空张量，不传 `kScaleCache`）。Decode dense 路径先 gather/dequantize 所选 token；其余路径先恢复各请求的临时连续 BF16 cache，不生成新页表，并保留 Top-K 选择。之后使用同一 BF16 MLA kernel，QK 和 PV 都读取恢复后的 latent。Q、输出及 `scale` 保持原约定，GLM-5.1 的 `scale=1/16`。
 
 | dtype | 实例化文件 | kernel 符号 |
 |---|---|---|

@@ -32,10 +32,9 @@ template <typename Dtype>
 __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias,
                                       GM_ADDR attnNormQc, GM_ADDR kvNorm, GM_ADDR kvNormBias,
                                       GM_ADDR attnNormKvc, GM_ADDR freqs, GM_ADDR position,
-                                      GM_ADDR cache, GM_ADDR peCache, GM_ADDR scaleCache,
-                                      GM_ADDR slots, uint32_t tokens, uint32_t qLoraRank,
-                                      uint32_t latentDim, uint32_t ropeDim, float normEps,
-                                      uint32_t tpSize)
+                                      GM_ADDR cache, GM_ADDR slots, uint32_t tokens,
+                                      uint32_t qLoraRank, uint32_t latentDim, uint32_t ropeDim,
+                                      float normEps, uint32_t tpSize)
 {
     uint32_t totalDim = qLoraRank + latentDim + ropeDim;
     int coreOffset = 0;
@@ -72,8 +71,6 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     __gm__ int64_t *positionGm = (__gm__ int64_t *)position;
     __gm__ int32_t *slotsGm = (__gm__ int32_t *)slots;
     __gm__ int8_t *cacheGm = (__gm__ int8_t *)cache;
-    __gm__ Dtype *peCacheGm = (__gm__ Dtype *)peCache;
-    __gm__ float *scaleCacheGm = (__gm__ float *)scaleCache;
 
     // Ping-pong UB windows (byte offsets from 0) held as raw __ubuf__ pointers;
     // LocalTensor views are pinned at each use site (UbView) so the positions
@@ -395,16 +392,8 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
                      UbView(normalized[curr], normalizedElems), latentDim);
         }
         if (slot >= 0) {
-            // latentDim (int8) and ropeDim * sizeof(Dtype) are 32B multiples
-            // (host-checked) -> plain DataCopy; groupNum * sizeof(float) is
-            // byte-granular -> DataCopyPad with blockLen in BYTES.
-            DataCopy(GmView(cacheGm + (uint64_t)slot * latentDim),
-                     UbView(packed[curr], packedElems), latentDim);
-            DataCopy(GmView(peCacheGm + (uint64_t)slot * ropeDim), UbView(pe[curr], ropeDim),
-                     ropeDim);
-            DataCopyPad(GmView(scaleCacheGm + (uint64_t)slot * groupNum),
-                        UbView(scale[curr], groupNum),
-                        DataCopyExtParams(1, groupNum * sizeof(float), 0, 0, 0));
+            CopyUbufToGmAligned(GmView(cacheGm + (uint64_t)slot * cacheBytes),
+                                UbView(packed[curr], packedElems), cacheBytes);
         }
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4 + curr);
         slot = nextSlot;
@@ -414,24 +403,24 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
     }
 }
 
-#define MLA_PREPARE_C8_FUNC_DEFINE(dtype)                                                        \
-    extern "C" __global__ __aicore__ void mla_prepare_c8_##dtype(                                \
-        GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias, GM_ADDR attnNormQc, GM_ADDR kvNorm,  \
-        GM_ADDR kvNormBias, GM_ADDR attnNormKvc, GM_ADDR freqs, GM_ADDR position, GM_ADDR cache, \
-        GM_ADDR peCache, GM_ADDR scaleCache, GM_ADDR slots, uint32_t tokens, uint32_t qLoraRank, \
-        uint32_t latentDim, uint32_t ropeDim, float normEps, uint32_t tpSize)                    \
-    {                                                                                            \
-        mla_prepare_c8<dtype>(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNormBias,        \
-                              attnNormKvc, freqs, position, cache, peCache, scaleCache, slots,   \
-                              tokens, qLoraRank, latentDim, ropeDim, normEps, tpSize);           \
+#define MLA_PREPARE_C8_FUNC_DEFINE(dtype)                                                         \
+    extern "C" __global__ __aicore__ void mla_prepare_c8_##dtype(                                 \
+        GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias, GM_ADDR attnNormQc, GM_ADDR kvNorm,   \
+        GM_ADDR kvNormBias, GM_ADDR attnNormKvc, GM_ADDR freqs, GM_ADDR position, GM_ADDR cache,  \
+        GM_ADDR slots, uint32_t tokens, uint32_t qLoraRank, uint32_t latentDim, uint32_t ropeDim, \
+        float normEps, uint32_t tpSize)                                                           \
+    {                                                                                             \
+        mla_prepare_c8<dtype>(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNormBias,         \
+                              attnNormKvc, freqs, position, cache, slots, tokens, qLoraRank,      \
+                              latentDim, ropeDim, normEps, tpSize);                               \
     }
 #else
-#define MLA_PREPARE_C8_FUNC_DEFINE(dtype)                                                        \
-    extern "C" __global__ __aicore__ void mla_prepare_c8_##dtype(                                \
-        GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias, GM_ADDR attnNormQc, GM_ADDR kvNorm,  \
-        GM_ADDR kvNormBias, GM_ADDR attnNormKvc, GM_ADDR freqs, GM_ADDR position, GM_ADDR cache, \
-        GM_ADDR peCache, GM_ADDR scaleCache, GM_ADDR slots, uint32_t tokens, uint32_t qLoraRank, \
-        uint32_t latentDim, uint32_t ropeDim, float normEps, uint32_t tpSize)                    \
-    {                                                                                            \
+#define MLA_PREPARE_C8_FUNC_DEFINE(dtype)                                                         \
+    extern "C" __global__ __aicore__ void mla_prepare_c8_##dtype(                                 \
+        GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR qNormBias, GM_ADDR attnNormQc, GM_ADDR kvNorm,   \
+        GM_ADDR kvNormBias, GM_ADDR attnNormKvc, GM_ADDR freqs, GM_ADDR position, GM_ADDR cache,  \
+        GM_ADDR slots, uint32_t tokens, uint32_t qLoraRank, uint32_t latentDim, uint32_t ropeDim, \
+        float normEps, uint32_t tpSize)                                                           \
+    {                                                                                             \
     }
 #endif
