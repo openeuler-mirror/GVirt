@@ -9,6 +9,7 @@ accuracy bot applies to the xlite backends.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -22,7 +23,7 @@ from daily_bot_utils import check_subprocess_result, env_with_proxy
 def venv_activate_cmd(ais_bench_dir: Path) -> str:
     """bash command activating the ais_bench venv (namespaced by Python version)."""
     activate = ais_bench_dir / f".venv_py{sys.version_info.major}{sys.version_info.minor}" / "bin" / "activate"
-    return f"source {activate.resolve()}"
+    return f"source {shlex.quote(str(activate.resolve()))}"
 
 
 def _require_git_lfs() -> None:
