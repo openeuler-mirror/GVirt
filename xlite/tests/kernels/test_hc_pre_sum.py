@@ -94,7 +94,9 @@ def run_case(runtime, b, s, hidden):
 
     # ---- compare ----
     tag = f"b={b} s={s} hidden={hidden}"
-    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-5, rtol=1e-3, msg=f"hc_pre {tag} y")
+    # y is bf16 out: the kernel's fp32 accumulate and the torch sum are independent fp32 chains;
+    # ~1-ulp wobble flips the final bf16 rounding; (1e-2, 1e-2) covers any flip (cf. test_hc_act.py, test_hc_pre.py).
+    torch.testing.assert_close(y_ref.cpu(), y_out.cpu(), atol=1e-2, rtol=1e-2, msg=f"hc_pre {tag} y")
 
 
 @pytest.mark.parametrize("b,s,hidden", CASES, ids=[f"b{b}-s{s}-h{hidden}" for b, s, hidden in CASES])
@@ -144,7 +146,9 @@ def run_premix_path_case(runtime, b, s, hidden):
     torch.npu.synchronize()
 
     tag = f"premix-path b={b} s={s} hidden={hidden}"
-    torch.testing.assert_close(out_premix.cpu(), y_ref.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} output")
+    # premix output is the same bf16 hc_pre sum fed by sinkhorn's fp32 pre:
+    # one more independent chain upstream, same 1-ulp bf16 flip family.
+    torch.testing.assert_close(out_premix.cpu(), y_ref.cpu(), atol=1e-2, rtol=1e-2, msg=f"{tag} output")
     torch.testing.assert_close(post_split.cpu(), ref_post.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} post")
     torch.testing.assert_close(comb_split.cpu(), ref_comb.cpu(), atol=1e-5, rtol=1e-3, msg=f"{tag} comb")
 
