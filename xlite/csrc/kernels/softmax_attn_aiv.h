@@ -639,84 +639,36 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                         continue;
                     }
                     int currTopKBase = (i << 6);
-                    // Scatter 8 slots/iter (4-aligned fast path): tmp1 = packed offsets
-                    // (currIndices), tmp2 = packed values (softmaxOut + swaSegWidth =
-                    // gathered compress weights). full = all 64 slots hit -> write
-                    // unconditionally; else per-bit. base is a multiple of 8, so with
-                    // swaSegWidth % 4 == 0 every uint64 value read stays 8-byte aligned
-                    // (2B dtype: byte offset 2*(swaSegWidth+base), base%8==0); index
-                    // reads are int32 pairs at even elements, always aligned. The wide
-                    // form halves the j-loop and cuts S-pipe read instructions ~25%.
+                    // Scatter 4 slots/iter: tmp1 = packed offsets (currIndices), tmp2 = packed
+                    // values (softmaxOut + swaSegWidth = gathered compress weights). full =
+                    // all 64 slots hit -> write unconditionally; else per-bit.
                     bool full = (mask == ~(uint64_t)0);
-                    if ((swaSegWidth & 3) == 0) {
-                        for (int j = 0; j < 8; j++) {
-                            int j8 = j << 3;
-                            uint64_t slotMask = (mask >> j8) & 0xff;
-                            if (!full && !slotMask) {
-                                continue;
-                            }
-                            int base = currTopKBase + j8;
-                            uint64_t i0 = *(__ubuf__ uint64_t *)(currIndices + base);
-                            uint64_t i1 = *(__ubuf__ uint64_t *)(currIndices + base + 2);
-                            uint64_t i2 = *(__ubuf__ uint64_t *)(currIndices + base + 4);
-                            uint64_t i3 = *(__ubuf__ uint64_t *)(currIndices + base + 6);
-                            uint64_t v0 = *(__ubuf__ uint64_t *)(softmaxOut + swaSegWidth + base);
-                            uint64_t v1 =
-                                *(__ubuf__ uint64_t *)(softmaxOut + swaSegWidth + base + 4);
-                            if (full || (slotMask & 0x01)) {
-                                currOut[i0 & 0xffffffff] = v0 & 0xffff;
-                            }
-                            if (full || (slotMask & 0x02)) {
-                                currOut[(i0 >> 32) & 0xffffffff] = (v0 >> 16) & 0xffff;
-                            }
-                            if (full || (slotMask & 0x04)) {
-                                currOut[i1 & 0xffffffff] = (v0 >> 32) & 0xffff;
-                            }
-                            if (full || (slotMask & 0x08)) {
-                                currOut[(i1 >> 32) & 0xffffffff] = (v0 >> 48) & 0xffff;
-                            }
-                            if (full || (slotMask & 0x10)) {
-                                currOut[i2 & 0xffffffff] = v1 & 0xffff;
-                            }
-                            if (full || (slotMask & 0x20)) {
-                                currOut[(i2 >> 32) & 0xffffffff] = (v1 >> 16) & 0xffff;
-                            }
-                            if (full || (slotMask & 0x40)) {
-                                currOut[i3 & 0xffffffff] = (v1 >> 32) & 0xffff;
-                            }
-                            if (full || (slotMask & 0x80)) {
-                                currOut[(i3 >> 32) & 0xffffffff] = (v1 >> 48) & 0xffff;
-                            }
+                    for (int j = 0; j < 16; j++) {
+                        int j2 = j << 2;
+                        uint64_t pair0Mask = mask & (3ull << j2);
+                        uint64_t pair1Mask = mask & (3ull << (j2 + 2));
+                        if (!full && !(pair0Mask | pair1Mask)) {
+                            continue;
                         }
-                    } else {
-                        // Unaligned swaSegWidth fallback: original 4-slot iterations.
-                        for (int j = 0; j < 16; j++) {
-                            int j2 = j << 2;
-                            uint64_t pair0Mask = mask & (3ull << j2);
-                            uint64_t pair1Mask = mask & (3ull << (j2 + 2));
-                            if (!full && !(pair0Mask | pair1Mask)) {
-                                continue;
-                            }
-                            int currTopK0 = currTopKBase + j2;
-                            int currTopK1 = currTopKBase + j2 + 2;
-                            uint64_t tmp1_0 = *(__ubuf__ uint64_t *)(currIndices + currTopK0);
-                            uint64_t tmp1_1 = *(__ubuf__ uint64_t *)(currIndices + currTopK1);
-                            uint32_t tmp2_0 =
-                                *(__ubuf__ uint32_t *)(softmaxOut + swaSegWidth + currTopK0);
-                            uint32_t tmp2_1 =
-                                *(__ubuf__ uint32_t *)(softmaxOut + swaSegWidth + currTopK1);
-                            if (full || (pair0Mask & (1ULL << j2))) {
-                                currOut[tmp1_0 & 0xffffffff] = tmp2_0 & 0xffff;
-                            }
-                            if (full || (pair0Mask & (1ULL << (j2 + 1)))) {
-                                currOut[(tmp1_0 >> 32) & 0xffffffff] = (tmp2_0 >> 16) & 0xffff;
-                            }
-                            if (full || (pair1Mask & (1ULL << (j2 + 2)))) {
-                                currOut[tmp1_1 & 0xffffffff] = tmp2_1 & 0xffff;
-                            }
-                            if (full || (pair1Mask & (1ULL << (j2 + 3)))) {
-                                currOut[(tmp1_1 >> 32) & 0xffffffff] = (tmp2_1 >> 16) & 0xffff;
-                            }
+                        int currTopK0 = currTopKBase + j2;
+                        int currTopK1 = currTopKBase + j2 + 2;
+                        uint64_t tmp1_0 = *(__ubuf__ uint64_t *)(currIndices + currTopK0);
+                        uint64_t tmp1_1 = *(__ubuf__ uint64_t *)(currIndices + currTopK1);
+                        uint32_t tmp2_0 =
+                            *(__ubuf__ uint32_t *)(softmaxOut + swaSegWidth + currTopK0);
+                        uint32_t tmp2_1 =
+                            *(__ubuf__ uint32_t *)(softmaxOut + swaSegWidth + currTopK1);
+                        if (full || (pair0Mask & (1ULL << j2))) {
+                            currOut[tmp1_0 & 0xffffffff] = tmp2_0 & 0xffff;
+                        }
+                        if (full || (pair0Mask & (1ULL << (j2 + 1)))) {
+                            currOut[(tmp1_0 >> 32) & 0xffffffff] = (tmp2_0 >> 16) & 0xffff;
+                        }
+                        if (full || (pair1Mask & (1ULL << (j2 + 2)))) {
+                            currOut[tmp1_1 & 0xffffffff] = tmp2_1 & 0xffff;
+                        }
+                        if (full || (pair1Mask & (1ULL << (j2 + 3)))) {
+                            currOut[(tmp1_1 >> 32) & 0xffffffff] = (tmp2_1 >> 16) & 0xffff;
                         }
                     }
                 }
