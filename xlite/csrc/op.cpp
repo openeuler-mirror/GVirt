@@ -1647,6 +1647,20 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
     }
 }
 
+size_t MlaC8CacheBytes(uint32_t latentDim, uint32_t ropeDim)
+{
+    return latentDim * sizeof(int8_t) + ropeDim * XDtypeBit(BF16) / 8 +
+           (latentDim / 128) * sizeof(float);
+}
+
+static bool IsPackedMlaC8Cache(const XTensor &cache, uint32_t latentDim, uint32_t ropeDim)
+{
+    return latentDim != 0 && latentDim % 128 == 0 && ropeDim != 0 &&
+           (ropeDim * XDtypeBit(BF16) / 8) % UB_BLOCK_SIZE == 0 && cache.dtype == INT8 &&
+           cache.IsContiguous() && !cache.shape.empty() &&
+           cache.shape.back() == MlaC8CacheBytes(latentDim, ropeDim);
+}
+
 void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &peCache,
                                 XTensor &blockTables, XTensor &topkIndices, XTensor &queryStartLoc,
                                 XTensor &queryLens, XTensor &cachedLens, XTensor &kDenseCache,
@@ -1704,17 +1718,10 @@ void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &pe
                                  std::to_string(elemsPer32B) + " bf16 elements (32B UB row)");
     }
     if (c8) {
-        // Fail-loud on what the C8 kernel consumes. The numel lower bounds match the kernel's
-        // GM reads (per-token scale/PE rows; slot upper bound = kCache token count): an
-        // under-sized scale/PE cache would read past its allocation.
-        if (kDenseCache.ptr == nullptr || peDenseCache.ptr == nullptr ||
-            !EachXDtype(BF16, kDenseCache, peDenseCache, peCache) || !kCache.IsContiguous() ||
-            !kDenseCache.IsContiguous() || !peDenseCache.IsContiguous() ||
-            !peCache.IsContiguous() || !kScaleCache.IsContiguous() ||
-            kCache.shape.back() != kvLoraRank || kvLoraRank % 128 != 0 ||
-            kScaleCache.ptr == nullptr || kScaleCache.dtype != FP32 || compressRatio != 1 ||
-            peCache.numel < kCache.numel / kvLoraRank * ropeHeadDim ||
-            kScaleCache.numel < kCache.numel / 128) {
+        if (!IsPackedMlaC8Cache(kCache, kvLoraRank, ropeHeadDim) || peCache.numel != 0 ||
+            kScaleCache.numel != 0 || compressRatio != 1 || kDenseCache.ptr == nullptr ||
+            peDenseCache.ptr == nullptr || !EachXDtype(BF16, kDenseCache, peDenseCache) ||
+            !kDenseCache.IsContiguous() || !peDenseCache.IsContiguous()) {
             throw std::invalid_argument("gather_sparse_kv_cache: unsupported SFA-C8 layout");
         }
     }
@@ -1724,9 +1731,9 @@ void XliteOpGatherSparseKVCache(XRuntime &rt, XTensor &kCache, const XTensor &pe
             PickMinBlockNum(rt.aivNum,
                             static_cast<uint64_t>(batch) *
                                 DIV_ROUND_UP(indexTopK, GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP)),
-            rt.stream, kCache.ptr, peCache.ptr, kScaleCache.ptr, blockTables.ptr, topkIndices.ptr,
-            queryStartLoc.ptr, queryLens.ptr, cachedLens.ptr, kDenseCache.ptr, peDenseCache.ptr,
-            batch, indexTopK, blockSize, blockTableStride, kvLoraRank, ropeHeadDim, burstCopySize);
+            rt.stream, kCache.ptr, blockTables.ptr, topkIndices.ptr, queryStartLoc.ptr,
+            queryLens.ptr, cachedLens.ptr, kDenseCache.ptr, peDenseCache.ptr, batch, indexTopK,
+            blockSize, blockTableStride, kvLoraRank, ropeHeadDim, burstCopySize);
     } else if ((useK && !EachXDtype(BF16, kCache, kDenseCache)) ||
                (usePe && !EachXDtype(BF16, peCache, peDenseCache))) {
         std::string err_str = DBG_PREFIX + XT_STR(kCache) + XT_STR(peCache) + XT_STR(kDenseCache) +
@@ -2172,14 +2179,9 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         return;
     }
     if (kCache.dtype == INT8) {
-        if (attnQkvc.dtype != BF16 || ropeHeadDim == 0 ||
-            (ropeHeadDim * XDtypeBit(BF16) / 8) % UB_BLOCK_SIZE != 0 || kvLoraRank == 0 ||
-            kvLoraRank % 128 != 0 || slotMapping.dtype != INT32 || !kCache.IsContiguous() ||
-            kCache.shape.back() != kvLoraRank || peCache.dtype != BF16 ||
-            kScaleCache.ptr == nullptr || kScaleCache.dtype != FP32 || !peCache.IsContiguous() ||
-            !kScaleCache.IsContiguous() ||
-            peCache.numel < kCache.numel / kvLoraRank * ropeHeadDim ||
-            kScaleCache.numel < kCache.numel / 128) {
+        if (attnQkvc.dtype != BF16 || slotMapping.dtype != INT32 ||
+            !IsPackedMlaC8Cache(kCache, kvLoraRank, ropeHeadDim) || peCache.numel != 0 ||
+            kScaleCache.numel != 0) {
             throw std::invalid_argument("mla_prepare: unsupported SFA-C8 configuration");
         }
         if (attnQkvc.shape[0] == 0) {
@@ -2198,8 +2200,8 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         aclrtlaunch_mla_prepare_c8_bfloat16_t(
             rt.aivNum, rt.stream, attnQkvc.ptr, qNorm.ptr, qNormBias.ptr, attnNormQc.ptr,
             kvNorm.ptr, kvNormBias.ptr, attnNormKvc.numel == 0 ? nullptr : attnNormKvc.ptr,
-            freqs.ptr, position.ptr, kCache.ptr, peCache.ptr, kScaleCache.ptr, slotMapping.ptr,
-            attnQkvc.shape[0], qLoraRank, kvLoraRank, ropeHeadDim, normEps, rt.tpSize());
+            freqs.ptr, position.ptr, kCache.ptr, slotMapping.ptr, attnQkvc.shape[0], qLoraRank,
+            kvLoraRank, ropeHeadDim, normEps, rt.tpSize());
     } else {
         KERNEL_PTR_TYPE(mla_prepare) * launchKernel;
         if (attnQkvc.dtype == FP16) {
@@ -2219,7 +2221,7 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
 }
 
 void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor &slotMapping,
-                       XTensor &cache, XTensor &peCache, XTensor &kScaleCache)
+                       XTensor &cache)
 {
     if (IsDummyRuntime(rt)) {
         return;
@@ -2234,13 +2236,9 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
     }
     const uint32_t latentDim = latent.shape[1];
     const uint32_t ropeDim = pe.shape[1];
-    if (!EachXDtype(BF16, latent, pe) || slotMapping.dtype != INT32 || cache.dtype != INT8 ||
-        latentDim == 0 || latentDim % 128 != 0 || ropeDim == 0 ||
-        (ropeDim * XDtypeBit(BF16) / 8) % UB_BLOCK_SIZE != 0 || cache.shape.back() != latentDim ||
-        peCache.dtype != BF16 || kScaleCache.dtype != FP32 ||
-        peCache.numel < cache.numel / latentDim * ropeDim ||
-        kScaleCache.numel < cache.numel / 128) {
-        throw std::invalid_argument("mla_cache_c8: expected INT8 K, BF16 PE and FP32 scale caches");
+    if (!EachXDtype(BF16, latent, pe) || slotMapping.dtype != INT32 ||
+        !IsPackedMlaC8Cache(cache, latentDim, ropeDim)) {
+        throw std::invalid_argument("mla_cache_c8: expected a packed INT8 cache");
     }
     // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
     // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
@@ -2253,8 +2251,8 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
             ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
     }
     aclrtlaunch_mla_cache_c8_bfloat16_t(PickMinBlockNum(rt.aivNum, latent.shape[0]), rt.stream,
-                                        latent.ptr, pe.ptr, slotMapping.ptr, cache.ptr, peCache.ptr,
-                                        kScaleCache.ptr, latent.shape[0], latentDim, ropeDim);
+                                        latent.ptr, pe.ptr, slotMapping.ptr, cache.ptr,
+                                        latent.shape[0], latentDim, ropeDim);
 }
 
 void XliteOpQkRmsNorm(XRuntime &rt, XTensor &in, const XTensor &qNorm, const XTensor &qNormBias,

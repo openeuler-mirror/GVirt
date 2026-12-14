@@ -264,8 +264,9 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
                        const XTensor &slotMapping, float normEps,
                        const XTensor &attnNormKvc = XTensor(),
                        const XTensor &kScaleCache = XTensor());
+size_t MlaC8CacheBytes(uint32_t latentDim, uint32_t ropeDim);
 void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor &slotMapping,
-                       XTensor &cache, XTensor &peCache, XTensor &kScaleCache);
+                       XTensor &cache);
 void XliteOpQkRmsNorm(XRuntime &rt, XTensor &in, const XTensor &qNorm, const XTensor &qNormBias,
                       const XTensor &kNorm, const XTensor &kNormBias, XTensor &out, float normEps,
                       uint32_t qNormDim, uint32_t qCntPerToken, uint32_t kNormDim,

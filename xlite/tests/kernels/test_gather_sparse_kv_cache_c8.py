@@ -63,7 +63,7 @@ def check_gather(
     cache_bytes = latent_dim + rope_dim * 2 + (latent_dim // 128) * 4
     cache = quantize(latent, pe)
     decoded, pe = dequantize(cache)
-    cache = [t.view(-1, block_size, 1, t.shape[-1]) for t in cache]
+    packed = torch.cat([t.view(torch.int8) for t in cache], dim=-1).view(-1, block_size, 1, cache_bytes)
     table = torch.randperm(batch * width).view(batch, width).int()
     if sequential:
         indices = torch.empty(0, dtype=torch.int32)
@@ -97,8 +97,8 @@ def check_gather(
     torch.npu.synchronize()
     gather_sparse_kv_cache(
         runtime,
-        cache[0],
-        cache[1],
+        packed,
+        torch.empty(0, dtype=torch.bfloat16),
         table,
         indices,
         starts,
@@ -113,7 +113,6 @@ def check_gather(
         rope_dim,
         kv_heads=1,
         burst_copy_size=burst_copy_size,
-        k_scale_cache=cache[2],
     )
     actual = torch.cat((k_out, pe_out), dim=-1).cpu()
     expected = torch.cat((expected_k, expected_pe), dim=-1).cpu()

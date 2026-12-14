@@ -24,8 +24,9 @@ GLM-5 系列（`model_type=glm_moe_dsa`，HF 架构 `GlmMoeDsaForCausalLM`）在
 
 `ModelConfig.sfa_c8_mask` 按运行时层选择主 KV 缓存精度，空列表关闭；与
 `index_c8_mask`（LI-C8）独立。开启层的缓存为
-`(INT8 K, BF16 PE, Indexer K, Indexer scale, FP32 K scale)`，未开启 LI-C8 时
-Indexer scale 使用空张量占位。K 每 token、每 128 维一组量化，PE 不量化。
+`(packed, empty, Indexer K[, Indexer scale])`，仅 LI-C8 层追加 Indexer scale。
+主缓存每个 token 按 [mla_cache_c8](../kernels/mla_cache_c8.md) 的布局存放 INT8 K、
+BF16 PE 和 FP32 scale。K 每 128 维一组量化，PE 不量化。
 
 写入复用融合 `XliteOpMlaPrepare`。读取暂不依赖 C8 Gather-MLA 融合核：短 query
 满足原 Gather 路由时先按 Top-K 收集并反量化，再调用 MLA Dense；其他情况先为每个

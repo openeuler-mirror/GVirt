@@ -21,61 +21,52 @@ import torch_npu  # noqa: F401
 from xlite._C import mla_cache_c8, mla_prepare, rmsnorm_with_bias
 
 
+def packed_width(latent_dim, rope_dim):
+    return latent_dim + 2 * rope_dim + 4 * (latent_dim // 128)
+
+
 def quantize(latent, pe):
     latent_dim = latent.shape[-1]
     q, scale = torch_npu.npu_dynamic_block_quant(
         latent.view(-1, 1, latent_dim), dst_type=torch.int8, row_block_size=1, col_block_size=128
     )
-    return q.reshape(-1, latent_dim), pe, scale.reshape(-1, latent_dim // 128)
+    scale = scale.reshape(-1, latent_dim // 128).float()
+    return torch.cat((q.reshape(-1, latent_dim), pe.contiguous().view(torch.int8), scale.view(torch.int8)), dim=-1)
 
 
 @torch.inference_mode()
 def check_write(runtime, latent, pe, name, check_reuse=False):
     count = len(latent)
-    dims = (latent.shape[-1], pe.shape[-1], latent.shape[-1] // 128)
+    width = packed_width(latent.shape[-1], pe.shape[-1])
     capacity = ((count + 31) // 16) * 16
-    backing = [
-        torch.full((capacity * dim + 64,), -101, dtype=dtype)
-        for dim, dtype in zip(dims, (torch.int8, torch.bfloat16, torch.float32))
-    ]
-    cache = [t[32:-32].view(-1, 16, 1, dim) for t, dim in zip(backing, dims)]
+    backing = torch.full((capacity * width + 64,), -101, dtype=torch.int8)
+    cache = backing[32:-32].view(-1, 16, 1, width)
     slots = torch.randperm(capacity)[:count].int()
     if count > 1:
         slots[1] = -1
     before = latent.clone()
-    expected = [t.clone().view(-1, dim) for t, dim in zip(cache, dims)]
+    expected = cache.clone().view(-1, width)
     if count:
-        rows = quantize(latent, pe)
         valid = slots >= 0
-        for out, row in zip(expected, rows):
-            out[slots[valid].long()] = row[valid]
+        expected[slots[valid].long()] = quantize(latent, pe)[valid]
     torch.npu.synchronize()
-    mla_cache_c8(runtime, latent, pe, slots, *cache)
-    for actual, ref, dim in zip(cache, expected, dims):
-        torch.testing.assert_close(actual.view(-1, dim).view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0)
+    mla_cache_c8(runtime, latent, pe, slots, cache)
+    torch.testing.assert_close(cache.view(-1, width), expected, rtol=0, atol=0)
     torch.testing.assert_close(latent, before, rtol=0, atol=0)
-    for t in backing:
-        assert bool((t[:32] == -101).all() & (t[-32:] == -101).all())
     if check_reuse:
-        for t in cache:
-            t.fill_(-101)
+        cache.fill_(-101)
         split = count // 2
         torch.npu.synchronize()
-        mla_cache_c8(runtime, latent[:split], pe[:split], slots[:split], *cache)
-        mla_cache_c8(runtime, latent[split:], pe[split:], slots[split:], *cache)
-        for actual, ref, dim in zip(cache, expected, dims):
-            torch.testing.assert_close(actual.view(-1, dim).view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0)
+        mla_cache_c8(runtime, latent[:split], pe[:split], slots[:split], cache)
+        mla_cache_c8(runtime, latent[split:], pe[split:], slots[split:], cache)
+        torch.testing.assert_close(cache.view(-1, width), expected, rtol=0, atol=0)
         if count:
             replacement = latent.neg()
-            rows = quantize(replacement, pe)
-            for out, row in zip(expected, rows):
-                out[slots[valid].long()] = row[valid]
+            expected[slots[valid].long()] = quantize(replacement, pe)[valid]
             torch.npu.synchronize()
-            mla_cache_c8(runtime, replacement, pe, slots, *cache)
-            for actual, ref, dim in zip(cache, expected, dims):
-                torch.testing.assert_close(
-                    actual.view(-1, dim).view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0
-                )
+            mla_cache_c8(runtime, replacement, pe, slots, cache)
+            torch.testing.assert_close(cache.view(-1, width), expected, rtol=0, atol=0)
+    assert bool((backing[:32] == -101).all() & (backing[-32:] == -101).all())
 
 
 @torch.inference_mode()
@@ -94,11 +85,8 @@ def check_prepare(runtime, count, latent_dim=512, rope_dim=64, norm_eps=1e-5, us
     blocks = (count + block_size - 1) // block_size
     kc = torch.zeros(blocks, block_size, 1, latent_dim, dtype=torch.bfloat16)
     pc = torch.zeros(blocks, block_size, 1, rope_dim, dtype=torch.bfloat16)
-    dims = (latent_dim, rope_dim, latent_dim // 128)
-    cache = [
-        torch.full((blocks, block_size, 1, dim), -101, dtype=dtype)
-        for dim, dtype in zip(dims, (torch.int8, torch.bfloat16, torch.float32))
-    ]
+    width = packed_width(latent_dim, rope_dim)
+    cache = torch.full((blocks, block_size, 1, width), -101, dtype=torch.int8)
     pos = torch.arange(count, dtype=torch.int64)
     slots = torch.randperm(blocks * block_size)[:count].int()
     angles = torch.outer(torch.arange(count).float(), 1e6 ** (-torch.arange(0, rope_dim, 2).float() / rope_dim))
@@ -144,9 +132,8 @@ def check_prepare(runtime, count, latent_dim=512, rope_dim=64, norm_eps=1e-5, us
     if count > 1:
         slots[1] = -1
     valid = slots >= 0
-    expected_cache = [t.clone().view(-1, dim) for t, dim in zip(cache, dims)]
-    for out, row in zip(expected_cache, expected):
-        out[slots[valid].long()] = row[valid]
+    expected_cache = cache.clone().view(-1, width)
+    expected_cache[slots[valid].long()] = expected[valid]
     torch.npu.synchronize()
     mla_prepare(
         runtime,
@@ -163,20 +150,17 @@ def check_prepare(runtime, count, latent_dim=512, rope_dim=64, norm_eps=1e-5, us
         latent_dim,
         rope_dim,
         block_size,
-        cache[0],
-        cache[1],
+        cache,
+        empty,
         slots,
         norm_eps,
-        k_scale_cache=cache[2],
     )
     torch.testing.assert_close(q1, q0, rtol=0, atol=0)
     torch.testing.assert_close(k1, k0, rtol=0, atol=0)
-    for actual, ref, dim in zip(cache, expected_cache, dims):
-        torch.testing.assert_close(actual.view(-1, dim).view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0)
-    cache = [torch.zeros_like(t) for t in cache]
-    for out, row in zip(expected_cache, expected):
-        out.zero_()
-        out[slots[valid].long()] = row[valid]
+    torch.testing.assert_close(cache.view(-1, width), expected_cache, rtol=0, atol=0)
+    cache = torch.zeros_like(cache)
+    expected_cache.zero_()
+    expected_cache[slots[valid].long()] = expected[valid]
     torch.npu.synchronize()
     mla_prepare(
         runtime,
@@ -193,14 +177,12 @@ def check_prepare(runtime, count, latent_dim=512, rope_dim=64, norm_eps=1e-5, us
         latent_dim,
         rope_dim,
         block_size,
-        cache[0],
-        cache[1],
+        cache,
+        empty,
         slots,
         norm_eps,
-        k_scale_cache=cache[2],
     )
-    for actual, ref, dim in zip(cache, expected_cache, dims):
-        torch.testing.assert_close(actual.view(-1, dim).view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(cache.view(-1, width), expected_cache, rtol=0, atol=0)
     torch.testing.assert_close(x, before, rtol=0, atol=0)
 
 
@@ -278,6 +260,16 @@ PREPARE_C8_OVER_LATENT_DIM = 6912
 MLA_C8_MAX_ROPE_DIM = 256
 
 
+def test_write_rejects_unpacked_width(runtime):
+    latent = torch.ones(1, 512, dtype=torch.bfloat16)
+    pe = torch.ones(1, 64, dtype=torch.bfloat16)
+    slots = torch.zeros(1, dtype=torch.int32)
+    cache = torch.zeros(1, 16, 1, 512, dtype=torch.int8)
+    with pytest.raises((ValueError, RuntimeError), match="packed INT8 cache"):
+        mla_cache_c8(runtime, latent, pe, slots, cache)
+    assert not bool(cache.any())
+
+
 def test_write_ub_boundary(runtime):
     # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at
     # 195584B of the 196608B UB. The kernel runs and the output must still
@@ -298,13 +290,11 @@ def test_write_ub_rejected(runtime, latent_dim, rope_dim):
     # check so only the capacity guard fires.
     latent = torch.randn(1, latent_dim, dtype=torch.bfloat16)
     pe = torch.randn(1, rope_dim, dtype=torch.bfloat16)
-    cache = torch.empty(1, 1, 1, latent_dim, dtype=torch.int8)
-    pe_cache = torch.empty(1, 1, 1, rope_dim, dtype=torch.bfloat16)
-    scale_cache = torch.empty(1, 1, 1, latent_dim // 128, dtype=torch.float32)
+    cache = torch.empty(1, 1, 1, packed_width(latent_dim, rope_dim), dtype=torch.int8)
     slots = torch.zeros(1, dtype=torch.int32)
     torch.npu.synchronize()
     with pytest.raises(RuntimeError, match=f"mla_cache_c8: latentDim \\({latent_dim}\\)"):
-        mla_cache_c8(runtime, latent, pe, slots, cache, pe_cache, scale_cache)
+        mla_cache_c8(runtime, latent, pe, slots, cache)
 
 
 def test_prepare_ub_boundary(runtime):
@@ -334,11 +324,7 @@ def test_prepare_ub_rejected(runtime, latent_dim, rope_dim):
     angles = torch.outer(torch.arange(count).float(), 1e6 ** (-torch.arange(0, rope_dim, 2).float() / rope_dim))
     freqs = torch.polar(torch.ones_like(angles), angles).npu()
     pos = torch.arange(count, dtype=torch.int64)
-    dims = (latent_dim, rope_dim, latent_dim // 128)
-    cache = [
-        torch.empty(1, block_size, 1, dim, dtype=dtype)
-        for dim, dtype in zip(dims, (torch.int8, torch.bfloat16, torch.float32))
-    ]
+    cache = torch.empty(1, block_size, 1, packed_width(latent_dim, rope_dim), dtype=torch.int8)
     slots = torch.zeros(count, dtype=torch.int32)
     torch.npu.synchronize()
     with pytest.raises(RuntimeError, match=f"mla_prepare_c8: latentDim \\({latent_dim}\\)"):
@@ -357,11 +343,10 @@ def test_prepare_ub_rejected(runtime, latent_dim, rope_dim):
             latent_dim,
             rope_dim,
             block_size,
-            cache[0],
-            cache[1],
+            cache,
+            torch.empty(0, dtype=torch.bfloat16),
             slots,
             1e-5,
-            k_scale_cache=cache[2],
         )
 
 

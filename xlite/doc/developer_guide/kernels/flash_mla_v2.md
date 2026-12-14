@@ -62,7 +62,7 @@ flash_mla_v2_<dtype>(qAbsorb, qr, kCache, peCache, topkIndices, qk, sv, max, sum
 
 ## 支持的数据类型
 
-SFA-C8 在 host 接受独立的 INT8 `kCache[numBlocks, blockSize, 1, kvLoraRank]`、BF16 `peCache[numBlocks, blockSize, 1, ropeHeadDim]` 和 FP32 `kScaleCache[numBlocks, blockSize, 1, kvLoraRank/128]`，先通过 [gather_sparse_kv_cache](gather_sparse_kv_cache.md) 恢复临时连续 BF16 latent、PE，不生成新页表，再运行 Flash MLA 并保留 Top-K 选择。临时缓存按请求的页表容量分配，使用后归还 Runtime 内存池；当前不是逐 tile 反量化。
+SFA-C8 在 host 接受 [mla_cache_c8](mla_cache_c8.md) 定义的打包 `kCache`（`peCache` 传空张量，不传 `kScaleCache`），先通过 [gather_sparse_kv_cache](gather_sparse_kv_cache.md) 恢复临时连续 BF16 latent、PE，不生成新页表，再运行 Flash MLA 并保留 Top-K 选择。临时缓存按请求的页表容量分配，使用后归还 Runtime 内存池；当前不是逐 tile 反量化。
 
 | dtype | 实例化文件 | kernel 符号 |
 |---|---|---|

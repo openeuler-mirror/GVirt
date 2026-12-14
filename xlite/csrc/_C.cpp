@@ -1046,11 +1046,7 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
             const bool isKda = layerTypes[i] == XMODEL_LAYER_ATTN_LINEAR;
             _kv[i].resize(isKda ? 2 : 4);
         } else if (c.attnType == XMODEL_ATTN_DSA) {
-            if (i < c.sfaC8Mask.size() && c.sfaC8Mask[i]) {
-                _kv[i].resize(5);
-            } else {
-                _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 4 : 3);
-            }
+            _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 4 : 3);
         } else if (c.attnType == XMODEL_ATTN_CXA) {
             // LI-C8 layers carry vllm's fp16 indexer-k scale pool as a 6th slot.
             _kv[i].resize(i < c.indexC8Mask.size() && c.indexC8Mask[i] ? 6 : 5);
@@ -3211,16 +3207,14 @@ void MlaPrepare(XRuntime &rt, at::Tensor &attnQkvc, at::Tensor &qNorm, at::Tenso
 }
 
 void MlaCacheC8(XRuntime &rt, at::Tensor &latent, at::Tensor &pe, at::Tensor &slotMapping,
-                at::Tensor &cache, at::Tensor &peCache, at::Tensor &kScaleCache)
+                at::Tensor &cache)
 {
-    XTensor _latent, _pe, _slots, _cache, _peCache, _kScaleCache;
+    XTensor _latent, _pe, _slots, _cache;
     InitXTensor(_latent, latent);
     InitXTensor(_pe, pe);
     InitXTensor(_slots, slotMapping);
     InitXTensor(_cache, cache);
-    InitXTensor(_peCache, peCache);
-    InitXTensor(_kScaleCache, kScaleCache);
-    XliteOpMlaCacheC8(rt, _latent, _pe, _slots, _cache, _peCache, _kScaleCache);
+    XliteOpMlaCacheC8(rt, _latent, _pe, _slots, _cache);
     rt.Synchronize();
 }
 
@@ -5593,7 +5587,7 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("k_scale_cache") = torch::arg::none()})
         .def("mla_cache_c8", op<&MlaCacheC8>,
              {torch::arg("rt"), torch::arg("latent"), torch::arg("pe"), torch::arg("slot_mapping"),
-              torch::arg("cache"), torch::arg("pe_cache"), torch::arg("k_scale_cache")})
+              torch::arg("cache")})
         .def("indexer_prepare", op<&IndexerPrepare>,
              {torch::arg("rt"),
               torch::arg("kw"),

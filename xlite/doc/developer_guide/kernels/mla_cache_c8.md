@@ -2,20 +2,20 @@
 
 ## 功能概述
 
-将归一化后的 latent KV 和 RoPE 后的 PE 写入独立的 SFA-C8 分页缓存。latent 每 128 维动态量化一次，PE 保留 BF16，scale 单独保存为 FP32。
+将归一化后的 latent KV 和 RoPE 后的 PE 写入同一个 SFA-C8 分页缓存。latent 每 128 维动态量化一次，PE 保留 BF16。
 
-latent 和 PE 维度分别为 `D`、`R`，每个 token 的有效数据总量为 `D + 2R + 4(D/128)` 字节，分开存放：
+latent 和 PE 维度分别为 `D`、`R`，每个 token 占 `W = D + 2R + 4(D/128)` 字节，行内无填充：
 
-| 缓存 | 每 token 内容 |
+| 字节偏移 | 每 token 内容 |
 |---|---|
-| cache | `D` 个 INT8 latent 元素 |
-| pe_cache | `R` 个 BF16 PE 元素 |
-| k_scale_cache | `D/128` 个 FP32 scale |
+| `0` | `D` 个 INT8 latent 元素 |
+| `D` | `R` 个 BF16 PE 元素 |
+| `D + 2R` | `D/128` 个 FP32 scale |
 
 ## 输入输出参数
 
 ```python
-mla_cache_c8(rt, latent, pe, slot_mapping, cache, pe_cache, k_scale_cache)
+mla_cache_c8(rt, latent, pe, slot_mapping, cache)
 ```
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
@@ -23,9 +23,7 @@ mla_cache_c8(rt, latent, pe, slot_mapping, cache, pe_cache, k_scale_cache)
 | latent | 输入 | `[T, D]` | BF16 | RMSNorm 后的 latent KV |
 | pe | 输入 | `[T, R]` | BF16 | RoPE 后的 PE，实部和虚部分半存放 |
 | slot_mapping | 输入 | `[T]` | INT32 | 物理块号 × block size + 块内位置；`-1` 跳过 |
-| cache | 输出 | `[numBlocks, blockSize, 1, D]` | INT8 | latent，未选中的 slot 不变 |
-| pe_cache | 输出 | `[numBlocks, blockSize, 1, R]` | BF16 | PE，与 latent 使用相同 slot |
-| k_scale_cache | 输出 | `[numBlocks, blockSize, 1, D/128]` | FP32 | 分组 scale，与 latent 使用相同 slot |
+| cache | 输出 | `[numBlocks, blockSize, 1, W]` | INT8 | 按行打包 latent、PE 和 scale，未选中的 slot 不变 |
 | tokens | kernel 标量 | — | uint32_t | 本次 token 数，由 `latent.shape[0]` 得到 |
 | latentDim / ropeDim | kernel 标量 | — | uint32_t | 由 `latent.shape[1]`、`pe.shape[1]` 得到 |
 
@@ -33,7 +31,7 @@ mla_cache_c8(rt, latent, pe, slot_mapping, cache, pe_cache, k_scale_cache)
 
 ## 支持的数据类型
 
-输入 BF16，latent 缓存 INT8，PE 缓存 BF16，scale 缓存 FP32。实例化入口为 `csrc/kernels/mla_cache_c8_bfloat16_t.cpp`，host 入口为 `XliteOpMlaCacheC8`。
+输入 BF16，缓存以 INT8 字节存放 latent、BF16 PE 和 FP32 scale。实例化入口为 `csrc/kernels/mla_cache_c8_bfloat16_t.cpp`，host 入口为 `XliteOpMlaCacheC8`。
 
 ## 实现原理
 
@@ -52,7 +50,7 @@ q = round(x * factor)
 
 UB 使用两套缓冲，`512/64` 配置下每核共 12 KiB，每套保存一个 token 的输入、连续排列的 K/PE/scale 输出暂存区、整行 FP32 数据和 FP16 转换缓冲，以及单组计算临时区。每个有效 token 切换一次 `eid`，在同一套缓冲内完成搬入、量化和写回；无效 slot 直接跳过。MTE3→MTE2→V 保证旧输出写回后才搬入并计算新输入，V→S 读取归约结果；scale 经 S→V 同步后，与量化结果一起由 V→MTE3 保证写回就绪。
 
-K 和 PE 使用连续 DMA；scale 行可能不足 32 字节，使用按字节长度的 DMA。组内计算使用向量指令，外层循环分配 token，内层循环逐组独立量化。
+`CopyUbufToGmAligned` 从 UB 向 `slot * cacheBytes` 写回整行，不写 UB 对齐填充。组内计算使用向量指令，外层循环分配 token，内层循环逐组独立量化。
 
 `XliteOpMlaPrepare` 在 SFA-C8 模式使用融合内核，复用本文件中的 `mla_cache_c8_quant` 分组量化（helper 已 AscendC 化，`LocalTensor<float>` 张量形参，见文末迁移说明）；RMSNorm 仍使用模型的 `normEps`。读取端见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md)。
 
@@ -100,8 +98,7 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 | UB 标量读/写 `*amaxBuf` / `*scale` / `*factorBuf` | 读改为 `GetPhyAddr` 裸 `__ubuf__` 解引用(Raw UB deref:`GetValue` 的 `__inout_pipe__(S)` 附加每次读取的隐式管线处理,V_S 配对已定序,零开销直读);`scale` 的 `SetValue` 写保留 |
 | `ConvertInput`(BF16→FP32 升精度 vconv) | `Cast(..., RoundMode::CAST_NONE, repeat 包络 = latentDim)`(升精度仅支持 NONE;latentDim/64 恰整除,包络=精确;`isSetMask=false` 读入口全位掩码) |
 | `vconv_f322f16o` / `vconv_f162s8r` | `Cast(..., CAST_ODD, repeat 包络)` / `Cast(LocalTensor<int8_t>, ..., CAST_RINT, repeat 包络)`(`isSetMask=false` 读入口全位掩码;dav_c220 实现直落同名原语,stride 与原调用一致) |
-| `CopyGmToUbufAligned` / `CopyUbufToGmAligned`(K/PE 路径) | count 形态 `DataCopy`:host 已强制 `latentDim%128==0` 与 `ropeDim*sizeof(Dtype)` 按 32B 对齐,原分派恒走块计数路径,count 形态与其逐字节等价 |
-| scale 写回(<32B 字节粒度,原 `align_b16` 原语) | `DataCopyPad(..., DataCopyExtParams(1, groupNum*sizeof(float), 0, 0, 0))`(blockLen 为字节语义;`packed+scaleOffset` 恒偶数地址,满足 b16 的 2B 对齐) |
+| 输入搬运和整行写回 | BF16 输入按 32B 对齐，使用 `DataCopy`；`CopyUbufToGmAligned` 按打包行字节数选择 `DataCopy` 或 `DataCopyPad` |
 | 全局 `set_atomic_none` + `set_mask_norm` + `set_vector_mask` 初始化 | `SetAtomicNone()` 后 `set_mask_norm()` + `set_vector_mask((uint64_t)-1, (uint64_t)-1)` 两行 legacy 内建钉住入口全位掩码(供 Level-0 `isSetMask=false` 调用与 kernel_macro `ReduceMax` 读取;`ReduceMax` 自管窗口且出口恢复全掩码) |
 | GM 标量读 `((__gm__ int32_t *)slots)[row]` | 保持 `__gm__` 裸指针成员 + 下标直读 `slotsGm[row]`(免 `GetValue` 的隐式 pipe 处理) |
 | UB 乒乓窗口(`__ubuf__` 裸指针算术) | 保持 `__ubuf__` 裸指针数组成员,使用点 `UbView(ptr, numel)` 钉常量 position 视图(布局逐字节一致;成员 tensor 对象会洗掉编译期 position、激活 auto-sync,e8d9b82f) |

@@ -19,7 +19,7 @@
 // Sparse (top-k) KV cache gather; Run is the grid-stride standalone driver over the
 // stage-split API below. Tiles are write-disjoint (distinct (query token, topk offset) ranges
 // of the dense cache), so any core partition is output-equivalent. Dtype = paged-cache element
-// type: bfloat16_t passthrough, or int8_t for SFA-C8 (FP32 kScaleCache dequant to bfloat16_t
+// type: bfloat16_t passthrough, or int8_t for SFA-C8 (packed FP32 scales, dequant to bfloat16_t
 // via OutDtype); the EVENT_ID0+curr chunk-buffer handshake is uniform across dtypes. Sequential
 // mode (null topkIndices; the host rejects it for non-C8 dtypes) expands each batch's whole
 // causal cache into one output row.
@@ -184,7 +184,7 @@ public:
                                             GM_ADDR topkIndices, GM_ADDR queryStartLoc,
                                             GM_ADDR queryLens, GM_ADDR cachedLens,
                                             GM_ADDR kDenseCache, GM_ADDR peDenseCache,
-                                            uint32_t batch, GM_ADDR scaleCache = nullptr)
+                                            uint32_t batch)
     {
         // Fused: bind the gather pointers only (one GM set per launch); the lens
         // window + EVENT_ID4 live in the operator's softmax region, and the
@@ -194,7 +194,6 @@ public:
             blockTablesGm = reinterpret_cast<__gm__ int32_t *>(blockTables);
             topkIndicesGm = reinterpret_cast<__gm__ uint32_t *>(topkIndices);
             kDenseGm = reinterpret_cast<__gm__ OutDtype *>(kDenseCache);
-            scaleCacheGm = reinterpret_cast<__gm__ float *>(scaleCache);
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
             peCacheGm = reinterpret_cast<__gm__ OutDtype *>(peCache);
             peDenseGm = reinterpret_cast<__gm__ OutDtype *>(peDenseCache);
@@ -208,9 +207,6 @@ public:
         // base for sequential (C8-only): bound but never dereferenced.
         topkIndicesGm = reinterpret_cast<__gm__ uint32_t *>(topkIndices);
         kDenseGm = reinterpret_cast<__gm__ OutDtype *>(kDenseCache);
-        // null base for the non-C8 instantiations: bound but never dereferenced
-        // (every use sits under the int8_t branch).
-        scaleCacheGm = reinterpret_cast<__gm__ float *>(scaleCache);
         queryStartLocGm = reinterpret_cast<__gm__ int32_t *>(queryStartLoc);
         queryLensGm = reinterpret_cast<__gm__ int32_t *>(queryLens);
         cachedLensGm = reinterpret_cast<__gm__ int32_t *>(cachedLens);
@@ -276,12 +272,11 @@ public:
     __aicore__ inline void Run(GM_ADDR kCache, GM_ADDR peCache, GM_ADDR blockTables,
                                GM_ADDR topkIndices, GM_ADDR queryStartLoc, GM_ADDR queryLens,
                                GM_ADDR cachedLens, GM_ADDR kDenseCache, GM_ADDR peDenseCache,
-                               uint32_t batch, GM_ADDR scaleCache = nullptr)
+                               uint32_t batch)
     {
         SetFlags();
-        int64_t tiles =
-            TaskTilesInit(kCache, peCache, blockTables, topkIndices, queryStartLoc, queryLens,
-                          cachedLens, kDenseCache, peDenseCache, batch, scaleCache);
+        int64_t tiles = TaskTilesInit(kCache, peCache, blockTables, topkIndices, queryStartLoc,
+                                      queryLens, cachedLens, kDenseCache, peDenseCache, batch);
         for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
@@ -415,6 +410,32 @@ private:
                                        uint32_t iBurst, uint32_t blk, uint32_t srcTok,
                                        uint32_t perKBytes, uint32_t perPeBytes, uint32_t groupNum)
     {
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        if constexpr (std::is_same<Dtype, int8_t>::value) {
+            // Skip the other fields of each packed row to retain the planar UB layout.
+            const uint16_t rows = static_cast<uint16_t>(iBurst);
+            const uint32_t scaleBytes = groupNum * sizeof(float);
+            const uint32_t rowBytes = perKBytes + perPeBytes + scaleBytes;
+            const uint64_t slot = (uint64_t)blk * blockSize + srcTok;
+            __gm__ int8_t *row = kCacheGm + slot * rowBytes;
+
+            DataCopyPad(kInput[i * kvLoraRank], GmView(row),
+                        DataCopyExtParams(rows, perKBytes, rowBytes - perKBytes, 0, 0),
+                        DataCopyPadExtParams<int8_t>());
+
+            DataCopyPad(UbView(peBufs[curr], peBufElems)[i * ropeHeadDim],
+                        GmView(reinterpret_cast<__gm__ OutDtype *>(row + perKBytes)),
+                        DataCopyExtParams(rows, perPeBytes, rowBytes - perPeBytes, 0, 0),
+                        DataCopyPadExtParams<OutDtype>());
+
+            DataCopyPad(
+                kInput[splitScaleOffset + i * scaleStride].template ReinterpretCast<float>(),
+                GmView(reinterpret_cast<__gm__ float *>(row + perKBytes + perPeBytes)),
+                DataCopyExtParams(rows, scaleBytes, rowBytes - scaleBytes, 0, 0),
+                DataCopyPadExtParams<float>());
+            return;
+        }
+#endif
         CopyGmToUbufAligned(
             kInput[i * kvLoraRank],
             GmView(kCacheGm + (uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
@@ -428,18 +449,6 @@ private:
                    (uint64_t)srcTok * ropeHeadDim),
             iBurst * perPeBytes);
 #endif
-        if (isInt8Cache) {
-            uint64_t slot = (uint64_t)blk * blockSize + srcTok;
-            // One multi-burst copy, strides 0: each burst lands in its own 32B
-            // slot at i * scaleStride, the pitch KCacheDequant reads back (GM rows
-            // are groupNum-float packed; the shared helper cannot multi-burst).
-            DataCopyPad(
-                UbView(inputBuf[curr], int8BufElems)[(uint32_t)(splitScaleOffset + i * scaleStride)]
-                    .template ReinterpretCast<float>(),
-                GmView(scaleCacheGm + slot * groupNum),
-                DataCopyExtParams((uint16_t)iBurst, groupNum * sizeof(float), 0, 0, 0),
-                DataCopyPadExtParams<float>());
-        }
     }
 
     // Gather one topK chunk of one query row: dense rows map identity, sparse
@@ -699,7 +708,6 @@ private:
     // chunk buffer rotation (standalone BUF_NUM ping-pong)
     uint32_t curr = 0;
     __gm__ Dtype *kCacheGm;
-    __gm__ float *scaleCacheGm;  // C8: per-token scale groups
     __gm__ int32_t *blockTablesGm;
     __gm__ uint32_t *topkIndicesGm;
     __gm__ OutDtype *kDenseGm;
@@ -741,13 +749,13 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
     GM_ADDR peDenseCache, uint32_t batch, uint32_t topK, uint32_t blockSize,
     uint32_t blockTableStride, uint32_t kvLoraRank, uint32_t ropeHeadDim, uint32_t kCacheStride = 0,
     uint32_t peCacheStride = 0, uint32_t compressRatio = 1,
-    uint32_t burstCopySize = GM_UB_BURST_SIZE, GM_ADDR scaleCache = nullptr)
+    uint32_t burstCopySize = GM_UB_BURST_SIZE)
 {
     GatherSparseKVCache<Dtype, OutDtype> op;
     op.Init(topK, blockSize, blockTableStride, kvLoraRank, ropeHeadDim, kCacheStride, peCacheStride,
             compressRatio, burstCopySize);
     op.Run(kCache, peCache, blockTables, topkIndices, queryStartLoc, queryLens, cachedLens,
-           kDenseCache, peDenseCache, batch, scaleCache);
+           kDenseCache, peDenseCache, batch);
 }
 
 #define GATHER_SPARSE_KV_CACHE_FUNC_DEFINE(dtype)                                                 \
@@ -778,17 +786,17 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
                                       topK, blockSize, blockTableStride, kvLoraRank, ropeHeadDim, \
                                       kCacheStride, peCacheStride, compressRatio, burstCopySize); \
     }
-#define GATHER_SPARSE_KV_AND_DEQUANT_FUNC_DEFINE(dtype)                                           \
-    extern "C" __global__ __aicore__ void gather_sparse_kv_and_dequant_##dtype(                   \
-        GM_ADDR cache, GM_ADDR peCache, GM_ADDR scaleCache, GM_ADDR blockTables, GM_ADDR indices, \
-        GM_ADDR queryStartLoc, GM_ADDR queryLens, GM_ADDR cachedLens, GM_ADDR latent, GM_ADDR pe, \
-        uint32_t batch, uint32_t outputLen, uint32_t blockSize, uint32_t blockTableStride,        \
-        uint32_t latentDim, uint32_t ropeDim, uint32_t burstCopySize)                             \
-    {                                                                                             \
-        gather_sparse_kv_cache<dtype, bfloat16_t>(                                                \
-            cache, peCache, blockTables, indices, queryStartLoc, queryLens, cachedLens, latent,   \
-            pe, batch, outputLen, blockSize, blockTableStride, latentDim, ropeDim, 0, 0, 1,       \
-            burstCopySize, scaleCache);                                                           \
+#define GATHER_SPARSE_KV_AND_DEQUANT_FUNC_DEFINE(dtype)                                         \
+    extern "C" __global__ __aicore__ void gather_sparse_kv_and_dequant_##dtype(                 \
+        GM_ADDR cache, GM_ADDR blockTables, GM_ADDR indices, GM_ADDR queryStartLoc,             \
+        GM_ADDR queryLens, GM_ADDR cachedLens, GM_ADDR latent, GM_ADDR pe, uint32_t batch,      \
+        uint32_t outputLen, uint32_t blockSize, uint32_t blockTableStride, uint32_t latentDim,  \
+        uint32_t ropeDim, uint32_t burstCopySize)                                               \
+    {                                                                                           \
+        gather_sparse_kv_cache<dtype, bfloat16_t>(                                              \
+            cache, nullptr, blockTables, indices, queryStartLoc, queryLens, cachedLens, latent, \
+            pe, batch, outputLen, blockSize, blockTableStride, latentDim, ropeDim, 0, 0, 1,     \
+            burstCopySize);                                                                     \
     }
 #else
 #define GATHER_SPARSE_KV_CACHE_FUNC_DEFINE(dtype)                                          \
@@ -811,12 +819,12 @@ __aicore__ __inline__ void gather_sparse_kv_cache(
         uint32_t burstCopySize)                                                            \
     {                                                                                      \
     }
-#define GATHER_SPARSE_KV_AND_DEQUANT_FUNC_DEFINE(dtype)                                           \
-    extern "C" __global__ __aicore__ void gather_sparse_kv_and_dequant_##dtype(                   \
-        GM_ADDR cache, GM_ADDR peCache, GM_ADDR scaleCache, GM_ADDR blockTables, GM_ADDR indices, \
-        GM_ADDR queryStartLoc, GM_ADDR queryLens, GM_ADDR cachedLens, GM_ADDR latent, GM_ADDR pe, \
-        uint32_t batch, uint32_t outputLen, uint32_t blockSize, uint32_t blockTableStride,        \
-        uint32_t latentDim, uint32_t ropeDim, uint32_t burstCopySize)                             \
-    {                                                                                             \
+#define GATHER_SPARSE_KV_AND_DEQUANT_FUNC_DEFINE(dtype)                                        \
+    extern "C" __global__ __aicore__ void gather_sparse_kv_and_dequant_##dtype(                \
+        GM_ADDR cache, GM_ADDR blockTables, GM_ADDR indices, GM_ADDR queryStartLoc,            \
+        GM_ADDR queryLens, GM_ADDR cachedLens, GM_ADDR latent, GM_ADDR pe, uint32_t batch,     \
+        uint32_t outputLen, uint32_t blockSize, uint32_t blockTableStride, uint32_t latentDim, \
+        uint32_t ropeDim, uint32_t burstCopySize)                                              \
+    {                                                                                          \
     }
 #endif
