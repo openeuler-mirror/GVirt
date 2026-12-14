@@ -26,6 +26,11 @@
  *     in C++).
  *   - custom-class args arrive as c10::intrusive_ptr<Holder>.
  *   - at::Tensor args arrive by value; in-place outputs work (shared storage).
+ *   - c10::IValue parameters (torch::class_::def methods) infer schema type
+ *     Any: the schema layer does NO type check — any Python value converts —
+ *     so the method adapter validates and rejects with TORCH_CHECK naming
+ *     tagKind(). Used for the polymorphic freqs_cis of
+ *     forward_with_inputs_embeds_v2 (torch::class_ has no overloading).
  *   - ops register through opreg::OpDefs: .def(name, op<&Fn>, {torch::arg...})
  *     infers argument types from the adapter signature and merges the
  *     torch::arg names/defaults into the schema (auto-inference alone names
@@ -131,6 +136,21 @@ public:
     void ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
                                    std::vector<std::vector<at::Tensor>> &kvCache,
                                    std::vector<at::Tensor> &freqsCis, at::Tensor &output,
+                                   std::vector<at::Tensor> &auxOutputs, uint64_t currStream,
+                                   std::vector<at::Tensor> &deepstackInput,
+                                   const std::optional<at::Tensor> &inputIds);
+    // Single-shared-table overloads: kept for backward compatibility with callers that
+    // pass one shared rope tensor instead of a per-layer vector. Each wraps the tensor
+    // into a one-element vector and delegates to the vector overload, which broadcasts
+    // the shared entry to every layer via NormalizeFreqsCis.
+    void ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
+                                   std::vector<std::vector<at::Tensor>> &kvCache,
+                                   at::Tensor &freqsCis, at::Tensor &output, uint64_t currStream,
+                                   std::vector<at::Tensor> &deepstackInput,
+                                   const std::optional<at::Tensor> &inputIds);
+    void ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
+                                   std::vector<std::vector<at::Tensor>> &kvCache,
+                                   at::Tensor &freqsCis, at::Tensor &output,
                                    std::vector<at::Tensor> &auxOutputs, uint64_t currStream,
                                    std::vector<at::Tensor> &deepstackInput,
                                    const std::optional<at::Tensor> &inputIds);
@@ -1345,6 +1365,30 @@ void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelA
     _model->SetAuxOutputs(auxXs);
     ForwardWithInputsEmbedsV2(rt, input, attnMeta, kvCache, freqsCis, output, currStream,
                               deepstackInput, inputIds);
+}
+
+void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
+                                        std::vector<std::vector<at::Tensor>> &kvCache,
+                                        at::Tensor &freqsCis, at::Tensor &output,
+                                        uint64_t currStream,
+                                        std::vector<at::Tensor> &deepstackInput,
+                                        const std::optional<at::Tensor> &inputIds)
+{
+    std::vector<at::Tensor> freqsCisVec = {freqsCis};
+    ForwardWithInputsEmbedsV2(rt, input, attnMeta, kvCache, freqsCisVec, output, currStream,
+                              deepstackInput, inputIds);
+}
+
+void _CModel::ForwardWithInputsEmbedsV2(XRuntime &rt, at::Tensor &input, CModelAttnMetaV2 &attnMeta,
+                                        std::vector<std::vector<at::Tensor>> &kvCache,
+                                        at::Tensor &freqsCis, at::Tensor &output,
+                                        std::vector<at::Tensor> &auxOutputs, uint64_t currStream,
+                                        std::vector<at::Tensor> &deepstackInput,
+                                        const std::optional<at::Tensor> &inputIds)
+{
+    std::vector<at::Tensor> freqsCisVec = {freqsCis};
+    ForwardWithInputsEmbedsV2(rt, input, attnMeta, kvCache, freqsCisVec, output, auxOutputs,
+                              currStream, deepstackInput, inputIds);
 }
 
 void _CModel::ForwardGetLogits(XRuntime &rt, at::Tensor &input, at::Tensor &indices,
@@ -4699,14 +4743,40 @@ static void model_forward_and_get_logits_v2(const c10::intrusive_ptr<_CModel> &s
 static void model_forward_with_inputs_embeds_v2(
     const c10::intrusive_ptr<_CModel> &self, const c10::intrusive_ptr<RuntimeHolder> &rt,
     at::Tensor input, const c10::intrusive_ptr<CModelAttnMetaV2> &attnMeta,
-    std::vector<std::vector<at::Tensor>> kvCache, std::vector<at::Tensor> freqsCis,
-    at::Tensor output, const std::optional<std::vector<at::Tensor>> &auxOutputs, int64_t currStream,
+    std::vector<std::vector<at::Tensor>> kvCache, c10::IValue freqsCisIv, at::Tensor output,
+    const std::optional<std::vector<at::Tensor>> &auxOutputs, int64_t currStream,
     std::vector<at::Tensor> deepstackInput, const std::optional<at::Tensor> &inputIds)
 {
+    // Backward-compatible dispatch: callers may pass one shared rope table
+    // (Tensor) or one table per layer (Sequence[Tensor]). NormalizeFreqsCis
+    // broadcasts a shared table to every layer, so a single Tensor wraps into a
+    // one-element vector and reuses the per-layer vector path.
     std::vector<at::Tensor> aux = auxOutputs.value_or(std::vector<at::Tensor>{});
-    self->ForwardWithInputsEmbedsV2(*rt->rt, input, *attnMeta, kvCache, freqsCis, output, aux,
-                                    static_cast<uint64_t>(currStream), deepstackInput,
-                                    inputIds.value_or(at::Tensor()));
+    if (freqsCisIv.isTensor()) {
+        at::Tensor freqsCis = std::move(freqsCisIv).toTensor();
+        self->ForwardWithInputsEmbedsV2(*rt->rt, input, *attnMeta, kvCache, freqsCis, output, aux,
+                                        static_cast<uint64_t>(currStream), deepstackInput,
+                                        inputIds.value_or(at::Tensor()));
+    } else if (freqsCisIv.isTensorList()) {
+        std::vector<at::Tensor> freqsCis = std::move(freqsCisIv).toTensorList().vec();
+        self->ForwardWithInputsEmbedsV2(*rt->rt, input, *attnMeta, kvCache, freqsCis, output, aux,
+                                        static_cast<uint64_t>(currStream), deepstackInput,
+                                        inputIds.value_or(at::Tensor()));
+    } else if (freqsCisIv.isTuple()) {
+        std::vector<at::Tensor> freqsCis;
+        freqsCis.reserve(freqsCisIv.toTuple()->elements().size());
+        for (const auto &el : freqsCisIv.toTuple()->elements()) {
+            TORCH_CHECK(el.isTensor(), "forward_with_inputs_embeds_v2: freqs_cis tuple ",
+                        "entries must be Tensors, got ", el.tagKind());
+            freqsCis.push_back(el.toTensor());
+        }
+        self->ForwardWithInputsEmbedsV2(*rt->rt, input, *attnMeta, kvCache, freqsCis, output, aux,
+                                        static_cast<uint64_t>(currStream), deepstackInput,
+                                        inputIds.value_or(at::Tensor()));
+    } else {
+        TORCH_CHECK(false, "forward_with_inputs_embeds_v2: freqs_cis must be a Tensor or ",
+                    "Sequence[Tensor], got ", freqsCisIv.tagKind());
+    }
 }
 static void model_init(const c10::intrusive_ptr<_CModel> &self,
                        const c10::intrusive_ptr<ConfigHolder> &config, int64_t rank)

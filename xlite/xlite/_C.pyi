@@ -7,7 +7,7 @@ The typing and docstrings are designed for Python 3.11 onward (the abi3 floor).
 from __future__ import annotations
 
 from enum import Enum
-from typing import List, Optional, Sequence, overload
+from typing import List, Optional, Sequence, Union, overload
 
 import torch
 
@@ -1643,7 +1643,7 @@ class Model:
         input: torch.Tensor,
         attn_meta: AttnMetaV2,
         kv_cache: Sequence[Sequence[torch.Tensor]],
-        freqs_cis: Sequence[torch.Tensor],
+        freqs_cis: Union[torch.Tensor, Sequence[torch.Tensor]],
         output: torch.Tensor,
         aux_outputs: Sequence[torch.Tensor],
         curr_stream: int = 0,
@@ -1663,11 +1663,12 @@ class Model:
                 model dtype.
             attn_meta (AttnMetaV2): Device-tensor attention metadata.
             kv_cache (Sequence[Sequence[torch.Tensor]]): Per-layer KV cache (see :meth:`forward`).
-            freqs_cis (Sequence[torch.Tensor]): Rotary frequency tables: either one
-                shared table (broadcast to every layer) or one table per layer
-                (``len == n_layers``, e.g. DeepSeek V4/V4.1 where YaRN scaling differs
-                by layer), each ``[max_position, rope_head_dim]``, model dtype (per row
-                ``[cos | sin]`` concatenated, indexed by token position value).
+            freqs_cis (Union[torch.Tensor, Sequence[torch.Tensor]]): Rotary frequency
+                tables: either one shared table (a single Tensor, broadcast to every
+                layer) or one table per layer (``len == n_layers``, e.g. DeepSeek
+                V4/V4.1 where YaRN scaling differs by layer), each
+                ``[max_position, rope_head_dim]``, model dtype (per row ``[cos | sin]``
+                concatenated, indexed by token position value).
             output (torch.Tensor): Output hidden-state buffer, shape
                 ``[num_tokens, hidden_size]``, model dtype.
             aux_outputs (Sequence[torch.Tensor]): Aux hidden-state capture buffers, one per
@@ -1697,7 +1698,7 @@ class Model:
         input: torch.Tensor,
         attn_meta: AttnMetaV2,
         kv_cache: Sequence[Sequence[torch.Tensor]],
-        freqs_cis: Sequence[torch.Tensor],
+        freqs_cis: Union[torch.Tensor, Sequence[torch.Tensor]],
         output: torch.Tensor,
         curr_stream: int = 0,
         deepstack_input: Sequence[torch.Tensor] = ...,
@@ -1708,6 +1709,8 @@ class Model:
 
         Same contract as the aux-capture overload of
         :meth:`forward_with_inputs_embeds_v2`, minus the ``aux_outputs`` argument.
+        ``freqs_cis`` accepts one shared table (Tensor) or one table per layer
+        (Sequence[Tensor]).
         """
 
     def get_tensor_pool_size(self, *, dbg: int = 0) -> int:

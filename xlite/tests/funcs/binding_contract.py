@@ -6,6 +6,7 @@ mismatched calls with TypeError at the binding layer, before any device work."""
 import argparse
 
 from xlite._C import (
+    AttnMetaV2,
     Runtime,
     silu_gate_mul,
     split_col,
@@ -143,6 +144,42 @@ def main(_device):
             f"{_field} read back non-bool elements: {[_e.__class__.__name__ for _e in _got]}"
         )
     print("PASS vector<bool> config fields round-trip as bool (index_full_mask, index_c8_mask, sfa_c8_mask)")
+
+    # forward_with_inputs_embeds_v2 freqs_cis polymorphic dispatch: freqs_cis is
+    # a c10::IValue (schema type Any, no schema type check) so the method adapter
+    # must reject non-tensor values itself with TORCH_CHECK naming tagKind(). A
+    # str/int reaches the adapter body (proving Any inference) and fires the
+    # fallback before any device work — host-only, no NPU. Routing a valid Tensor
+    # / Sequence[Tensor] into the real forward needs an initialized model + NPU
+    # (it native-crashes on host), so the both-form acceptance smoke is out of
+    # scope for this host/CI contract and belongs in an NPU e2e test.
+    import torch
+
+    _rt = Runtime(0, size=500)
+    _am = AttnMetaV2()
+    _mdl = _C.Model()
+    _empty = torch.empty(0)
+    for _bad, _kind in [("not-a-tensor", "String"), (7, "Int")]:
+        try:
+            _mdl.forward_with_inputs_embeds_v2(
+                rt=_rt,
+                input=_empty,
+                attn_meta=_am,
+                kv_cache=[],
+                freqs_cis=_bad,
+                output=_empty,
+                aux_outputs=[],
+                curr_stream=0,
+                deepstack_input=[],
+                input_ids=None,
+            )
+            raise AssertionError(f"freqs_cis={_bad!r} was accepted by the adapter (TORCH_CHECK fallback removed?)")
+        except RuntimeError as _e:
+            _msg = str(_e)
+            assert "freqs_cis" in _msg and _kind in _msg, (
+                f"freqs_cis={_bad!r} rejected without a tagKind() message: {_msg}"
+            )
+    print("PASS forward_with_inputs_embeds_v2 freqs_cis rejects non-tensor values (IValue Any + adapter TORCH_CHECK)")
 
 
 if __name__ == "__main__":
