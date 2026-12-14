@@ -3871,33 +3871,14 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                 ": kv cache's shape not match [block_num, block_size, kv_head_num, head_size]");
         }
     } else if (_c.attnType == XMODEL_ATTN_MLA || _c.attnType == XMODEL_ATTN_DSA) {
-        uint32_t expectedKvHeads = std::max(_c.nKvHeads / _c.defTpSize, static_cast<uint32_t>(1));
-        // A mixed SFA mask can switch the main cache layout at any layer.
-        const uint32_t layers = _c.sfaC8Mask.empty() ? 1 : _c.nLayers;
-        for (uint32_t i = 0; i < layers; ++i) {
-            const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
-            const XTensor &k = kvCache[i][0];
-            const XTensor &pe = kvCache[i][1];
-            if (sfaC8) {
-                if (k.dtype != INT8 || k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
-                    k.shape[2] != 1 ||
-                    k.shape[3] != MlaC8CacheBytes(_c.kvLoraRank, _c.ropeHeadDim) || pe.numel != 0) {
-                    throw std::invalid_argument("SFA-C8 cache shape/dtype mismatch");
-                }
-            } else if (k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
-                       k.shape[2] != expectedKvHeads || k.shape[3] != _c.kvLoraRank ||
-                       pe.shape.size() != 4 || pe.shape[1] != _c.blockSizes[0] ||
-                       pe.shape[2] != expectedKvHeads || pe.shape[3] != _c.ropeHeadDim) {
-                throw std::runtime_error("MLA K/PE cache shape mismatch");
-            }
-        }
         if (_c.attnType == XMODEL_ATTN_DSA) {
             for (uint32_t i = 0; i < _c.nLayers; ++i) {
-                if (_c.indexC8Mask.empty() || !_c.indexC8Mask[i]) {
-                    continue;
-                }
-                if (kvCache[i].size() != 4) {
+                const bool indexC8 = !_c.indexC8Mask.empty() && _c.indexC8Mask[i];
+                if (kvCache[i].size() != (indexC8 ? 4u : 3u)) {
                     throw std::invalid_argument("DSA cache tuple must match indexC8Mask");
+                }
+                if (!indexC8) {
+                    continue;
                 }
                 if (i < _c.indexFullMask.size() && !_c.indexFullMask[i]) {
                     continue;
@@ -3919,6 +3900,26 @@ void XModel::CheckForwardParam(XRuntime &rt, std::vector<std::vector<XTensor>> &
                 throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
                                          ": DSA index k cache's shape not match [block_num, "
                                          "block_size, 1, index_head_size]");
+            }
+        }
+        uint32_t expectedKvHeads = std::max(_c.nKvHeads / _c.defTpSize, static_cast<uint32_t>(1));
+        // A mixed SFA mask can switch the main cache layout at any layer.
+        const uint32_t layers = _c.sfaC8Mask.empty() ? 1 : _c.nLayers;
+        for (uint32_t i = 0; i < layers; ++i) {
+            const bool sfaC8 = !_c.sfaC8Mask.empty() && _c.sfaC8Mask[i];
+            const XTensor &k = kvCache[i][0];
+            const XTensor &pe = kvCache[i][1];
+            if (sfaC8) {
+                if (k.dtype != INT8 || k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
+                    k.shape[2] != 1 ||
+                    k.shape[3] != MlaC8CacheBytes(_c.kvLoraRank, _c.ropeHeadDim) || pe.numel != 0) {
+                    throw std::invalid_argument("SFA-C8 cache shape/dtype mismatch");
+                }
+            } else if (k.shape.size() != 4 || k.shape[1] != _c.blockSizes[0] ||
+                       k.shape[2] != expectedKvHeads || k.shape[3] != _c.kvLoraRank ||
+                       pe.shape.size() != 4 || pe.shape[1] != _c.blockSizes[0] ||
+                       pe.shape[2] != expectedKvHeads || pe.shape[3] != _c.ropeHeadDim) {
+                throw std::runtime_error("MLA K/PE cache shape mismatch");
             }
         }
     } else if (_c.attnType == XMODEL_ATTN_CXA) {
