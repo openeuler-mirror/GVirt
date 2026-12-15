@@ -389,9 +389,12 @@ flowchart TB
   swa(["swa_kv [16, 128, 1, hD] (来自 Step 1)"]):::tensor
   ck(["compress_kv (来自 Step 1, consumer 别名源层)"]):::tensor
 
-  seg{"压缩段参与方式?<br/>(角色 + isLong)"}:::dec
-  cxa["XliteOpCXA<br/>SWA 段滑窗 causal mask 与压缩段拼接单行 softmax<br/>(softmaxScale = 1/√hD, attnSink 并入分母)"]:::op
-  flash["XliteOpFlashCXA (长行分发, 运行时)<br/>压缩维按 tile ≤ 8192 切块 + online softmax 合并<br/>(scoreRowWidth &gt; MAX_SOFTMAX_PINGPONG_LEN=10496 时;<br/>ratio=1 长序列必需, V4 不触发)"]:::op
+  seg{"压缩段读路径?<br/>(路由优先级: dense-gather → 非 flash → flash)"}:::dec
+  gather["XliteOpGatherSparseKVCache (NoPE 变体)<br/>compress_kv 按 topkIndices 聚成连续 cache<br/>(单压缩 K 通道, 走 compress 块表, SWA 段仍 paged)"]:::op
+  kdense(["kDense [T, indexTopK, hD]<br/>(top-k 连续化)"]):::tensor
+  cxad["XliteOpCXA · dense 分支 (isDense)<br/>无块表无 top-k mask, 压缩段钳到 indexTopK<br/>score 行宽 = swaSegWidth + ROUND_UP(indexTopK, 256) = 784<br/>(softmaxScale = 1/√hD, attnSink 并入分母)"]:::op
+  cxa["XliteOpCXA · paged 分支<br/>SWA 段滑窗 causal mask 与压缩段拼接单行 softmax<br/>块表游走, topk 非空时核内 top-k mask<br/>score 行宽 = swaSegWidth + kvsize (须容纳全部压缩位置)<br/>(softmaxScale = 1/√hD, attnSink 并入分母)"]:::op
+  flash["XliteOpFlashCXA (长行分发, 运行时)<br/>压缩维按 tile ≤ 8192 切块 + online softmax 合并<br/>(sparse paged only; 仅未命中 dense 时可达)<br/>ratio=1 长序列必需, V4 不触发"]:::op
   o(["o [T, nH, hD]"]):::tensor
   orope["XliteOpRopeComplex(逆向: 末 rH 维 un-rotate)"]:::op
   ou(["o (un-rotate 后) [T, nH, hD]"]):::tensor
@@ -408,10 +411,13 @@ flowchart TB
   tk -.->|"index_source 产出或 consumer 复用 carry (ratio&gt;0 非 index_source 层)"| seg
   swa --> seg
   ck --> seg
-  seg -- "纯滑窗 (compR=0): kvsize=0" --> cxa
-  seg -- "有 topk: 稀疏 gather (isLong)" --> cxa
-  seg -- "scoreRowWidth &gt; 10496" --> flash --> o
-  cxa --> o --> orope --> ou --> ogrp --> ov --> woa --> oa --> wob --> tp
+  seg -- "1 · dense-gather (优先): topk 非空 ∧ ratio&gt;0<br/>∧ qLen ≤ 6 (decode/MTP 步形) ∧ kvRaw &gt; 2·indexTopK<br/>(对齐契约 indexTopK%256 ∧ compBs%32, 见关键点)" --> gather
+  gather --> kdense --> cxad --> o
+  seg -- "2 · 非 flash: 其余全部<br/>(纯滑窗 kvsize=0 / 全量因果 / 带 top-k mask)" --> cxa
+  cxa --> o
+  seg -- "3 · flash: 未命中 dense ∧ ratio&gt;0<br/>∧ scoreRowWidth &gt; MAX_SOFTMAX_PINGPONG_LEN=10496" --> flash
+  flash --> o
+  o --> orope --> ou --> ogrp --> ov --> woa --> oa --> wob --> tp
   tp -- "TP=1: 跳过" --> hout
   tp -- "TP &gt; 1 (run.sh: TP=8)" --> ar --> hout
 ```
@@ -423,7 +429,8 @@ flowchart TB
 - **恒 C8（LI-C8 Path B）**：index_source 层 `index_c8_mask` 恒 true，TopK 读路径走 int8 分支——`idxQ` 不做 1/√idxHD 缩放（rope `doRotate=false`、无 nope Muls），`XliteOpQuantQC8` 把 rotateScale 折入 Q 量化得 `q8` INT8 + `scaledWeights` FP16，`XliteOpIndexerTopK` 消费 int8 Q/K + fp32 score 工作区；index-K 写侧无条件 `XliteOpQuantCacheC8`（逐行 `scale = absmax/127`、int8 + fp16 scale 同页写，语义见 [quant_cache_c8](../kernels/quant_cache_c8.md)），镜像上游 `npu_dynamic_quant + scatter`；存储块 per-ratio（`128//ratio`）。uniform row scale 被 per-row quant scale 吸收，int8 打分与 float 仅差每 query 常数（ReLU/排序不变）。isLong 判据按**本层 per-layer 块表**的容量（块数 × 存储 blk）与 indexTopK 比较。
 - **topk 跨层 carry**：index_source 层把 TopK 结果写 persistent `rt._dsaTopkBuffer` 并挂 `rt.dsaPerLayerTopk`；ratio&gt;0 的非 index_source 层（如 L3..7）直接复用最近一个 index source 的 topk 做稀疏 attention（等价参考实现 `SharedAttentionRuntime.topk_idxs` 的一槽语义）；`!isLong` 时源层返回 nullptr 且**清空 carry**（防上一段/上一步的 stale topk 泄漏给 consumer）。ratio=0 层永不读 carry。
 - **候选预筛（candidate two-level top-k，第 1 级）已实现**：`candidate_source_layer=20 / candidate_topk_blocks=2048 / candidate_block_size=8` 传入 C++，`candidateTopkBlocks > 0` 时按角色派生 `candidateMode`——L20（`isCandidateSource`，mode 1）在 `XliteOpIndexerTopK` 内按参考 `select_candidate_blocks` 语义做块 amax group 池化（candB=8 一组）、pin 因果边界组、保留 top-2048 候选块 ID（升序、-1 pad）写入 persistent `rt._cxaCandidateBuffer`，跨 KV 块接力经 `candidateRelay` [T, 2·candK]（仅 source 层分配）；其后的 index_source 层（`usesCandidateFilter`，mode 2，即 L24/28/32/36）先把非候选块分数置 NEG_HUGE（高于 FLOAT_MIN pad 填充，与参考 `where(...)` 泄漏语义一致）再 topk。C++ `CheckForwardParam` 校验 `candidateSourceLayer` 角色一致。**数值上当前窗口为 no-op**：压缩长度 ≤ topk·blockSize（2048 ≤ 512·8）时因果组全 fit 预算，mode 1 走 dense 退化行（全部组入选）、mode 2 无块被屏蔽——该路径主要保证模式分派与角色校验被真实覆盖。
-- **Flash 分发进入模型前向**：压缩段 score 行宽 = `swaSegWidth + kvsize`（swaSegWidth = win+XLITE_MAX_M0+K_BLOCK_SIZE_2B = 272；kvsize 按 `maxTotalLens/compR` 无条件 ROUND_UP 到 4·CXA_SVCK0=256 的倍数——score 工作区必须容纳**全部**压缩位置（topkIndices 是对全行的索引，稀疏 QK/SV 游走不由 indexTopK 截断）。ratio=1 在长上下文下行宽超非 flash kernel 的 UB 预算（`MAX_SOFTMAX_PINGPONG_LEN=10496`，`XLITE_FLASH_THRESHOLD` 可覆盖以便二分），超限走 `XliteOpFlashCXA` tile + online softmax（V4 无 ratio1 层不触发，故 V4 文档称 FlashCXA 仅 standalone）。
+- **dense-gather 读路径（`useDense`，路由优先级最高）**：`ForwardAttnCXA` 尾段按 **dense-gather → 非 flash → flash** 优先级路由。`useDense` 门控：topk 非空（本层 isLong 产出或 consumer carry）∧ `ratio != 0` ∧ `indexTopK > 0` ∧ `rt._maxQueryLen ≤ XLITE_SMALL_PREFILL_THRESHOLD=6`（decode/MTP 步形）∧ 对齐契约（`indexTopK % (4·CXA_SVCK0=256) == 0`、`compBs % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32 == 0`）∧ `kvRaw > 2·indexTopK`（break-even：压缩段太短则 gather 拷贝不划算，关门回退 paged）。命中时 `XliteOpGatherSparseKVCache`（NoPE 变体，单压缩 K 通道、走 compress 块表）先把 compress top-k 按 topkIndices 聚成连续的 kDense [T, indexTopK, hD]，再调 `XliteOpCXA` **dense 分支**（isDense=true）：无块表、无 top-k mask、压缩段钳到 indexTopK（kvsizeDense = ROUND_UP(512, 256) = 512），SWA 段仍走 paged 块表——decode/MTP 长上下文步把全量压缩段 paged 游走换成 512 列连续读，score 工作区行宽从 `swaSegWidth + kvsize` 降到 `swaSegWidth + 512`（272+512=784）。
+- **Flash 分发进入模型前向**：压缩段 score 行宽 = `swaSegWidth + kvsize`（swaSegWidth = win+XLITE_MAX_M0+K_BLOCK_SIZE_2B = 272；kvsize 按 `maxTotalLens/compR` 无条件 ROUND_UP 到 4·CXA_SVCK0=256 的倍数——score 工作区必须容纳**全部**压缩位置（topkIndices 是对全行的索引，稀疏 QK/SV 游走不由 indexTopK 截断）。ratio=1 在长上下文下行宽超非 flash kernel 的 UB 预算（`MAX_SOFTMAX_PINGPONG_LEN=10496`，`XLITE_FLASH_THRESHOLD` 可覆盖以便二分），超限且未命中 dense-gather 时走 `XliteOpFlashCXA` tile + online softmax（路由优先级最低；V4 无 ratio1 层不触发，故 V4 文档称 FlashCXA 仅 standalone）。
 - **indexer TP 约定（绑定契约核对点）**：C++ 把 `config.index_n_heads`（32）直接用作本 rank 头数（idxQ [T, 4096]、TopK nHeads、`_dsaIndexerScale` 全量公式），**无 TP 头维 all-reduce**——同 V4 的 replicated 约定；而测试参考的 native 路径把 `indexer.wq_b/weights_proj` TP 切分到 4 头/rank 并在打分后按 tp_group all-reduce 聚合。两套约定并存：绑定侧须与 C++ 的 replicated 假设核对一致（绑全量头权重），接入生产前应显式核对。
 - RoPE 按层不同（`freqs_cis` 为 per-layer 列表）：压缩层（compR≠0）用 `compress_rope_theta=160000` + YaRN（`original_seq_len=65536, rope_factor=16, beta 32/1`）；非压缩层（L0/1）用 `rope_theta=10000`、无 YaRN——同 V4。index-K 的 rope 在压缩坐标（`pos/compR`）上进行。
 - **量化面**（w8a8 收窄）：仅 `wq_b`（attn 与 indexer 各自的）为 int8 + deq_scale；`wq_a/wkv/wo_a/wo_b/compWKv(ratio1)/idxWK/idxKNorm/idxWeightsProj` 均 FLOAT bf16（V4 的 attention 全 w8a8）。`attn_sink` per-head FP32 随 head 切分（本 rank 8 个）。
