@@ -376,11 +376,9 @@ flowchart TB
   q8t(["q8 [T, idxNH·idxHD] INT8<br/>+ scaledWeights [T, idxNH] FP16"]):::tensor
   islong{"isLong? (运行时)<br/>本层 indexer_k 块表容量(块数×存储 blk) &gt; indexTopK"}:::dec
   shortp["返回 nullptr: Step 3 压缩段全量因果参与<br/>并清空跨层 topk carry (防 stale 泄漏给 consumer)"]:::op
-  cand{"candidateMode?<br/>(candidateTopkBlocks&gt;0 时按角色)"}:::dec
+  cand{"candidateMode?<br/>(candidateTopkBlocks&gt;0 时按 v41Roles 派生:<br/>isCandidateSource→1 / usesCandidateFilter→2)"}:::dec
   csrc["mode 1 (L20 source): 块 amax group 池化<br/>(candB=8 一组) + 因果界组 pin<br/>→ top-candK 候选块 ID (写入 cbuf)"]:::op
-  cflt["mode 2 (L24/28/32/36 filter):<br/>读候选块 ID, 非候选块分数置 NEG_HUGE<br/>(高于 FLOAT_MIN pad, 与参考 where 语义一致)"]:::op
-  cbuf(["rt._cxaCandidateBuffer 候选块 ID [candK]<br/>(升序, -1 pad) + candidateRelay [T, 2·candK]<br/>(跨 KV 块接力, 后续 filter 层消费)"]):::tensor
-  msk(["scores (非候选块已屏蔽) fp32 工作区"]):::tensor
+  cbuf(["rt._cxaCandidateBuffer 候选块 ID [T, candK]<br/>INT32 (升序, -1 pad) + candidateRelay [T, 2·candK]<br/>(跨 KV 块接力, 后续 filter 层消费)"]):::tensor
   topk["XliteOpIndexerTopK · int8 分支<br/>scores = ReLU(q8·k8), fp32 工作区<br/>按头 Σ(scaledWeights·scores)<br/>因果界内 top-indexTopK, 输出压缩坐标 (-1 = mask)<br/>★V4.1 写入 persistent _dsaTopkBuffer 并挂<br/>rt.dsaPerLayerTopk 供 consumer 层复用"]:::op
   tk(["topkIndices [T, indexTopK] INT32 → Step 3<br/>(本层产出或跨层 carry)"]):::tensor
 
@@ -388,19 +386,20 @@ flowchart TB
   ownk -- "是: 写 index-K" --> kmm
   kmm --> kpre --> knorm --> knr --> krope2 --> kr --> kq8
   kq8 -.-> ik
-  ownk -- "否 (consumer index_source)" --> topk
+  kq8 --> islong
+  ownk -- "否 (consumer index_source)" --> islong
   qr --> iqmm --> iqpre --> iqrope --> iqt --> qc8
   h --> wpmm --> iwraw --> wpmul --> iw --> qc8
   qc8 --> q8t --> topk
   ik --> topk
-  qc8 --> cand
+  lat --> cand
   cand -- "1 (L20)" --> csrc --> cbuf
   cbuf --> topk
-  cand -- "2 (L24/28/32/36)" --> cflt --> msk --> topk
+  cand -- "2 (L24/28/32/36): 核内读 cbuf, 非候选块分数置 NEG_HUGE<br/>(高于 FLOAT_MIN pad, 与参考 where 语义一致)" --> topk
   cand -- "0 (V4 / 关闭)" --> topk
-  topk --> islong
-  islong -- "否 (缓存容量 ≤ indexTopK)" --> shortp
-  islong -- "是" --> tk
+  topk --> tk
+  islong -- "否 (块表容量 ≤ indexTopK): early return nullptr" --> shortp
+  islong -- "是: 进入 idxQ / idxWeight 链" --> iqmm
   shortp -.->|"topk = 空: carry 已清空, Step 3 压缩段全量因果"| tk
 ```
 

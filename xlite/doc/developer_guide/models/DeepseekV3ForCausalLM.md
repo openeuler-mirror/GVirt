@@ -283,8 +283,8 @@ flowchart TB
     semlp["ForwardMLP(moeSEUpGate / moeSEDown, W8A8)<br/>shared expert，withAllReduce=false<br/>输入 View(m) 原地覆写 hiddenState"]:::op
     sh(["shared(x) [m,H]"]):::tensor
     sgm["XliteOpSigmoidGateMul（可选 se gate）"]:::op
-    gated(["sigmoid(se_gate(x))·shared(x) [m,H]"]):::tensor
-    add["XliteOpAdd"]:::op
+    gated(["sigmoid(se_gate(x))·shared(x) [m,H]<br/>(融合尾核内中间值, 未落 GM)"]):::tensor
+    add["XliteOpAdd<br/>(有 se gate 时并入 SigmoidGateMul 融合尾核:<br/>一次 AIV pass 完成 ×sigmoid(·)+routed;<br/>独立 Add 仅无 se gate 的 else 分支)"]:::op
     tp{"TP>1?"}:::dec
     ar["AllReduce / ReduceScatter"]:::comm
     hout(["hiddenState（更新）[T,H]"]):::tensor

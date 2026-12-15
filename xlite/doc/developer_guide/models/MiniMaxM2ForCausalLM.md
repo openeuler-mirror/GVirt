@@ -154,7 +154,7 @@ flowchart TB
     pv(["packedVar [2T,1] FP32<br/>前 T 行 qVar · 后 T 行 kVar"]):::tensor
     tpv{"TP>1?"}:::dec
     ars["DispatchAllReduceSum<br/>单次 AllReduceSum 原地归约两段方差"]:::comm
-    pvg(["packedVar (归约后) [2T,1] FP32<br/>qVar/kVar 已为全局方差"]):::tensor
+    pvg(["packedVar (归约后) [2T,1] FP32<br/>qVar/kVar = 各 rank 局部方差之和 (tp×全局),<br/>÷tp 折算在 apply 核内完成"]):::tensor
     apply["XliteOpQkRmsNorm (apply, useNorm=true)<br/>qNormDim = hD·nH<br/>kNormDim = hD·kvH<br/>核内 ×1/tp 折算全局方差<br/>+ q/k 仿射, 原位写回 qkv"]:::op
   end
 

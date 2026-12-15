@@ -424,8 +424,8 @@ flowchart TB
     shared["ForwardMLP(moeSEUpGate /<br/>moeSEDown)<br/>shared expert (§3.1 同构)"]:::op
     hsh(["h_shared [T,H]"]):::tensor
     sig["XliteOpSigmoidGateMul"]:::op
-    seout(["sigmoid(seGate)·h_shared [T,H]"]):::tensor
-    add["XliteOpAdd"]:::op
+    seout(["sigmoid(seGate)·h_shared [T,H]<br/>(融合尾核内中间值, 未落 GM)"]):::tensor
+    add["XliteOpAdd<br/>(有 se gate 时并入 SigmoidGateMul 融合尾核:<br/>一次 AIV pass 完成 ×sigmoid(·)+routed;<br/>独立 Add 仅无 se gate 的 else 分支)"]:::op
     tp{"TP>1?"}:::dec
     ar["AllReduce / ReduceScatter"]:::comm
     hout(["hiddenState（更新）[T,H]"]):::tensor
