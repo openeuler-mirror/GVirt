@@ -174,13 +174,13 @@ flowchart TB
   subgraph cpp ["C++ 侧 (ForwardLayersMhcEngram, engram 层内)"]
     direction TB
     res(["residual [T, hcM, H]<br/>(QuaRot 旋转基)"]):::tensor
-    wkv["XliteOpMatmul(rows_vec[slot], engramWkv[slot])<br/>[ngramCols·engHD → (hcM+1)·H]<br/>→ kv [T, 25600] (key 20480 ++ value 5120)"]:::op
-    kv(["kv [T, (hcM+1)·H] BF16"]):::tensor
+    wkv["XliteOpMatmul(rows_vec[slot], engramWkv[slot])<br/>engramWkv [(hcM+1)·H, ngramCols·engHD] bf16<br/>= [25600, 6144] (nn.Linear 布局, kv = rows_vec @ wkv.T)"]:::op
+    kv(["kv [T, (hcM+1)·H] BF16<br/>= [T, 25600]<br/>(key hcM·H = 20480 ++ value H = 5120)"]):::tensor
     unrot["XliteOpMatmul(residual 视图 [T·hcM·160, 32],<br/>engramRotation [32,32] FP32)<br/>→ unRotated = residual @ R.T (块对角 un-rotate)<br/>(本 checkpoint value_projection_rotated=true 恒走)"]:::op
     gate["XliteOpEngramGate<br/>hidden=unRotated (original 基, gate 数学)<br/>hiddenResidual=residual (旋转基, 注入加法)<br/>qw/kw = engramQWeight/KWeight [hcM, H]<br/>out 原地写回 residual<br/>(AIV, 每 (token, branch) 一个 work item)"]:::op
     res2(["residual (更新) [T, hcM, H]"]):::tensor
     res --> unrot --> gate
-    kv --> gate
+    wkv --> kv --> gate
     seti -.->|"rows_vec/mask 跨界注入"| wkv
     seti -.->|"mask"| gate
     gate --> res2
