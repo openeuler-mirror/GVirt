@@ -84,17 +84,23 @@ flowchart TB
   subgraph loop ["loop · 对每层 i = 0 .. nLayers-1 (62 层同构)"]
     direction TB
     first{"i == 0?"}:::dec
-    norm0["RmsNorm(x, attnNorm[0]) → h<br/>首层归一化残差基准"]:::op
+    norm0["RmsNorm(x, attnNorm[0])<br/>首层归一化残差基准"]:::op
+    hn(["h (attn 输入) [T,H]"]):::tensor
     attn["§2: GQA MHA"]:::op
+    ha(["h (attn 输出) [T,H]"]):::tensor
     add1["AddAndRmsNorm(h, x, mlpNorm[i])<br/>(残差 + RMSNorm)"]:::op
+    hf(["h (残差+RMSNorm 后, FFN 输入) [T,H]"]):::tensor
     ffn["§3: MoE"]:::op
     nxt{"i < nLayers-1?"}:::dec
     addnext["AddAndRmsNorm(h, x, attnNorm[i+1])<br/>(残差 + RMSNorm, 为下一层备 h)"]:::op
-    first -- "是" --> norm0 --> attn
+    done(["循环结束"]):::tensor
+    first -- "是" --> norm0 --> hn
     first -- "否 (h 已备好)" --> attn
-    attn --> add1 --> ffn --> nxt
+    hn --> attn
+    attn --> ha --> add1 --> hf --> ffn --> nxt
     nxt -- "是" --> addnext
-    nxt -- "否" --> done(["循环结束"]):::tensor
+    nxt -- "否" --> done
+    addnext -.->|"下一层: h 原地备好"| hn
   end
 
   finalnorm["AddAndRmsNorm(h, x, norm)"]:::op
@@ -113,7 +119,6 @@ flowchart TB
   tp2 -- "TP=1: 跳过" --> logits
   tp2 -- "TP>1 (run.sh: TP=16)" --> ag
   ag --> logits
-  addnext -.->|"下一层"| attn
   aux(["auxHidden [T,H]  (MTP draft 捕获)"]):::tensor
   x -.->|"每层边界: aux_layer_ids 命中时<br/>拷贝 x (MaybeCaptureAuxHidden)"| aux
 ```
@@ -148,9 +153,11 @@ flowchart TB
     pv(["packedVar [2T,1] FP32<br/>前 T 行 qVar · 后 T 行 kVar"]):::tensor
     tpv{"TP>1?"}:::dec
     ars["DispatchAllReduceSum<br/>单次 AllReduceSum 原地归约两段方差"]:::comm
+    pvg(["packedVar (归约后) [2T,1] FP32<br/>qVar/kVar 已为全局方差"]):::tensor
     apply["XliteOpQkRmsNorm (apply, useNorm=true)<br/>qNormDim = hD·nH<br/>kNormDim = hD·kvH<br/>核内 ×1/tp 折算全局方差<br/>+ q/k 仿射, 原位写回 qkv"]:::op
   end
 
+  qkvn(["qkv (QK-norm 后) [T,qkvD]"]):::tensor
   rope["XliteOpRopeCache<br/>partial NeoX RoPE:<br/>前 rH=64 维旋转, 后 64 维直通"]:::op
   kcache(["kCache / vCache [paged]"]):::tensor
   path{"缓存 KV vs tile?"}:::dec
@@ -169,8 +176,10 @@ flowchart TB
   kvar --> pv
   pv --> tpv
   tpv -- "TP=1: 跳过 (局部方差即全局)" --> apply
-  tpv -- "TP>1 (run.sh: TP=16)" --> ars --> apply
-  apply --> rope
+  tpv -- "TP>1 (run.sh: TP=16)" --> ars --> pvg
+  pvg --> apply
+  apply --> qkvn
+  qkvn --> rope
   rope -.->|"写 paged KV"| kcache
   rope --> path
   kcache --> attnop
