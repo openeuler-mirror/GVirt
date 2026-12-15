@@ -238,7 +238,47 @@ flowchart TB
 
 > indexer_state 槽（平面 0）**恒空**（V4.1 无 indexer 压缩器）。`index_c8_mask = [r.is_index_source for r in v41_roles]`（适配器/测试同源导出）：index_source 层恒 C8——index-K 写路径无条件 `XliteOpQuantCacheC8`（int8 + fp16 scale），故这些层按 **6 元组**建池（`_C.cpp` 按 mask 逐层 `resize(6/5)`，`CheckForwardParam` 校验元组 arity 与 mask 一致）；非 index_source 层 5 元组，C++ 不读其第 6 槽。
 
-同一层型的完整 forward 一张图按调用序分 Step 展示（Step 1 `ForwardAttnCXACommon` / Step 2 `ForwardAttnCXAIndexer` / Step 3 `ForwardAttnCXA` 尾段；`ForwardAttnCXACommon` 返回 `{qr, q, latent}`，latent 为压缩器**pre-rope** 输出、仅 kv_source 层非空，线程化交由 indexer 推导 index-K）：
+同一层型的完整 forward 先给一张**三步总览图**（Step 间接口张量关系），再按调用序拆三张详图（Step 1 `ForwardAttnCXACommon` / Step 2 `ForwardAttnCXAIndexer` / Step 3 `ForwardAttnCXA` 尾段；`ForwardAttnCXACommon` 返回 `{qr, q, latent}`，latent 为压缩器**pre-rope** 输出、仅 kv_source 层非空，线程化交由 indexer 推导 index-K。详图输入张量的 label 标注其来源 Step）：
+
+**总览 · 三步接口关系**（h 直通 Step 2 是 idxWeight 投影输入；swa_kv/compress_kv 为缓存平面，虚线表示写入）：
+
+```mermaid
+flowchart TB
+  classDef tensor fill:#dbe9ff,stroke:#3b6ea8,color:#163a5f
+  classDef op     fill:#d6f5e0,stroke:#2e8a4a,color:#155a2e
+  classDef dec    fill:#ffe8a8,stroke:#b8862e,color:#5a3a00
+  classDef comm   fill:#eed6ff,stroke:#7a3a9a,color:#3a1e4a
+
+  h(["h [T,H] (RmsNorm 后)"]):::tensor
+  step1["Step 1 · 公共路径: q/kv 投影、滑窗缓存与压缩器<br/>(ForwardAttnCXACommon, 详图见下)"]:::op
+  qt(["q [T, nH, hD] → Step 3"]):::tensor
+  qr(["qr [T, qLR] → Step 2 (idxQ 投影输入)"]):::tensor
+  lat(["latent (pre-rope 压缩输出)<br/>仅 kv_source 层非空 → Step 2"]):::tensor
+  swa(["swa_kv [16, 128, 1, hD] → Step 3"]):::tensor
+  ck(["compress_kv → Step 3 (源层写, consumer 别名)"]):::tensor
+  step2["Step 2 · index-K 写与 TopK 选路<br/>(ForwardAttnCXAIndexer, 仅 index_source 8 层, 详图见下)"]:::op
+  tk(["topkIndices [T, indexTopK] → Step 3<br/>(本层产出或跨层 carry, !isLong 时空)"]):::tensor
+  step3["Step 3 · 联合 softmax 与输出投影<br/>(ForwardAttnCXA 尾段, 详图见下)"]:::op
+  hout(["hiddenState (更新) [T, H]"]):::tensor
+
+  h --> step1
+  h -- "兼作 Step 2 idxWeight 投影输入" --> step2
+  step1 --> qt
+  step1 --> qr
+  step1 --> lat
+  step1 -.-> swa
+  step1 -.-> ck
+  lat --> step2
+  qr --> step2
+  step2 --> tk
+  qt --> step3
+  tk --> step3
+  swa --> step3
+  ck --> step3
+  step3 --> hout
+```
+
+**Step 1 · 公共路径：q/kv 投影、滑窗缓存与压缩器（ForwardAttnCXACommon）**
 
 ```mermaid
 flowchart TB
@@ -249,116 +289,131 @@ flowchart TB
 
   h(["h [T,H] (RmsNorm 后)"]):::tensor
 
-  subgraph step1 ["Step 1 · 公共路径：q/kv 投影、滑窗缓存与压缩器（ForwardAttnCXACommon）"]
-    direction TB
-    wqa["ForwardLinear(attnWqA, bf16 不量化)"]:::op
-    qr(["qr [T, qLR] (q_norm 原地, 兼供 Step 2)"]):::tensor
-    wqb["ForwardLinear(mlaQB, w8a8 int8, ColumnParallel)"]:::op
-    qpr(["q (pre-rope) [T, nH, hD]"]):::tensor
-    qrope["XliteOpRopeComplex(每 head 末 rH 维)<br/>★V4.1 无 post-wq_b per-head Q RMSNorm (V4 有)"]:::op
-    qt(["q [T, nH, hD] → Step 3"]):::tensor
+  wqa["ForwardLinear(attnWqA, bf16 不量化)"]:::op
+  qr(["qr [T, qLR] (q_norm 原地, 兼供 Step 2)"]):::tensor
+  wqb["ForwardLinear(mlaQB, w8a8 int8, ColumnParallel)"]:::op
+  qpr(["q (pre-rope) [T, nH, hD]"]):::tensor
+  qrope["XliteOpRopeComplex(每 head 末 rH 维)<br/>★V4.1 无 post-wq_b per-head Q RMSNorm (V4 有)"]:::op
+  qt(["q [T, nH, hD] → Step 3"]):::tensor
 
-    wkv["ForwardLinear(attnWKv, bf16 不量化)"]:::op
-    kvt(["kv [T, hD]"]):::tensor
-    kn["XliteOpRmsNorm(mlaKVNorm, hD 维, in-place)"]:::op
-    kvn(["kv (RmsNorm 后) [T, hD]"]):::tensor
-    krope["XliteOpRopeComplexAndCache<br/>(末 rH 维旋转 + 写 swa_kv, blk=128)"]:::op
-    swa(["swa_kv [16, 128, 1, hD] BF16"]):::tensor
+  wkv["ForwardLinear(attnWKv, bf16 不量化)"]:::op
+  kvt(["kv [T, hD]"]):::tensor
+  kn["XliteOpRmsNorm(mlaKVNorm, hD 维, in-place)"]:::op
+  kvn(["kv (RmsNorm 后) [T, hD]"]):::tensor
+  krope["XliteOpRopeComplexAndCache<br/>(末 rH 维旋转 + 写 swa_kv, blk=128)"]:::op
+  swa(["swa_kv [16, 128, 1, hD] BF16 → Step 3"]):::tensor
 
-    cr{"compR?"}:::dec
-    skipc["跳过压缩器 (L0/1, kvsize=0)"]:::op
-    r1["ratio==1 恒等旁路 (L20..39 源层)<br/>XliteOpMatmul(h, compWKv bf16) → RmsNorm<br/>→ latent [T, hD] BF16<br/>XliteOpRopeComplexAndCache 散写 compress_kv<br/>(存储 blk=128//1, doRotate=false)"]:::op
-    r2["ratio==2 门控池化 (L2..19 源层)<br/>XliteOpMatmul(h, compWKv/compWGate, FP32 ND)<br/>→ compKv/compScore [T, 512] FP32<br/>XliteOpCompressor (无 ape, overlap=0)<br/>softmax 门控池化 + RMSNorm + 末 rH 维 rope<br/>写 compress_kv (blk=64) + state 溢写 (blk=32, FP32)<br/>→ weightedSum [nTotalBlocks, hD] BF16 (pre-rope)"]:::op
-    lat(["latent (pre-rope 压缩输出)<br/>仅 is_kv_source 层非空 → Step 2"]):::tensor
-    ck(["compress_kv (源层写, consumer 别名)"]):::tensor
-    st(["state [64, 32, 1, 2·coff·hD] FP32 (仅 ratio2 源层)"]):::tensor
+  cr{"compR?"}:::dec
+  skipc["跳过压缩器 (L0/1, kvsize=0)"]:::op
+  r1["ratio==1 恒等旁路 (L20..39 源层)<br/>XliteOpMatmul(h, compWKv bf16) → RmsNorm<br/>→ latent [T, hD] BF16<br/>XliteOpRopeComplexAndCache 散写 compress_kv<br/>(存储 blk=128//1, doRotate=false)"]:::op
+  r2["ratio==2 门控池化 (L2..19 源层)<br/>XliteOpMatmul(h, compWKv/compWGate, FP32 ND)<br/>→ compKv/compScore [T, 512] FP32<br/>XliteOpCompressor (无 ape, overlap=0)<br/>softmax 门控池化 + RMSNorm + 末 rH 维 rope<br/>写 compress_kv (blk=64) + state 溢写 (blk=32, FP32)<br/>→ weightedSum [nTotalBlocks, hD] BF16 (pre-rope)"]:::op
+  lat(["latent (pre-rope 压缩输出)<br/>仅 is_kv_source 层非空 → Step 2"]):::tensor
+  ck(["compress_kv (源层写, consumer 别名) → Step 3"]):::tensor
+  st(["state [64, 32, 1, 2·coff·hD] FP32 (仅 ratio2 源层)"]):::tensor
 
-    h --> wqa --> qr --> wqb --> qpr --> qrope --> qt
-    h --> wkv --> kvt --> kn --> kvn --> krope
-    krope -.-> swa
-    h --> cr
-    cr -- "0 (L0/1)" --> skipc
-    skipc -.->|"latent 恒空 (非压缩层不产出)"| lat
-    cr -- "1 (L20 源层)" --> r1 --> lat
-    cr -- "2 (L2/8/14 源层)" --> r2 --> lat
-    r1 -.-> ck
-    r2 -.-> ck
-    r2 -.-> st
-  end
+  h --> wqa --> qr --> wqb --> qpr --> qrope --> qt
+  h --> wkv --> kvt --> kn --> kvn --> krope
+  krope -.-> swa
+  h --> cr
+  cr -- "0 (L0/1)" --> skipc
+  skipc -.->|"latent 恒空 (非压缩层不产出)"| lat
+  cr -- "1 (L20 源层)" --> r1 --> lat
+  cr -- "2 (L2/8/14 源层)" --> r2 --> lat
+  r1 -.-> ck
+  r2 -.-> ck
+  r2 -.-> st
+```
 
-  subgraph step2 ["Step 2 · index-K 写与 TopK 选路（ForwardAttnCXAIndexer, 仅 index_source 8 层）"]
-    direction TB
-    ownk{"is_kv_source?<br/>(L2/8/14/20 own K:<br/>latent 线程入, 写 index-K;<br/>L24/28/32/36 consumer: 跳过写,<br/>别名源层 INDEXER-K 池)"}:::dec
-    kproj["index-K 推导 (替代 V4 idxComp 二级压缩器)<br/>k = RmsNorm(XliteOpMatmul(latent, idxWK [hD, idxHD]),<br/>idxKNorm) → XliteOpRopeComplex<br/>(末 rH 维, 压缩坐标 pos/compR, doRotate=false)<br/>→ XliteOpQuantCacheC8<br/>int8 + fp16 scale 写 indexer_k (+scale 第 6 平面)"]:::op
-    ik(["indexer_k cache (源层写, consumer 池级别名)"]):::tensor
-    iq["ForwardLinear(idxWqB, w8a8 int8)<br/>+ XliteOpRopeComplex(末 rH 维, doRotate=false)<br/>★V4.1 恒 C8: Q 不缩放, 1/√idxHD 折入量化"]:::op
-    iqt(["idxQ [T, idxNH·idxHD]"]):::tensor
-    wp["XliteOpMatmul(h, idxWeightsProj) × _dsaIndexerScale<br/>(= (idxNH·idxHD)^-0.5 = 1/64)"]:::op
-    iw(["idxWeight [T, idxNH] FP32"]):::tensor
-    qc8["XliteOpQuantQC8 (C8 恒走)<br/>idxQ → q8 INT8 (rotateScale 折入)<br/>idxWeight → scaledWeights FP16"]:::op
-    q8t(["q8 [T, idxNH·idxHD] INT8<br/>+ scaledWeights [T, idxNH] FP16"]):::tensor
-    islong{"isLong? (运行时)<br/>本层 indexer_k 块表容量(块数×存储 blk) &gt; indexTopK"}:::dec
-    shortp["返回 nullptr: Step 3 压缩段全量因果参与<br/>并清空跨层 topk carry (防 stale 泄漏给 consumer)"]:::op
-    cand{"candidateMode?<br/>(candidateTopkBlocks&gt;0 时按角色)"}:::dec
-    csrc["mode 1 (L20 source): 块 amax group 池化<br/>(candB=8 一组) + 因果界组 pin<br/>→ top-candK 候选块 ID (写入 cbuf)"]:::op
-    cflt["mode 2 (L24/28/32/36 filter):<br/>读候选块 ID, 非候选块分数置 NEG_HUGE<br/>(高于 FLOAT_MIN pad, 与参考 where 语义一致)"]:::op
-    cbuf(["rt._cxaCandidateBuffer 候选块 ID [candK]<br/>(升序, -1 pad) + candidateRelay [T, 2·candK]<br/>(跨 KV 块接力, 后续 filter 层消费)"]):::tensor
-    msk(["scores (非候选块已屏蔽) fp32 工作区"]):::tensor
-    topk["XliteOpIndexerTopK · int8 分支<br/>scores = ReLU(q8·k8), fp32 工作区<br/>按头 Σ(scaledWeights·scores)<br/>因果界内 top-indexTopK, 输出压缩坐标 (-1 = mask)<br/>★V4.1 写入 persistent _dsaTopkBuffer 并挂<br/>rt.dsaPerLayerTopk 供 consumer 层复用"]:::op
-    tk(["topkIndices [T, indexTopK] INT32 → Step 3<br/>(本层产出或跨层 carry)"]):::tensor
+**Step 2 · index-K 写与 TopK 选路（ForwardAttnCXAIndexer, 仅 index_source 8 层）**
 
-    lat --> ownk
-    ownk -- "是: 写 index-K" --> kproj
-    kproj -.-> ik
-    ownk -- "否 (consumer index_source)" --> topk
-    qr --> iq --> iqt --> qc8
-    h --> wp --> iw --> qc8
-    qc8 --> q8t --> topk
-    ik --> topk
-    qc8 --> cand
-    cand -- "1 (L20)" --> csrc --> cbuf
-    cbuf --> topk
-    cand -- "2 (L24/28/32/36)" --> cflt --> msk --> topk
-    cand -- "0 (V4 / 关闭)" --> topk
-    topk --> islong
-    islong -- "否 (缓存容量 ≤ indexTopK)" --> shortp
-    shortp -.->|"topk = 空 (carry 已清空) → 压缩段全量因果"| seg
-    islong -- "是" --> tk
-  end
+```mermaid
+flowchart TB
+  classDef tensor fill:#dbe9ff,stroke:#3b6ea8,color:#163a5f
+  classDef op     fill:#d6f5e0,stroke:#2e8a4a,color:#155a2e
+  classDef dec    fill:#ffe8a8,stroke:#b8862e,color:#5a3a00
+  classDef comm   fill:#eed6ff,stroke:#7a3a9a,color:#3a1e4a
 
-  subgraph step3 ["Step 3 · 联合 softmax 打分与输出投影"]
-    direction TB
-    seg{"压缩段参与方式?<br/>(角色 + isLong)"}:::dec
-    cxa["XliteOpCXA<br/>SWA 段滑窗 causal mask 与压缩段拼接单行 softmax<br/>(softmaxScale = 1/√hD, attnSink 并入分母)"]:::op
-    flash["XliteOpFlashCXA (长行分发, 运行时)<br/>压缩维按 tile ≤ 8192 切块 + online softmax 合并<br/>(scoreRowWidth &gt; MAX_SOFTMAX_PINGPONG_LEN=10496 时;<br/>ratio=1 长序列必需, V4 不触发)"]:::op
-    o(["o [T, nH, hD]"]):::tensor
-    orope["XliteOpRopeComplex(逆向: 末 rH 维 un-rotate)"]:::op
-    ou(["o (un-rotate 后) [T, nH, hD]"]):::tensor
-    ogrp["View (分组重排)"]:::op
-    ov(["o view [T, oG_loc, nH·hD/oG_loc]"]):::tensor
-    woa["XliteOpMatmul(o, attnWoA, bf16 ND 不量化)"]:::op
-    oa(["oa [T, oG_loc·oLR]"]):::tensor
-    wob["XliteOpMatmul(oa, attnWoB, bf16)<br/>RowParallel → hiddenState [T,H]"]:::op
-    tp{"TP &gt; 1?"}:::dec
-    ar["AllReduceSum (TP 组)"]:::comm
-    hout(["hiddenState (更新) [T,H]"]):::tensor
+  lat(["latent (来自 Step 1, pre-rope)"]):::tensor
+  qr(["qr [T, qLR] (来自 Step 1)"]):::tensor
+  h(["h [T,H] (attention 入口, 同 Step 1 的输入)"]):::tensor
 
-    qt --> seg
-    tk -.->|"index_source 产出或 consumer 复用 carry (ratio&gt;0 非 index_source 层)"| seg
-    swa --> seg
-    ck --> seg
-    seg -- "纯滑窗 (compR=0): kvsize=0" --> cxa
-    seg -- "有 topk: 稀疏 gather (isLong)" --> cxa
-    seg -- "scoreRowWidth &gt; 10496" --> flash --> o
-    cxa --> o --> orope --> ou --> ogrp --> ov --> woa --> oa --> wob --> tp
-    tp -- "TP=1: 跳过" --> hout
-    tp -- "TP &gt; 1 (run.sh: TP=8)" --> ar --> hout
-  end
+  ownk{"is_kv_source?<br/>(L2/8/14/20 own K:<br/>latent 线程入, 写 index-K;<br/>L24/28/32/36 consumer: 跳过写,<br/>别名源层 INDEXER-K 池)"}:::dec
+  kproj["index-K 推导 (替代 V4 idxComp 二级压缩器)<br/>k = RmsNorm(XliteOpMatmul(latent, idxWK [hD, idxHD]),<br/>idxKNorm) → XliteOpRopeComplex<br/>(末 rH 维, 压缩坐标 pos/compR, doRotate=false)<br/>→ XliteOpQuantCacheC8<br/>int8 + fp16 scale 写 indexer_k (+scale 第 6 平面)"]:::op
+  ik(["indexer_k cache (源层写, consumer 池级别名)"]):::tensor
+  iq["ForwardLinear(idxWqB, w8a8 int8)<br/>+ XliteOpRopeComplex(末 rH 维, doRotate=false)<br/>★V4.1 恒 C8: Q 不缩放, 1/√idxHD 折入量化"]:::op
+  iqt(["idxQ [T, idxNH·idxHD]"]):::tensor
+  wp["XliteOpMatmul(h, idxWeightsProj) × _dsaIndexerScale<br/>(= (idxNH·idxHD)^-0.5 = 1/64)"]:::op
+  iw(["idxWeight [T, idxNH] FP32"]):::tensor
+  qc8["XliteOpQuantQC8 (C8 恒走)<br/>idxQ → q8 INT8 (rotateScale 折入)<br/>idxWeight → scaledWeights FP16"]:::op
+  q8t(["q8 [T, idxNH·idxHD] INT8<br/>+ scaledWeights [T, idxNH] FP16"]):::tensor
+  islong{"isLong? (运行时)<br/>本层 indexer_k 块表容量(块数×存储 blk) &gt; indexTopK"}:::dec
+  shortp["返回 nullptr: Step 3 压缩段全量因果参与<br/>并清空跨层 topk carry (防 stale 泄漏给 consumer)"]:::op
+  cand{"candidateMode?<br/>(candidateTopkBlocks&gt;0 时按角色)"}:::dec
+  csrc["mode 1 (L20 source): 块 amax group 池化<br/>(candB=8 一组) + 因果界组 pin<br/>→ top-candK 候选块 ID (写入 cbuf)"]:::op
+  cflt["mode 2 (L24/28/32/36 filter):<br/>读候选块 ID, 非候选块分数置 NEG_HUGE<br/>(高于 FLOAT_MIN pad, 与参考 where 语义一致)"]:::op
+  cbuf(["rt._cxaCandidateBuffer 候选块 ID [candK]<br/>(升序, -1 pad) + candidateRelay [T, 2·candK]<br/>(跨 KV 块接力, 后续 filter 层消费)"]):::tensor
+  msk(["scores (非候选块已屏蔽) fp32 工作区"]):::tensor
+  topk["XliteOpIndexerTopK · int8 分支<br/>scores = ReLU(q8·k8), fp32 工作区<br/>按头 Σ(scaledWeights·scores)<br/>因果界内 top-indexTopK, 输出压缩坐标 (-1 = mask)<br/>★V4.1 写入 persistent _dsaTopkBuffer 并挂<br/>rt.dsaPerLayerTopk 供 consumer 层复用"]:::op
+  tk(["topkIndices [T, indexTopK] INT32 → Step 3<br/>(本层产出或跨层 carry)"]):::tensor
 
-  %% 布局约束: Step1/Step2/Step3 纵向堆叠 (invisible link, 不画箭头)
-  %% 防止 Step1 与 Step2 并排把整图压宽 (HTML 渲染压缩后字体过小)
-  step1 ~~~ step2
-  step2 ~~~ step3
+  lat --> ownk
+  ownk -- "是: 写 index-K" --> kproj
+  kproj -.-> ik
+  ownk -- "否 (consumer index_source)" --> topk
+  qr --> iq --> iqt --> qc8
+  h --> wp --> iw --> qc8
+  qc8 --> q8t --> topk
+  ik --> topk
+  qc8 --> cand
+  cand -- "1 (L20)" --> csrc --> cbuf
+  cbuf --> topk
+  cand -- "2 (L24/28/32/36)" --> cflt --> msk --> topk
+  cand -- "0 (V4 / 关闭)" --> topk
+  topk --> islong
+  islong -- "否 (缓存容量 ≤ indexTopK)" --> shortp
+  islong -- "是" --> tk
+  shortp -.->|"topk = 空: carry 已清空, Step 3 压缩段全量因果"| tk
+```
+
+**Step 3 · 联合 softmax 打分与输出投影（ForwardAttnCXA 尾段）**
+
+```mermaid
+flowchart TB
+  classDef tensor fill:#dbe9ff,stroke:#3b6ea8,color:#163a5f
+  classDef op     fill:#d6f5e0,stroke:#2e8a4a,color:#155a2e
+  classDef dec    fill:#ffe8a8,stroke:#b8862e,color:#5a3a00
+  classDef comm   fill:#eed6ff,stroke:#7a3a9a,color:#3a1e4a
+
+  qt(["q [T, nH, hD] (来自 Step 1)"]):::tensor
+  tk(["topkIndices [T, indexTopK] INT32<br/>(来自 Step 2 或跨层 carry)"]):::tensor
+  swa(["swa_kv [16, 128, 1, hD] (来自 Step 1)"]):::tensor
+  ck(["compress_kv (来自 Step 1, consumer 别名源层)"]):::tensor
+
+  seg{"压缩段参与方式?<br/>(角色 + isLong)"}:::dec
+  cxa["XliteOpCXA<br/>SWA 段滑窗 causal mask 与压缩段拼接单行 softmax<br/>(softmaxScale = 1/√hD, attnSink 并入分母)"]:::op
+  flash["XliteOpFlashCXA (长行分发, 运行时)<br/>压缩维按 tile ≤ 8192 切块 + online softmax 合并<br/>(scoreRowWidth &gt; MAX_SOFTMAX_PINGPONG_LEN=10496 时;<br/>ratio=1 长序列必需, V4 不触发)"]:::op
+  o(["o [T, nH, hD]"]):::tensor
+  orope["XliteOpRopeComplex(逆向: 末 rH 维 un-rotate)"]:::op
+  ou(["o (un-rotate 后) [T, nH, hD]"]):::tensor
+  ogrp["View (分组重排)"]:::op
+  ov(["o view [T, oG_loc, nH·hD/oG_loc]"]):::tensor
+  woa["XliteOpMatmul(o, attnWoA, bf16 ND 不量化)"]:::op
+  oa(["oa [T, oG_loc·oLR]"]):::tensor
+  wob["XliteOpMatmul(oa, attnWoB, bf16)<br/>RowParallel → hiddenState [T,H]"]:::op
+  tp{"TP &gt; 1?"}:::dec
+  ar["AllReduceSum (TP 组)"]:::comm
+  hout(["hiddenState (更新) [T,H]"]):::tensor
+
+  qt --> seg
+  tk -.->|"index_source 产出或 consumer 复用 carry (ratio&gt;0 非 index_source 层)"| seg
+  swa --> seg
+  ck --> seg
+  seg -- "纯滑窗 (compR=0): kvsize=0" --> cxa
+  seg -- "有 topk: 稀疏 gather (isLong)" --> cxa
+  seg -- "scoreRowWidth &gt; 10496" --> flash --> o
+  cxa --> o --> orope --> ou --> ogrp --> ov --> woa --> oa --> wob --> tp
+  tp -- "TP=1: 跳过" --> hout
+  tp -- "TP &gt; 1 (run.sh: TP=8)" --> ar --> hout
 ```
 
 关键点：
