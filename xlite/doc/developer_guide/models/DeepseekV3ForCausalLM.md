@@ -86,16 +86,20 @@ flowchart TB
 
   subgraph loop ["对每层 i = 0 .. nLayers-1（61）· ForwardLayersNaive"]
     direction TB
-    norm["RmsNorm(x, attnNorm[i]) → h<br/>（仅 i==0 实算；i>0 的 h 已由上层 addnext 备好）"]:::op
+    norm["RmsNorm(x, attnNorm[i])<br/>（仅 i==0 实算）"]:::op
+    hnorm(["h [T,H]（工作张量；i>0 由上层 addnext 备好）"]):::tensor
     attn["Attention（§2: MLA）"]:::op
+    hattn(["h（attn 更新）[T,H]"]):::tensor
     addrms["AddAndRmsNorm(h, x, mlpNorm[i])<br/>（残差＋norm）"]:::op
     ffn{"i < nDenseLayers?"}:::dec
     mlp["dense MLP（§3.1）"]:::op
     moe["MoE（§3.2）"]:::op
+    hffn(["h（FFN 更新）[T,H]"]):::tensor
     addnext["AddAndRmsNorm(h, x, attnNorm[i+1])<br/>（残差＋norm，i<60 时）"]:::op
-    norm --> attn --> addrms --> ffn
-    ffn -- "是（i<3，前 3 层）" --> mlp --> addnext
-    ffn -- "否（i>=3，后 58 层）" --> moe --> addnext
+    norm --> hnorm --> attn --> hattn --> addrms --> ffn
+    ffn -- "是（i<3，前 3 层）" --> mlp --> hffn
+    ffn -- "否（i>=3，后 58 层）" --> moe --> hffn
+    hffn --> addnext
   end
 
   finalnorm["AddAndRmsNorm(h, x, norm)<br/>（最终 norm）"]:::op
@@ -106,11 +110,11 @@ flowchart TB
   logits(["logits [B, V]"]):::tensor
 
   in --> embed --> x
-  x --> loop
+  x --> norm
   loop --> finalnorm --> out --> lmhead --> tpv
   tpv -- "TP>1（run.sh: TP=16）" --> ag --> logits
   tpv -- "TP=1: 跳过" --> logits
-  addnext -.->|"下一层"| attn
+  addnext -.->|"下一层"| hnorm
 ```
 
 - `XModel::Forward` → `ForwardEmbedAndLayers` → `ForwardLayersNaive`（`hcMult==0` 恒成立，不画 MHC 分支）。`enableCommOptimize`（token 数 ≥ `commOptimizeLen`，默认 6144，`XLITE_COMM_OPTIMIZE_LEN` 可调）时改走 `ForwardLayersCommOptimize`——层间通信改为 ReduceScatter + AllGather 切片调度，算子序列同构，不另画图。
@@ -253,6 +257,7 @@ flowchart TB
     disp["ForwardMoEDispatch<br/>w8a8 quant-hoist：QuantDyn 前置<br/>→ XliteOpPermutation 收集 INT8 行<br/>仅排本 rank 物理专家段 [start,end)"]:::op
     es(["expertsSorted [P,H]<br/>（w8a8 hoist 时 INT8<br/>＋ expertsScale [P]）"]):::tensor
     ui(["unpIdx [E_phy,M+1] / expertsCounts [E_phy] INT32"]):::tensor
+    wphy(["wPhy / rPhy（EPLB 时物理槽 weights/routing [M,E_phy]，combine 消费）<br/>非 EPLB 时即 gate 输出 w/r [M,E]（DP=1 透传）"]):::tensor
   end
 
   subgraph step2 ["Step 2 · Expert 计算与 Combine（ForwardMoE）"]
@@ -277,6 +282,7 @@ flowchart TB
     semlp["ForwardMLP(moeSEUpGate / moeSEDown, W8A8)<br/>shared expert，withAllReduce=false<br/>输入 View(m) 原地覆写 hiddenState"]:::op
     sh(["shared(x) [m,H]"]):::tensor
     sgm["XliteOpSigmoidGateMul（可选 se gate）"]:::op
+    gated(["sigmoid(se_gate(x))·shared(x) [m,H]"]):::tensor
     add["XliteOpAdd"]:::op
     tp{"TP>1?"}:::dec
     ar["AllReduce / ReduceScatter"]:::comm
@@ -300,13 +306,14 @@ flowchart TB
   dow -- "INT4" --> int4down --> moeout
   moeout --> comb
   ui --> comb
-  disp -- "weights / routing（EPLB 时为 wPhy/rPhy）" --> comb
+  disp -- "weights / routing（EPLB 时为 wPhy/rPhy）" --> wphy
+  wphy --> comb
   comb --> hr
   h --> segate --> logits
   h --> semlp --> sh
   logits --> sgm
   sh --> sgm
-  sgm --> add
+  sgm --> gated --> add
   hr --> add
   add --> tp
   tp -- "TP=1: 跳过" --> hout
