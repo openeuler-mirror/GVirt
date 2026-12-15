@@ -52,7 +52,8 @@ def test_group_matmul_int8(runtime, weight_nz, transpose):
     k = IN_DIM if not transpose else OUT_DIM
     dtype = torch.int8
     x = torch.randn(M, k, dtype=dtype)
-    weights = []
+    weights = []  # kernel input: NZ-tagged NPU tensors when weight_nz
+    weights_nd = []  # reference input: the untouched ND originals (never NZ-cast)
     deq_scales = []
     deq_scales_fixpipe = []
     # all experts share the environment, so probe the tag once per case
@@ -63,6 +64,7 @@ def test_group_matmul_int8(runtime, weight_nz, transpose):
             weight = torch.randn(k, n, dtype=dtype)
         else:
             weight = torch.randn(n, k, dtype=dtype)
+        weights_nd.append(weight)
 
         if weight_nz:
             if nz_tag_ok:
@@ -87,17 +89,19 @@ def test_group_matmul_int8(runtime, weight_nz, transpose):
     if weight_nz and not nz_tag_ok:
         pytest.skip("FRACTAL_NZ weight cast unavailable")
 
-    # standard
+    # standard. The reference always uses the untouched ND originals: .t() on the
+    # NZ-tagged kernel input would leave a non-contiguous FRACTAL_NZ view whose
+    # .to("cpu") format round-trip the aclnn cast path rejects.
     start = 0
     results = []
     for i in range(GROUP_NUM):
         end = start + counts_cpu[i]
         x_slice = x[start:end, :].to("cpu")  # (count, k), int8
-        weight = weights[i]  # int8
+        weight = weights_nd[i]  # int8, plain ND on NPU (DeviceContext defaults randn to npu)
         if transpose:
             weight_t = weight.to("cpu")  # (k, n)
         else:
-            weight_t = weight.t().to("cpu")  # (k, n)
+            weight_t = weight.t().to("cpu")  # (k, n); ND view, no NZ tag -> no format round-trip
 
         result_int32 = torch.matmul(x_slice.to(torch.int32), weight_t.to(torch.int32))  # (count, n), int32
         if len(deq_scales) == GROUP_NUM:
