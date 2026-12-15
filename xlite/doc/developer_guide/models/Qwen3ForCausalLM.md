@@ -27,6 +27,7 @@ Qwen3 系列（`model_type=qwen3` / `qwen3_moe`）在 xlite C++ 侧的前向流�
 |------|------|--------------------------|--------------------------------|
 | `T` | currTokens（当前步实际 token 数，运行时定，`T` ≤ `M`） | 运行时 | 运行时 |
 | `M` | maxTokensDp：每步当前 token 数（DP>1 且 MoE 时为 DP pad 后行数），上界 = `max_num_batched_tokens` = `max_seq_len·max_batch_size` | ≤1024 | ≤65536 |
+| `mAllDp` | M·dpSize（DP AllGather 后的全量 token，仅 MoE DP>1 分支出现） | —（无 MoE） | 运行时（DP=1 时 = M） |
 | `H` | hiddenSize（`dim`） | 5120 | 2048 |
 | `nH` | nHeads / tp | 8 | 4 |
 | `kvH` | nKvHeads / tp（GQA，≥1，不足复制） | 1 | 1 |
@@ -74,8 +75,10 @@ flowchart TB
   subgraph loop ["loop · 对每层 i = 0 .. nLayers-1"]
     direction TB
     first{"i == 0?"}:::dec
-    norm0["XliteOpRmsNorm(x, attnNorm[0]) → h<br/>首层归一化残差基准"]:::op
+    norm0["XliteOpRmsNorm(x, attnNorm[0])<br/>首层归一化残差基准"]:::op
+    hN(["h [T, H]（attnNorm 归一化后，attn 输入）"]):::tensor
     attn["ForwardAttnMHA（见 §2: GQA MHA）"]:::op
+    hO(["h [T, H]（attention 输出，原地写回）"]):::tensor
     addrms["XliteOpAddAndRmsNorm<br/>(h, x, mlpNorm[i])<br/>残差回收 + 归一化"]:::op
     ffn{"layer < nDenseLayers?"}:::dec
     mlp["ForwardMLP（见 §3.1）"]:::op
@@ -85,9 +88,9 @@ flowchart TB
     nxt{"i < nLayers-1?"}:::dec
     addnext["XliteOpAddAndRmsNorm<br/>(h, x, attnNorm[i+1])"]:::op
 
-    first -- "是" --> norm0 --> attn
-    first -- "否（h 已由上轮末尾备好）" --> attn
-    attn --> addrms --> ffn
+    first -- "是" --> norm0 --> hN
+    first -- "否（h 已由上轮末尾备好）" --> hN
+    hN --> attn --> hO --> addrms --> ffn
     ffn -- "是（dense: nDenseLayers=nLayers）" --> mlp
     ffn -- "否（moe: nDenseLayers=0）" --> moe
     mlp --> ds
@@ -101,6 +104,7 @@ flowchart TB
   out(["output [T,H]"]):::tensor
   ldec{"B < M?"}:::dec
   gather["XliteOpEmbed(indices, output)<br/>按 indices 取 B 个采样行"]:::op
+  hB(["hiddenState（采样行）[B, H]"]):::tensor
   head["XliteOpMatmul(·, head)<br/>lm_head（V 按 TP 切分）"]:::op
   lloc(["logits_local [B, V/tp]"]):::tensor
   ltp{"TP>1?"}:::dec
@@ -110,12 +114,12 @@ flowchart TB
   in --> embed --> x --> loop
   loop -- "否（末层，出循环）" --> finalnorm --> out
   out --> ldec
-  ldec -- "是" --> gather --> head
+  ldec -- "是" --> gather --> hB --> head
   ldec -- "否（每序列单 token）" --> head
   head --> lloc --> ltp
   ltp -- "TP=1: 跳过" --> logits
   ltp -- "TP>1" --> ag --> logits
-  addnext -.->|"下一层 h"| attn
+  addnext -.->|"下一层 h（原地续写）"| hN
 ```
 
 **关键点**：
@@ -144,6 +148,7 @@ flowchart TB
   proj["ForwardLinear(mhaQKV)（BF16）"]:::op
   qkv(["qkv [T, qkvD]"]):::tensor
   qknorm["XliteOpQkRmsNorm<br/>q/k 各按 hD RMSNorm<br/>（标准 x·w 式，原地）"]:::op
+  qkvn(["qkv [T, qkvD]（q/k 已归一化，原地改写）"]):::tensor
   rope["XliteOpRopeCache<br/>全维 NeoX RoPE（rH=hD）<br/>VL 变体: M-RoPE 3D 位置 t/h/w<br/>（mropeSection 分段；text 无则等价 1D）"]:::op
   kcache(["kCache / vCache [blkN, blk, kvH, hD]"]):::tensor
   tiledec{"maxNumBlocks·blk ≤ tile?"}:::dec
@@ -155,7 +160,7 @@ flowchart TB
   ar["AllReduce（默认）<br/>ReduceScatter（enableCommOptimize）"]:::comm
   hout(["hiddenState（更新）[T,H]"]):::tensor
 
-  h --> proj --> qkv --> qknorm --> rope --> tiledec
+  h --> proj --> qkv --> qknorm --> qkvn --> rope --> tiledec
   tiledec -- "是（缓存 KV 短）" --> attnop
   tiledec -- "否（长序列）" --> flash
   kcache --> attnop
@@ -241,11 +246,12 @@ flowchart TB
   h(["hiddenState [T,H]<br/>（View 到 [M,H]）"]):::tensor
 
   subgraph sgate ["Gate · softmax 打分 + 选路（BF16 权重）"]
-    gmm["XliteOpMatmul(x, moeGate)<br/>→ scores [M,E]"]:::op
+    gmm["XliteOpMatmul(x, moeGate)"]:::op
+    sc(["scores [M,E]"]):::tensor
     topk["XliteOpSoftmaxTopK<br/>top-nA + normTopK 归一化"]:::op
     w(["weights [M,E]"]):::tensor
     r(["routing [M,E] BIT1"]):::tensor
-    gmm --> topk --> w
+    gmm --> sc --> topk --> w
     topk --> r
   end
 
@@ -255,6 +261,7 @@ flowchart TB
     qd["XliteOpQuantDyn → xInt8 [M,H]<br/>+ scale [M] FP32<br/>per-token 量化前置到<br/>permutation 前"]:::op
     dpdec{"DP>1?"}:::dec
     ag["XliteOpConcat → AllGather(DP)<br/>→ XliteOpSplit<br/>（hoist 时载荷 INT8+scale，字节减半）"]:::comm
+    dpag(["输入/权重/路由（全 DP 还原）<br/>[mAllDp, H] / [mAllDp, E] ×2<br/>（hoist: 输入段 INT8 + scale [mAllDp]）"]):::tensor
     a2a["ForwardMoEDispatchAllToAll<br/>DP=1: 全域 Permutation<br/>DP>1: Permutation → AllGather(EP 计数)<br/>→ AlltoAllV → ReorderMoE · 无 hoist<br/>combine 侧对偶: ReorderMoE → AlltoAllV<br/>→ Unpermutation · 末尾无 TP AllReduce"]:::op
     perm["XliteOpPermutation<br/>按 routing 收集本 rank<br/>专家段 [start,end) 行<br/>（hoist: 收集 INT8 行，<br/>scale 搭带散射到专家槽）"]:::op
     es(["expertsSorted [P,H]<br/>hoist: INT8；否则 BF16"]):::tensor
@@ -295,7 +302,7 @@ flowchart TB
   hoistdec -- "是" --> qd
   hoistdec -- "否（BF16 / 显式禁用）" --> dpdec
   qd --> dpdec
-  dpdec -- "是" --> ag --> perm
+  dpdec -- "是" --> ag --> dpag --> perm
   dpdec -- "否" --> perm
   perm --> es
   perm -- "hoist 时" --> ess
