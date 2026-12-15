@@ -115,7 +115,10 @@ flowchart TB
 
   subgraph loop ["loop · ForwardLayersNaive · 对每层 i = 0..nLayers-1 (nLayers=78)"]
     direction TB
-    h(["h [T,H]  (工作张量, 循环中原地改写)"]):::tensor
+    hn(["h (attn 输入) [T,H]<br/>(i==0 由 norm0 产出, i&gt;0 由上轮 addnext 备好)"]):::tensor
+  ha(["h (attn 输出) [T,H]"]):::tensor
+  hNF(["h (FFN 输入, mlpNorm 归一化后) [T,H]"]):::tensor
+  hFF(["h (FFN 输出) [T,H]"]):::tensor
     norm0["XliteOpRmsNorm(x, attnNorm[0])"]:::op
     attn["§2 Attention: ForwardAttnMLAV2<br/>(单一层型: MLA + DSA indexer<br/>全层同构)"]:::op
     addrms["XliteOpAddAndRmsNorm(h+x, mlpNorm[i])"]:::op
@@ -134,12 +137,12 @@ flowchart TB
   logits(["logits [B, V]"]):::tensor
 
   in --> embed --> x --> norm0
-  norm0 -- "仅 i==0: 产出 h" --> h
-  h --> attn --> h
-  h --> addrms --> h
-  h --> ffn --> h
-  h -- "i < nLayers-1" --> addnext
-  addnext -.->|"下一层 h"| h
+  norm0 -- "仅 i==0: 产出 h" --> hn
+  hn --> attn --> ha
+  ha --> addrms --> hNF
+  hNF --> ffn --> hFF
+  hFF -- "i < nLayers-1" --> addnext
+  addnext -.->|"下一层 h (原地续写)"| hn
   loop -- "循环结束 (末层: i = nLayers-1)" --> finalnorm --> out --> selrows
   selrows -- "是 (prefill / DP pad)" --> embedsel
   embedsel --> hsel

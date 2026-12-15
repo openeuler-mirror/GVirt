@@ -100,11 +100,14 @@ flowchart TB
   subgraph loop ["loop · 对每层 i = 0 .. nLayers-1（ForwardLayersNaive，单流）"]
     direction TB
     first{"i == 0?"}:::dec
-    norm0["RmsNorm(x, attnNorm[0]) → h"]:::op
+    norm0["RmsNorm(x, attnNorm[0])"]:::op
     ltype{"layerTypes[i]?<br/>(i+1) % 4 == 0"}:::dec
     attnGdn["ForwardAttnLinear<br/>GDN 线性注意力（§2.1）"]:::op
     attnMha["ForwardAttnMHA<br/>标准 GQA（§2.2）"]:::op
+    hAttn(["h [T,H]（attnNorm[0] 归一化后，attn 输入）"]):::tensor
     hout(["h [T,H]（注意力层输出, 原地更新）"]):::tensor
+    hNF(["h [T,H]（FFN 输入，mlpNorm 归一化后）"]):::tensor
+    hFF(["h [T,H]（FFN 输出）"]):::tensor
     addrms["AddAndRmsNorm(h, x, mlpNorm[i])"]:::op
     ffn{"layer < nDenseLayers?"}:::dec
     mlp["ForwardMLP（§3.1）"]:::op
@@ -114,19 +117,20 @@ flowchart TB
 
     first -- "是" --> norm0
     first -- "否（h 已由上轮备好）" --> ltype
-    norm0 --> ltype
+    norm0 --> hAttn --> ltype
     ltype -- "否 → LINEAR（3/4 层）" --> attnGdn
     ltype -- "是 → FULL（1/4 层）" --> attnMha
     attnGdn --> hout
     attnMha --> hout
     hout --> addrms
-    addrms --> ffn
+    addrms --> hNF --> ffn
     ffn -- "是（dense 变体：nDenseLayers=nLayers）" --> mlp
     ffn -- "否（MoE 变体：nDenseLayers=0）" --> moe
-    mlp --> nxt
-    moe --> nxt
+    mlp --> hFF
+    moe --> hFF
+    hFF --> nxt
     nxt -- "是" --> addnext
-    addnext -.->|"下一层"| ltype
+    addnext -.->|"下一层 h（原地续写）"| hAttn
   end
 
   finalnorm["AddAndRmsNorm(x, norm)"]:::op

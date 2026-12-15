@@ -79,6 +79,8 @@ flowchart TB
     hN(["h [T, H]（attnNorm 归一化后，attn 输入）"]):::tensor
     attn["ForwardAttnMHA（见 §2: GQA MHA）"]:::op
     hO(["h [T, H]（attention 输出，原地写回）"]):::tensor
+  hNF(["h [T, H]（FFN 输入，mlpNorm 归一化后）"]):::tensor
+  hFF(["h [T, H]（FFN 输出）"]):::tensor
     addrms["XliteOpAddAndRmsNorm<br/>(h, x, mlpNorm[i])<br/>残差回收 + 归一化"]:::op
     ffn{"layer < nDenseLayers?"}:::dec
     mlp["ForwardMLP（见 §3.1）"]:::op
@@ -90,11 +92,12 @@ flowchart TB
 
     first -- "是" --> norm0 --> hN
     first -- "否（h 已由上轮末尾备好）" --> hN
-    hN --> attn --> hO --> addrms --> ffn
+    hN --> attn --> hO --> addrms --> hNF --> ffn
     ffn -- "是（dense: nDenseLayers=nLayers）" --> mlp
     ffn -- "否（moe: nDenseLayers=0）" --> moe
-    mlp --> ds
-    moe --> ds
+    mlp --> hFF
+    moe --> hFF
+    hFF --> ds
     ds -- "是（仅 Qwen3-VL）" --> dsadd --> nxt
     ds -- "否（text: deepstackNumLevel=0）" --> nxt
     nxt -- "是" --> addnext

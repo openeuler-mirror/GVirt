@@ -94,9 +94,10 @@ flowchart TB
     ffn{"i < nDenseLayers?"}:::dec
     mlp["dense MLP（§3.1）"]:::op
     moe["MoE（§3.2）"]:::op
-    hffn(["h（FFN 更新）[T,H]"]):::tensor
+    hNF(["h（FFN 输入，mlpNorm 归一化后）[T,H]"]):::tensor
+  hffn(["h（FFN 更新）[T,H]"]):::tensor
     addnext["AddAndRmsNorm(h, x, attnNorm[i+1])<br/>（残差＋norm，i<60 时）"]:::op
-    norm --> hnorm --> attn --> hattn --> addrms --> ffn
+    norm --> hnorm --> attn --> hattn --> addrms --> hNF --> ffn
     ffn -- "是（i<3，前 3 层）" --> mlp --> hffn
     ffn -- "否（i>=3，后 58 层）" --> moe --> hffn
     hffn --> addnext

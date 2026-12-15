@@ -90,6 +90,7 @@ flowchart TB
     ha(["h (attn 输出) [T,H]"]):::tensor
     add1["AddAndRmsNorm(h, x, mlpNorm[i])<br/>(残差 + RMSNorm)"]:::op
     hf(["h (残差+RMSNorm 后, FFN 输入) [T,H]"]):::tensor
+    hFF(["h (FFN 输出) [T,H]"]):::tensor
     ffn["§3: MoE"]:::op
     nxt{"i < nLayers-1?"}:::dec
     addnext["AddAndRmsNorm(h, x, attnNorm[i+1])<br/>(残差 + RMSNorm, 为下一层备 h)"]:::op
@@ -97,7 +98,7 @@ flowchart TB
     first -- "是" --> norm0 --> hn
     first -- "否 (h 已备好)" --> attn
     hn --> attn
-    attn --> ha --> add1 --> hf --> ffn --> nxt
+    attn --> ha --> add1 --> hf --> ffn --> hFF --> nxt
     nxt -- "是" --> addnext
     nxt -- "否" --> done
     addnext -.->|"下一层: h 原地备好"| hn
