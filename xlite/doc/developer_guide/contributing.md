@@ -83,11 +83,13 @@ XLITE_DEBUG_ON=all cmake -B build && cmake --build build -j "${MAX_JOBS:-128}"
 
 ## 内核单元测试（pytest 稳定集）
 
-`tests/kernels/` 中以 `test_*.py` 命名的文件由 pytest 收集，构成"稳定集"；其余为旧式循环脚本（`python tests/kernels/<op>.py` 直接运行），按文件逐个迁移。进入稳定集的标准：单卡可跑、随机输入有种子（失败可复现）、且在 CI 容器上连续多次运行（建议 5 次浸泡）零失败。分布式（torchrun 多卡）用例与存在误报/已知失败的用例不进稳定集，迁移后以 `multi_npu` / `flaky` / `broken` 标记排除在默认运行之外；单卡但运行时间很长的用例以 `slow` 标记排除，显式用 `pytest -m slow` 运行。
+`tests/kernels/` 中以 `test_*.py` 命名的文件由 pytest 收集，构成"稳定集"；其余为旧式循环脚本（`python tests/kernels/<op>.py` 直接运行），按文件逐个迁移。进入稳定集的标准：单卡可跑、随机输入有种子（失败可复现）、且在 CI 容器上连续多次运行（建议 5 次浸泡）零失败。分布式（多卡）用例与存在误报/已知失败的用例不进稳定集，迁移后以 `multi_npu` / `flaky` / `broken` 标记排除在默认运行之外；单卡但运行时间很长的用例以 `slow` 标记排除，显式用 `pytest -m slow` 运行。
 
 ```bash
 pytest tests/kernels                 # 运行稳定集（默认排除上述三类标记；卡选择同 run.sh，用 ASCEND_RT_VISIBLE_DEVICES）
 pytest tests/kernels -m broken       # 选择性运行被标记的用例（显式 -m 覆盖默认过滤）
+pytest tests/kernels -m multi_npu    # 多卡用例：测试体经 tests/kernels/distributed.run_ranks 自行按 rank 起子进程，无需 torchrun
+XLITE_TEST_WORLD_SIZE=4 pytest tests/kernels -m multi_npu   # 以 4 卡布局运行（默认 2 卡；可见卡不足时用例自动 skip）
 for i in $(seq 5); do pytest tests/kernels || break; done   # 迁移入集前的浸泡验证
 ```
 
@@ -98,7 +100,7 @@ pytest tests/kernels -n auto                  # 每张可见 NPU 启动一个 wo
 ASCEND_RT_VISIBLE_DEVICES=0,1 pytest tests/kernels -n 2   # 也可显式指定卡和 worker 数
 ```
 
-`-n auto` 按可见 NPU 数而不是 CPU 数确定并行度；显式 `-n N` 时 `N` 不能超过可见 NPU 数，避免多个 worker 争用同一张卡。多卡并行只改变单卡用例的调度方式，不替代标记为 `multi_npu` 的 torchrun 用例。不传 `-n` 时仍保持原来的单进程、单卡运行方式。
+`-n auto` 按可见 NPU 数而不是 CPU 数确定并行度；显式 `-n N` 时 `N` 不能超过可见 NPU 数，避免多个 worker 争用同一张卡。多卡并行只改变单卡用例的调度方式，不替代标记为 `multi_npu` 的多卡用例。不传 `-n` 时仍保持原来的单进程、单卡运行方式。
 
 xdist 默认会重启崩溃的 worker，而重生 worker 的编号会超出初始设备列表；调试此类故障时可附加 `--max-worker-restart 0`，避免重生级联。`XLITE_SAVE_CASE` 在并行运行时会自动在输出路径后追加 `.<worker-id>`（例如 `.gw0`），避免多个 worker 交错写入同一个 dump 文件。
 
@@ -109,6 +111,8 @@ xdist 默认会重启崩溃的 worker，而重生 worker 的编号会超出初�
 3. 循环枚举改为 `@pytest.mark.parametrize`（生成可读 id）；比较失败直接抛出，不再 `try/except` 吞掉；
 4. 保留 `if __name__ == "__main__": raise SystemExit(pytest.main([__file__, "-q"]))` 尾部，直接执行（`python tests/kernels/test_op.py`）与 `tests/performance/perf_xlite_ops.py` 的 msprof 包装仍可用；
 5. 浸泡验证通过后，更新 docs/注释中的旧路径引用再提交。
+
+多卡用例迁移（`op.py` -> `test_op.py`，标记 `@pytest.mark.multi_npu`）：把循环体收进模块级 worker `_worker(rank, world_size, ...)`，用 `tests/kernels/distributed.hccl_context(rank)` 包裹（负责 `set_device`/`init_process_group`/`destroy_process_group`），测试体仅调用 `tests/kernels/distributed.run_ranks(_worker, distributed_world_size, ...)`；尾部入口须带 `-m multi_npu` 覆盖默认过滤（`pytest.main([__file__, "-q", "-m", "multi_npu"])`），否则 `python tests/kernels/test_op.py` 直接执行会跑 0 用例。`distributed_world_size` fixture 返回卡数（默认 2，`XLITE_TEST_WORLD_SIZE` 覆盖，卡不足自动 skip）。worker 在子进程运行，需显式 `device="npu"`（或 `.npu()`）。
 
 ## 功能验证
 

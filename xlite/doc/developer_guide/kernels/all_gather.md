@@ -6,7 +6,7 @@ AllGather 集合通信算子:每个 rank 持有形状相同的输入张量,通�
 
 ## 输入输出参数
 
-Python 侧调用:`all_gather(rt, z, x, comm_type)`(`tests/kernels/all_gather.py` 中 `all_gather(rt, z, x, comm_type)` 调用),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllGather`。
+Python 侧调用:`all_gather(rt, z, x, comm_type)`(`tests/kernels/test_all_gather.py` 中 `all_gather(rt, z, x, comm_type)` 调用),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllGather`。
 
 kernel 签名(`csrc/kernels/all_gather.cpp` 的 `allgather_##dtype` 入口,由宏 `ALLGATHER_FUNC_DEFINE` 定义):
 
@@ -27,7 +27,7 @@ allgather_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768),host 侧按 `MAX_TOTAL_COPY_SIZE / corePerRank` 向下调整(`csrc/op.cpp` 的 `XliteOpAllGather` 中 `copySize` 调整段) |
 | fetchOffset | 标量 | - | bool | 为 true 时 kernel 先把自己的 input/output 相对 `ipcXTensorMems` 的偏移发布到 IPC 内存再互相同步;host 侧在 DP 域或上层显式要求时置 true(`csrc/op.cpp` 的 `XliteOpAllGather` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试中的 shape 约定(`tests/kernels/all_gather.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):输入 `[dim1, dim2]`(如 `[1,1]`、`[1,37]`、`[512,7168]`,含非 32B 对齐的 37),输出 `[dim1*world_size, dim2]`,`count = dim1*dim2`,按行展开后逐 rank 拼接。
+测试中的 shape 约定(`tests/kernels/test_all_gather.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):输入 `[dim1, dim2]`(如 `[1,1]`、`[1,37]`、`[512,7168]`,含非 32B 对齐的 37),输出 `[dim1*world_size, dim2]`,`count = dim1*dim2`,按行展开后逐 rank 拼接。
 
 ## 支持的数据类型
 

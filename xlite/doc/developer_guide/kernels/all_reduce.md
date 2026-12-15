@@ -6,7 +6,7 @@ AllReduce(SUM)集合通信算子:所有 rank 各持有一份同形状输入,通�
 
 ## 输入输出参数
 
-Python 侧调用:`all_reduce(rt, z, x, comm_type, copy_size=...)`(`tests/kernels/all_reduce.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllReduceSum`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
+Python 侧调用:`all_reduce(rt, z, x, comm_type, copy_size=...)`(`tests/kernels/test_all_reduce.py`;`copy_size` 关键字默认 32768,小值用于 stress 用例中确定性地模拟被抢占的慢设备),host 侧 launch 见 `csrc/op.cpp` 的 `XliteOpAllReduceSum`(末位 `copySize` 形参由 Python `copy_size` 透传,缺省 `COPY_SIZE`)。
 
 kernel 签名(`csrc/kernels/all_reduce.cpp` 的 `allreduce_##dtype` 入口,由宏 `ALLREDUCE_FUNC_DEFINE` 定义):
 
@@ -27,7 +27,7 @@ allreduce_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
+测试 shape 约定(`tests/kernels/test_all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 

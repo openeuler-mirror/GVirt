@@ -8,17 +8,10 @@
 # ===============================================================================
 """Shared fixtures for the pytest kernel suite.
 
-Migration into the suite is opt-in by filename: pytest collects only
-``test_*.py``, so the remaining legacy loop-based scripts (the multi-NPU
-torchrun cases) are never imported (their module-level code would run
-kernels at collection time) and keep working via
-``python tests/kernels/<script>.py``. A file joins the default run (the
-"stable gate") only after it passes repeatedly on the CI container; see
-doc/developer_guide/contributing.md for the migration recipe and the
-flaky/broken/multi_npu/slow opt-in markers.
-
-Device selection follows ASCEND_RT_VISIBLE_DEVICES: fixtures use device 0,
-the first *visible* NPU. With pytest-xdist, every worker is restricted to a
+pytest collects only ``test_*.py`` (the stable gate); the leftover
+``glm5_native_handoff.py`` still runs via python directly. Multi-NPU cases
+re-run their worker through ``tests.kernels.distributed.run_ranks`` and are
+run with ``pytest tests/kernels -m multi_npu``. Fixtures use the first visible NPU. With pytest-xdist, every worker is restricted to a
 different visible NPU and continues to address it as logical device 0.
 """
 
@@ -138,6 +131,18 @@ def runtime_large(npu_session):
     from xlite._C import Runtime
 
     return Runtime(0, size=int(os.environ.get("XLITE_TEST_RUNTIME_LARGE_MB", "3000")))
+
+
+@pytest.fixture(scope="session")
+def distributed_world_size(npu_session):
+    """Rank count for ``multi_npu`` tests (default 2, XLITE_TEST_WORLD_SIZE override); skips if too few NPUs."""
+    world = int(os.environ.get("XLITE_TEST_WORLD_SIZE", "2"))
+    visible = int(torch.npu.device_count())
+    if world < 2:
+        pytest.skip("multi-NPU test needs at least 2 ranks")
+    if world > visible:
+        pytest.skip(f"multi-NPU test needs {world} visible NPUs, found {visible}")
+    return world
 
 
 @pytest.fixture(autouse=True)

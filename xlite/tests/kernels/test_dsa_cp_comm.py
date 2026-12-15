@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
-"""Check the collective boundaries removed from DSA-CP prefill.
+"""Check the collective boundaries removed from DSA-CP prefill."""
 
-torchrun --nproc_per_node=2 tests/kernels/dsa_cp_comm.py
+import sys
 
-Uses real xlite collectives, full W^O projection and residual/Norm kernels.
-This tests the boundary equivalence, not the complete model forward.
-"""
-
-import os
-
+import pytest
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 import torch_npu  # noqa: F401
 
+from tests.kernels.distributed import hccl_context, run_ranks
 from xlite._C import Runtime, add_and_rmsnorm, all_gather, matmul, reduce_scatter, rmsnorm
 
 
-def run_case(rt, rank, tp, tokens, dtype):
+def _run_case(rt, rank, tp, tokens, dtype):
     hidden, head_width = 128, 256
     local_token_capacity = (tokens + tp - 1) // tp
     rank_offset = rank * local_token_capacity
@@ -32,13 +29,13 @@ def run_case(rt, rank, tp, tokens, dtype):
     local_norm = torch.empty_like(local_residual)
     full_norm = torch.zeros_like(residual)
 
-    # First layer: local Norm must equal full Norm followed by token selection.
+    # local Norm == full Norm shard.
     torch.npu.synchronize()
     rmsnorm(rt, residual[:tokens], norm_weight, full_norm[:tokens], 1e-5)
     rmsnorm(rt, local_residual, norm_weight, local_norm, 1e-5)
     torch.testing.assert_close(local_norm, full_norm[rank_offset : rank_offset + local_token_capacity], rtol=0, atol=0)
 
-    # Later layers: AllGather followed by taking the original shard is identity.
+    # AllGather then take the original shard == identity.
     gathered = torch.empty_like(residual)
     torch.npu.synchronize()
     all_gather(rt, gathered, local_norm)
@@ -48,7 +45,7 @@ def run_case(rt, rank, tp, tokens, dtype):
     weight = (torch.randn(hidden, head_width, dtype=dtype) * 0.1).npu()
     old_global = torch.zeros_like(residual)
     old_local = old_global[rank_offset : rank_offset + local_token_capacity]
-    # A poisoned buffer catches skipped writes and uncleared padding.
+    # NaN buffer catches skipped writes and uncleared padding.
     direct = torch.full_like(local_residual, float("nan"))
     direct[shard_len:] = 0
     torch.npu.synchronize()
@@ -58,10 +55,10 @@ def run_case(rt, rank, tp, tokens, dtype):
     reduce_scatter(rt, old_local, old_global)
     torch.testing.assert_close(direct, old_local, rtol=0, atol=0)
     if shard_len:
-        expected = torch.nn.functional.linear(attention[:shard_len].float(), weight.float())
+        expected = F.linear(attention[:shard_len].float(), weight.float())
         torch.testing.assert_close(direct[:shard_len].float(), expected, rtol=0.02, atol=0.002)
 
-    # The next residual/Norm must see the same token ordering and padding.
+    # Next residual/Norm must see the same token ordering and padding.
     old_residual = local_residual.clone()
     new_residual = local_residual.clone()
     torch.npu.synchronize()
@@ -69,26 +66,22 @@ def run_case(rt, rank, tp, tokens, dtype):
     add_and_rmsnorm(rt, direct, new_residual, norm_weight, direct, 1e-5)
     torch.testing.assert_close(new_residual, old_residual, rtol=0, atol=0)
     torch.testing.assert_close(direct, old_local, rtol=0, atol=0)
-    if rank == 0:
-        print(f"PASS tokens={tokens} TP={tp} dtype={dtype}", flush=True)
 
 
-def main():
-    rank = int(os.environ["RANK"])
-    local_rank = int(os.environ["LOCAL_RANK"])
-    tp = int(os.environ["WORLD_SIZE"])
-    torch.npu.set_device(local_rank)
-    dist.init_process_group("hccl")
-    try:
-        rt = Runtime(local_rank, size=512, rank=rank, tp_size=tp, dp_size=1)
-        for dtype in (torch.bfloat16, torch.float16):
-            for tokens in sorted({1, tp - 1, tp, tp + 1, 2 * tp + 3, 65}):
-                if tokens > 0:
-                    run_case(rt, rank, tp, tokens, dtype)
+def _worker(rank, world_size, dtype):
+    with hccl_context(rank):
+        rt = Runtime(rank, size=512, rank=rank, tp_size=world_size, dp_size=1)
+        for tokens in sorted({1, world_size - 1, world_size, world_size + 1, 2 * world_size + 3, 65}):
+            if tokens > 0:
+                _run_case(rt, rank, world_size, tokens, dtype)
         dist.barrier()
-    finally:
-        dist.destroy_process_group()
+
+
+@pytest.mark.multi_npu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_dsa_cp_comm(distributed_world_size, dtype):
+    run_ranks(_worker, distributed_world_size, dtype)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", "-m", "multi_npu", *sys.argv[1:]]))
