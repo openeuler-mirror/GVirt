@@ -354,6 +354,11 @@ flowchart TB
     tp -- "TP=1: 跳过" --> hout
     tp -- "TP &gt; 1 (run.sh: TP=8)" --> ar --> hout
   end
+
+  %% 布局约束: Step1/Step2/Step3 纵向堆叠 (invisible link, 不画箭头)
+  %% 防止 Step1 与 Step2 并排把整图压宽 (HTML 渲染压缩后字体过小)
+  step1 ~~~ step2
+  step2 ~~~ step3
 ```
 
 关键点：
