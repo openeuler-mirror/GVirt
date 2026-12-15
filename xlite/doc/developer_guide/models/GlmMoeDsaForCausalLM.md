@@ -85,12 +85,14 @@ SFA-C8 全层开启。
 | MLA attention 输出 `oD`（§2 `attnout`） | attention 输出 | 64·256 = **16384** |
 | Indexer 融合 wk `idxHD+idxNH`（§2 `kw`） | wk 与 weights_proj 融合 | 128+32 = **160** |
 | Indexer q 投影 `idxNH·idxHD`（§2 `qPtr`） | index query 投影 | 32·128 = **4096** |
+| Indexer LI-C8 量化 q `idxNH·idxHD` + `idxNH`（§2 `qInt8`/`scaledWeights`） | INT8 量化 q 与 deq scale 折叠后的头权重（TopK 消费，另有中间量 `qScale`） | [T, **4096**] + [T, **32**] |
 | dense MLP `h13 [T, 2·dInt]` / `h2 [T, dInt]`（§3.1） | gate+up 拼接 / 中间激活 | [T, **24576**] / [T, **12288**] |
 | MoE gate `weights` / `routing [M,E]`（§3.2） | token×专家打分 | [1024, **256**] |
 | MoE expert `h13 [P, 2·IS]` / `h2 [P,IS]` / `out [P,H]`（§3.2） | gate+up 拼接 / 中间激活 / expert 输出 | [M·8, **4096**] / [M·8, **2048**] / [M·8, **6144**] |
 | shared expert `h13 [T, 2·sharedIS]`（§3.2） | gate+up 拼接 | [T, **4096**] |
 | MLA paged latent cache `[blkN, blk, 1, kvLR]`（§2 kCache，同层另有 peCache `[blkN, blk, 1, rH]` 与 indexKCache `[blkN, blk, 1, idxHD]`） | blkN = `max_seq_len/blk · max_batch` | [**16**, 64, 1, 512] / [16, 64, 1, 64] / [16, 64, 1, 128] |
 | dense-gather 稀疏 KV `kDense [T, indexTopK, kvLR]` / `peDense [T, indexTopK, rH]`（§2） | 按 topk 收集的连续 cache | [T, 2048, 512] / [T, 2048, 64] |
+| Logits 行选 `hSel [B,H]`（§1） | ForwardGetLogits 行数 > batch 时 XliteOpEmbed 按 indices 收集的行 | [B, **6144**] |
 
 > 图中所有 `[T,…]` 的 `T` 即 currTokens；MoE 内部 gate/combine 把 token pad 到 `M` 再做 permutation，故 §3.2 的 `weights` 标 `[M,E]`、`expertsSorted` 标 `[P,H]`（`P≈M·nA`）。MLA 的 `softmaxScale = (noH+rH)^-0.5 = 1/16`。
 
@@ -113,7 +115,11 @@ flowchart TB
 
   subgraph loop ["loop · ForwardLayersNaive · 对每层 i = 0..nLayers-1 (nLayers=78)"]
     direction TB
-    norm0["XliteOpRmsNorm(x, attnNorm[0]) → h"]:::op
+    hn(["h (attn 输入) [T,H]<br/>(i==0 由 norm0 产出, i&gt;0 由上轮 addnext 备好)"]):::tensor
+  ha(["h (attn 输出) [T,H]"]):::tensor
+  hNF(["h (FFN 输入, mlpNorm 归一化后) [T,H]"]):::tensor
+  hFF(["h (FFN 输出) [T,H]"]):::tensor
+    norm0["XliteOpRmsNorm(x, attnNorm[0])"]:::op
     attn["§2 Attention: ForwardAttnMLAV2<br/>(单一层型: MLA + DSA indexer<br/>全层同构)"]:::op
     addrms["XliteOpAddAndRmsNorm(h+x, mlpNorm[i])"]:::op
     ffn["§3 FFN: ForwardFFN<br/>i < 3: ForwardMLP (§3.1)<br/>i ≥ 3: ForwardMoE (§3.2)"]:::op
@@ -124,18 +130,23 @@ flowchart TB
   out(["output [T,H]"]):::tensor
   selrows{"maxTokensDp 行数 > batch?"}:::dec
   embedsel["XliteOpEmbed: 按 indices 选 batch 行<br/>(每个序列产出 logits 的 token)"]:::op
+  hsel(["hSel [B,H]  (按 indices 选出的行)"]):::tensor
   head["ForwardGetLogits<br/>XliteOpMatmul(head) · V 按 TP 切分"]:::op
   tp{"TP>1?"}:::dec
   ag["XliteOpAllGather(TP)"]:::comm
   logits(["logits [B, V]"]):::tensor
 
   in --> embed --> x --> norm0
-  norm0 -- "仅 i==0: 产出 h" --> attn
-  attn --> addrms --> ffn
-  ffn -- "i < nLayers-1" --> addnext
-  addnext -.->|"下一层 h"| attn
+  norm0 -- "仅 i==0: 产出 h" --> hn
+  hn --> attn --> ha
+  ha --> addrms --> hNF
+  hNF --> ffn --> hFF
+  hFF -- "i < nLayers-1" --> addnext
+  addnext -.->|"下一层 h (原地续写)"| hn
   loop -- "循环结束 (末层: i = nLayers-1)" --> finalnorm --> out --> selrows
-  selrows -- "是 (prefill / DP pad)" --> embedsel --> head
+  selrows -- "是 (prefill / DP pad)" --> embedsel
+  embedsel --> hsel
+  hsel --> head
   selrows -- "否 (decode)" --> head
   head --> tp
   tp -- "TP=1: 跳过" --> logits
@@ -187,9 +198,10 @@ flowchart TB
     kw(["kw [T, idxHD+idxNH]"]):::tensor
     islong{"maxNumBlocks·blk > indexTopK?"}:::dec
     qproj["ForwardLinear(indexQB, qc)"]:::op
-    qptr(["qPtr [T, idxNH·idxHD]"]):::tensor
+    qptr(["qPtr [T, idxNH·idxHD]<br/>(isLong: Prepare 原地 RoPE;<br/>C8: TopK 改读 qInt8)"]):::tensor
     c8{"C8 量化?"}:::dec
     q8["q→INT8 + deq scale 折叠进 scaledWeights<br/>(量化在 Prepare 内完成)"]:::op
+    qc8(["qInt8 [T, idxNH·idxHD] INT8 +<br/>scaledWeights [T, idxNH] FP16<br/>(deq scale 折叠头权重, TopK 消费)"]):::tensor
     iprep["XliteOpIndexerPrepare<br/>k: LayerNorm(kNorm+bias)<br/>+ 交错 RoPE 写 indexKCache;<br/>头权重列按 (idxNH·idxHD)^-0.5 缩放<br/>(仅 position ≥ indexTopK)<br/>q (仅 isLong): RoPE (+ C8 量化)"]:::op
     ikcache(["indexKCache [paged, idxHD] (更新)"]):::tensor
     ret(["dsaPerLayerTopk = nullptr<br/>(短序列: 仅写 cache)"]):::tensor
@@ -226,13 +238,17 @@ flowchart TB
   fullidx -- "full: GLM-5/5.1 全部层; GLM-5.2 层 0–2 + 其后每 4 层 1 个" --> wproj --> kw --> islong
   qc --> qproj
   islong -- "是 (长序列)" --> qproj --> qptr --> c8
-  c8 -- "启用 (GLM-5.1-w8a8c8)" --> q8 --> iprep
+  c8 -- "启用 (GLM-5.1-w8a8c8)" --> q8
+  q8 --> qc8
+  qc8 -- "C8 输出缓冲 (Prepare 内填充)" --> iprep
   c8 -- "默认: BF16 直传" --> iprep
   islong -- "否 (短序列)" --> iprep
   kw --> iprep
   iprep -.-> ikcache
   iprep -- "!isLong" --> ret
-  iprep -- "isLong" --> topk --> result
+  iprep -- "isLong: q 原地 RoPE" --> qptr
+  qptr --> topk
+  topk --> result
   ikcache --> topk
   fullidx -.->|"shared (仅 GLM-5.2, 每 4 层 3 个): 跳过 Step 2, 沿用最近 full 层 topkIndices"| path
 
@@ -384,8 +400,10 @@ flowchart TB
   dow -- "INT4" --> int4down --> moeout
   moeout --> comb --> hrout
   h --> shared
+  shared -- "输出原地覆写 h" --> h
+  h --> add
   hrout --> add
-  shared --> add --> tp
+  add --> tp
   tp -- "TP=1: 跳过 (run.sh: EP=16/TP=1)" --> hout
   tp -- "TP>1" --> ar --> hout
 ```
