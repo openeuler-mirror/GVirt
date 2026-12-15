@@ -67,7 +67,8 @@ Qwen3.5 系列（`model_type=qwen3_5` / `qwen3_5_moe`）在 xlite C++ 侧的前�
 | MHA `qkvD = (nH+2·kvH)·hD`（§2.2 `qkv`） | q+k+v 拼接 | (2+2)·256 = **1024** | (2+2)·256 = **1024** |
 | MHA q/o/gate 维 `qD = nH·hD`（§2.2 `attn`/`gate`） | q 投影维 | 2·256 = **512** | 2·256 = **512** |
 | Linear conv 通道 `convD = nKH·kHD·2 + nVH·vHD`（§2.1 `mixQkv`/`convPacked`） | q+k+v 拼接 | 2·128·2+4·128 = **1024** | 1·128·2+4·128 = **768** |
-| Linear z/gated 维 `nVH·vHD`（§2.1 `z`/`core`） | value 拼接维 | 4·128 = **512** | 4·128 = **512** |
+| Linear q/k 分段维 `nKH·kHD`（§2.1 `q`/`k`） | q/k 各段（L2Norm 逐头） | 2·128 = **256** | 1·128 = **128** |
+| Linear z/v/gated 维 `nVH·vHD`（§2.1 `z`/`v`/`normed`/`core`） | value 拼接维 | 4·128 = **512** | 4·128 = **512** |
 | Linear conv 状态页 `[Pg,convK-1,convD]`（§2.1 `convState`） | 卷积历史 | [2,3,**1024**] | [2,3,**768**] |
 | Linear SSM 状态页 `[Pg,nVH,vHD,kHD]`（§2.1 `ssmState`） | 递推状态（K 连续） | [2,4,128,128] | [2,4,128,128] |
 | Linear head 分组因子 `nVH/nKH`（§2.1 递推） | nVHeads/nKHeads | 4/2 = **2** | 4/1 = **4** |
@@ -103,6 +104,7 @@ flowchart TB
     ltype{"layerTypes[i]?<br/>(i+1) % 4 == 0"}:::dec
     attnGdn["ForwardAttnLinear<br/>GDN 线性注意力（§2.1）"]:::op
     attnMha["ForwardAttnMHA<br/>标准 GQA（§2.2）"]:::op
+    hout(["h [T,H]（注意力层输出, 原地更新）"]):::tensor
     addrms["AddAndRmsNorm(h, x, mlpNorm[i])"]:::op
     ffn{"layer < nDenseLayers?"}:::dec
     mlp["ForwardMLP（§3.1）"]:::op
@@ -115,8 +117,9 @@ flowchart TB
     norm0 --> ltype
     ltype -- "否 → LINEAR（3/4 层）" --> attnGdn
     ltype -- "是 → FULL（1/4 层）" --> attnMha
-    attnGdn --> addrms
-    attnMha --> addrms
+    attnGdn --> hout
+    attnMha --> hout
+    hout --> addrms
     addrms --> ffn
     ffn -- "是（dense 变体：nDenseLayers=nLayers）" --> mlp
     ffn -- "否（MoE 变体：nDenseLayers=0）" --> moe
@@ -127,11 +130,12 @@ flowchart TB
   end
 
   finalnorm["AddAndRmsNorm(x, norm)"]:::op
+  hnorm(["h [T,H]（末层归一化）"]):::tensor
   head["ForwardGetLogits<br/>XliteOpMatmul(head)<br/>（TP>1: AllGather 拼 vocab）"]:::op
   out(["logits [T,V]"]):::tensor
 
   in --> embed --> x --> first
-  loop -- "否（末层，出循环）" --> finalnorm --> head --> out
+  loop -- "否（末层，出循环）" --> finalnorm --> hnorm --> head --> out
 ```
 
 **关键点**：
@@ -166,13 +170,17 @@ flowchart TB
     ma["XliteOpMatmul(in_proj_a)"]:::op
     mix(["mixQkv [T,convD]"]):::tensor
     z(["z [T,nVH·vHD]"]):::tensor
+    b(["b [T,nVH]"]):::tensor
+    a(["a [T,nVH]"]):::tensor
     bd["XliteOpBetaDecay<br/>β = sigmoid(b)<br/>g = -exp(A_log)·<br/>softplus(a+dt_bias)"]:::op
     beta(["β [T,nVH]"]):::tensor
     g(["g [T,nVH] FP32"]):::tensor
     mqkv --> mix
     mz --> z
-    mb --> bd
-    ma --> bd
+    mb --> b
+    ma --> a
+    b --> bd
+    a --> bd
     bd --> beta
     bd --> g
   end
@@ -194,14 +202,23 @@ flowchart TB
 
   subgraph s3 ["Step 4-7 · split / L2Norm / 递推（native SSM 状态页）"]
     direction TB
-    split["XliteOpSplitCol → q, k, v"]:::op
+    split["XliteOpSplitCol"]:::op
+    q(["q [T,nKH·kHD]"]):::tensor
+    k(["k [T,nKH·kHD]"]):::tensor
+    v(["v [T,nVH·vHD]"]):::tensor
     l2["XliteOpL2Norm(q) / XliteOpL2Norm(k)<br/>(按 kHD 逐头)"]:::op
     recmode{"纯 decode 步?<br/>(同一判定)"}:::dec
     recpre["XliteOpRecurrentGatedDeltaRulePrefillPaged"]:::op
     recdec["XliteOpRecurrentGatedDeltaRulePaged"]:::op
     core(["coreAttn [T,nVH·vHD]"]):::tensor
     ssm(["ssmState [Pg,nVH,vHD,kHD]<br/>(跨 step 持久, 原地更新)"]):::tensor
-    split --> l2 --> recmode
+    split --> q
+    split --> k
+    split --> v
+    q --> l2
+    k --> l2
+    l2 --> recmode
+    v --> recmode
     recmode -- "否（多 token 步）" --> recpre
     recmode -- "是" --> recdec
     ssm -.-> recpre
@@ -212,14 +229,15 @@ flowchart TB
 
   subgraph s4 ["Step 8-9 · RMSNormGated + 输出投影"]
     direction TB
-    normed["XliteOpRmsNorm(coreAttn, linearNorm)<br/>(FP32 输出)"]:::op
+    rnorm["XliteOpRmsNorm(coreAttn, linearNorm)"]:::op
+    normed(["normed [T,nVH·vHD] FP32"]):::tensor
     silu["XliteOpSiluGateMul<br/>gated = rmsnorm(core)·silu(z)"]:::op
     gated(["gated [T,nVH·vHD]"]):::tensor
     outp["ForwardLinear(linearOutProj, BF16)"]:::op
     tp{"TP>1?"}:::dec
     ar["AllReduce / ReduceScatter"]:::comm
     hout(["hiddenState（更新）"]):::tensor
-    normed --> silu --> gated --> outp --> tp
+    rnorm --> normed --> silu --> gated --> outp --> tp
     tp -- "TP=1: 跳过" --> hout
     tp -- "TP>1 (run.sh: TP=8/16)" --> ar --> hout
   end
@@ -233,7 +251,7 @@ flowchart TB
   beta --> recmode
   g --> recmode
   z --> silu
-  core --> normed
+  core --> rnorm
 ```
 
 **关键点**：
@@ -274,6 +292,7 @@ flowchart TB
   gate(["gate [T,qD]"]):::tensor
 
   qknorm["XliteOpQkRmsNorm<br/>q/k 各按 headDim RMSNorm"]:::op
+  qkvn(["qkv [T,qkvD]（QK-norm 后, 原地）"]):::tensor
   rope["XliteOpRopeCache<br/>partial RoPE (前 rH=64 维, NeoX)<br/>+ 写 k/v cache"]:::op
   kcache(["kCache / vCache [paged]"]):::tensor
 
@@ -283,6 +302,7 @@ flowchart TB
   oa(["attn [T,qD]"]):::tensor
 
   siggate["XliteOpSigmoidGateMul<br/>attn *= sigmoid(gate)"]:::op
+  oag(["attn [T,qD]（·sigmoid(gate), 原地）"]):::tensor
   wo["ForwardLinear(attnOut, BF16)"]:::op
   tp{"TP>1?"}:::dec
   ar["AllReduce / ReduceScatter"]:::comm
@@ -291,12 +311,12 @@ flowchart TB
   h --> proj --> projout --> split
   split --> qkv
   split --> gate
-  qkv --> qknorm --> rope --> path
+  qkv --> qknorm --> qkvn --> rope --> path
   path -- "maxNumBlocks·blk <= tile" --> attn
   path -- "> tile" --> flash
   attn --> oa
   flash --> oa
-  oa --> siggate --> wo --> tp
+  oa --> siggate --> oag --> wo --> tp
   gate --> siggate
   rope -.-> kcache
   kcache --> attn
@@ -400,6 +420,7 @@ flowchart TB
     shared["ForwardMLP(moeSEUpGate /<br/>moeSEDown)<br/>shared expert (§3.1 同构)"]:::op
     hsh(["h_shared [T,H]"]):::tensor
     sig["XliteOpSigmoidGateMul"]:::op
+    seout(["sigmoid(seGate)·h_shared [T,H]"]):::tensor
     add["XliteOpAdd"]:::op
     tp{"TP>1?"}:::dec
     ar["AllReduce / ReduceScatter"]:::comm
@@ -428,7 +449,7 @@ flowchart TB
   seg --> sig
   hsh --> sig
   hrout --> add
-  sig --> add
+  sig --> seout --> add
   add --> tp
   tp -- "TP=1: 跳过" --> hout
   tp -- "TP>1 (run.sh: TP=8/16)" --> ar --> hout
