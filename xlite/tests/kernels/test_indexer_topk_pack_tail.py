@@ -28,7 +28,20 @@ DTYPES = [torch.bfloat16, torch.float16]
 
 
 def local_ref_pack_tail(query, cache, weights, block_table, positions, lens, pool_lens, max_pool, kpool, topk_pool):
-    """Self-contained packTail reference: select pools, expand, then patch the causal tail."""
+    """Self-contained packTail reference: select pools, expand, then patch the causal tail.
+
+    Runs on the host: dav_c310 torch_npu corrupts on-device reference scores
+    call-state-dependently (every on-device reference form disagrees with the fp64
+    ground truth; the kernel matches it), and every packTail shape is tiny, so the
+    host round-trip is free.
+    """
+    query = query.detach().cpu()
+    cache = cache.detach().cpu()
+    weights = weights.detach().cpu()
+    block_table = block_table.detach().cpu()
+    positions = positions.detach().cpu()
+    lens = lens.detach().cpu()
+    pool_lens = pool_lens.detach().cpu()
     T = query.shape[0]
     blocks_per_req = block_table.shape[1]
     req = torch.repeat_interleave(torch.arange(lens.numel(), device=query.device), lens)
@@ -131,6 +144,11 @@ def run_case(
         t0 = rows[0]
         cols = chg[t0].nonzero().flatten().tolist()
         print(f"  [SNAP] row{t0} cols={cols[:20]} before={snap1[t0][cols[0]].item()} after={snap2[t0][cols[0]].item()}")
+    # Compare on the host: dav_c310 torch_npu corrupts on-device reference scores
+    # call-state-dependently (see local_ref_pack_tail).
+    got = got.cpu()
+    positions = positions.cpu()
+    weights = weights.cpu()
     # Set semantics: SFA ignores slot order, but the kernel emits main slots in
     # index order while the reference emits score order. Normalize future/invalid
     # entries to -1, then compare per-row sorted multisets (slot-order agnostic).
