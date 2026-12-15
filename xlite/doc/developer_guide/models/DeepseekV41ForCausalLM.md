@@ -125,9 +125,12 @@ flowchart TB
     hcpostF["ForwardHcPost → residual"]:::op
     resF(["residual (ffn hcPost 后) [T, hcDim]<br/>(下一层入口)"]):::tensor
     swap["preMix/attnPre/ffnPre 三缓冲指针轮换<br/>(std::swap 指针, 不交换 pool 对象)"]:::op
+    pm(["preMix (下一层) [T, hcM] FP32"]):::tensor
     engr -- "是 (且查表行非空)" --> egate --> resE --> hcpreA
     engr -- "否" --> hcpreA
     hcpreA --> hA --> normA --> hN --> attn --> hO --> hcpostA --> resA --> hcpreF --> hF --> normF --> hNF --> ffn --> hFF --> hcpostF --> resF --> swap
+    swap -.-> pm
+    pm -.->|"跨层线程化: 下一层 attn hcPre 的 preMix 输入 (= 本层 ffnPre)"| hcpreA
     hcpostF -.->|"i &lt; nLayers-1: 下一层, residual 原地续写"| engr
   end
 
@@ -275,6 +278,7 @@ flowchart TB
     krope -.-> swa
     h --> cr
     cr -- "0 (L0/1)" --> skipc
+    skipc -.->|"latent 恒空 (非压缩层不产出)"| lat
     cr -- "1 (L20 源层)" --> r1 --> lat
     cr -- "2 (L2/8/14 源层)" --> r2 --> lat
     r1 -.-> ck
@@ -318,6 +322,7 @@ flowchart TB
     cand -- "0 (V4 / 关闭)" --> topk
     topk --> islong
     islong -- "否 (缓存容量 ≤ indexTopK)" --> shortp
+    shortp -.->|"topk = 空 (carry 已清空) → 压缩段全量因果"| seg
     islong -- "是" --> tk
   end
 
