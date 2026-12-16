@@ -35,6 +35,7 @@ import torch_npu
 from tests.models.weight_utils import matrix_nd2nz
 from xlite._C import (
     Runtime,
+    bench_empty,
     dequant,
     fused_quant_matmul_dequant,
     fusion_operator_matmul_dequant_pipeline,
@@ -78,19 +79,55 @@ MODEL_SIZES = [
 ]
 CONFIGS = MODEL_SIZES
 
-AIC_NUM = 25  # local 910B; must match csrc's aclGetDeviceCapability value
+
+def _is_soc_3510():
+    """A5/Ascend950 gate, mirroring XRuntime's runtime-resolved hwCap
+    column (tests/models/weight_utils.py's npu_soc_name probes the same way);
+    the compile-time XLITE_SOC_3510 CMake gate is gone."""
+    try:
+        return torch_npu.npu.get_device_name(0).startswith("Ascend950")
+    except Exception:
+        return False
+
+
+SOC_3510 = _is_soc_3510()
+
+
+def _probe_aic_num(default=25):
+    """Match csrc's aclGetDeviceCapability value for THIS device: bench_empty
+    with block_num=0 returns the full-core AIC block count. Falls back to the
+    historical 910B-local constant if the probe cannot run."""
+    try:
+        n = int(bench_empty(rt, "aic"))
+        return n if n > 0 else default
+    except Exception:
+        return default
+
+
+AIC_NUM = _probe_aic_num()
 
 
 def pick_matmul_tiling(m, n, k):
-    """复刻 auto_tuner.cpp PickMatmulTiling 的 int8 无 bias/deq 主路径, 与 C++ 同步维护."""
+    """Mirror of auto_tuner.cpp PickMatmulTiling's int8 main path; keep in
+    sync with the C++.
+
+    The arch column mirrors XRuntime's runtime-resolved hwCap: the
+    base n0 is the L0C-full fractal column count at m0=128 (C220 128KB ->
+    256; C310 256KB -> 512), and the small-data tier runs from that base
+    with the device's own AIC count.
+
+    Models only the no-bias/deq shapes: with bias/deq the C++ clamps the
+    rebalance-384 tier back to 256 (2201) / 512 (3510), which this replica
+    does not mirror (3510's 512 base already sits at the clamp so the two
+    agree there; 2201's bias/deq tier combos diverge -- a pre-existing gap)."""
     m0 = min((m + 31) // 32 * 32, 128)
-    n0 = 256
+    n0 = 512 if SOC_3510 else 256
     k0 = 128
     m_loop = -(-m // m0)
     n_loop = -(-n // n0)
     total = m_loop * n_loop
     last = total % AIC_NUM
-    if total < 3 * AIC_NUM and last != 0 and last < AIC_NUM / 2:
+    if total < 3 * AIC_NUM and last != 0 and last < AIC_NUM // 2:
         if n <= 32 * AIC_NUM:
             m0 = min(m0, 64)
             n0 = 64
@@ -103,7 +140,14 @@ def pick_matmul_tiling(m, n, k):
         else:
             m0 = min(m0, 64)
             n0 = 384
-            k0 //= 2
+    # single-Mmad K depth follows the final n0 tier (hoisted out of the
+    # 384 candidate in the C++): 1024/8 up to 256 columns, 512/8 beyond
+    if n0 > 256:
+        k0 = 64
+    # recompute from the final tiling: the C++ derives launchAicNum from the
+    # post-tier grid, not the initial base grid
+    m_loop = -(-m // m0)
+    n_loop = -(-n // n0)
     launch = max(min(m_loop * n_loop, AIC_NUM), 1)
     return m0, n0, k0, launch
 

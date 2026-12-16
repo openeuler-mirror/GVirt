@@ -978,8 +978,9 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         {outPtr, castedOut ? castedOut->dtype : out.dtype, out.shape}};
     msprofshape::StageLaunchShapes(mmName, mmInputs, 2, mmOutputs, 1);
 #endif
-    PickMatmulTiling(rt.aicNum, m, n, k, XDtypeBit(weight.dtype), biasPtr != nullptr,
-                     deqScale.ptr != nullptr, m0, n0, k0, aicNum);
+    PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
+                     XDtypeBit(weight.dtype), biasPtr != nullptr, deqScale.ptr != nullptr, m0, n0,
+                     k0, aicNum);
     launchKernel(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k, weightNZ, transpose, m0, n0,
                  k0, swizzle, biasPtr, deqScale.ptr);
 
@@ -2928,8 +2929,9 @@ void XliteOpFusionOperatorMatmulDequantPipeline(XRuntime &rt, XTensor &in, XTens
 
     // Keep the AIC matmul tiling identical to XliteOpMatmul so the fused
     // kernel never changes matmul's tiling policy.
-    PickMatmulTiling(rt.aicNum, m, n, k, XDtypeBit(weight.dtype), quantBias.ptr != nullptr,
-                     weightScale.ptr != nullptr, m0, n0, k0, aicNum);
+    PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
+                     XDtypeBit(weight.dtype), quantBias.ptr != nullptr, weightScale.ptr != nullptr,
+                     m0, n0, k0, aicNum);
 
     if (in.dtype == INT8 && weight.dtype == INT8 && out.dtype == BF16) {
         aclrtlaunch_fusion_operator_matmul_dequant_pipeline_int8_t(
@@ -2967,8 +2969,9 @@ void XliteOpFusedQuantMatmulDequant(XRuntime &rt, XTensor &x, const XTensor &qua
 
     // Keep the AIC matmul tiling identical to XliteOpMatmul so the fused
     // kernel never changes matmul's tiling policy.
-    PickMatmulTiling(rt.aicNum, m, n, k, XDtypeBit(weight.dtype), quantBias.ptr != nullptr,
-                     weightScale.ptr != nullptr, m0, n0, k0, aicNum);
+    PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
+                     XDtypeBit(weight.dtype), quantBias.ptr != nullptr, weightScale.ptr != nullptr,
+                     m0, n0, k0, aicNum);
 
     if (x.dtype == BF16 && weight.dtype == INT8 && out.dtype == BF16 && xQuant.dtype == INT8 &&
         (!dynQuant || (outScale.dtype == FP32 && outScale.ptr != nullptr)) &&

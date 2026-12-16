@@ -51,8 +51,12 @@ public:
                                 uint64_t transpose, uint64_t nz)
     {
         // Both arms must walk the same grid: the CUBE branch resolves the
-        // (uint64_t)-1 tiling sentinel and clamps n0<=256 under deqScale, the
-        // VEC branch consumes m0/n0 raw — the host passes resolved values.
+        // (uint64_t)-1 tiling sentinel and clamps n0 under deqScale, the VEC
+        // branch consumes m0/n0 raw — the host passes resolved values. Pinned
+        // at 256 even on 3510 (whose standalone Matmul ceiling MATMUL_N0_MAX is
+        // 512): this fused shell's AIV mirror is not
+        // clamp-aware, so the host must keep resolving to a value both arms
+        // walk verbatim.
         assert(m0 != (uint64_t)-1 && (!hasDeqScale || n0 <= 256));
         this->parentM0 = m0;
         this->aivN0 = n0;

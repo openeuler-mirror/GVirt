@@ -65,11 +65,15 @@ uint8_t PickIndexerKvSplit(const std::vector<uint32_t> &cachedLens,
 
 // Pick the AIC matmul tiling (m0, n0, k0) and AIC block count, shared by XliteOpMatmul
 // and the fused matmul+dequant pipeline so both use the same tiling policy.
-// m0/n0/k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE (or 0) picks the auto policy; aicNum is the
-// hardware AIC count (e.g. rt.aicNum); launchAicNum receives the block count to launch.
-void PickMatmulTiling(uint32_t aicNum, uint64_t m, uint64_t n, uint64_t k, uint64_t weightDtypeBits,
-                      bool hasBias, bool hasDeqScale, uint64_t &m0, uint64_t &n0, uint64_t &k0,
-                      uint32_t &launchAicNum);
+// m0/n0/k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE (or 0) picks the auto policy. The capacity
+// args are the caller's runtime-resolved hwCap fields (runtime.h): aicNum is the block
+// budget, l0cBytes fixes the base n0 (the L0C-full fractal column count at m0=128), and
+// biasBufBytes/deqBufBytes clamp the bias/deq staging windows. launchAicNum receives
+// the block count to launch.
+void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
+                      uint64_t deqBufBytes, uint64_t m, uint64_t n, uint64_t k,
+                      uint64_t weightDtypeBits, bool hasBias, bool hasDeqScale, uint64_t &m0,
+                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum);
 
 // Per-core overhead grows with the number of cores used, so for microsecond-scale ops
 // with small single-core compute, fewer cores with more work each performs better.

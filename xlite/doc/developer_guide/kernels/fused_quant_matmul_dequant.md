@@ -127,7 +127,7 @@ dtype 记法（宏 `FUSED_QUANT_MATMUL_DEQUANT_FUNC_DEFINE` 固定 `FusedQuantMa
 - **AIV UB 的峰值恒在反量化阶段**：`Dequant<half>` 固定布局恰好顶满 192KB（100%），量化阶段（QuantDyn 172112 B=87.5%、静态 Quant 147456 B=75%）低于它——UB 预算由 `DEQUANT_N_TILE=12288` 常量封顶，与 m/n/k 无关；
 - AIC 侧默认分块恰好同时顶满 L1、L0B 与 L0C CO1（同 [matmul.md](matmul.md) 的容量分析），L0A 半满；
 - 三段融合不改任何子算子的静态布局：两侧 UB 与 L1/L0 排布与独立 quant/matmul/dequant 完全一致，融合层只改调度与跨核同步；AIV 两阶段 UB 基址都从 0 起、串行复用，「量化全量完成（SyncAll）后才进入 dequant 锁步」正是其容量前提；
-- bias/weightScale 走 CO1 之外的 C2 Bias Table（数据块 `C2_DATABLOCK`：2201 64B / 3510 32B，见 [matmul.md](matmul.md) 的 bias staging 说明）与 C2PIPE2GM fixpipe buffer（2KB）两个固定专用区，`n0 ≤ 256` 钳制的容量来源同 [matmul.md](matmul.md)。
+- bias/weightScale 走 CO1 之外的 C2 Bias Table（数据块 `C2_DATABLOCK`：2201 64B / 3510 32B，见 [matmul.md](matmul.md) 的 bias staging 说明）与 C2PIPE2GM fixpipe buffer（2201 2KB；3510 deq 钳 512 列）两个固定专用区，`n0` 钳制（2201 256；3510 host 钳 512）的容量来源同 [matmul.md](matmul.md)。
 
 ## 性能特征（910C 实测，2026-10-13）
 

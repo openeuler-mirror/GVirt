@@ -362,6 +362,8 @@ add_dependencies(xlite xlite_aclrtlaunch_all)
 # aclrtlaunch symbols do not exist. Mirror that host-side so op.cpp's INT4
 # dispatch fails at runtime with "not supported" instead of a link failure.
 # Drop this (and the TU guards) once an A5-native 4-bit load path lands.
+# Host tiling policy is NOT keyed on this gate: XRuntime::Init resolves the
+# SoC name at runtime (hwCap) so one host binary serves both archs.
 if(SOC_VERSION MATCHES "^Ascend950")
     target_compile_definitions(xlite PRIVATE XLITE_DISABLE_INT4_MATMUL)
 endif()

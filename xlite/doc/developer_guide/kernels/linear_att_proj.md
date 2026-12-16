@@ -102,5 +102,5 @@ Python 入口 `linear_att_proj(rt, x, W_qkv, W_z, W_b, W_a, mix_qkv, z, b, a, m,
 
 - 三个子 kernel 都以"吃满所在存储级"为目标设计:concat/split 的 `dataBuf` 按定义平分 UB(100%);matmul 的 tiling 在 m0=128、n0=256、k0=64 下 L1(2×128KB A 槽 + 2×128KB B 槽)恰好 100%、L0B 2×32KB 100%、L0C 128×256 fp32 100%——L1 与 L0B/CO1 是该配置的实际卡点,任一 tile 再增大即溢出;
 - 小 m(decode 单 token 等)场景下 `PickMatmulTiling` 会按形状与核数动态缩小 tile(m0 降至 ROUND_UP(m,32)),各段占用显著低于上表;上表是大 m prefill 形态的占用;
-- matmul 内无容量断言,约束隐含在 tiling 选择中(`csrc/op.cpp` 的 `XliteOpMatmul` → `PickMatmulTiling` 对 hasBias/hasDeqScale 时 n0 钳到 256);本融合入口无 bias/deqScale,L1 的 `l1BiasBuf`/`l1DeqScaleBuf`(C1 区,与 `l1bBuf` 别名共享)、L0 的 `l0BiasBuf`(C2 bias 表)与 `fixpipeBuf`(C2PIPE2GM)均不分配;
+- matmul 内无容量断言,约束隐含在 tiling 选择中(`csrc/op.cpp` 的 `XliteOpMatmul` → `PickMatmulTiling` 对 hasBias/hasDeqScale 时 n0 钳到 256,3510 钳 512,见 [matmul.md](matmul.md));本融合入口无 bias/deqScale,L1 的 `l1BiasBuf`/`l1DeqScaleBuf`(C1 区,与 `l1bBuf` 别名共享)、L0 的 `l0BiasBuf`(C2 bias 表)与 `fixpipeBuf`(C2PIPE2GM)均不分配;
 - FP16 与 BF16 元素同为 2B,占用一致;占用差异只来自 tiling 随 m/n/k 的选择,而非 dtype。

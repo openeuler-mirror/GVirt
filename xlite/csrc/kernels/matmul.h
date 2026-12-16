@@ -43,11 +43,11 @@ public:
             n0 = 256;
             k0 = 128 * BYTE_BITS / dtypeBits;
         }
-        if (hasDeqScale && n0 > 256) {
-            n0 = 256;  // A2/A3: fixpipe buffer 2k (256 * 8B)
-        }
-        if (hasBias && n0 > 256) {
-            n0 = 256;  // A2/A3: bias buffer 1k (256 * sizeof(MatDtype))
+        // C2 BiasTable / fixpipe FB deqTensor staging capacity: n0 beyond this
+        // overflows the one-shot staging windows (256 on A2/A3; 512,
+        // A5-measured, on A5/950 — see kernel_macro.h's MATMUL_N0_MAX).
+        if ((hasBias || hasDeqScale) && n0 > MATMUL_N0_MAX) {
+            n0 = MATMUL_N0_MAX;
         }
 
         this->m0 = m0;

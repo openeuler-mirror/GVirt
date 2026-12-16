@@ -68,6 +68,20 @@ using namespace AscendC;
 #define C2_DATABLOCK 32
 #endif
 #define FIXPIPE_DATABLOCK 128  // The data block size of fixpipe
+
+// Matmul n0 hard ceiling under hasBias/hasDeqScale: the smaller of the two
+// CO1-external staging windows that each hold one n0-wide column vector —
+// the C2 BiasTable (CANN's BIAS_TABLE_SIZE / ASC_BT_SIZE: 1KB, 4KB on 3510)
+// and the fixpipe FB deqTensor (2201: "valid num is 256" = 2KB; 3510: no
+// header constant, A5-measured 512 columns = 4KB green / 768 kernel 507015).
+// Applied by Matmul::Init / GroupMatmul::Init as a plain min; production
+// tilings resolve within it (the host derives from the same capacities), so
+// it is a defensive bound for explicit callers.
+#if __NPU_ARCH__ != 3510
+#define MATMUL_N0_MAX 256  // A2/A3: C2 BT 1k / FB deqTensor 2k, both 256 columns
+#else
+#define MATMUL_N0_MAX 512  // A5/950: FB deqTensor 4k, A5-measured (512 green, 768 x507015)
+#endif
 #define FLOAT_MIN -3.4028235e+38
 #define FLOAT_MAX 3.4028235e+38f
 #define SORT_BLOCK_SIZE 32ull

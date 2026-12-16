@@ -81,7 +81,7 @@ deqScale: GM --MTE2--> L1(C1) --FIX--> C2PIPE2GM(fixpipe buffer)
 
 - tile 划分：`mLoop = ceil(m/m0)`，`nLoop = ceil(n/n0)`（`csrc/kernels/matmul.h` 的 `Matmul::TaskTilesInit`，关键字 `mLoop = DIV_ROUND_UP(m, m0)`），`TaskTilesInit` 返回 `mLoop * nLoop` 个 tile；多核按 `for (idx = block_idx; idx < tiles; idx += block_num)` 交错认领（`csrc/kernels/matmul.h` 的 `Matmul::Run`，关键字 `for (int64_t idx = block_idx`；`block_idx`/`block_num` 为 CANN 块几何内建变量的裸形式，int64_t 语义与旧 `GetBlockIdx()`/`GetBlockNum()` 一致）。
 - 自持调度访问器（多批次驱动如 einsum 逐头批处理使用）：`RunTileByMN(midx, nidx)` 绕过 swizzle 重排直接执行指定 tile；`RebindGm(x, y, z)` 在保持 `TaskTilesInit` 几何的前提下换 A/B/C 基址,并因 residency 跟踪器键不含 GM 基址而同步重置全部跟踪器（`mROffset/nROffset/kRAOffset/kRBOffset/biasROffset`）；`MLoop()`/`NLoop()` 读出批几何；`BWholeKResident(k)` 判断 k 是否能整体驻留 B 的两个 L1 乒乓槽（`k ≤ 8*k0`,跨 tile B 复用的成立条件,chunked 遍历的准入门槛）（`csrc/kernels/matmul.h` 的 `Matmul::RunTileByMN` / `Matmul::RebindGm` / `Matmul::BWholeKResident`）。
-- 默认分块（`m0 == -1` 时）：`m0=128`，`n0=256`，`k0 = 128*8/dtypeBits`；hasBias/hasDeqScale 时钳制 `n0 ≤ 256` 以留出 fixpipe/bias buffer 空间（`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `if (m0 == (uint64_t)-1)`）。host 侧默认逻辑在 `csrc/auto_tuner.cpp` 的 `PickMatmulTiling`：`m0 = min(ROUND_UP(m,32), 128)`、`n0 = 256`（needExtraSpace 即 hasBias/hasDeqScale 时钳制 `n0 ≤ 256`）、`k0 = 1024/dtypeBits`，并在 `totalLoops < 3*aicNum` 且尾核负载不均时进一步缩小 n0（64/128/256/384）并可能减半 k0、缩 m0 到 64，以保证各 AICore 均载。
+- 默认分块（`m0 == -1` 时）：`m0=128`，基线 `n0`/`k0` 按架构——容量由 `csrc/runtime.cpp` 的 `XRuntime::Init` 在运行期按 `aclrtGetSocName` 的 SoC 名配置进 `hwCap`（结构定义在 `csrc/runtime.h`：Init 内联赋 C220/2201 保守默认列，`Ascend950*` 前缀覆盖为 C310/3510 加宽列，替代原 CMake `XLITE_SOC_3510` 编译门，单 host 二进制服务两代；L1/L0A/L0B 两代同值、仅作文档性容量契约，推导只用 L0C 与两个 staging 窗）：基线 `n0 = l0cBytes/(128*4)`（m0=128 的 L0C 满载分形列数：2201 128KB→256，历史默认；3510 256KB→512，A5 sweep 实测最优），`k0` 跟随最终 `n0` 档位——`n0 ≤ 256` 取 `1024/dtypeBits`、`n0 > 256` 取 `512/dtypeBits`（原 384 候选的同款减半，已外提为统一规则：`k0*dtypeSize` 随 `k0` 减半使 L0B=`2*n0*k0*dtypeSize` 在每一档 ≤64KB，512 档恰满 256KB L0C）。host 侧默认逻辑在 `csrc/auto_tuner.cpp` 的 `PickMatmulTiling`（容量入参平铺自 `rt.hw`：aicNum/l0cBytes/biasBufBytes/deqBufBytes）：`m0 = min(ROUND_UP(m,32), 128)` + 基线 n0，`totalLoops < 3*aicNum` 且尾核负载不均时进入小 shape 均摊 tier（n0 压到 64/128/256/384、部分档缩 m0 到 64；tier 逻辑两代相同，各自从自己的基线 n0 与 aicNum 起跑——3510 因基线即 512，tier 触发面与旧实现不同，launch-bound/尾核均衡形状不再回落 256 网格而保持 512；3510 大形状产出与旧 `≥3*aicNum` 抬升门一致），hasBias/hasDeqScale 时钳 `n0 ≤ min(biasBufBytes/4, deqBufBytes/8)`（两 staging 窗的较小列数：2201 256——FB deqTensor 2KB/BiasTable 1KB；3510 512——BiasTable 4KB 但 FB deqTensor 窗 A5 实测 512 列即 4096B 绿、768 列即 6144B 撞 kernel 507015，CANN `maxDeqNums=1024` 只覆盖其分片用法、`sys_constants.h` 3510 块无 `ASC_FB_SIZE`，故 deq 窗为经验上界；384 tier 在 bias/deq 下于 A5 实测绿、在 3510 的 512 钳下存活）；实测 A5（m=4096/n=6144/k=2048）：fp16 plain 248.0→236.1us、fp16+bias 265.4→235.3us、int8 W8A8 186.7→143.5us，dense W8A8 8192/7168/7168 1038.6→954.8us；2201 行为逐字节不变。kernel 侧兜底是单一硬上限 `MATMUL_N0_MAX`（`csrc/kernels/kernel_macro.h`：2201 256 / 3510 512，容量出处见该宏注释），`Matmul::Init`/`GroupMatmul::Init` 在 hasBias/hasDeqScale 且 `n0` 超限时直接取上限——生产 tiling 不会超限（host 解析即用同容量），该钳是对显式调用方的防御。显式 m0/n0/k0 调用方（内部 C++ 接口的 tiling 形参）绕过 host 解析块（解析器 all-or-nothing），kernel 侧 `MATMUL_N0_MAX` 只对独立 Matmul/GroupMatmul 入口兜底——fused W8A8 系列（fused_quant_matmul_dequant / fusion_operator_matmul_dequant_pipeline）的 AIV 臂按原始 tiling 走网格，host 须自行传入钳制内的值（fused_group 钉 256 即此因）。
 - K 维两级量化：`k0` 即单次 Mmad 的 K 量程（最小单位）；L1 中 A 的预取窗 `k8TileSize = 8*k0`（整 8 次 Mmad 的重载周期，`kIdx8`），B 的预取窗 `k4TileSize = 4*k0`（`kIdx4`），L0A/L0B 乒乓单片 K 深度 = `k0`（`kIdx2`）（`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `k8TileSize = k0 << 3`），即 A 的 GM→L1 每 8 次 K 循环做一次，B 每 4 次一次，L0A/L0B 乒乓每 2 次一次。
 - 分形块尺寸：`mBlockSize=16`；`nBlockSize=16`，transpose 时 `nBlockSize = 32*8/dtypeBits`（float 8、fp16/bf16 16、int8 32、int4 64，int8/int4 转置对应 32x32x1B 分形单元）；`kBlockSize = 32*8/dtypeBits`，取值同为 float 8、fp16/bf16 16、int8 32、int4 64，`csrc/kernels/matmul.h` 的 `Matmul::Init`，关键字 `mBlockSize = 16`）。边界 tile 用 `mActual/nActual` 与对应 `ROUND_UP(..., xBlockSize)` 的 pad 值处理（`csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`，关键字 `mActual = m - mOffset`）。
 - swizzle 重排：`GetMNBlockIdx`（`csrc/kernels/matmul.h` 的 `Matmul::GetMNBlockIdx`）支持两种方向——`swizzleDirection=0`（Zn：沿 M 方向按 `swizzlCount` 分组、组间 N 序蛇形遍历）与 `=1`（Nz：沿 N 方向分组、组间 M 序蛇形遍历）——调整 tile 遍历顺序以提升 cache 命中；重排实现委托 `csrc/kernels/group_tile_walker.h` 的共享函数 `GetSwizzledMNBlockIdx`（fused_group_matmul_dequant 的 AIV 侧镜像遍历复用同一函数）。host 侧 `XlitePickSwizzle` 按 (n, k) 查表（实测 910B3 上 `{6144,2048}` 与 `{2048,6144}` 均取 `0xe01`，即 count=14、direction=1，`csrc/swizzle.cpp` 的 `XlitePickSwizzle`，关键字 `BestSwizzles` 表）。
@@ -101,7 +101,7 @@ deqScale: GM --MTE2--> L1(C1) --FIX--> C2PIPE2GM(fixpipe buffer)
 | fixpipeBuf | C2PIPE2GM（fixpipe buffer，2KB，数据块 128B） | 1 | - |
 | l0cBuf | CO1（L0C） | 1 | 累加结果 |
 
-bias 从 L1 到 C2 的搬运的数据块单位 `C2_DATABLOCK` 按架构双定义（`csrc/kernels/kernel_macro.h`）：2201/C220 为 64B，3510/A5（dav-c310）为 32B——3510 的 L1→C2 blockLen 单元缩半，且 dav_3510 兼容层对 BiasTable 路径（`DataCopyL12BTImpl`）不像 fixpipe 路径（`DataCopyL12FBImpl`）那样把块数重缩放回来，块计数原样透传，因此块数必须按 `DIV_ROUND_UP(nActualBlockPad * sizeof(MatDtype), C2_DATABLOCK)` 以 32B 计才能把整个 bias 向量完整 staging 进 BiasTable（按旧 64B 计数只搬一半，Mmad 会用未触碰的 BiasTable 字节初始化 L0C 后半 nPad/2 列）；`n0 ≤ 256` 钳制同时保证 staging 窗口不越出 BiasTable。deqScale 从 L1 到 fixpipe buffer 以 128B 数据块为单位（`FIXPIPE_DATABLOCK`，两架构一致），见 `csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`（bias L1→C2 段关键字 `C2_DATABLOCK`；deqScale L1→fbuf 段关键字 `FIXPIPE_DATABLOCK`）。
+bias 从 L1 到 C2 的搬运的数据块单位 `C2_DATABLOCK` 按架构双定义（`csrc/kernels/kernel_macro.h`）：2201/C220 为 64B，3510/A5（dav-c310）为 32B——3510 的 L1→C2 blockLen 单元缩半，且 dav_3510 兼容层对 BiasTable 路径（`DataCopyL12BTImpl`）不像 fixpipe 路径（`DataCopyL12FBImpl`）那样把块数重缩放回来，块计数原样透传，因此块数必须按 `DIV_ROUND_UP(nActualBlockPad * sizeof(MatDtype), C2_DATABLOCK)` 以 32B 计才能把整个 bias 向量完整 staging 进 BiasTable（按旧 64B 计数只搬一半，Mmad 会用未触碰的 BiasTable 字节初始化 L0C 后半 nPad/2 列）；`MATMUL_N0_MAX` 同时保证 staging 窗口不越出 BiasTable（2201 ≤ 256 列 = 1KB；3510 ≤ 512 列 = 2KB）。deqScale 从 L1 到 fixpipe buffer 以 128B 数据块为单位（`FIXPIPE_DATABLOCK`，两架构一致），见 `csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`（bias L1→C2 段关键字 `C2_DATABLOCK`；deqScale L1→fbuf 段关键字 `FIXPIPE_DATABLOCK`）。
 
 ### 流水线同步（事件旗标）
 
@@ -162,7 +162,7 @@ dtype 记法（模板实参，见宏 `MATMUL_FUNC_DEFINE`）：`Dtype` 为 x/y �
 | `l1DeqScaleBuf` | `(n0,)`=`(256,)` | uint64_t | 1（事件5） | `n0*sizeof(uint64_t)` | 0（与 `l1bBuf[0]` 共享槽位） |
 | **合计** | | | | | **524288** |
 
-`l1BiasBuf`/`l1DeqScaleBuf` 的 1024/2048 B 槽位落在 `l1bBuf[0]`（131072 B）头部，不新增 L1 占用；`n0 ≤ 256` 的钳制保证其不越出 `l1bBuf[0]`。
+`l1BiasBuf`/`l1DeqScaleBuf` 的槽位（2201 的 n0=256：1024/2048 B；3510 按钳制上限 512 列：2048/4096 B）落在 `l1bBuf[0]`（131072 B）头部，不新增 L1 占用；`n0` 钳制（2201 256；3510 512，见 `MATMUL_N0_MAX`）保证其不越出 `l1bBuf[0]`。
 
 **AIC L0A（A2，容量 64KB）**
 
@@ -185,7 +185,7 @@ dtype 记法（模板实参，见宏 `MATMUL_FUNC_DEFINE`）：`Dtype` 为 x/y �
 | `l0cBuf` | `(m0, n0)`=`(128, 256)` | MatDtype | 1（事件0） | `m0*n0*sizeof(MatDtype)`（Mmad 分形累加，无显式分配字节数，按满 tile 计） | 131072 |
 | **合计** | | | | | **131072** |
 
-bias 链路的 `l0BiasBuf`（C2 Bias Table，数据块 `C2_DATABLOCK`：2201 64B / 3510 32B）与 deqScale 链路的 `fixpipeBuf`（C2PIPE2GM，固定 2KB，128B 数据块）是 CO1 之外的独立专用硬件区，占用恒定、不计入上表；`n0 ≤ 256` 钳制的容量来源即这两区（deqScale `n0*8B ≤ 2KB`、bias `n0*4B ≤ 1KB`，3510 侧 BiasTable 预算 4KB）。
+bias 链路的 `l0BiasBuf`（C2 Bias Table，数据块 `C2_DATABLOCK`：2201 64B / 3510 32B）与 deqScale 链路的 `fixpipeBuf`（C2PIPE2GM，128B 数据块）是 CO1 之外的独立专用硬件区，占用恒定、不计入上表；`MATMUL_N0_MAX` 的容量来源即这两区（2201：deqScale `n0*8B ≤ 2KB`、bias `n0*4B ≤ 1KB`，即 256 列；3510 取两窗较小者 512 列——bias 窗 BiasTable 4KB=1024 列、deq 窗 A5 实测 512 列即 4096B 绿 / 768 列即 6144B 撞 507015，经验上界；容量出处与依据见 `csrc/kernels/kernel_macro.h` 的 `MATMUL_N0_MAX` 注释）。
 
 **占用汇总**（各表占用列之和 vs 硬件容量；字节数）：
 
@@ -200,5 +200,5 @@ bias 链路的 `l0BiasBuf`（C2 Bias Table，数据块 `C2_DATABLOCK`：2201 64B
 
 - **默认分块恰好同时顶满 L1、L0B 与 L0C CO1 三级**：m0=128、n0=256、k0=128×8/dtypeBits 下三者均达容量 100%，L0A 因 m0 只有 n0 的一半而半满（50%）——任何分块维度的放大都先破这三级，默认值即容量上界点；
 - `l1aBuf` 与 `l1bBuf`（各 262144 B）平分 L1、是绝对大头；bias/deqScale 共享 `l1bBuf[0]` 头部槽位，零额外 L1 开销；
-- **`n0 ≤ 256` 钳制的容量来源是 CO1 之外的 C2 Bias Table（1KB）与 C2PIPE2GM fixpipe buffer（2KB）**（`csrc/kernels/matmul.h` 的 `Matmul::Init` 的 `bias buffer 1k`/`fixpipe buffer 2k` 注释），而非 L1/L0 本身；
+- **`n0` 钳制（2201：256；3510：512）的容量来源是 CO1 之外的 C2 Bias Table 与 C2PIPE2GM fixpipe buffer，而非 L1/L0 本身**——3510 按两窗较小者（FB deqTensor A5 实测 512 列绿 / 768 撞 507015；BiasTable 4KB 名义 1024 列），容量出处见 `csrc/kernels/kernel_macro.h` 的 `MATMUL_N0_MAX` 注释；
 - host `PickMatmulTiling` 的均载再平衡（`csrc/auto_tuner.cpp` 的 `PickMatmulTiling`：小 n 时 m0≤64/n0=64，特大 n 时 m0≤64/n0=384/k0 减半）只会按比例缩小占用，不改变「L1/L0B/L0C 同紧」的格局。

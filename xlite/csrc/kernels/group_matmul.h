@@ -36,15 +36,18 @@ public:
         // Resolve the sentinel and the n0 clamp locally, in sync with
         // Matmul::Init: the walker computes tile counts ahead of TaskTilesInit,
         // so members must hold the effective grid; subOp.Init gets the resolved
-        // values, so both sides decode the same grid (no hasBias clamp here).
+        // values, so both sides decode the same grid (no hasBias clamp here —
+        // group matmul never stages a C2 bias vector).
         int dtypeBits = GetDTypeBits(Dtype);
         if (m0 == (uint64_t)-1) {
             m0 = 128;
             n0 = 256;
             k0 = 128 * BYTE_BITS / dtypeBits;
         }
-        if (hasDeqScale && n0 > 256) {
-            n0 = 256;  // A2/A3: fixpipe buffer 2k (256 * 8B)
+        // Fixpipe FB deqTensor staging capacity (see Matmul::Init): 256 on
+        // A2/A3; 512 (A5-measured) on A5/950.
+        if (hasDeqScale && n0 > MATMUL_N0_MAX) {
+            n0 = MATMUL_N0_MAX;
         }
         subOp.Init(m0, n0, k0, false, hasDeqScale, transpose, nz, swizzle);
         this->m0 = m0;

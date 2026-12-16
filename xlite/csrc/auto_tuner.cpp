@@ -204,9 +204,10 @@ uint32_t GetTileSizeOfCachedKV(std::vector<uint32_t> &cachedLens, std::vector<ui
     return bestTileSize;
 }
 
-void PickMatmulTiling(uint32_t aicNum, uint64_t m, uint64_t n, uint64_t k, uint64_t weightDtypeBits,
-                      bool hasBias, bool hasDeqScale, uint64_t &m0, uint64_t &n0, uint64_t &k0,
-                      uint32_t &launchAicNum)
+void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
+                      uint64_t deqBufBytes, uint64_t m, uint64_t n, uint64_t k,
+                      uint64_t weightDtypeBits, bool hasBias, bool hasDeqScale, uint64_t &m0,
+                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum)
 {
     if (m0 == MATMUL_M0_N0_K0_DEFAULT_VALUE || n0 == MATMUL_M0_N0_K0_DEFAULT_VALUE ||
         k0 == MATMUL_M0_N0_K0_DEFAULT_VALUE) {
@@ -214,7 +215,13 @@ void PickMatmulTiling(uint32_t aicNum, uint64_t m, uint64_t n, uint64_t k, uint6
         if (m0 > 128) {
             m0 = 128;
         }
-        n0 = 256;
+        // Arch-specific base tile: the L0C-full fractal column count at m0=128 —
+        // 256 on 2201 (the historical default), 512 on 3510 (the A5-swept
+        // optimum), capped at 512.
+        n0 = l0cBytes / (128 * sizeof(uint32_t));
+        if (n0 > 512) {
+            n0 = 512;
+        }
         k0 = 1024 / weightDtypeBits;
 
         uint64_t mLoop = DIV_ROUND_UP(m, m0);
@@ -223,7 +230,9 @@ void PickMatmulTiling(uint32_t aicNum, uint64_t m, uint64_t n, uint64_t k, uint6
         uint64_t lastLoops = totalLoops % aicNum;
 
         // If the data size is small, we should make a data tiling mode
-        // to ensure even loads on each AICore.
+        // to ensure even loads on each AICore. The tier logic itself is
+        // generation-neutral: each generation runs it from its own base
+        // tile above, adjusting for its own aicNum.
         if (totalLoops < static_cast<uint64_t>(3) * aicNum &&
             (lastLoops != 0 && lastLoops < aicNum / 2)) {
             if (n <= static_cast<uint64_t>(32) * aicNum) {
@@ -238,14 +247,22 @@ void PickMatmulTiling(uint32_t aicNum, uint64_t m, uint64_t n, uint64_t k, uint6
             } else {
                 m0 = m0 > 64 ? 64 : m0;
                 n0 = 384;
-                k0 /= 2;
             }
         }
-        if (hasDeqScale && n0 > 256) {
-            n0 = 256;  // A2/A3: fixpipe buffer 2k (256 * 8B)
-        }
-        if (hasBias && n0 > 256) {
-            n0 = 256;  // A2/A3: bias buffer 1k (256 * sizeof(MatDtype))
+        // Single-Mmad K depth follows the final n0 tier: the budget is
+        // dtype-invariant (k0 * dtypeSize halves with k0), so L0B = 2 * n0 *
+        // k0 * dtypeSize stays within 64KB at every tier (256/1024 and
+        // 512/512-bits are both exactly 64KB; 384 is 48KB).
+        k0 = n0 > 256 ? 512 / weightDtypeBits : 1024 / weightDtypeBits;
+
+        // Clamp n0 to the smaller staging window's column count: the C2
+        // BiasTable stages n0 4-byte entries, the fixpipe FB deqTensor n0
+        // 8-byte ones (2201: 256 columns; 3510: 512). Explicit m0/n0/k0
+        // callers skip the whole resolver (all-or-nothing); kernel-side
+        // MATMUL_N0_MAX is the defensive bound for them.
+        uint64_t n0Clamp = std::min(biasBufBytes / sizeof(uint32_t), deqBufBytes / 8);
+        if ((hasBias || hasDeqScale) && n0 > n0Clamp) {
+            n0 = n0Clamp;
         }
     }
     uint64_t totalLoops = DIV_ROUND_UP(m, m0) * DIV_ROUND_UP(n, n0);
