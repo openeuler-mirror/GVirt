@@ -124,33 +124,41 @@ def run_case(
     # The reference score tensor [qlen, seq_len, n_heads] fp32 grows ~qlen*seq_len*n_heads
     # (tens of GiB for large prefill — device OOM), so compute it on the host, chunked over
     # query rows to keep peak host memory ~chunk*seq_len*n_heads*4B (a few hundred MiB).
+    # Dense rows (p0 < topK) emit the fixed template 0..topK-1 and are compared against it
+    # directly, so their scores are never used: skip the dense prefix (p0 is monotonic in q
+    # within a batch) to drop the O(dense*seq_len*n_heads) matmul work on large prefills.
     q_std_cpu = q_standard.cpu().float()
     k_cache_cpu = k_cache.cpu().float()
     weight_std_cpu = weight_standard.cpu().float()
 
-    index_scores_standard_list = []
+    index_scores_standard_list = []  # (dense_count, [sparse_qlen, seq_len] or None)
     offset = 0
     for i in range(batch):
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
         seq_len = (clen + qlen) // ratio if ratio > 1 else clen + qlen
-        q_chunk = q_std_cpu[offset : offset + qlen].view(qlen, n_heads, head_dim)
-        if dense_weight:
-            weight_chunk = weight_std_cpu[offset : offset + qlen]
+        P = torch.arange(clen, clen + qlen, dtype=torch.int64)
+        p0 = (P + 1) // ratio - 1 if ratio > 1 else P
+        dense_count = int((p0 < topK).sum().item())
+        if dense_count < qlen:
+            q_chunk = q_std_cpu[offset + dense_count : offset + qlen].view(qlen - dense_count, n_heads, head_dim)
+            if dense_weight:
+                weight_chunk = weight_std_cpu[offset + dense_count : offset + qlen]
+            else:
+                weight_chunk = weight_std_cpu[offset + dense_count : offset + qlen, head_dim : head_dim + n_heads]
+            k_slice = k_cache_cpu[i, :seq_len]  # [seq_len, head_dim]
+            index_score = torch.empty(qlen - dense_count, seq_len, dtype=torch.float32, device="cpu")
+            # scores[s] = clamp(q[s] @ k.T, 0); index_score[s] = scores[s] @ weight[s]
+            chunk = 256
+            for s0 in range(0, qlen - dense_count, chunk):
+                s1 = min(s0 + chunk, qlen - dense_count)
+                scores = torch.einsum("chd,td->cht", q_chunk[s0:s1], k_slice)  # [chunk, seq_len, n_heads]
+                scores = scores.clamp(min=0)  # ReLU filter to match kernel's L0C copy with reluEn=1
+                index_score[s0:s1] = torch.einsum("cht,ch->ct", scores, weight_chunk[s0:s1])
+            index_scores_standard_list.append((dense_count, index_score))
         else:
-            weight_chunk = weight_std_cpu[offset : offset + qlen, head_dim : head_dim + n_heads]
+            index_scores_standard_list.append((dense_count, None))
         offset += qlen
-
-        k_slice = k_cache_cpu[i, :seq_len]  # [seq_len, head_dim]
-        index_score = torch.empty(qlen, seq_len, dtype=torch.float32, device="cpu")
-        # scores[s] = clamp(q[s] @ k.T, 0); index_score[s] = scores[s] @ weight[s]
-        chunk = 256
-        for s0 in range(0, qlen, chunk):
-            s1 = min(s0 + chunk, qlen)
-            scores = torch.einsum("chd,td->cht", q_chunk[s0:s1], k_slice)  # [chunk, seq_len, n_heads]
-            scores = scores.clamp(min=0)  # ReLU filter to match kernel's L0C copy with reluEn=1
-            index_score[s0:s1] = torch.einsum("cht,ch->ct", scores, weight_chunk[s0:s1])
-        index_scores_standard_list.append(index_score)
 
     # xlite: scatter per-sample KV into contiguous block cache (one slice-copy
     # per sample; blocks are contiguous so flatten to [nblk*BLOCK, head_dim]).
@@ -164,7 +172,9 @@ def run_case(
 
     # standard topk over the causal range [0, p0] (p0 = clen + q): sparse rows (p0 >= topK)
     # get a real topk; dense rows use the default template 0..topK-1 and are compared
-    # exactly (dense-row results unused). Vectorized: pad, per-row causal mask, one topk.
+    # exactly (dense-row results unused). Dense rows are filled with -inf so the single
+    # batched topk still yields a full [total_query_len, topK] tensor (their entries are
+    # never read). Vectorized: pad, per-row causal mask, one topk.
     score_dim = max(max_seq_len, topK)
     padded_scores = []
     p0_per_row = []
@@ -174,11 +184,17 @@ def run_case(
         # index_scores width is the compressed-block count when ratio > 1
         # (one column per KV block), not the token count.
         seq_len = (clen + qlen) // ratio if ratio > 1 else clen + qlen
-        s = index_scores_standard_list[i]  # [qlen, seq_len]
-        if seq_len < score_dim:
-            s = torch.cat([s, torch.full((qlen, score_dim - seq_len), float("-inf"), device="cpu")], dim=1)
+        dense_count, s = index_scores_standard_list[i]  # [sparse_qlen, seq_len] or None
+        if s is None:
+            s = torch.full((qlen, score_dim), float("-inf"), device="cpu")
+        else:
+            if seq_len < score_dim:
+                pad = torch.full((qlen - dense_count, score_dim - seq_len), float("-inf"), device="cpu")
+                s = torch.cat([s, pad], dim=1)
+            if dense_count:
+                s = torch.cat([torch.full((dense_count, s.shape[1]), float("-inf"), device="cpu"), s], dim=0)
         padded_scores.append(s)
-        P = torch.arange(clen, clen + qlen, dtype=torch.int64, device="cpu")
+        P = torch.arange(clen, clen + qlen, dtype=torch.int32, device="cpu")
         # ratio==1: causal includes own position (p0 = P).
         # ratio>1: causal excludes own incomplete block (p0 = (P+1)//ratio - 1).
         p0_per_row.append((P + 1) // ratio - 1 if ratio > 1 else P)
@@ -191,10 +207,17 @@ def run_case(
     standard_topk = standard_topk.to(dtype=torch.int32)
 
     # Both partitioning modes and every host tile tier must agree: q_tile 0 = compile-time
-    # default, 1 = extreme small tile, 17/22 = chunked-prefill / mixed-batch tiers, 24 =
-    # macro ceiling; the work lens are mostly non-multiples of 17/22/24 (tail blocks hit).
+    # default (= 24, the macro ceiling), 1 = extreme small tile, 17/22 = chunked-prefill /
+    # mixed-batch tiers. q_tile 24 is omitted: it is the same tile size as the default
+    # (Init computes qTileOverride > 0 ? MIN(qTileOverride, 24) : 24), and the non-default
+    # override branch is still covered by 1/17/22. The work lens are mostly non-multiples
+    # of 17/22/24 (tail blocks hit).
+    # Loop-invariant comparison inputs are computed once above the launch loop.
+    row_default = torch.arange(0, topK, dtype=torch.int32, device="cpu")
+    is_dense = p0_all < topK
+    std_sorted, _ = torch.sort(standard_topk, dim=-1)
     for kv_split in (0, 1):
-        for q_tile in (0, 1, 17, 22, 24):
+        for q_tile in (0, 1, 17, 22):
             # Poison the output to catch rows the kernel fails to write; sync so
             # the fill cannot race the op's non-default stream.
             topk_indices_xlite.fill_(-1)
@@ -224,21 +247,23 @@ def run_case(
             # tolerant set comparison. Dense rows: exact template match. Causal sanity:
             # sparse rows must only emit indices <= p0.
             xlite_cpu = topk_indices_xlite.cpu()
-            row_default = torch.arange(0, topK, dtype=torch.int32, device="cpu")
-            is_dense = p0_all < topK
 
-            causal_fail = (~is_dense) & ~(xlite_cpu.to(torch.int64) <= p0_all.unsqueeze(1)).all(dim=-1)
+            causal_fail = (~is_dense) & ~(xlite_cpu <= p0_all.unsqueeze(1)).all(dim=-1)
 
             dense_exact = (xlite_cpu == row_default).all(dim=-1)
             dense_pct = torch.zeros(len(p0_all), dtype=torch.float32, device="cpu")
             dense_pct[~dense_exact] = 100.0
 
-            std_sorted, _ = torch.sort(standard_topk, dim=-1)
-            xlite_sorted, _ = torch.sort(xlite_cpu, dim=-1)
-            pos = torch.searchsorted(xlite_sorted, std_sorted).clamp_max(topK - 1)
-            hits = xlite_sorted.gather(-1, pos) == std_sorted
+            # Set comparison only over sparse rows (dense rows are compared to the
+            # template above), so the sort/searchsorted cost scales with the rows
+            # whose sparse_pct is actually used.
+            xlite_sorted, _ = torch.sort(xlite_cpu[~is_dense], dim=-1)
+            std_sparse = std_sorted[~is_dense]
+            pos = torch.searchsorted(xlite_sorted, std_sparse).clamp_max(topK - 1)
+            hits = xlite_sorted.gather(-1, pos) == std_sparse
             diff_count = topK - hits.sum(dim=-1)
-            sparse_pct = diff_count.to(torch.float32) * (100.0 / topK)
+            sparse_pct = torch.zeros(len(p0_all), dtype=torch.float32, device="cpu")
+            sparse_pct[~is_dense] = diff_count.to(torch.float32) * (100.0 / topK)
 
             row_pct = torch.where(is_dense, dense_pct, sparse_pct)
             row_pct = torch.where(causal_fail, torch.full_like(row_pct, 100.0), row_pct)
