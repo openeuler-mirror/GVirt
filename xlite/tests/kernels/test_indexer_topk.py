@@ -248,19 +248,23 @@ def run_case(
             # sparse rows must only emit indices <= p0.
             xlite_cpu = topk_indices_xlite.cpu()
 
-            causal_fail = (~is_dense) & ~(xlite_cpu <= p0_all.unsqueeze(1)).all(dim=-1)
+            # The kernel emits ascending indices, so the per-row maximum is the last
+            # element.
+            causal_fail = (~is_dense) & (xlite_cpu[:, -1] > p0_all)
 
             dense_exact = (xlite_cpu == row_default).all(dim=-1)
             dense_pct = torch.zeros(len(p0_all), dtype=torch.float32, device="cpu")
             dense_pct[~dense_exact] = 100.0
 
             # Set comparison only over sparse rows (dense rows are compared to the
-            # template above), so the sort/searchsorted cost scales with the rows
-            # whose sparse_pct is actually used.
-            xlite_sorted, _ = torch.sort(xlite_cpu[~is_dense], dim=-1)
+            # template above), so the searchsorted cost scales with the rows whose
+            # sparse_pct is actually used. The kernel emits topk indices in ascending
+            # order (see indexer_topk.md), so the sparse rows are already sorted and
+            # are searched directly.
+            xlite_sparse = xlite_cpu[~is_dense]
             std_sparse = std_sorted[~is_dense]
-            pos = torch.searchsorted(xlite_sorted, std_sparse).clamp_max(topK - 1)
-            hits = xlite_sorted.gather(-1, pos) == std_sparse
+            pos = torch.searchsorted(xlite_sparse, std_sparse).clamp_max(topK - 1)
+            hits = xlite_sparse.gather(-1, pos) == std_sparse
             diff_count = topK - hits.sum(dim=-1)
             sparse_pct = torch.zeros(len(p0_all), dtype=torch.float32, device="cpu")
             sparse_pct[~is_dense] = diff_count.to(torch.float32) * (100.0 / topK)
