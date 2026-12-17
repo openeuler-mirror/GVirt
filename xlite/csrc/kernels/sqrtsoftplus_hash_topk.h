@@ -146,9 +146,9 @@ public:
         off += padN;
         tableRowUb[1] = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += padN;
-        // GatherMask pattern-form src0 (sortMrgTmp) invariant: keep the whole
-        // layout below the guard line — see UB_GATHERMASK_GUARD in kernel_macro.h.
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (sortMrgTmp) stays inside UB by construction;
+        // the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Run()

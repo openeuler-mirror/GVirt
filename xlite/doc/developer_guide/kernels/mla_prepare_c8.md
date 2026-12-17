@@ -55,7 +55,7 @@ KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * bloc
 
 写回阶段：`attnNormKvc` 非空时 `DataCopy` 写 norm 行；`slot >= 0` 时 `CopyUbufToGmAligned` 将 UB 中的打包行一次写到 `slot * cacheBytes`，随后置 MTE3→MTE2 旗标放行缓冲复用；循环尾部等待两套缓冲的写回旗标。
 
-UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 收口（GatherMask src0 窗口的顶部保护带，见 `csrc/kernels/kernel_macro.h`）。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
+UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE)` 收口（布局可容纳 UB 的快速失败断言）。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -76,7 +76,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 
 要点：`tmp`/`weightUb`/`biasUb` 三条 fp32 行随 latentDim 线性（12 B/维），是 C8 Prepare「受 UB 容量限制」的主要来源；`weightUb`/`biasUb` 载入缓冲与 token 输入缓冲 `inputs[0]/[1]` 复用（KV 权重先搬入再升精度，V→MTE2 旗标放行后转作 token 行）。乒乓段（inputs/normalized/packed/trig）与 `rope[8]`、`x`、`tmp` 均为 `__ubuf__` 裸指针（运行期下标的 tensor 数组会洗掉编译期 position、激活 auto-sync，27c112ff），使用点经 `UbView` 钉常量 position 视图；`weightUb`/`biasUb`/`amaxUb`/`factorUb`/`halfUb` 仍为 `LocalTensor` 三参构造绑定。
 
-- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 侧 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`（6784）/ `MLA_C8_MAX_ROPE_DIM`（256，与 `mla_cache_c8` 共用）：`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局（190208B ≤ 192512B = `UB_SIZE - UB_GATHERMASK_GUARD`，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaPrepare`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=32` 下逐字节布局最宽可到 7168（191232B），包络改按 `ropeDim≤256` 的角落取 6784。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
+- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 侧 `assert(off <= UB_SIZE)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`（6784）/ `MLA_C8_MAX_ROPE_DIM`（256，与 `mla_cache_c8` 共用）：`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局（190208B ≤ 196608B = `UB_SIZE`，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaPrepare`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=32` 下逐字节布局最宽可到 7168（191232B），包络改按 `ropeDim≤256` 的角落取 6784。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
 
 ## AscendC 迁移说明（路线 A：保结构换 API）
 

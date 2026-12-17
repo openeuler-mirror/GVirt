@@ -109,9 +109,9 @@ public:
         // EPLB table row (logical width); S<->MTE2 EVENT_ID2 ring: CopyIn fills, FillOutMap reads.
         tableRowUb = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += pad;
-        // GatherMask pattern-form src0 (topSort = sortTmp/sortMrgTmp) invariant:
-        // keep the whole layout below the guard line (UB_GATHERMASK_GUARD).
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (topSort = sortTmp/sortMrgTmp) stays inside
+        // UB by construction; the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Run()

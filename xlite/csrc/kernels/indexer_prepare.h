@@ -59,11 +59,9 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
     // the same block-rounded window (rope_repeat * lanes) as the GatherMask calls.
     uint32_t rope_repeat = DIV_ROUND_UP(rope_dim, VECTOR_MAX_NUM_OF_FP32);
 
-    // UB layout for NPU arch 220*. The top-down region grows from UB_SIZE -
-    // UB_GATHERMASK_GUARD (conservative headroom for layout stability; see
-    // kernel_macro.h); out_float below is the GatherMask src0 for the
-    // in_even/in_odd split.
-    uint64_t off = 0, invoff = UB_SIZE - UB_GATHERMASK_GUARD;
+    // UB layout for NPU arch 220*. The top-down region grows from UB_SIZE;
+    // out_float below is the GatherMask src0 for the in_even/in_odd split.
+    uint64_t off = 0, invoff = UB_SIZE;
     uint32_t norm_size_row =
         ROUND_UP(norm_dim * sizeof(float) + UB_BANK_CONFLICT_OFFSET, UB_BANKGROUP_ROW_SIZE);
     // Weight/bias rows start at bank group 8 or 0 (bank-conflict offset trick).

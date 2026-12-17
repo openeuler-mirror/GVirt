@@ -143,9 +143,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     LocalTensor<float> rotateFp32Ub(TPosition::VECCALC, (uint32_t)off,
                                     totalHeadFPBytes / sizeof(float));
     off += (doRotate && fullHeadLoad) ? ROUND_UP(totalHeadFPBytes, VECTOR_MAX_BYTESIZE) : 0;
-    // GatherMask pattern-form src0 (freqs / inOutFP32) invariant: keep the whole
-    // layout below the guard line (UB_GATHERMASK_GUARD, kernel_macro.h).
-    assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+    // GatherMask pattern-form src0 (freqs / inOutFP32) stays inside UB by
+    // construction; the assert just fails fast if the plan outgrows UB.
+    assert(off <= UB_SIZE);
 
     // Token-loop ping-pong arrays as raw pointers; the element counts feed the
     // use-site UbView bindings.
@@ -181,9 +181,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     off += outInterleaved ? (flatGather ? flatTableBytes
                                         : ROUND_UP(ropeDim * sizeof(uint32_t), VECTOR_MAX_BYTESIZE))
                           : 0;
-    // GatherMask pattern-form src0 (freqs / inOutFP32) invariant: keep the whole
-    // layout below the guard line (UB_GATHERMASK_GUARD, kernel_macro.h).
-    assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+    // GatherMask pattern-form src0 (freqs / inOutFP32) stays inside UB by
+    // construction; the assert just fails fast if the plan outgrows UB.
+    assert(off <= UB_SIZE);
 
     // Interleave staging aliases x_odd_cos (dead by the conversion point), so the flat
     // path costs no UB beyond the table. u32 view: fp32 bit patterns for Gather.

@@ -76,7 +76,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 **有意保留的 CCE 表面**(与树归约 helper 同类;`ffts_cross_core_sync` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 
-- `vreducev2`:双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针);dav_c310 无 1:1 `GatherMaskImpl`,走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 UB 顶 32B tempBuf(`UB_GATHERMASK_GUARD` 警戒带即活余量),helper 尾部恢复全掩码 + norm 模式,稠密输出包络不变;
+- `vreducev2`:双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针);dav_c310 无 1:1 `GatherMaskImpl`,走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 `UB_SIZE` 上方 8KB VF 栈保留区起始的 32B 库 scratch(u32 squeeze 不访问它——pattern 经 `MoveMask` 取自掩码寄存器),helper 尾部恢复全掩码 + norm 模式,稠密输出包络不变;
 - `kernel_macro.h` 的 `MrgSort` helper:共享头,裸指针签名(`__ubuf__ float*` 出参直接写回结果缓冲窗口,喂 `Merge2`;helper 内部以 `UbView` 派生张量视图喂 AscendC 原语);
 - `set_mask_norm`/`set_vector_mask` 全局:Level-0 `Duplicate` 不自管掩码状态、c220 分叉的 deprecated 1:1 形态按 ambient 取全掩码窗口(判据:存在不自管掩码的指令时不可删);dav_c310 的 count-mode squeeze 留 (0,count) 残留,但 helper 尾部的全掩码 + norm 恢复行即刻清除——两条分叉都以全掩码状态退出。
 
@@ -132,4 +132,4 @@ MTE2 搬入与 V 计算用计数事件 ID0(数据)/ID1(得分搬入的上一轮�
 
 - **`topkBuf` 与 `scratch` 是占用大头**:fp32 路径合计 98304 B(占该路径总占用的 80%)——`topkBuf` 槽位取 `4*pad`(逻辑上 2048 值+索引对只需 `2*pad`,槽位留有 2 倍冗余),`scratch` 恰为 vbitsort/vmrgsort4 值+索引交错输出的宽度;
 - 布局由固定 topK=2048 静态定尺,`maxSeqLen` 与行长完全不参与(2048 分块流式),唯一随配置缩放的槽位 `queryLensIn`/`cachedLensIn` 每 batch 仅 4B;
-- 容量来源是 host 侧硬校验 + kernel 侧守卫断言:`csrc/op.cpp` 的 `XliteOpTopK` 对 `k != 2048` 直接抛错,`XliteTopK::Init` 末尾另有 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`(GatherMask pattern-form src0 须保持在 `UB_GATHERMASK_GUARD` 警戒线之下,`csrc/kernels/kernel_macro.h` 的 `UB_GATHERMASK_GUARD`);UB 占用被钉在 62.5%–64.6%,无越界风险。
+- 容量来源是 host 侧硬校验 + kernel 侧守卫断言:`csrc/op.cpp` 的 `XliteOpTopK` 对 `k != 2048` 直接抛错,`XliteTopK::Init` 末尾另有 `assert(off <= UB_SIZE)`(布局可容纳 UB 的快速失败断言);UB 占用被钉在 62.5%–64.6%,无越界风险。

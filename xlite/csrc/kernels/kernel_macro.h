@@ -49,12 +49,16 @@ using namespace AscendC;
 #define UB_BANKGROUP_SIZE 131072   // 128 KB
 #define UB_BANK_CONFLICT_OFFSET 0  // UB_BANKGROUP_ROW_SIZE == VECTOR_REPEAT_BYTESIZE
 #endif
-// Top-of-UB headroom: dav_c220's derived dummy src1 (src0 + ONE_REPEAT_BYTE_SIZE *
-// sizeof(T)) tripped the 507035 address check once it left UB, and dav_c310's software
-// squeeze borrows the top-32B temporary buffer — pattern-form src0 windows must stay at
-// or below UB_SIZE - UB_GATHERMASK_GUARD (top-down layouts grow from it). On dav_c220
-// the call sites bind src1 explicitly, so the band only keeps addresses unchanged.
-#define UB_GATHERMASK_GUARD 4096
+// Top-of-UB library-reserved zones (verified in the CANN 9.1.0 device sources):
+// - dav_3510: usable UB ends at UB_SIZE (= TMP_UB_OFFSET = TOTAL_VEC_LOCAL_SIZE); the
+//   256KB bank total reserves the top 8KB for the VF stack, and library scratch
+//   (GatherMask squeeze, vconv, reduce, ...) lands at [UB_SIZE, UB_SIZE + 32B) inside
+//   that reserved zone — never in user UB. Top-down layouts anchor at UB_SIZE.
+// - dav_c220: the library owns the top 8KB of UB, [TMP_UB_OFFSET (184KB), TOTAL_UB_SIZE
+//   (192KB)); Select/AddDeqRelu write scratch at TMP_UB_OFFSET and the TPipe hard bound
+//   is delta < TMP_UB_OFFSET. xlite kernels call neither today — do not introduce
+//   Select/AddDeqRelu in kernels whose self-managed layouts reach above 184KB. Top-down
+//   layouts anchor at UB_SIZE: nothing in the xlite call graph writes the band.
 #define PINGPONG_BUF_NUM 2
 // L1 -> C2 (BiasTable) DataCopy blockLen unit, in bytes. 3510 halves the unit
 // and, unlike the fixpipe path, the dav_3510 compat layer does not rescale it.
@@ -394,8 +398,9 @@ __aicore__ inline void KmGatherMask(const LocalTensor<T> &dst, const LocalTensor
 // VECTOR_MAX_NUM_OF_FP32); each output stream lands densely at dst[0..32*repeatRegs).
 // The count form (reduceMode=true) is device-verified; the bit form raises "scalar
 // instruction is abnormal" on A5 — a .text census cannot distinguish the branches,
-// only the device can. The count-mode squeeze leaves the (0, count) residue and
-// borrows the top-32B temporary buffer (covered by UB_GATHERMASK_GUARD); the trailing
+// only the device can. The count-mode squeeze leaves the (0, count) residue and borrows
+// a 32-byte library scratch above UB_SIZE (dav_3510 VF-stack reserved zone; u32 squeezes
+// never touch it — the pattern comes from the mask register via MoveMask); the trailing
 // full-mask restore keeps every call site's pinned full-mask contract. kStoreEven/
 // kStoreOdd pick the stored stream (nullptr discards). u32 only (B32 interleave unit).
 template <bool kStoreEven, bool kStoreOdd>

@@ -113,7 +113,7 @@ hash 模式的 `input_ids` 采用**窗口预取**:`PrefetchInputIds`(`Sqrtsoftpl
 
 **迁移面注记**(`vreducev2` 已于 R16 换出;`bitmapSet` 仍属共享头裸指针保留面,树归约 helper 已回退为裸指针签名、张量重载并存):
 
-- `vreducev2` ×1(`SelectTopK` 抽 topK 索引):双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定);dav_c310 走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 UB 顶 32B tempBuf(`UB_GATHERMASK_GUARD` 警戒带即活余量),helper 尾部恢复全掩码 + norm 模式(该恢复 load-bearing);
+- `vreducev2` ×1(`SelectTopK` 抽 topK 索引):双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定);dav_c310 走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 `UB_SIZE` 上方 8KB VF 栈保留区起始的 32B 库 scratch(u32 squeeze 不访问它——pattern 经 `MoveMask` 取自掩码寄存器),helper 尾部恢复全掩码 + norm 模式(该恢复 load-bearing);
 - kernel_macro.h 的 `ReduceSum`:现以裸指针重载被调用(`ReduceSum(reduceTmpUb, weightsTopKUb, topK)` 直吃 raw 成员,LocalTensor 重载并存);`bitmapSet` 仍按 `__ubuf__` 裸指针交互,调用点直接传 `(__ubuf__ uint64_t *)routingMapUb` 裸成员转换;
 - `set_mask_norm`/`set_vector_mask` 全局初始化:`ReduceSum` 内 `SetMask`/`SetMaskFromHighBit` 及 Level-0 `Muls`/`Div` 依赖全掩码状态、c220 分叉的 deprecated 1:1 形态按 ambient 取窗口(判据),不可删;dav_c310 的 count-mode squeeze 留 (0,count) 残留,但 helper 尾部的全掩码 + norm 恢复行即刻清除——两条分叉都以全掩码状态退出。
 
@@ -172,4 +172,4 @@ topK 相关缓冲按 256B 向量块对齐(`padK`,`SqrtsoftplusHashTopK::Init` �
 - 排序工作区 `sortTmpUb`/`sortMrgTmpUb`(各 `2*padSortN`,合计 4096 B)与 `padN`/`padSortN` 定尺的行缓冲共占主体;hash 路径不排序但共用同一布局,`inputIdsArrUb` 预取窗口恒为 1024 B(与 numTokens 无关);
 - `numRoutedExperts >= 128` 时 `padSortN == padN`(N=256 即是);低于 128(GLM-4.7-Flash 的 64/96)时补齐宽度 `ROUND_UP(128,64)*4 = 512` 接管定尺;
 - EPLB 增量:`weightsSparse`/`weightsOut[2]` 按 `padOut`/`padNDtypeOut` 增长(256+16=272 → `padOut`=1280B)+ `tableRow[2]` 2KB,EPLB 合计仍 <12%;
-- 防线:kernel 侧查表后 `idx >= nOut` 跳过、`Init` 末尾 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 守卫(GatherMask pattern-form src0 须保持在警戒线之下,`csrc/kernels/kernel_macro.h` 的 `UB_GATHERMASK_GUARD`);host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数);布局随 `numRoutedExperts` 线性缩放,测试最大 384 专家时 fp32 占用亦仅 28416 B(14.5%),容量风险不存在。
+- 防线:kernel 侧查表后 `idx >= nOut` 跳过、`Init` 末尾 `assert(off <= UB_SIZE)` 守卫(布局可容纳 UB 的快速失败断言);host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数);布局随 `numRoutedExperts` 线性缩放,测试最大 384 专家时 fp32 占用亦仅 28416 B(14.5%),容量风险不存在。

@@ -110,9 +110,9 @@ public:
         dbg_printf("cachedLensIn: %lx\n", off);
         off += ROUND_UP(numBatches * sizeof(uint32_t), UB_BUF_ALIGN_SIZE);
         dbg_printf("Allocated in UB: %lu\n", off);
-        // GatherMask pattern-form src0 (topkBuf) invariant: the whole layout
-        // stays below the guard line — see UB_GATHERMASK_GUARD in kernel_macro.h.
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (topkBuf) stays inside UB by construction;
+        // the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Merge2(const LocalTensor<float> &dst, const LocalTensor<float> &src0,

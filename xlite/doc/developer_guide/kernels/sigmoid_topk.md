@@ -115,7 +115,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 
 **迁移面注记**(`vreducev2` 已于 R16 换出;`bitmapSet` 仍属共享头裸指针保留面,树归约 helper 已回退为裸指针签名、张量重载并存):
 
-- `vreducev2` ×2(组选路抽组号、`SelectTopK` 抽 topK 索引):双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取调用方 ambient——组选路 `SetMask(nTopkGroup)` 窗口 + 恢复全掩码、SelectTopK 钉住的全掩码;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针(507035 越界实证));dav_c310 无 1:1 `GatherMaskImpl`,走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 UB 顶 32B tempBuf(`UB_GATHERMASK_GUARD` 警戒带即活余量),helper 尾部恢复全掩码 + norm 模式(该恢复 load-bearing),产出稠密前缀;
+- `vreducev2` ×2(组选路抽组号、`SelectTopK` 抽 topK 索引):双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取调用方 ambient——组选路 `SetMask(nTopkGroup)` 窗口 + 恢复全掩码、SelectTopK 钉住的全掩码;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针(507035 越界实证));dav_c310 无 1:1 `GatherMaskImpl`,走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 `UB_SIZE` 上方 8KB VF 栈保留区起始的 32B 库 scratch(u32 squeeze 不访问它——pattern 经 `MoveMask` 取自掩码寄存器),helper 尾部恢复全掩码 + norm 模式(该恢复 load-bearing),产出稠密前缀;
 - `kernel_macro.h` 的 `ReduceSum`/`SetMask`/`bitmapSet` helper:共享头;`ReduceSum` 现以裸指针重载被调用(`ReduceSum(reduceTmpUb, weightsTopKUb, topK)` 直吃 raw 成员,LocalTensor 重载并存);`SetMask` 为窗口 pin(长度入参,内部走 `SetVectorMask`);`bitmapSet` 仍按 `__ubuf__` 裸指针交互,调用点直接传 `(__ubuf__ uint64_t *)routingMapOutUb` 裸成员转换;
 - `set_mask_norm`/`set_vector_mask` 全局初始化与恢复行:`SetMask`(组选路窗口)及 Level-0 `Muls`/`Div` 依赖全掩码状态、c220 分叉的 deprecated 1:1 形态按 ambient 取窗口(判据),不可删;dav_c310 的 count-mode squeeze 留 (0,count) 残留,但 helper 尾部的全掩码 + norm 恢复行即刻清除——两条分叉都以全掩码状态退出。
 
@@ -165,4 +165,4 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 - **8 个 `pad` 定尺的行缓冲是占用主体**(合计 8192 B,占 fp32 路径的 51%),`sortTmp`/`sortMrgTmp` 各 2048 B 次之(合计 25%);分组路径特有的 `groupScores`/`groupIndices` 与 `weightsTopK` 三个 256B 向量块占比极小;
 - DeepSeek-V3 配置下 `nScores=128` 恰等于 vmrgsort4 归并下限,`idxPad == pad`;`nGroup==1` 且专家数 <128(如 GLM-4.7-Flash 的 64)时 `idxPad` 改由补齐宽度(512)接管定尺;
 - EPLB 增量:输出侧缓冲按 `padOut` 增长(256+16=272 → `padOut`=1280B vs `pad`=1024B)+ `tableRow` 1KB,占用仍 <9.8%;
-- 防线:kernel 侧查表后 `idx >= nOut` 跳过、`Init` 末尾 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 守卫(GatherMask pattern-form src0 须保持在警戒线之下,`csrc/kernels/kernel_macro.h` 的 `UB_GATHERMASK_GUARD`);host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数);布局随 `numRoutedExperts` 线性缩放,现实专家数下占用 <9%,容量风险不存在。
+- 防线:kernel 侧查表后 `idx >= nOut` 跳过、`Init` 末尾 `assert(off <= UB_SIZE)` 守卫(布局可容纳 UB 的快速失败断言);host 侧 `ResolveEplbTable` 校验表形状与 %8/容量(Python 适配层另校验载体真实字节数);布局随 `numRoutedExperts` 线性缩放,现实专家数下占用 <9%,容量风险不存在。

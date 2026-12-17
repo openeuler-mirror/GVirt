@@ -238,10 +238,9 @@ public:
 
         // calc
         // Top-down: mrgSortBuf0 may host a GatherMask src0 (MrgSort output can land
-        // there) — keep UB_GATHERMASK_GUARD headroom (kernel_macro.h).
+        // there).
         uint64_t invoff =
-            UB_SIZE - UB_GATHERMASK_GUARD -
-            ROUND_UP(MAX_INDEXER_KV_TILE_LEN * 2 * sizeof(float), UB_BANKGROUP_ROW_SIZE);
+            UB_SIZE - ROUND_UP(MAX_INDEXER_KV_TILE_LEN * 2 * sizeof(float), UB_BANKGROUP_ROW_SIZE);
         // Raw pointer (float face); the uint32 face (vbitsort payload / scalar
         // insertion-sort) is derived at call sites via ReinterpretCast.
         this->mrgSortBuf0 = reinterpret_cast<__ubuf__ float *>(invoff);
