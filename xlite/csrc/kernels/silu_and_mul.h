@@ -11,6 +11,56 @@
 // SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (kernel_param.h).
 #define MAX_HIDDENSIZE_PER_PIECE SILU_AND_MUL_MAX_HIDDENSIZE_BYTES
 
+#if __NPU_ARCH__ == 3510
+// SwiGLU activation chain as one Reg-base Vector Function (dav_c310 only, issue
+// #47 T4): the membase form pays one UB read+write per chain op plus a
+// PipeBarrier between RAW neighbors; the VF form loads gate/up into registers
+// once, keeps every intermediate (negated gate, exp, 1+exp, the silu quotient
+// and the product) register-resident, and stores the single result lane back.
+// Register arithmetic is dual-issue on 950PR/950DT, so the five-op chain runs
+// at issue rate instead of the UB's 2-VL-per-cycle read cap.
+// The loop is HardwareLoop-shaped on purpose: uint16_t induction from 0, step
+// +1, no jumps inside (the clamp is a compile-time template arm selected by the
+// caller, and the mask/address update is branchless PLT/AddrReg hardware state).
+// CLAMP=false leaves swigluLimit unused; the parameter stays so both arms share
+// one call signature.
+template <typename T, bool CLAMP>
+__simd_vf__ inline void SiluMulVF(__ubuf__ T *dstAddr, __ubuf__ T *gateAddr, __ubuf__ T *upAddr,
+                                  float swigluLimit, uint32_t count, uint32_t oneRepeatSize,
+                                  uint16_t repeatTimes)
+{
+    AscendC::Reg::RegTensor<T> gateReg;
+    AscendC::Reg::RegTensor<T> upReg;
+    AscendC::Reg::RegTensor<T> actReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    if constexpr (!CLAMP) {
+        (void)swigluLimit;
+    }
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, oneRepeatSize);
+        uint32_t remain = count - i * oneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign(gateReg, gateAddr, addr);
+        AscendC::Reg::LoadAlign(upReg, upAddr, addr);
+        if constexpr (CLAMP) {
+            // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
+            AscendC::Reg::Mins(gateReg, gateReg, static_cast<T>(swigluLimit), mask);
+            AscendC::Reg::Mins(upReg, upReg, static_cast<T>(swigluLimit), mask);
+            AscendC::Reg::Maxs(upReg, upReg, static_cast<T>(-swigluLimit), mask);
+        }
+        AscendC::Reg::Muls(actReg, gateReg, static_cast<T>(-1.0f), mask);
+        AscendC::Reg::Exp(actReg, actReg, mask);
+        AscendC::Reg::Adds(actReg, actReg, static_cast<T>(1.0f), mask);
+        // silu = gate / (1 + e^-gate); Reg::Div is the same VDIV instruction
+        // the membase chain lowers to, so per-lane numerics are unchanged.
+        AscendC::Reg::Div(actReg, gateReg, actReg, mask);
+        AscendC::Reg::Mul(actReg, actReg, upReg, mask);
+        AscendC::Reg::StoreAlign(dstAddr, actReg, addr, mask);
+    }
+}
+#endif
+
 // See "XY-Serve: End-to-End Versatile Production Serving for Dynamic LLM
 // Workloads" [ASPLOS 2026].
 template <typename SrcType, typename CalType>
@@ -18,9 +68,10 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
                              uint32_t dim, float swiglu_limit = 0.0f)
 {
     SetAtomicNone();
-    // Mask-mode pin: the tile-loop vector calls below run as Level-0
+    // Mask-mode pin: the C220 tile-loop vector calls below run as Level-0
     // isSetMask=false forms that read this full mask instead of re-emitting
-    // mask state per call.
+    // mask state per call (the dav_c310 VF chain carries its own MaskReg and
+    // ignores the pinned state).
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -51,7 +102,12 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     // Double buffer, each needs 2 sub-buffers — 5 segments in total. UB
     // five-segment layout at byte offsets 0..4x MAX_HIDDENSIZE_PER_PIECE;
     // segments stay raw __ubuf__ pointers with UbView bindings at each use site
-    // (GM operands keep raw __gm__ pointers with GmView addressing).
+    // (GM operands keep raw __gm__ pointers with GmView addressing). The fifth
+    // (cal) segment holds the membase chain's -exp staging on C220 only; the
+    // dav_c310 VF keeps the whole chain in registers and leaves the segment
+    // unallocated — the offsets stay pinned so the two paths remain a
+    // single-variable A/B (the layout shrink is a follow-up once the VF win is
+    // field-confirmed).
     uint32_t slot_elems = MAX_HIDDENSIZE_PER_PIECE / sizeof(CalType);
     __ubuf__ CalType *ubuf0 = reinterpret_cast<__ubuf__ CalType *>((uintptr_t)0);
     __ubuf__ CalType *ubuf1 =
@@ -60,12 +116,15 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
         reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 2));
     __ubuf__ CalType *ubuf3 =
         reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 3));
+#if !(__NPU_ARCH__ == 3510)
     __ubuf__ CalType *cal_ubuf =
         reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 4));
+#endif
 
     int32_t token_len = dim * sizeof(CalType);
     int32_t tokens_per_tile = MAX_HIDDENSIZE_PER_PIECE / token_len;
 
+#if !(__NPU_ARCH__ == 3510)
     // The tile-loop vector ops run repeat_dtype full repeats, not the exact tile
     // element count: the block-rounded GM writeback carries the tail lanes out,
     // so they must hold refreshed values.
@@ -75,6 +134,7 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     // exact number of full repeats, so the full mask + repeat is bit-equivalent
     // to the count form; these read the pinned full mask instead.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+#endif
 
     // Config for copy operation
     uint16_t token_len_burst = DIV_ROUND_UP(token_len, BLOCK_SIZE);
@@ -106,6 +166,28 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
         SetFlag<HardEvent::MTE2_V>(event_id);
         WaitFlag<HardEvent::MTE2_V>(event_id);
 
+#if __NPU_ARCH__ == 3510
+        // dav_c310: one Reg-base VF call replaces the whole clamp+silu chain
+        // (SiluMulVF above). count covers exactly this tile's valid elements
+        // (to_copy * dim — a 32B multiple by the host row-alignment contract),
+        // so the tail repeat masks off instead of recomputing the full-repeat
+        // envelope over stale staging lanes; the exact-burst GM writeback never
+        // reads those lanes either way. asc_vf_call is a synchronous in-order
+        // V-pipe call, so the V_MTE3 flag below still orders the VF stores
+        // before the copy-out.
+        {
+            const uint32_t count = static_cast<uint32_t>(to_copy) * dim;
+            constexpr uint32_t oneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(CalType);
+            const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, oneRepeatSize);
+            if (swiglu_limit > 0.0f) {
+                asc_vf_call<SiluMulVF<CalType, true>>(x_ubuf, x_ubuf, y_ubuf, swiglu_limit, count,
+                                                      oneRepeatSize, repeatTimes);
+            } else {
+                asc_vf_call<SiluMulVF<CalType, false>>(x_ubuf, x_ubuf, y_ubuf, swiglu_limit, count,
+                                                       oneRepeatSize, repeatTimes);
+            }
+        }
+#else
         // SwiGLU clamp: up = clamp(up, -L, L), gate = clamp(gate, max=L).
         // x_ubuf = gate, y_ubuf = up.
         if (swiglu_limit > 0.0f) {
@@ -147,6 +229,7 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
                             UbView(cal_ubuf, slot_elems), fullMask, (uint8_t)repeat_dtype,
                             BinaryRepeatParams(1, 1, 1, 8, 8, 8));
         PipeBarrier<PIPE_V>();
+#endif
 
         SetFlag<HardEvent::V_MTE3>(event_id);
         WaitFlag<HardEvent::V_MTE3>(event_id);

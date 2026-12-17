@@ -52,7 +52,7 @@ UB 分成 5 等份，每份 `MAX_HIDDENSIZE_PER_PIECE = 38912` 字节（≈ UB_S
 
 （`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `token_copy_config`/`out_copy_config`。）
 
-### 计算步骤（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体计算段，关键字 `SwiGLU clamp`）
+### 计算步骤（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体计算段，关键字 `SwiGLU clamp`；C220/dav_c310 membase 路径）
 
 按 silu(x) = x / (1 + e^-x) 分解为向量指令序列（x_ubuf=gate，y_ubuf=up，全部在 CalType 上运算，相邻指令间插 `PipeBarrier<PIPE_V>()` 保序）：
 
@@ -150,6 +150,24 @@ host 守卫（`csrc/op.cpp` 的 `XliteOpSiluAndMul`，紧随 fp16/fp32 行对齐
 - **两套实现同时逼近 UB 顶格**(99.0% 与 97.7%):模板五等分后仅余 2048 B,bf16 变体在 dim=6400 时距上限余 4608 B;fp16/float 模板已有 host 侧 dim 上限校验(XliteOpSiluAndMul,fp16 dim≤19456、float dim≤9728,超限抛错)与行宽对齐守卫(fp16 dim%16==0、fp32 dim%8==0,issue #38),bf16 变体无 host 侧宽度上限校验、但有行宽对齐守卫(dim%16==0,issue #55),kernel 内 static_assert 钉死单段容量上限(见"UB 容量契约",issue #39),超限形状由对半拆分兜底。
 - **模板的单行硬上限是 `dim*sizeof(CalType) ≤ 38912` B**(fp16 dim ≤ 19456、float dim ≤ 9728),否则 tokens_per_tile 归零;bf16 变体按 padded 列 30B 预算推导单段上限 max_dim=`ROUND_DOWN(UB_SIZE/30,64)`=6528(见"UB 容量契约",issue #39),dim 超限时对半 split 自动兜底,dim_split 减半后布局线性缩小。
 - **bf16 路径的大头是 `x32` 双缓冲**(102400 B,53%):升精度到 fp32 计算是 bf16 的数值要求,占走近半 UB;fp16 模板则把预算均匀摊给 IO 双缓冲与中间量。
+
+## dav_c310（A5）Reg-base VF 计算路径（issue #47 T4）
+
+3510（950PR/950DT）的 Vector Core 是 Regbase 架构：寄存器间运算不受"UB 每 cycle 只读 2 个 VL"的带宽约束，基础算术/逻辑指令可双发。两个变体的整条激活链在 dav_c310 上改写为一个 `__simd_vf__` Vector Function（`asc_vf_call` 同步直调，指令按程序序进 V 管线），中间结果全部驻留寄存器：
+
+- fp16/float 模板：`SiluMulVF<CalType, CLAMP>`（`csrc/kernels/silu_and_mul.h`，关键字 `SiluMulVF`）——`LoadAlign` 载入 gate/up 两个 RegTensor（AddrReg 寻址，每迭代 256B），（clamp 臂内联 `Mins/Maxs`）`Muls(-1)→Exp→Adds(1)→Div→Mul` 五步链式计算，`StoreAlign` 单次写回。替代 C220 链的 6 次 UB 往返与逐 op `PipeBarrier`。
+- bf16 变体：`SiluMulBf16VF<CLAMP>`（`csrc/kernels/silu_and_mul_bfloat16_t.cpp`，关键字 `SiluMulBf16VF`）——`LoadAlign` 以 `DIST_UNPACK_B16` 分布载入两个 bf16 RegTensor（每 16bit 元素占一个 32bit 槽），`Cast` 加宽到 f32（trait `RoundMode::UNKNOWN`），链式计算后 `Cast` 收窄（trait `RoundMode::CAST_RINT`，与 membase 出口 `Cast<bfloat16_t, float, CAST_RINT>` 逐位一致）经 `DIST_PACK_B32` 写回。融合替代了 Cast-in 对、五步链与 Cast-out 共约 15 次 UB 元素往返。
+
+要点（VF 编码规范与语义，详细规范见 `doc/developer_guide/reg_vector_compute.md`）：
+
+- **HardwareLoop 形态**：循环变量 `uint16_t` 从 0 起、步长 +1、循环内无跳转——clamp 用模板参 `CLAMP` 在编译期选臂（`if constexpr`），运行期 `if (swiglu_limit > 0.0f)` 在主侧调用点选模板实例，VF 循环体保持无分支。
+- **掩码语义**：`UpdateMask<T>(remain)` 按"链上最宽类型"取掩码（bf16 走 `UpdateMask<float>`）；count 取本段/tile 的精确有效元素数，尾 repeat 掩码关闭——membase 路径的 repeat 包络会计算陈旧 lane（写出边界外、从不比对），VF 路径掩码关闭这些 lane，有效 lane 逐位同 results。fp16/fp32 的行宽契约（issue #38，dim%16/%8==0）保证 count 是 16 元素倍数；bf16 段宽 16 元素倍数（issue #55）同理。
+- **数值 parity**：链上每条 Reg API 与 membase 调用降低到同一条硬件指令（`Muls/Exp/Adds/Div/Mul/Cast` 分别对应 VMULS/VEXP/VADDS/VDIV/VMUL/VCVT），故 dav_c310 上 vdiv 的已知输入相关误差（issue #57）两条路径同侧共享，逐位一致。
+- **同步编排**：模板路径 VF 调用夹在既有 `WaitFlag<MTE2_V>` 与 `SetFlag<V_MTE3>` 之间不变；bf16 路径把 `WaitFlag<MTE3_V>`（保护 output_ub 的上一轮 MTE3 读）提前到 VF 之前、`SetFlag<V_MTE2>`（bf16 暂存的 WAR 释放）移到 VF 之后——membase 形态能在 Cast-in 后即释放暂存，融合 VF 只能在整条链完成后释放，copy-in 重叠窗口缩小链时长，换来约 15 次 UB 元素往返的消除。
+- **UB 布局钉死**：VF 路径退役了模板的 `cal_ubuf` 与 bf16 的 f32 `x32`/`tmp` 视图（寄存器驻留），但各缓冲字节偏移保持不变——两路径保持单变量 A/B（msprof 归因干净）；布局收缩（bf16 30B/列 → 10B/列、单段容量 3 倍放宽）作为 VF 收益实测定案后的后续项。
+- **C220 零变化**：全部 VF 代码 `#if __NPU_ARCH__ == 3510` 守卫，2201 编译走原 membase 链。
+
+性能对拍：`tests/perf/silu_and_mul.py`（msprof application 模式，覆盖单 token/多 tile/bf16 拆段/预算边界形状与 clamp 臂）；基线（membase 树）与 VF 树同参数各跑一轮，导出 timeline 对比 `silu_and_mul_*` kernel 时长与 veccore busy。
 
 ## AscendC 迁移说明(路线 A,保结构换 API)
 
