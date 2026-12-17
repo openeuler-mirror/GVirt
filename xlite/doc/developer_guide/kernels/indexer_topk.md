@@ -204,7 +204,7 @@ C8 的 fp32 scores 直接搬入 `mrgSortBuf0`,`in[0]/in[1]` 交替暂存 fp16 K 
 
 ### V4.1 candidate 两级 top-k(mode 1 源 / mode 2 消费,可选)
 
-> 本节代码随 !731 合入后按本文件既有路线 A 约定完成 CCE→AscendC 移植(与上表同款映射:组池化 `vcgmax` → `BlockReduceMax<float, false>`(AscendC reduce 家族的 MAX 直达重载,dav_c220 impl 落同一条 vcgmax 原语)、掩码广播 `vbrcb` → `Brcb`、ramp `vconv_s322f32` → `Cast(CAST_NONE)`、接力合并 `vmrgsort4` → 6 参 `MrgSort`、emit 两处 `vreducev2` → `GatherMask`/`GatherMask` 分叉;`SetMask` 窗口尾段 → Level-0 形态——全宽 count 包络按入口钉满掩码读(`isSetMask=false`),remain 尾残段保持 `mask[]` 位窗 + 显式恢复行;`candidates`/`candidateRelay` 的 `Copy*Aligned` → `DataCopyPad`,前者 int32 视图、后者 u32 视图)。下文原语名按算法语义保留 CCE 称呼。
+> 本节代码随 !731 合入后按本文件既有路线 A 约定完成 CCE→AscendC 移植(与上表同款映射:组池化 `vcgmax` → `BlockReduceMax<float, false>`(AscendC reduce 家族的 MAX 直达重载,dav_c220 impl 落同一条 vcgmax 原语)、掩码广播 `vbrcb` → `Brcb`、ramp `vconv_s322f32` → `Cast(CAST_NONE)`、接力合并 `vmrgsort4` → 6 参 `MrgSort`、emit 两处 `vreducev2` → `GatherMask` 双架构分叉;`SetMask` 窗口尾段 → Level-0 形态——全宽 count 包络按入口钉满掩码读(`isSetMask=false`),remain 尾残段保持 `mask[]` 位窗 + 显式恢复行;`candidates`/`candidateRelay` 的 `Copy*Aligned` → `DataCopyPad`,前者 int32 视图、后者 u32 视图)。下文原语名按算法语义保留 CCE 称呼。
 
 V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candidateBlockSize=bs=8` 分组,源层(`candidate_source_layer`,V4.1 config 的 L20)的 indexer_topk 调用以 `candidate_mode=1` 输出每行 top-`W=candidateTopkBlocks` 个候选组 id;后续消费层以 `candidate_mode=2` 在排序前把非候选组的得分降级为 `NEG_HUGE=-1e30`——降级值仍高于 `FLOAT_MIN` 垫,故当候选不足时会以填充身份漏进 top-k(参考实现的 `where(...)` 行为,候选优先、其后接漏入的非候选填充)。与参考实现(`deepseek_v4_1.py` / `dsa_v41.py`)语义一致。candidate 关闭时(`candidate_mode=0`)与既有行为完全一致。
 
@@ -252,7 +252,7 @@ V4.1 在位置级 top-k 之前叠加一层**组粒度预筛**:KV 行按 `candida
 | `vbrcb(isOut, acc, 1, 8, groupsPerChunk/8)`(mode 2 掩码广播,!731 增量) | `Brcb`(u32 同址视图 + `BrcbRepeatParams(1, 8)`) | 落同一条 vbrcb 原语,dstBlk/dstRep 原值传递;impl 入口 ResetMask 在全掩码状态下为 no-op |
 | `vconv_s322f32(rampF, rampI, gRep, 1,1,8,8)`(candidate ramp,!731 增量) | `Cast(CAST_NONE, count 包络)` 的 Level-0 `isSetMask=false` 形态 | 同宽 s32→f32 整数语义转换,impl 直落 vconv_s322f32 |
 | `vmrgsort4(mergeOut, {candLocal, relayStage}, len\|len<<16, …)`(candidate 接力合并,!731 增量) | `MrgSort` 6 参公共重载 | 同 topK 主路径判据;src1 走 `lastSortUb[1-curr]`(接力暂存借用位) |
-| `vreducev2` ×2(CandidateEmit 抽 id/输出行,!731 增量) | `GatherMask`/`GatherMask` 分叉(pattern 2) | 同末 tile 收尾两处的判据与形态;c220 deprecated 1:1 零掩码副作用、C310 count-mode squeeze 留 (0,count) 残留但 helper 尾部恢复全掩码 + norm(两条分叉都以全掩码退出) |
+| `vreducev2` ×2(CandidateEmit 抽 id/输出行,!731 增量) | `GatherMask` 双架构分叉(pattern 2) | 同末 tile 收尾两处的判据与形态;c220 deprecated 1:1 零掩码副作用、C310 count-mode squeeze 留 (0,count) 残留但 helper 尾部恢复全掩码 + norm(两条分叉都以全掩码退出) |
 | `SetMask(N)` + `vector_dup(…, 1,1,1,8,0)` + 恢复(candidate gap 垫/尾段,!731 增量) | `Duplicate` Level-0 `mask[]` 形态 + 保留 `set_vector_mask(-1,-1)` 恢复行 | mask[0]=低 N 位(`SetMask` 语义)、mask[1]=0;元素粒度基址非 32B 对齐,不能折叠 count |
 | `SetMask(remain)` + 尾段 `vsub/vmul/vadd(…, 1, 1,1,1,8,8,8)`(mode 2 尾段,!731 增量) | `Sub/Mul/Add` Level-0 `isSetMask=false` + `BinaryRepeatParams(1,1,1,8,8,8)` | 四个尾段调用共享同一 remain 窗口:调用前显式 `set_vector_mask(remainMask[1], remainMask[0])` 钉一次(参数序为 (high, low),与 mask 数组 (low, high) 相反),尾部 `set_vector_mask(-1,-1)` 全掩码恢复行保留 |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(candidateRelay/candidates 行,!731 增量) | `DataCopyPad`(b32 原语,同字节) | `candidatesGm` 为 int32(有符号 -1 pad 比较)、`candidateRelayGm` 为 u32(匹配 `lastSortUb`/`totalSortUb` 调用点派生的 u32 同址视图同 dtype 面) |

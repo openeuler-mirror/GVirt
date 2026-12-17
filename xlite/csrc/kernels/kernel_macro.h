@@ -49,7 +49,7 @@ using namespace AscendC;
 #define UB_BANKGROUP_SIZE 131072   // 128 KB
 #define UB_BANK_CONFLICT_OFFSET 0  // UB_BANKGROUP_ROW_SIZE == VECTOR_REPEAT_BYTESIZE
 #endif
-// Top-of-UB library-reserved zones (verified in the CANN 9.1.0 device sources):
+// Top-of-UB library-reserved zones (verified against the CANN device-side impl sources):
 // - dav_3510: usable UB ends at UB_SIZE (= TMP_UB_OFFSET = TOTAL_VEC_LOCAL_SIZE); the
 //   256KB bank total reserves the top 8KB for the VF stack, and library scratch
 //   (GatherMask squeeze, vconv, reduce, ...) lands at [UB_SIZE, UB_SIZE + 32B) inside

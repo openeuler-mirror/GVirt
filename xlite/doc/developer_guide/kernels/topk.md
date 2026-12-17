@@ -56,7 +56,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
      - `Sort32(scratch, scoresIn, indicesIn, 2048/32)`(AscendC proposal API):64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素),2201 上落同一条 `vbitsort` 原语;
      - `MrgSort(scratchUb[current], scratchUb[1 - current], repeat, localSortUb)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,裸指针签名:`__ubuf__ float*` 双 sort 槽 + `__ubuf__ float**` 出参):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,结果所在缓冲经裸指针出参 `localSort` 直接写回(默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
      - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 AscendC `MrgSort`(proposal API,只开 2 个有效队列 `validBit=0b11`,两队列长度均为 2048;2201 上落同一条 `vmrgsort4`)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对;
-3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBufF32[current]`,奇 lane 隔 2 取 1(GatherMask pattern 2)抽出索引载荷——dav_c220 走 `GatherMask`(dst/src 用使用点 `UbView` 视图的 `ReinterpretCast<uint32_t>()` 现场派生 u32 面)、dav_c310 走 `GatherMask`(dst/src 直接取 `(__ubuf__ uint32_t *)topkBufF32[...]` 裸成员转换),分叉理由见 `csrc/kernels/kernel_macro.h` 的 `GatherMask`/`GatherMask` 注释;`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
+3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBufF32[current]`,奇 lane 隔 2 取 1(GatherMask pattern 2)抽出索引载荷——两分支均走 kernel_macro.h `GatherMask`(c220 dst/src 用使用点 `UbView` 视图的 `ReinterpretCast<uint32_t>()` 现场派生 u32 面,c310 dst/src 经 `UbView` 开窗 32/64×repeat 入参),分叉理由见 `csrc/kernels/kernel_macro.h` 的 `GatherMask` 注释;`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
 
 因此本算法本质是 **k 路归并式流式 topk**:维护一个始终有序的 topK 候选集,每个 2048 chunk 完整排序后与候选集做一次二路归并,复杂度 O(len/2048 × 归并代价),无需堆或位图,完全由 `vbitsort`/`vmrgsort4` 硬件排序指令承担(经 AscendC `Sort32`/`MrgSort` proposal API 下发)。
 
