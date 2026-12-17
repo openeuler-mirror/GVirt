@@ -135,9 +135,9 @@ public:
         // EPLB table row (logical width); S<->MTE2 EVENT_ID2 ring: CopyIn fills, FillOutMap reads.
         tableRowUb = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += pad;
-        // GatherMask pattern-form src0 (sortTmpUb/sortMrgTmpUb) invariant: keep the
-        // whole layout below the guard line (UB_GATHERMASK_GUARD).
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (sortTmpUb/sortMrgTmpUb) stays inside UB by
+        // construction; the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Run()
@@ -386,12 +386,12 @@ public:
         // full-register odd stream carries the same first nTopkGroup indices (ambient full).
 #if defined(__DAV_C220_VEC__)
         SetMask(nTopkGroup);
-        KmGatherMask(UbView(groupIndicesUb, VECTOR_MAX_BYTESIZE / sizeof(uint32_t)),
-                     UbView((__ubuf__ uint32_t *)sortTmpUb, 64), (uint8_t)2,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(UbView(groupIndicesUb, VECTOR_MAX_BYTESIZE / sizeof(uint32_t)),
+                   UbView((__ubuf__ uint32_t *)sortTmpUb, 64), (uint8_t)2, 1);
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, groupIndicesUb, (__ubuf__ uint32_t *)sortTmpUb, 1);
+        GatherMask(UbView(groupIndicesUb, 32), UbView((__ubuf__ uint32_t *)sortTmpUb, 64),
+                   (uint8_t)2, 1);
 #endif
         PipeBarrier<PIPE_V>();
 
@@ -479,11 +479,10 @@ public:
         // Pattern 2 extracts the topK index payload from the fully merged
         // (score, index) run; both fork paths exit with the ambient full mask.
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2, 1);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, indicesTopKUb, (__ubuf__ uint32_t *)sortMrgTmpUb,
-                                        1);
+        GatherMask(UbView(indicesTopKUb, 32), UbView((__ubuf__ uint32_t *)sortMrgTmpUb, 64),
+                   (uint8_t)2, 1);
 #endif
         PipeBarrier<PIPE_V>();
         DumpBuffer(indicesTopKUb, "indicesTopK 4", 160, 1, 0, true);
@@ -492,7 +491,7 @@ public:
         // re-read the same 32B block; Level-2 would normalize it and change behavior).
         // isSetMask=false reads the full window, which holds on both paths: nGroup > 1
         // restored it in CalcGroupScores, and nGroup == 1 early-returns with the Run entry
-        // pin intact (KmGatherMask leaves the register alone on both arch forks).
+        // pin intact (GatherMask leaves the register alone on both arch forks).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         Muls<int32_t, false>(sortMrgTmp.ReinterpretCast<int32_t>(),
                              indicesTopK.ReinterpretCast<int32_t>(), (int32_t)4, fullMask, 1,

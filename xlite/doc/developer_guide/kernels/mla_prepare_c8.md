@@ -6,7 +6,7 @@ SFA-C8 模式下 MLA 前置准备的融合算子（单 AIV kernel，`csrc/kernel
 
 1. **q_lora 段 RMSNorm**：复用 `norm<Dtype>` 子函数（仍在 `csrc/kernels/norm.h`，输出 `attnNormQc`，并通过 `nextCoreOffset` 返回核偏移接力值）；
 2. **kv_lora 段 RMSNorm(+bias)**：在 kernel 主体内按 fp32 精度计算（`Mul` 平方 → `Muls` 缩放 → `reduce_sum` → `Adds`/`Sqrt` → `duplicate_item` → `Div`），可选乘加 `kvNorm`/`kvNormBias`，结果经 `Cast` 落回 BF16 存 `normalized` 缓冲；`attnNormKvc` 非空时按行写出；
-3. **pe 段 complex RoPE**：fp32 精度偶/奇分量分离（按架构分叉：dav_c220 走 `KmGatherMask`（裸 `vreducev2`）、dav_c310 走 `KmGatherMaskDintlv`（DINTLV 解交织），见迁移说明）、乘 `cos`/`sin` 重组，结果 `Cast` 成 BF16 存入打包行 pe 槽位；
+3. **pe 段 complex RoPE**：fp32 精度偶/奇分量分离（按架构分叉：dav_c220 走裸 `vreducev2`、dav_c310 走 count-mode squeeze 解交织，见迁移说明）、乘 `cos`/`sin` 重组，结果 `Cast` 成 BF16 存入打包行 pe 槽位；
 4. **kv_lora 段分组量化写缓存**：逐 128 维组调用共享 helper `mla_cache_c8_quant`（见 [mla_cache_c8](mla_cache_c8.md)），INT8 K、BF16 PE、FP32 scale 按 slot 一次性写出。
 
 `attnQkvc` 整体只读；`slot=-1` 的 token 跳过 cache 写入与 RoPE，但 `attnNormKvc` 非空时仍写出 norm 结果。浮点（非 C8）路径见 [mla_prepare](mla_prepare.md)。
@@ -50,12 +50,12 @@ Q 阶段直接调用 `norm<Dtype>`（与浮点路径共用，norm_dim=qLoraRank�
 KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * block_num`，计算当前 token 时预取下一 token 的输入行与 freqs 行（事件 `EVENT_ID2 + next`），MTE3 写回完成后才允许 MTE2 复用对应缓冲（事件 `EVENT_ID4 + curr`，入口先对各缓冲预置 MTE3 完成旗标）。单 token 计算流程：
 
 - **KV RMSNorm**（`slot >= 0 || attnNormKvc` 时）：行升 fp32（`Cast`，repeat 包络 = latentDim）→ 平方/均值/求和/加 eps/开方（`Mul`/`Muls` + norm.h 的 `reduce_sum` + `SetMask(1)` 钉住 lane-0 窗口的 `Adds`/`Sqrt`）→ `duplicate_item` 广播 → `Div` 除回 → 可选 `Mul`/`Add` 权重偏置 → `Cast` 落 BF16（bf16 用 `CAST_RINT`，与 norm.h 的 BF16 边界一致）。
-- **RoPE**（`slot >= 0` 时）：pe 段升 fp32（`Cast`，包络 = `ropeRepeat * 64`——`ropeDim` 可不为 64 的倍数，如 144/32，包络覆盖余数 lane）→ 偶/奇分量与 cos/sin 分离（`KmGatherMask`/`KmGatherMaskDintlv` 按架构分叉）→ 4 组乘法与减/加（`ropeDim/2 ≤ 64` 时以 `SetMask(ropeDim/2)` 钉住 lane 窗口的 Level-0 调用完成，更宽窗口保留 Level-2 count 形态）→ `Cast` 落 BF16 写打包行 pe 槽（`ropeDim ≤ 64` 或 `ropeDim % 64 == 0` 时钉 `[0, ropeDim)` 位窗，否则保留 count 形态）。
+- **RoPE**（`slot >= 0` 时）：pe 段升 fp32（`Cast`，包络 = `ropeRepeat * 64`——`ropeDim` 可不为 64 的倍数，如 144/32，包络覆盖余数 lane）→ 偶/奇分量与 cos/sin 分离（`GatherMask` 按架构分叉）→ 4 组乘法与减/加（`ropeDim/2 ≤ 64` 时以 `SetMask(ropeDim/2)` 钉住 lane 窗口的 Level-0 调用完成，更宽窗口保留 Level-2 count 形态）→ `Cast` 落 BF16 写打包行 pe 槽（`ropeDim ≤ 64` 或 `ropeDim % 64 == 0` 时钉 `[0, ropeDim)` 位窗，否则保留 count 形态）。
 - **分组量化**：逐组升 fp32 → `mla_cache_c8_quant`（共享 helper，`LocalTensor` 签名）→ `vconv_f322f16o`/`vconv_f162s8r` 对应的 `Cast(ODD)`/`Cast(RINT)` 两段落量化，写入打包行 latent 槽。
 
 写回阶段：`attnNormKvc` 非空时 `DataCopy` 写 norm 行；`slot >= 0` 时 `CopyUbufToGmAligned` 将 UB 中的打包行一次写到 `slot * cacheBytes`，随后置 MTE3→MTE2 旗标放行缓冲复用；循环尾部等待两套缓冲的写回旗标。
 
-UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 收口（GatherMask src0 窗口的顶部保护带，见 `csrc/kernels/kernel_macro.h`）。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
+UB 使用双缓冲 + 标量暂存（见下表），`512/64` 配置下每核共 17.25 KiB；`assert(off <= UB_SIZE)` 收口（布局可容纳 UB 的快速失败断言）。`x` 缓冲复用为 KV norm 的 fp32 行与 RoPE 的 fp32 行，取两者包络的最大值。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
@@ -76,7 +76,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 
 要点：`tmp`/`weightUb`/`biasUb` 三条 fp32 行随 latentDim 线性（12 B/维），是 C8 Prepare「受 UB 容量限制」的主要来源；`weightUb`/`biasUb` 载入缓冲与 token 输入缓冲 `inputs[0]/[1]` 复用（KV 权重先搬入再升精度，V→MTE2 旗标放行后转作 token 行）。乒乓段（inputs/normalized/packed/trig）与 `rope[8]`、`x`、`tmp` 均为 `__ubuf__` 裸指针（运行期下标的 tensor 数组会洗掉编译期 position、激活 auto-sync，27c112ff），使用点经 `UbView` 钉常量 position 视图；`weightUb`/`biasUb`/`amaxUb`/`factorUb`/`halfUb` 仍为 `LocalTensor` 三参构造绑定。
 
-- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 侧 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`（6784）/ `MLA_C8_MAX_ROPE_DIM`（256，与 `mla_cache_c8` 共用）：`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局（190208B ≤ 192512B = `UB_SIZE - UB_GATHERMASK_GUARD`，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaPrepare`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=32` 下逐字节布局最宽可到 7168（191232B），包络改按 `ropeDim≤256` 的角落取 6784。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
+- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 侧 `assert(off <= UB_SIZE)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`（6784）/ `MLA_C8_MAX_ROPE_DIM`（256，与 `mla_cache_c8` 共用）：`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局（190208B ≤ 196608B = `UB_SIZE`，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaPrepare`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=32` 下逐字节布局最宽可到 7168（191232B），包络改按 `ropeDim≤256` 的角落取 6784。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
 
 ## AscendC 迁移说明（路线 A：保结构换 API）
 
@@ -85,7 +85,7 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | 迁移点 | AscendC 处理 |
 |---|---|
 | `norm<Dtype>` 子函数调用与 `coreOffset` 接力 | 原样保留（norm.h 归后续轮次；其入口/出口自管 mask 与 atomic 状态；norm 返回后 kernel 主体另钉一次入口全位掩码，供后续 Level-0 `isSetMask=false` 调用读取） |
-| `vreducev2`（偶/奇分离原语） | 双架构分叉（`__DAV_C220_VEC__` / `__DAV_C310_VEC__`，掩码舞蹈与 (0, mask) 残留一并不再存在）：dav_c220 走 kernel_macro.h **`KmGatherMask`**（GatherMask deprecated 1:1 形态：wrapper 把 src1 显式同址绑定 src0——impl 直发裸 vreducev2、零掩码副作用，窗口取调用方 ambient（本组为入口钉住的全位掩码）；勿用 4 参形态的 +4KB 派生哑指针（507035 越界实证））；dav_c310 无 1:1 `GatherMaskImpl`、非弃用立即数形态会改写掩码寄存器并借用 UB 顶 32B tempBuf（自管 UB 布局的隐性预留），改走 Reg 层 **`vlds DIST_DINTLV_B32` 解交织**（kernel_macro.h 的 `KmGatherMaskDintlv`：一条 load 出偶/奇两流、零掩码指令/零 tempBuf/零残留，产出稠密前缀与 vreducev2 一致，下游乘加只读前 ropeDim/2） |
+| `vreducev2`（偶/奇分离原语） | 双架构分叉（`__DAV_C220_VEC__` / `__DAV_C310_VEC__`，掩码舞蹈与 (0, mask) 残留一并不再存在）：dav_c220 走 kernel_macro.h **`GatherMask`**（GatherMask deprecated 1:1 形态：wrapper 把 src1 显式同址绑定 src0——impl 直发裸 vreducev2、零掩码副作用，窗口取调用方 ambient（本组为入口钉住的全位掩码）；勿用 4 参形态的 +4KB 派生哑指针（507035 越界实证））；dav_c310 走 kernel_macro.h **`GatherMask`** 的 count-mode squeeze 分支（reduceMode=true、设备验证；bit 形态在 A5 上触发 "scalar instruction abnormal" 已弃；squeeze 自设 pattern 掩码、留 (0,count) 残留并由每次调用尾部恢复全掩码 + norm——其 32B 库 scratch 位于 UB_SIZE 上方的 8KB VF 栈保留区、不在用户 UB 内，且 u32 squeeze 不访问它），偶/奇两流为两次独立调用，产出稠密前缀与 vreducev2 一致，下游乘加只读前 ropeDim/2 |
 | norm.h 的 `reduce_sum` / `duplicate_item` | 原样保留裸指针调用（共享 helper 归 norm 轮次；两者在全位掩码下工作，`ReduceSum` 树归约自管掩码） |
 | 共享 helper `mla_cache_c8_quant` | `LocalTensor` 形参（R6 AscendC 化、现已张量化签名；全宽段读调用方钉住的全位掩码，1-lane 标量链内部 `SetMask(1)`/`ResetMask` 自管窗口；量化公式按架构分叉——dav_c220 乘倒数形态、dav_c310 arch35 真除法形态，见 [mla_cache_c8](mla_cache_c8.md) 的量化公式小节） |
 | `ConvertInput`（升精度 vconv） | `Cast(..., RoundMode::CAST_NONE, 包络)`；KV 行与权重用 `repeat*64`（host 强制 `latentDim%128==0`，包络=精确），RoPE 行用 `ropeRepeat*64`（`ropeDim` 可非 64 倍数，如 144/32，包络覆盖余数 lane——块取整写回依赖包络刷新的原则）；现为 Level-0 `isSetMask=false` 形态，读入口钉住的全位掩码 |

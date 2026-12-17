@@ -56,7 +56,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
      - `Sort32(scratch, scoresIn, indicesIn, 2048/32)`(AscendC proposal API):64 组、每组 32 元素的位排序(值+索引成对,每组输出 64 元素),2201 上落同一条 `vbitsort` 原语;
      - `MrgSort(scratchUb[current], scratchUb[1 - current], repeat, localSortUb)`(`csrc/kernels/kernel_macro.h` 的 `MrgSort`,裸指针签名:`__ubuf__ float*` 双 sort 槽 + `__ubuf__ float**` 出参):`vmrgsort4` 四路归并循环把 64 组归并为整块降序序列,结果所在缓冲经裸指针出参 `localSort` 直接写回(默认 `topK=0` 即归并全部、`preferredDst=nullptr`);
      - `Merge2(topk1, topk0, localSort, 1, 2048)`(`XliteTopK::Merge2`):用 AscendC `MrgSort`(proposal API,只开 2 个有效队列 `validBit=0b11`,两队列长度均为 2048;2201 上落同一条 `vmrgsort4`)把"上一轮的全局候选 topk0"与"本 chunk 的 localSort"二路归并成新的全局候选 `topk1` —— 归并结果天然截断在前 2048 对;
-3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBufF32[current]`,奇 lane 隔 2 取 1(GatherMask pattern 2)抽出索引载荷——dav_c220 走 `KmGatherMask`(dst/src 用使用点 `UbView` 视图的 `ReinterpretCast<uint32_t>()` 现场派生 u32 面)、dav_c310 走 `KmGatherMaskDintlv`(dst/src 直接取 `(__ubuf__ uint32_t *)topkBufF32[...]` 裸成员转换),分叉理由见 `csrc/kernels/kernel_macro.h` 的 `KmGatherMask`/`KmGatherMaskDintlv` 注释;`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
+3. **`FillOutScores(mIdx, current)`**(`XliteTopK::FillOutScores`):最终候选在 `topkBufF32[current]`,奇 lane 隔 2 取 1(GatherMask pattern 2)抽出索引载荷——两分支均走 kernel_macro.h `GatherMask`(c220 dst/src 用使用点 `UbView` 视图的 `ReinterpretCast<uint32_t>()` 现场派生 u32 面,c310 dst/src 经 `UbView` 开窗 32/64×repeat 入参),分叉理由见 `csrc/kernels/kernel_macro.h` 的 `GatherMask` 注释;`DataCopyPad` 写到 `outIndicesGm + mIdx*topK`。
 
 因此本算法本质是 **k 路归并式流式 topk**:维护一个始终有序的 topK 候选集,每个 2048 chunk 完整排序后与候选集做一次二路归并,复杂度 O(len/2048 × 归并代价),无需堆或位图,完全由 `vbitsort`/`vmrgsort4` 硬件排序指令承担(经 AscendC `Sort32`/`MrgSort` proposal API 下发)。
 
@@ -76,7 +76,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 **有意保留的 CCE 表面**(与树归约 helper 同类;`ffts_cross_core_sync` 于 R15-2 核验 impl 逐位等价后换出、`vreducev2` 于 R16 经用户指令换 GatherMask 后换出):
 
-- `vreducev2`:双架构分叉——dav_c220 走 kernel_macro.h **`KmGatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针);dav_c310 无 1:1 `GatherMaskImpl`,走 **`KmGatherMaskDintlv`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 UB 顶 32B tempBuf(`UB_GATHERMASK_GUARD` 警戒带即活余量),helper 尾部恢复全掩码 + norm 模式,稠密输出包络不变;
+- `vreducev2`:双架构分叉——dav_c220 走 kernel_macro.h **`GatherMask`**(GatherMask deprecated 1:1 形态:impl 直发裸 vreducev2、零掩码副作用,窗口取钉住的全掩码 ambient;src1 由 wrapper 同址绑定,勿用 4 参形态的 +4KB 派生哑指针);dav_c310 无 1:1 `GatherMaskImpl`,走 **`GatherMask`**——原 `vlds DIST_DINTLV_B32` 路径在 dav-c310-vec 后端无降级(A5 编译失败),现按非弃用 GatherMask pattern 形态的 count-mode squeeze 软件挤压实现,留 (0,count) 残留并借用 `UB_SIZE` 上方 8KB VF 栈保留区起始的 32B 库 scratch(u32 squeeze 不访问它——pattern 经 `MoveMask` 取自掩码寄存器),helper 尾部恢复全掩码 + norm 模式,稠密输出包络不变;
 - `kernel_macro.h` 的 `MrgSort` helper:共享头,裸指针签名(`__ubuf__ float*` 出参直接写回结果缓冲窗口,喂 `Merge2`;helper 内部以 `UbView` 派生张量视图喂 AscendC 原语);
 - `set_mask_norm`/`set_vector_mask` 全局:Level-0 `Duplicate` 不自管掩码状态、c220 分叉的 deprecated 1:1 形态按 ambient 取全掩码窗口(判据:存在不自管掩码的指令时不可删);dav_c310 的 count-mode squeeze 留 (0,count) 残留,但 helper 尾部的全掩码 + norm 恢复行即刻清除——两条分叉都以全掩码状态退出。
 
@@ -132,4 +132,4 @@ MTE2 搬入与 V 计算用计数事件 ID0(数据)/ID1(得分搬入的上一轮�
 
 - **`topkBuf` 与 `scratch` 是占用大头**:fp32 路径合计 98304 B(占该路径总占用的 80%)——`topkBuf` 槽位取 `4*pad`(逻辑上 2048 值+索引对只需 `2*pad`,槽位留有 2 倍冗余),`scratch` 恰为 vbitsort/vmrgsort4 值+索引交错输出的宽度;
 - 布局由固定 topK=2048 静态定尺,`maxSeqLen` 与行长完全不参与(2048 分块流式),唯一随配置缩放的槽位 `queryLensIn`/`cachedLensIn` 每 batch 仅 4B;
-- 容量来源是 host 侧硬校验 + kernel 侧守卫断言:`csrc/op.cpp` 的 `XliteOpTopK` 对 `k != 2048` 直接抛错,`XliteTopK::Init` 末尾另有 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`(GatherMask pattern-form src0 须保持在 `UB_GATHERMASK_GUARD` 警戒线之下,`csrc/kernels/kernel_macro.h` 的 `UB_GATHERMASK_GUARD`);UB 占用被钉在 62.5%–64.6%,无越界风险。
+- 容量来源是 host 侧硬校验 + kernel 侧守卫断言:`csrc/op.cpp` 的 `XliteOpTopK` 对 `k != 2048` 直接抛错,`XliteTopK::Init` 末尾另有 `assert(off <= UB_SIZE)`(布局可容纳 UB 的快速失败断言);UB 占用被钉在 62.5%–64.6%,无越界风险。

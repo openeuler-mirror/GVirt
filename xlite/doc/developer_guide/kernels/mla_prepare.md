@@ -90,7 +90,7 @@ SFA-C8 的 Q 阶段复用 `norm`，KV 阶段在同一核内完成 RMSNorm、RoPE
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-mla_prepare 为纯 AIV 融合 kernel,自身不做缓冲排布,片上存储全部来自子函数:每个子函数在入口自 UB 偏移 0 顺序累进 `__ubuf__` 指针并在尾部 `assert` 收口(`norm` 为 `assert(off <= UB_SIZE)`,`rope_complex_and_cache`/`mla_prepare_c8` 为 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`);浮点路径三个阶段(两次 `norm`、一次 `rope_complex_and_cache`)在同一核上**串行复用同一 UB**,任一时刻占用即当前阶段布局大小,峰值取最大阶段;C8 路径(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`)的 Q 阶段复用 `norm`,KV/RoPE/量化阶段为自有布局,与 Q 阶段串行。硬件容量:AIV UB 预算取 `UB_SIZE`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 为 192KB/4KB×48 bank,C310/3510 为 248KB 可用——256KB bank 总量中保留 8KB;下表按约束侧 C220 的 192KB 计),每核一份。
+mla_prepare 为纯 AIV 融合 kernel,自身不做缓冲排布,片上存储全部来自子函数:每个子函数在入口自 UB 偏移 0 顺序累进 `__ubuf__` 指针并在尾部 `assert` 收口(`norm` 为 `assert(off <= UB_SIZE)`,`rope_complex_and_cache`/`mla_prepare_c8` 为 `assert(off <= UB_SIZE)`);浮点路径三个阶段(两次 `norm`、一次 `rope_complex_and_cache`)在同一核上**串行复用同一 UB**,任一时刻占用即当前阶段布局大小,峰值取最大阶段;C8 路径(`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8`)的 Q 阶段复用 `norm`,KV/RoPE/量化阶段为自有布局,与 Q 阶段串行。硬件容量:AIV UB 预算取 `UB_SIZE`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 为 192KB/4KB×48 bank,C310/3510 为 248KB 可用——256KB bank 总量中保留 8KB;下表按约束侧 C220 的 192KB 计),每核一份。
 
 dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kernels/mla_prepare_float16_t.cpp` / `mla_prepare_bfloat16_t.cpp`),均为 2B,**UB 布局与 dtype 无关**,占用单列。典型配置取测试 `tests/kernels/test_mla_prepare.py` 的 `TEST_CASES`:qLoraRank=2048、kvLoraRank=512、ropeHeadDim=64、token_num=80、blockSize=128;C8 路径同值(latentDim=kvLoraRank=512、ropeDim=64,`groupSize=128、groupNum=4`)。
 
@@ -160,7 +160,7 @@ dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kerne
 
 - 峰值在阶段 1:q_lora 段 2048 维的 norm 每 norm_dim 元素占 24 B(4 条 Dtype 缓冲 8 B + 4 条 fp32 缓冲 16 B),共 49152 B,仅占 UB 25%——大头是 `calc0`/`calc1`/`weight_calc`/`bias_calc` 四条 fp32 行(32768 B,占该布局 67%);
 - 其余阶段(kv norm 12288 B、RoPE 6912 B、C8 量化 17664 B)与阶段 1 串行复用同一 UB,均远未顶满,远小于单算子 norm/mla_cache_c8 独立 launch 时的预算压力;
-- 容量来源:`csrc/kernels/norm.h` 的 `norm` 尾部的 `assert(off <= UB_SIZE)`;`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部为 `assert(off <= UB_SIZE - UB_GATHERMASK_GUARD)`(仅 debug 构建生效)。C8 路径的支持面由**编译期钉死的容量包络**兜底(issue #46):`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`(6784)/ `MLA_C8_MAX_ROPE_DIM`(256),`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局(190208B ≤ 192512B = `UB_SIZE - UB_GATHERMASK_GUARD`,C220 的 192KB UB 为约束侧),host 侧 `XliteOpMlaPrepare`(`csrc/op.cpp`)只做逐维越界判断、launch 前抛错(报错含钉住的上限与 issue #46 指引),与算子布局零耦合。host 侧 SFA-C8 校验(关键字 `unsupported SFA-C8 configuration`)另要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐。C8 布局中 `x`/`tmp`/`weightUb`/`biasUb` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源(包络即按其矩形角落钉死)。
+- 容量来源:`csrc/kernels/norm.h` 的 `norm` 尾部的 `assert(off <= UB_SIZE)`;`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部为 `assert(off <= UB_SIZE)`(仅 debug 构建生效)。C8 路径的支持面由**编译期钉死的容量包络**兜底(issue #46):`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`(6784)/ `MLA_C8_MAX_ROPE_DIM`(256),`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局(190208B ≤ 196608B = `UB_SIZE`,C220 的 192KB UB 为约束侧),host 侧 `XliteOpMlaPrepare`(`csrc/op.cpp`)只做逐维越界判断、launch 前抛错(报错含钉住的上限与 issue #46 指引),与算子布局零耦合。host 侧 SFA-C8 校验(关键字 `unsupported SFA-C8 configuration`)另要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐。C8 布局中 `x`/`tmp`/`weightUb`/`biasUb` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源(包络即按其矩形角落钉死)。
 
 ## 关键代码位置
 

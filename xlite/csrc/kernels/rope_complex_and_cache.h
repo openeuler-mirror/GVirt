@@ -143,9 +143,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     LocalTensor<float> rotateFp32Ub(TPosition::VECCALC, (uint32_t)off,
                                     totalHeadFPBytes / sizeof(float));
     off += (doRotate && fullHeadLoad) ? ROUND_UP(totalHeadFPBytes, VECTOR_MAX_BYTESIZE) : 0;
-    // GatherMask pattern-form src0 (freqs / inOutFP32) invariant: keep the whole
-    // layout below the guard line (UB_GATHERMASK_GUARD, kernel_macro.h).
-    assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+    // GatherMask pattern-form src0 (freqs / inOutFP32) stays inside UB by
+    // construction; the assert just fails fast if the plan outgrows UB.
+    assert(off <= UB_SIZE);
 
     // Token-loop ping-pong arrays as raw pointers; the element counts feed the
     // use-site UbView bindings.
@@ -181,9 +181,9 @@ __aicore__ __inline__ void rope_complex_and_cache(
     off += outInterleaved ? (flatGather ? flatTableBytes
                                         : ROUND_UP(ropeDim * sizeof(uint32_t), VECTOR_MAX_BYTESIZE))
                           : 0;
-    // GatherMask pattern-form src0 (freqs / inOutFP32) invariant: keep the whole
-    // layout below the guard line (UB_GATHERMASK_GUARD, kernel_macro.h).
-    assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+    // GatherMask pattern-form src0 (freqs / inOutFP32) stays inside UB by
+    // construction; the assert just fails fast if the plan outgrows UB.
+    assert(off <= UB_SIZE);
 
     // Interleave staging aliases x_odd_cos (dead by the conversion point), so the flat
     // path costs no UB beyond the table. u32 view: fp32 bit patterns for Gather.
@@ -335,23 +335,27 @@ __aicore__ __inline__ void rope_complex_and_cache(
 #if defined(__DAV_C220_VEC__)
         // vreducev2 reads the ambient register as its window: pin it per token.
         SetMask(ropeDim);
-        KmGatherMask(cosU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)1,
-                     GatherMaskParams(1, (uint16_t)repeat, 8, 0));
-        KmGatherMask(sinU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)repeat, 8, 0));
+        GatherMask(cosU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)1, (uint16_t)repeat);
+        GatherMask(sinU32, UbView(freqsU32[curr], repeat * 64), (uint8_t)2, (uint16_t)repeat);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 
-        KmGatherMask(xEvenU32, inOutU32View, (uint8_t)1,
-                     GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0));
-        KmGatherMask(xOddU32, inOutU32View, (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)totalRepeat, 8, 0));
+        GatherMask(xEvenU32, inOutU32View, (uint8_t)1, (uint16_t)totalRepeat);
+        GatherMask(xOddU32, inOutU32View, (uint8_t)2, (uint16_t)totalRepeat);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)cos, (__ubuf__ uint32_t *)sin,
-                                       (__ubuf__ uint32_t *)freqs[curr], (uint16_t)repeat);
+        GatherMask(UbView((__ubuf__ uint32_t *)sin, 32 * (uint16_t)repeat),
+                   UbView((__ubuf__ uint32_t *)freqs[curr], 64 * (uint16_t)repeat), (uint8_t)2,
+                   (uint16_t)repeat);
+        GatherMask(UbView((__ubuf__ uint32_t *)cos, 32 * (uint16_t)repeat),
+                   UbView((__ubuf__ uint32_t *)freqs[curr], 64 * (uint16_t)repeat), (uint8_t)1,
+                   (uint16_t)repeat);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
 
-        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)x_even, (__ubuf__ uint32_t *)x_odd,
-                                       (__ubuf__ uint32_t *)inOutFP32, (uint16_t)totalRepeat);
+        GatherMask(UbView((__ubuf__ uint32_t *)x_odd, 32 * (uint16_t)totalRepeat),
+                   UbView((__ubuf__ uint32_t *)inOutFP32, 64 * (uint16_t)totalRepeat), (uint8_t)2,
+                   (uint16_t)totalRepeat);
+        GatherMask(UbView((__ubuf__ uint32_t *)x_even, 32 * (uint16_t)totalRepeat),
+                   UbView((__ubuf__ uint32_t *)inOutFP32, 64 * (uint16_t)totalRepeat), (uint8_t)1,
+                   (uint16_t)totalRepeat);
 #endif
         PipeBarrier<PIPE_V>();
         // The pair-math chain runs isSetMask=false: the half window is pinned once

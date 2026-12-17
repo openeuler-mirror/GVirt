@@ -110,9 +110,9 @@ public:
         dbg_printf("cachedLensIn: %lx\n", off);
         off += ROUND_UP(numBatches * sizeof(uint32_t), UB_BUF_ALIGN_SIZE);
         dbg_printf("Allocated in UB: %lu\n", off);
-        // GatherMask pattern-form src0 (topkBuf) invariant: the whole layout
-        // stays below the guard line — see UB_GATHERMASK_GUARD in kernel_macro.h.
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (topkBuf) stays inside UB by construction;
+        // the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Merge2(const LocalTensor<float> &dst, const LocalTensor<float> &src0,
@@ -345,15 +345,14 @@ public:
 
         // Pattern 2 (odd lanes) extracts the index payload from the interleaved
         // (value, index) pairs under the pinned full mask (arch rationale in
-        // kernel_macro.h: KmGatherMask / KmGatherMaskDintlv).
+        // kernel_macro.h: the unified GatherMask).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(topkBufNext.ReinterpretCast<uint32_t>(),
-                     topkBufCur.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)(topK / 32), 8, 0));
+        GatherMask(topkBufNext.ReinterpretCast<uint32_t>(), topkBufCur.ReinterpretCast<uint32_t>(),
+                   (uint8_t)2, (uint16_t)(topK / 32));
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)topkBufF32[1 - current],
-                                        (__ubuf__ uint32_t *)topkBufF32[current],
-                                        (uint16_t)(topK / 32));
+        GatherMask(UbView((__ubuf__ uint32_t *)topkBufF32[1 - current], 32 * (uint16_t)(topK / 32)),
+                   UbView((__ubuf__ uint32_t *)topkBufF32[current], 64 * (uint16_t)(topK / 32)),
+                   (uint8_t)2, (uint16_t)(topK / 32));
 #endif
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);

@@ -146,9 +146,9 @@ public:
         off += padN;
         tableRowUb[1] = reinterpret_cast<__ubuf__ uint32_t *>((uintptr_t)off);
         off += padN;
-        // GatherMask pattern-form src0 (sortMrgTmp) invariant: keep the whole
-        // layout below the guard line — see UB_GATHERMASK_GUARD in kernel_macro.h.
-        assert(off <= UB_SIZE - UB_GATHERMASK_GUARD);
+        // GatherMask pattern-form src0 (sortMrgTmp) stays inside UB by construction;
+        // the assert just fails fast if the plan outgrows UB.
+        assert(off <= UB_SIZE);
     }
 
     __aicore__ inline void Run()
@@ -464,13 +464,12 @@ public:
 
         // top-K indices: pattern 2 (odd lanes) extracts the index payload from the
         // merged (score, index) run under the pinned full mask; both fork paths
-        // keep the ambient full mask and dense dst (KmGatherMask / KmGatherMaskDintlv).
+        // keep the ambient full mask and dense dst (GatherMask).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2, 1);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, indicesTopKUb, (__ubuf__ uint32_t *)sortMrgTmpUb,
-                                        1);
+        GatherMask(UbView(indicesTopKUb, 32), UbView((__ubuf__ uint32_t *)sortMrgTmpUb, 64),
+                   (uint8_t)2, 1);
 #endif
         PipeBarrier<PIPE_V>();
         GatherWeights();
