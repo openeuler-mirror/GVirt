@@ -370,64 +370,50 @@ __aicore__ inline GlobalTensor<T> GmView(__gm__ T *gmPtr)
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
-#if defined(__DAV_C220_VEC__)
-// dav_c220 GatherMask, deprecated 1:1 immediate form (only in-tree caller): emits the
-// bare vreducev2 with zero mask side effects, taking its window from the ambient mask
-// register — the caller pins it (SetMask) first. src1 is never dereferenced but its
-// address is formed, so bind the same-address view of src0 — never the 4-arg overload,
-// whose derived nullsrc1 reads outside src0 (deterministic 507035 crash). The
-// non-deprecated immediate form is avoided: it leaves the (0, mask) residue per call.
-// Retained on purpose; removed only with the deprecation itself.
+// Unified pattern-form de-interleave over the fixed call-site geometry (src0BlockStride=1,
+// repeatTimes=repeatRegs, src0RepeatStride=8); pattern 1 selects the even lanes, pattern 2
+// the odd. One name, two arch branches:
+// - dav_c220: the deprecated 1:1 immediate form — emits the bare vreducev2 with zero mask
+//   side effects, taking its window from the ambient mask register (the caller pins it via
+//   SetMask first). src1 is never dereferenced but its address is formed, so bind the
+//   same-address view of src — never the 4-arg overload, whose derived nullsrc1 reads
+//   outside src0 (deterministic 507035 crash). The non-deprecated immediate form is
+//   avoided: it leaves the (0, mask) residue per call. Retained on purpose; removed only
+//   with the deprecation itself.
+// - dav_c310: the non-deprecated count-mode squeeze (reduceMode=true, device-verified; the
+//   bit form raises "scalar instruction is abnormal" on A5) of the same legacy patternMode
+//   1/2 — the vlds DIST_DINTLV_B32 path has no dav-c310-vec lowering. It sets its own mask
+//   from `pattern`, leaves the (0, count) residue, and restores full mask + norm mode on
+//   exit, so the entry mask state is irrelevant and every call exits with the pinned
+//   full-mask contract (odd/even streams are two independent calls, odd first). The squeeze
+//   borrows a 32-byte library scratch above UB_SIZE (dav_3510 VF-stack reserved zone; u32
+//   squeezes never touch it — the pattern comes from the mask register via MoveMask).
+//   Each output stream lands densely at dst[0..32*repeatRegs) with src read over
+//   [0..64*repeatRegs) — callers window the tensors accordingly. u32 only on dav_c310
+//   (B32 interleave unit).
 template <typename T>
-__aicore__ inline void KmGatherMask(const LocalTensor<T> &dst, const LocalTensor<T> &src0,
-                                    const uint8_t pattern, const GatherMaskParams &params)
+__aicore__ inline void GatherMask(const LocalTensor<T> &dst, const LocalTensor<T> &src,
+                                  const uint8_t pattern, uint16_t repeatRegs)
 {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    GatherMask(dst, src0, src0, pattern, params);
-#pragma clang diagnostic pop
-}
-#endif  // __DAV_C220_VEC__
-
 #if defined(__DAV_C310_VEC__)
-// dav_c310 replacement for the GatherMask pattern 1/2 de-interleave: the vlds
-// DIST_DINTLV_B32 path has no dav-c310-vec lowering, so de-interleave through the
-// non-deprecated GatherMask pattern form (on this target a software squeeze of the
-// same legacy patternMode 1/2). Geometry is the pre-fork call-site geometry
-// (src0BlockStride=1, repeatTimes=repeatRegs, src0RepeatStride=8, count =
-// VECTOR_MAX_NUM_OF_FP32); each output stream lands densely at dst[0..32*repeatRegs).
-// The count form (reduceMode=true) is device-verified; the bit form raises "scalar
-// instruction is abnormal" on A5 — a .text census cannot distinguish the branches,
-// only the device can. The count-mode squeeze leaves the (0, count) residue and borrows
-// a 32-byte library scratch above UB_SIZE (dav_3510 VF-stack reserved zone; u32 squeezes
-// never touch it — the pattern comes from the mask register via MoveMask); the trailing
-// full-mask restore keeps every call site's pinned full-mask contract. kStoreEven/
-// kStoreOdd pick the stored stream (nullptr discards). u32 only (B32 interleave unit).
-template <bool kStoreEven, bool kStoreOdd>
-__aicore__ inline void KmGatherMaskDintlv(__ubuf__ uint32_t *dstEven, __ubuf__ uint32_t *dstOdd,
-                                          __ubuf__ uint32_t *src, uint16_t repeatRegs)
-{
     uint64_t rsvdCnt = 0;
-    if constexpr (kStoreOdd) {
-        GatherMask(UbView<uint32_t>(dstOdd, 32 * (uint32_t)repeatRegs),
-                   UbView<uint32_t>(src, 64 * (uint32_t)repeatRegs), (uint8_t)2, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, repeatRegs, 8, 0), rsvdCnt);
-    }
-    if constexpr (kStoreEven) {
-        GatherMask(UbView<uint32_t>(dstEven, 32 * (uint32_t)repeatRegs),
-                   UbView<uint32_t>(src, 64 * (uint32_t)repeatRegs), (uint8_t)1, true,
-                   VECTOR_MAX_NUM_OF_FP32, GatherMaskParams(1, repeatRegs, 8, 0), rsvdCnt);
-    }
+    GatherMask(dst, src, pattern, true, VECTOR_MAX_NUM_OF_FP32,
+               GatherMaskParams(1, repeatRegs, 8, 0), rsvdCnt);
     // Restore the entry state: count residue out, full mask + norm mode in.
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
     SetMaskNorm();
+#else  // __DAV_C220_VEC__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    GatherMask(dst, src, src, pattern, GatherMaskParams(1, repeatRegs, 8, 0));
+#pragma clang diagnostic pop
+#endif
 }
-#endif  // __DAV_C310_VEC__
 
 // Mask-register state helpers program set_vector_mask through the public AscendC
 // API (SetVectorMask<T>(high, low) / ResetMask / SetMaskNorm); callers consume the
 // register via Level-0 isSetMask=false calls and the deprecated GatherMask 1:1 form
-// (zero side effects). KmGatherMaskDintlv is the exception: its count-mode squeeze
+// (zero side effects). The dav_c310 GatherMask squeeze is the exception: its count-mode
 // leaves the (0, count) residue, and its trailing full-mask+norm restore is
 // load-bearing. The 1-arg SetVectorMask<T>(len) form is NOT used: it special-cases
 // len==typeLen/len>=128 into a full mask (AscendCUtils::SetMask), unlike this

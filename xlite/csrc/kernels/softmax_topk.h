@@ -323,18 +323,18 @@ public:
         MrgSort(sortTmpUb, sortMrgTmpUb, nSortScores / SORT_BLOCK_SIZE, &topSort, topK);
         PipeBarrier<PIPE_V>();
         // Extract the index payload (pattern 2 = odd lanes) and the weights
-        // payload (pattern 1 = even lanes); on dav_c310 Dintlv runs both as
-        // separate count-mode squeezes.
+        // payload (pattern 1 = even lanes); on dav_c310 the two streams are two
+        // separate count-mode squeezes (odd first, then even).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(indicesTopK, UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)2,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(indicesTopK, UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)2, 1);
         PipeBarrier<PIPE_V>();
-        KmGatherMask(weightsTopK.ReinterpretCast<uint32_t>(),
-                     UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)1,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(weightsTopK.ReinterpretCast<uint32_t>(),
+                   UbView((__ubuf__ uint32_t *)topSort, sortTmpElems), (uint8_t)1, 1);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)weightsTopKUb, indicesTopKUb,
-                                       (__ubuf__ uint32_t *)topSort, 1);
+        GatherMask(UbView(indicesTopKUb, 32), UbView((__ubuf__ uint32_t *)topSort, 64), (uint8_t)2,
+                   1);
+        GatherMask(UbView((__ubuf__ uint32_t *)weightsTopKUb, 32),
+                   UbView((__ubuf__ uint32_t *)topSort, 64), (uint8_t)1, 1);
 #endif
         PipeBarrier<PIPE_V>();
         // weights.sum(dim=-1, keepdim=True)

@@ -464,13 +464,12 @@ public:
 
         // top-K indices: pattern 2 (odd lanes) extracts the index payload from the
         // merged (score, index) run under the pinned full mask; both fork paths
-        // keep the ambient full mask and dense dst (KmGatherMask / KmGatherMaskDintlv).
+        // keep the ambient full mask and dense dst (GatherMask).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, 1, 8, 0));
+        GatherMask(indicesTopK, sortMrgTmp.ReinterpretCast<uint32_t>(), (uint8_t)2, 1);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, indicesTopKUb, (__ubuf__ uint32_t *)sortMrgTmpUb,
-                                        1);
+        GatherMask(UbView(indicesTopKUb, 32), UbView((__ubuf__ uint32_t *)sortMrgTmpUb, 64),
+                   (uint8_t)2, 1);
 #endif
         PipeBarrier<PIPE_V>();
         GatherWeights();

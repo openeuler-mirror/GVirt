@@ -319,19 +319,24 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
         // register).
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);
-        KmGatherMask(
+        GatherMask(
             cosFloatU32,
             UbView((__ubuf__ uint32_t *)ub_freqs[curr], rope_repeat * VECTOR_MAX_NUM_OF_FP32),
-            (uint8_t)1, GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+            (uint8_t)1, (uint16_t)rope_repeat);
         // [sin(k/(theta^(2t/dim)]
-        KmGatherMask(
+        GatherMask(
             sinFloatU32,
             UbView((__ubuf__ uint32_t *)ub_freqs[curr], rope_repeat * VECTOR_MAX_NUM_OF_FP32),
-            (uint8_t)2, GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+            (uint8_t)2, (uint16_t)rope_repeat);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)cosFloatU32.GetPhyAddr(),
-                                       (__ubuf__ uint32_t *)sinFloatU32.GetPhyAddr(),
-                                       (__ubuf__ uint32_t *)ub_freqs[curr], (uint16_t)rope_repeat);
+        GatherMask(
+            UbView((__ubuf__ uint32_t *)sinFloatU32.GetPhyAddr(), 32 * (uint16_t)rope_repeat),
+            UbView((__ubuf__ uint32_t *)ub_freqs[curr], 64 * (uint16_t)rope_repeat), (uint8_t)2,
+            (uint16_t)rope_repeat);
+        GatherMask(
+            UbView((__ubuf__ uint32_t *)cosFloatU32.GetPhyAddr(), 32 * (uint16_t)rope_repeat),
+            UbView((__ubuf__ uint32_t *)ub_freqs[curr], 64 * (uint16_t)rope_repeat), (uint8_t)1,
+            (uint16_t)rope_repeat);
 #endif
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);  // release ub_freqs[curr]
 
@@ -423,15 +428,18 @@ __aicore__ void norm_ropex_cache_muls(GM_ADDR kw, GM_ADDR weight, GM_ADDR bias, 
 #if defined(__DAV_C220_VEC__)
         SetMask(rope_dim);  // rope_fim must not be 0
         // [x0, x2, x4, ...]
-        KmGatherMask(inEvenU32, outFloatU32, (uint8_t)1,
-                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+        GatherMask(inEvenU32, outFloatU32, (uint8_t)1, (uint16_t)rope_repeat);
         // [x1, x3, x5, ...]
-        KmGatherMask(inOddU32, outFloatU32, (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)rope_repeat, 8, 0));
+        GatherMask(inOddU32, outFloatU32, (uint8_t)2, (uint16_t)rope_repeat);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<true, true>(
-            (__ubuf__ uint32_t *)inEvenU32.GetPhyAddr(), (__ubuf__ uint32_t *)inOddU32.GetPhyAddr(),
-            (__ubuf__ uint32_t *)outFloatU32.GetPhyAddr(), (uint16_t)rope_repeat);
+        GatherMask(
+            UbView((__ubuf__ uint32_t *)inOddU32.GetPhyAddr(), 32 * (uint16_t)rope_repeat),
+            UbView((__ubuf__ uint32_t *)outFloatU32.GetPhyAddr(), 64 * (uint16_t)rope_repeat),
+            (uint8_t)2, (uint16_t)rope_repeat);
+        GatherMask(
+            UbView((__ubuf__ uint32_t *)inEvenU32.GetPhyAddr(), 32 * (uint16_t)rope_repeat),
+            UbView((__ubuf__ uint32_t *)outFloatU32.GetPhyAddr(), 64 * (uint16_t)rope_repeat),
+            (uint8_t)1, (uint16_t)rope_repeat);
 #endif
         PipeBarrier<PIPE_V>();
         // Only [0, rope_dim / 2) lanes participate: program the pair window the

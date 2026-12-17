@@ -835,11 +835,12 @@ public:
         // mrgSortBuf0, dense dst under the pinned full-mask ambient; envelope (32 *
         // wRepX2) unchanged on both fork paths (arch rationale in kernel_macro.h).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                     GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
+        GatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                   (uint16_t)wRepX2);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)mrgSortBuf0,
-                                        (__ubuf__ uint32_t *)totalSort, (uint16_t)wRepX2);
+        GatherMask(UbView((__ubuf__ uint32_t *)mrgSortBuf0, 32 * (uint16_t)wRepX2),
+                   UbView((__ubuf__ uint32_t *)totalSort, 64 * (uint16_t)wRepX2), (uint8_t)2,
+                   (uint16_t)wRepX2);
 #endif
         PipeBarrier<PIPE_V>();
         // Count envelopes as Level-0 (reads the full mask restored after the GatherMask).
@@ -863,11 +864,12 @@ public:
         // Same pattern-2 extraction into rowU32 (the totalSort tail [3W, 4W) row-out
         // window).
 #if defined(__DAV_C220_VEC__)
-        KmGatherMask(rowU32, UbView((__ubuf__ uint32_t *)indexSorted, MAX_INDEXER_KV_TILE_LEN * 2),
-                     (uint8_t)2, GatherMaskParams(1, (uint16_t)wRepX2, 8, 0));
+        GatherMask(rowU32, UbView((__ubuf__ uint32_t *)indexSorted, MAX_INDEXER_KV_TILE_LEN * 2),
+                   (uint8_t)2, (uint16_t)wRepX2);
 #else  // __DAV_C310_VEC__
-        KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)rowU32.GetPhyAddr(),
-                                        (__ubuf__ uint32_t *)indexSorted, (uint16_t)wRepX2);
+        GatherMask(UbView((__ubuf__ uint32_t *)rowU32.GetPhyAddr(), 32 * (uint16_t)wRepX2),
+                   UbView((__ubuf__ uint32_t *)indexSorted, 64 * (uint16_t)wRepX2), (uint8_t)2,
+                   (uint16_t)wRepX2);
 #endif
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
@@ -1271,12 +1273,14 @@ public:
                 // same view the insertion sort below reads), dense dst.
                 LocalTensor<uint32_t> mrgSortBuf0U32 = mrgSortBuf0Ub.ReinterpretCast<uint32_t>();
 #if defined(__DAV_C220_VEC__)
-                KmGatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
-                             GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
+                GatherMask(mrgSortBuf0U32, totalSortUb.ReinterpretCast<uint32_t>(), (uint8_t)2,
+                           (uint16_t)topKCalcRepeatX2);
 #else  // __DAV_C310_VEC__
-                KmGatherMaskDintlv<false, true>(
-                    nullptr, (__ubuf__ uint32_t *)mrgSortBuf0Ub.GetPhyAddr(),
-                    (__ubuf__ uint32_t *)totalSortUb.GetPhyAddr(), (uint16_t)topKCalcRepeatX2);
+                GatherMask(UbView((__ubuf__ uint32_t *)mrgSortBuf0Ub.GetPhyAddr(),
+                                  32 * (uint16_t)topKCalcRepeatX2),
+                           UbView((__ubuf__ uint32_t *)totalSortUb.GetPhyAddr(),
+                                  64 * (uint16_t)topKCalcRepeatX2),
+                           (uint8_t)2, (uint16_t)topKCalcRepeatX2);
 #endif
                 PipeBarrier<PIPE_V>();
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + curr);  // acquire `out[curr]`
@@ -1336,17 +1340,18 @@ public:
                             topK);
                     PipeBarrier<PIPE_V>();
                     // Same pattern-2 extraction into out[curr]: dav_c220 form has zero
-                    // mask side effects (src1 = same-address view); dav_c310 Dintlv
+                    // mask side effects (src1 = same-address view); the dav_c310 squeeze
                     // exits with the full mask restored.
 #if defined(__DAV_C220_VEC__)
-                    KmGatherMask(
+                    GatherMask(
                         outUb,
                         UbView((__ubuf__ uint32_t *)indexSorted, MAX_INDEXER_KV_TILE_LEN * 2),
-                        (uint8_t)2, GatherMaskParams(1, (uint16_t)topKCalcRepeatX2, 8, 0));
+                        (uint8_t)2, (uint16_t)topKCalcRepeatX2);
 #else  // __DAV_C310_VEC__
-                    KmGatherMaskDintlv<false, true>(nullptr, (__ubuf__ uint32_t *)out[curr],
-                                                    (__ubuf__ uint32_t *)indexSorted,
-                                                    (uint16_t)topKCalcRepeatX2);
+                    GatherMask(
+                        UbView((__ubuf__ uint32_t *)out[curr], 32 * (uint16_t)topKCalcRepeatX2),
+                        UbView((__ubuf__ uint32_t *)indexSorted, 64 * (uint16_t)topKCalcRepeatX2),
+                        (uint8_t)2, (uint16_t)topKCalcRepeatX2);
 #endif
                 }
                 PipeBarrier<PIPE_V>();

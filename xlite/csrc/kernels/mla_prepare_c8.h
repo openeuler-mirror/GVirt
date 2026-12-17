@@ -284,21 +284,28 @@ __aicore__ inline void mla_prepare_c8(GM_ADDR attnQkvc, GM_ADDR qNorm, GM_ADDR q
             // RoPE de-interleave under the pinned full-mask ambient; both fork
             // paths exit full, and the count-API Muls below read [0, ropeDim/2).
 #if defined(__DAV_C220_VEC__)
-            KmGatherMask(ropeEvenKm, xKm, (uint8_t)1,
-                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeOddKm, xKm, (uint8_t)2,
-                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeCosKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)1,
-                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
-            KmGatherMask(ropeSinKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)2,
-                         GatherMaskParams(1, (uint16_t)ropeRepeat, 8, 0));
+            GatherMask(ropeEvenKm, xKm, (uint8_t)1, (uint16_t)ropeRepeat);
+            GatherMask(ropeOddKm, xKm, (uint8_t)2, (uint16_t)ropeRepeat);
+            GatherMask(ropeCosKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)1,
+                       (uint16_t)ropeRepeat);
+            GatherMask(ropeSinKm, UbView(trigKm[curr], ropeRepeat * 64), (uint8_t)2,
+                       (uint16_t)ropeRepeat);
 #else  // __DAV_C310_VEC__
-            KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)ropeBase,
-                                           (__ubuf__ uint32_t *)(ropeBase + ropeStep),
-                                           (__ubuf__ uint32_t *)x, (uint16_t)ropeRepeat);
-            KmGatherMaskDintlv<true, true>((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep),
-                                           (__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep),
-                                           (__ubuf__ uint32_t *)trig[curr], (uint16_t)ropeRepeat);
+            GatherMask(
+                UbView((__ubuf__ uint32_t *)(ropeBase + ropeStep), 32 * (uint16_t)ropeRepeat),
+                UbView((__ubuf__ uint32_t *)x, 64 * (uint16_t)ropeRepeat), (uint8_t)2,
+                (uint16_t)ropeRepeat);
+            GatherMask(UbView((__ubuf__ uint32_t *)ropeBase, 32 * (uint16_t)ropeRepeat),
+                       UbView((__ubuf__ uint32_t *)x, 64 * (uint16_t)ropeRepeat), (uint8_t)1,
+                       (uint16_t)ropeRepeat);
+            GatherMask(
+                UbView((__ubuf__ uint32_t *)(ropeBase + 3 * ropeStep), 32 * (uint16_t)ropeRepeat),
+                UbView((__ubuf__ uint32_t *)trig[curr], 64 * (uint16_t)ropeRepeat), (uint8_t)2,
+                (uint16_t)ropeRepeat);
+            GatherMask(
+                UbView((__ubuf__ uint32_t *)(ropeBase + 2 * ropeStep), 32 * (uint16_t)ropeRepeat),
+                UbView((__ubuf__ uint32_t *)trig[curr], 64 * (uint16_t)ropeRepeat), (uint8_t)1,
+                (uint16_t)ropeRepeat);
 #endif
             PipeBarrier<PIPE_V>();
             // Only [0, ropeDim/2) lanes participate: a pinned bit window can
