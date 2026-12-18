@@ -103,7 +103,9 @@ def main():
                 if any(metrics.values()):
                     file_metrics[filename][folder] = metrics
 
-    valid_files = [filename for filename, folder_data in file_metrics.items()]
+    valid_files = [
+        filename for filename, folder_data in file_metrics.items() if all(folder in folder_data for folder in folders)
+    ]
 
     if not valid_files:
         print("错误：未找到三个文件夹共有的log文件（需文件名完全一致，且包含concurrency关键字）")
