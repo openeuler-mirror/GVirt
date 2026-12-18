@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026. Huawei Technologies Co., Ltd. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# ===============================================================================
+"""Host-only regression test for tests/e2e/process_data.py.
+
+The comparison report must only combine concurrency logs that exist in all
+three result folders. A log present in one folder but missing from another must
+not crash report generation (the old union-of-files path formatted the 'N/A'
+fallback with `.2f`).
+"""
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+SCRIPT = REPO / "tests" / "e2e" / "process_data.py"
+
+LOG = """Mean TTFT (ms): 10.00
+P99 TTFT (ms): 20.00
+Mean TPOT (ms): 30.00
+P99 TPOT (ms): 40.00
+Request throughput (req/s): 5.00
+Output token throughput (tok/s): 100.00
+"""
+
+
+def write_log(folder: Path, name: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(LOG, encoding="utf-8")
+
+
+def run_compare(base, folders, report_name="report.log"):
+    report = base / report_name
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *(str(folder) for folder in folders), "-o", str(report)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        a, b, c = base / "aclgraph", base / "full", base / "decode"
+        for folder in (a, b, c):
+            write_log(folder, "concurrency1.log")
+        # Only one folder has this extra log: it must be ignored, not crash.
+        write_log(c, "concurrency2.log")
+
+        result = run_compare(base, [a, b, c], "common.log")
+        assert result.returncode == 0, result.stderr
+        report = (base / "common.log").read_text(encoding="utf-8")
+        assert report.count("| baseline-aclgraph |") == 1, report
+        assert "| 10.00 | 20.00 | 30.00 | 40.00 |" in report, report
+
+        # Three folders with no shared log produce the clear "no common logs"
+        # message instead of a formatting traceback.
+        only_a, only_b, only_c = base / "a2", base / "b2", base / "c2"
+        write_log(only_a, "concurrency1.log")
+        write_log(only_b, "concurrency3.log")
+        write_log(only_c, "concurrency4.log")
+        result = run_compare(base, [only_a, only_b, only_c], "none.log")
+        assert result.returncode == 0, result.stderr
+        assert "未找到三个文件夹共有的log文件" in result.stdout, result.stdout
+        assert not (base / "none.log").exists()
+
+    print("PASS: process_data.py only compares logs common to all three folders")
+
+
+if __name__ == "__main__":
+    main()
