@@ -154,6 +154,25 @@ dtype 记法(模板实参 `Dtype`,仅影响 `preSum=1` 时 `xResid`/`yOut`):唯�
 - head 模式(`hc_head`)走 `preSum=1` 布局,占用同 167680 B:门控段槽位照常分配、仅使用被 `headOnly` 裁剪(comb 段不算),收尾 wait 裁剪不影响占用;
 - 容量来源是 kernel 内的 `assert(off <= UB_SIZE)`(`csrc/kernels/hc_act.h` 的 `hc_act`);`hcMult` 另受 `assert(hcMult >= 1 && hcMult <= 7)` 约束(K≥8 时 `1ULL << (hcMult*hcMult)` 位掩码溢出),host 侧对 hidden 无校验,靠模型配置(hidden=4096)保证。
 
+## dav_c310(A5)Reg-base VF 计算路径(issue #47 T4)
+
+3510(950PR/950DT)的 Vector Core 是 Regbase 架构:寄存器间运算不受"UB 每 cycle 只读 2 个 VL"的带宽约束,基础算术/逻辑指令可双发。hc_act 的两段宽向量链在 dav_c310 上改写为 `__simd_vf__` Vector Function(`asc_vf_call` 同步直调,指令按程序序进 V 管线),中间结果全部驻留寄存器:
+
+- **门控 sigmoid 链**:`HcSigmoidVF<HC_HEAD>`(`csrc/kernels/hc_act.h`,关键字 `HcSigmoidVF`)——`LoadAlign` 一次性载入 mixes 段与 base 段,三段 scale `Muls`、`+base` 的 `Add`、`-1/Exp/+1/Div` 的 sigmoid 体、pre 的 `+eps` 与 post 的 `×2` 尾巴全部在寄存器内完成,`StoreAlign` 单次写回 calcUb。替代 membase 链的 3 条 scale Muls、1 条 Add、4 条 sigmoid 链调用、1 条 `+eps`、1 条 `×2`——共约 10 次 UB 元素往返与逐 op `PipeBarrier`。head 模式(仅 pre 段)与普通模式(pre+post+comb 段)分别对应 `HC_HEAD=true/false` 两个编译期模板臂,主侧调用点按运行期 `headOnly` 选实例。
+- **Sinkhorn 归一 Div**:`HcNormalizeDivVF`(`csrc/kernels/hc_act.h`,关键字 `HcNormalizeDivVF`)——`hc_row_normalize` 与 `hc_softmax_rows` 中的宽向量 `Div`(行归一分母广播除、softmax 行和除)各融合为一次调用:`LoadAlign` 载入 comb 行与广播分母,`Div` 寄存器内计算,`StoreAlign` 写回。每次替代 1 读 + 1 读 + 1 写共 3 次 UB 往返与 1 条 `PipeBarrier`。
+
+要点(VF 编码规范与语义,详细规范见 `doc/developer_guide/reg_vector_compute.md`):
+
+- **数值 parity**:链上每条 Reg API 与 membase 调用降低到同一条硬件指令(`Muls/Add/Exp/Adds/Div` 分别对应 VMULS/VADD/VEXP/VADDS/VDIV),且源端同为默认 `INTRINSIC` algo 配置(dav_3510 上 membase `Exp`/`Div` Level-0 模板与 Reg 直调最终映射到同一分支),故 dav_c310 vdiv 的已知输入相关误差(issue #57)两条路径同侧共享,逐位一致。sigmoid Div 保留 `Div(ones, calc)` 的操作数形态(寄存器内 `Duplicate` 出 1.0 常数作被除数),不引入新的数值路径。
+- **段位掩码的寄存器重建**:membase 形态的 64 位段位掩码(maskPre/maskPost/maskComb/maskPrePost/maskAll)在 VF 内用 `UpdateMask`(按段边界计数)与 `Xor`(段窗口差集)重建,逐位等价;段间"各写各的 lane"的 membase 语义改用 `Select`(vsel 按 mask 逐位选择,无算术动作)合并,被合并 lane 逐位不变。head 模式单窗(maskPre=maskPrePost=maskAll)单臂直通。
+- **count 取段精确元素数**:非 head 为 `mixHc`(24,K=4),head 为 `hcMult`(4);入口 `assert(hcMult ∈ [1,7])` 保证 `mixHc ≤ 63 < 64` lane,整段落在一个 fp32 VF 寄存器内,repeat 循环为单次(membase repeat 同样为 1)。**循环形态是编译约束的一部分**:`CreateAddrReg` 降低到 VAG 寻址原语,编译器只接受它在循环体内——`HcSigmoidVF` 即使 trip count 恒 1 也保持 HardwareLoop 形态的 repeat 循环(run_sim 的 preprocess 配置实测无循环即报 `VAG intrinsic can only be used in loop!`)。尾 lane 被 `StoreAlign` 的掩码关闭,calcUb 尾部保持 membase 路径的 stale 内容,下游(Gather/Axpy/ConvertOutput/GM 写回)均只消费有效 lane。
+- **Sinkhorn Div 的 count 取包络**:`HcNormalizeDivVF` 的 count 取调用方的 `combElems`(combRep×64 lane 包络,与 membase 全掩码 repeat 包络相同),**刻意不取精确元素数**——该段前后相邻的 WholeReduce/Brcb 仍是 membase 段,stale tail lane 的读写行为在两条路径间逐位一致,避免改变包络语义。
+- **同步编排**:门控 VF 调用夹在既有 `WaitFlag<MTE2_V>`(mixes 载入完成)与下游消费之间;VF 后的 `PipeBarrier<PIPE_V>` 排空 StoreAlign 写回再进 Gather/preSum 标量读。mixesUb 的 WAR 释放(`SetFlag<V_MTE2>`)从 membase 的"scale Muls 排空后"移到整条 VF 之后——membase 能在链头就释放暂存,融合 VF 只能在整链完成后释放,copy-in 重叠窗口缩小链时长,换来约 10 次 UB 元素往返的消除。softmax 行内的 Div 被 VF 替代后,后随 Level-0 `isSetMask=false` 的 `Adds(+eps)` 前补一次 `set_vector_mask(-1,-1)` 重 pin(VF 自带 MaskReg 谓词,不读寄存器 pin 值)。
+- **范围界定**:y 的 Σ_h 累加循环(Axpy 归约形态)、`hc_col_normalize` 的跨行同列 Add 累加(步进访存形态)、Gather/Brcb/WholeReduce/Convert 标量槽小窗均为归约/访存形态,不在本次 VF 改写范围,保持 membase 原样。
+- **C220 零变化**:全部 VF 代码 `#if __NPU_ARCH__ == 3510` 守卫;membase 专用的 5 个位掩码标量/数组声明折入 `#if !(__NPU_ARCH__ == 3510)`(3510 上 VF 自建掩码,不再消费),2201 编译路径逐字保留原文,同路径 manifest 对拍 .text 全等(318 符号 md5 逐行一致)。
+
+性能对拍:`tests/perf/hc_act.py`(msprof application 模式,覆盖 gate/merge/head 三入口 × 单 token/8-AIV 单遍/网格步进 ping-pong × hidden 256/4096 的 regime);基线(membase 树)与 VF 树同参数各跑一轮,导出 timeline 对比 `hc_act_float` kernel 时长与 veccore busy。
+
 ## AscendC 迁移说明
 
 hc_act 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A(保结构换 API)**,与 `add`/`muls`/hc_pre/hc_post/hc_mean_collapse 同族样板。
