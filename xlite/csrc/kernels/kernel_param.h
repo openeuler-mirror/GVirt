@@ -163,6 +163,18 @@ enum class NormKind {
 #define EXPERTS_COUNTS_SUM_MAX_EXPERTS 384
 #define EXPERTS_COUNTS_SUM_MAX_EP_SIZE 120
 
+// beta_decay
+// num_v_heads envelope (issue #69): the kernel lays out 11 zero-based UB slots
+// on the fp16/bf16 path (4 narrow conv staging + 7 fp32 buffers), each 256B
+// aligned and sized from num_v_heads, so the need peaks at
+// 4*ROUND_UP(2H,256) + 7*ROUND_UP(4H,256) bytes — 184320B at the zero-padding
+// corner H=5120. The raw 184KB dav_c220 TPipe bound (192KB UB minus the 8KB
+// library band) would allow up to H=5184 (187136B); 5120 keeps every slot
+// padding-free and stays conservative. The uint8 Level-0 repeat fields cap H
+// at 16320 on the fp32 side, so the UB budget binds first. XliteOpBetaDecay
+// rejects wider head counts instead of silently overflowing UB.
+#define BETA_DECAY_MAX_V_HEADS 5120
+
 // bench micro-benchmark op selector: each merged bench_<ct> kernel (bench_aic /
 // bench_aiv / bench_mix) dispatches on this uint32_t; host (op.cpp) and kernel
 // (microbench.h) share the enum so the per-core-type dispatch stays in sync.

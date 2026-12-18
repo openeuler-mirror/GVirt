@@ -3664,6 +3664,17 @@ void XliteOpBetaDecay(XRuntime &rt, XTensor &b, XTensor &a, XTensor &A_log, XTen
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // The kernel derives its zero-based UB layout (11 slots on fp16/bf16, 7 on
+    // fp32) and its uint8 Level-0 repeat counts from num_v_heads; a wider head
+    // count silently overflows the UB budget, so reject it before launch
+    // (issue #69).
+    if (num_v_heads > BETA_DECAY_MAX_V_HEADS) {
+        throw std::runtime_error(
+            std::string(__func__) + ": num_v_heads=" + std::to_string(num_v_heads) +
+            " exceeds the supported envelope (num_v_heads <= " +
+            std::to_string(BETA_DECAY_MAX_V_HEADS) +
+            "); the fp16/bf16 UB layout peaks at 184320B at the corner (issue #69)");
+    }
     if (g.dtype == FP32 && b.dtype != FP32) {
         if (a.dtype != b.dtype || beta.dtype != b.dtype ||
             (A_log.dtype != a.dtype && A_log.dtype != FP32) ||

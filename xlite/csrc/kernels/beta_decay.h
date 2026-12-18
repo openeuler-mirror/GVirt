@@ -53,7 +53,11 @@ public:
         this->gFp32 = gFp32;
 
         num = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 32);
-        calcRepeat = DIV_ROUND_UP(num, 8);
+        // Every Level-0 vector instruction runs on the fp32 compute buffers and
+        // consumes 64 floats (8 blocks) per repeat, so the repeat envelope is
+        // derived from the fp32 width, not the staging dtype's block count
+        // (issue #69); for fp32 it coincides with that block-count derivation.
+        calcRepeat = DIV_ROUND_UP(num_v_heads * sizeof(float), 32 * 8);
 
         // UB layout: zero-based slot offsets, every slot 256B-aligned.
         uint64_t off = 0;
@@ -92,9 +96,11 @@ public:
         // lanes).
         int lanesPerRepeat = VECTOR_MAX_BYTESIZE / sizeof(float);
         int onesCount = DIV_ROUND_UP(num_v_heads, lanesPerRepeat) * lanesPerRepeat;
-        // The dtype<->fp32 casts use non-canonical symmetric repeat strides (8/8
-        // instead of 8/4): the Level-2 Cast auto-strides would change behavior for
-        // repeat>1, so the Casts stay Level-0 with the strides passed verbatim.
+        // The dtype<->fp32 casts stay Level-0 under the ambient full window (the
+        // count forms would re-emit the mask dance per call): strides are the
+        // canonical mixed-width Cast values — 8 blocks on the fp32 side, 4 on
+        // the fp16/bf16 side, since a repeat counts 64 elements of the wider
+        // operand (issue #69).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         // Level-0 under the ambient full window (kernel entry pins it; no
         // partial-window op runs in this kernel).
@@ -124,7 +130,7 @@ public:
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 Cast<float, Dtype, false>(UbView(b_buf, bufElems), UbView(conv_b, convElems),
                                           RoundMode::CAST_NONE, fullMask, castRepeat,
-                                          UnaryRepeatParams{1, 1, 8, 8});
+                                          UnaryRepeatParams{1, 1, 8, 4});
                 PipeBarrier<PIPE_V>();
             }
 
@@ -164,7 +170,7 @@ public:
                                                  : RoundMode::CAST_RINT;
                 Cast<Dtype, float, false>(UbView(conv_b, convElems), UbView(b_buf, bufElems),
                                           kRound, fullMask, castRepeat,
-                                          UnaryRepeatParams{1, 1, 8, 8});
+                                          UnaryRepeatParams{1, 1, 4, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -194,7 +200,7 @@ public:
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             Cast<float, Dtype, false>(UbView(A_log_buf, bufElems), UbView(conv_A_log, convElems),
                                       RoundMode::CAST_NONE, fullMask, castRepeat,
-                                      UnaryRepeatParams{1, 1, 8, 8});
+                                      UnaryRepeatParams{1, 1, 8, 4});
             PipeBarrier<PIPE_V>();
         }
         // e^x; Level-0 under the ambient full window.
@@ -220,7 +226,7 @@ public:
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             Cast<float, Dtype, false>(UbView(dt_bias_buf, bufElems),
                                       UbView(conv_dt_bias, convElems), RoundMode::CAST_NONE,
-                                      fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 8});
+                                      fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 4});
             PipeBarrier<PIPE_V>();
         }
         // load a and calc decay
@@ -244,7 +250,7 @@ public:
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 Cast<float, Dtype, false>(UbView(a_buf, bufElems), UbView(conv_a, convElems),
                                           RoundMode::CAST_NONE, fullMask, castRepeat,
-                                          UnaryRepeatParams{1, 1, 8, 8});
+                                          UnaryRepeatParams{1, 1, 8, 4});
                 PipeBarrier<PIPE_V>();
             }
 
@@ -291,7 +297,7 @@ public:
                                                  : RoundMode::CAST_RINT;
                 Cast<Dtype, float, false>(UbView(conv_a, convElems), UbView(a_buf, bufElems),
                                           kRound, fullMask, castRepeat,
-                                          UnaryRepeatParams{1, 1, 8, 8});
+                                          UnaryRepeatParams{1, 1, 4, 8});
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
