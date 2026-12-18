@@ -139,6 +139,45 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 非法 `state_layout`/`chan_offset` 组合在 `test_descriptor_rejections` 中验证被拒绝。
 旧 W>4、W=1 等配置不在新接口支持范围内。
 
+## dav_c310（A5）Reg-base VF 计算路径（issue #47 T4）
+
+3510（950PR/950DT）的 Vector Core 是 Regbase 架构：寄存器间运算不受"UB 每 cycle
+只读 2 个 VL"带宽约束、基础算术指令可双发（范式总览见
+`doc/developer_guide/reg_vector_compute.md`）。本内核在 dav_c310 上把 **prefill 入口
+时间轴分块里的批式 SiLU 段**改写为一个 Reg-base Vector Function：
+
+- **`ConvSiluVF<float>`**（`csrc/kernels/conv1d_and_silu_paged.h`，关键字
+  `ConvSiluVF`）：`LoadAlign` 把 `pre_acc` 的一个 64-lane fp32 tile 载入寄存器，
+  `Muls(-1) → Exp → Adds(1) → Div` 四步链式计算 silu = x / (1 + e^-x)，
+  `StoreAlign` 写回原位。中间量（取负、exp、1+exp、商）全部寄存器驻留，替代
+  membase 链的 4 次 UB 元素往返与逐 op `PipeBarrier`；非 float dtype 的
+  `ConvertOutput`/`ConvertInput` 往返（数值 parity 契约）保持 membase 形态不动，
+  挂在 VF 调用两侧。
+- **调用点**（`csrc/kernels/conv1d_and_silu_paged.h` 的 `ProcessPrefill` 时间轴
+  分块段，关键字 `asc_vf_call`）：`asc_vf_call` 为同步直调、指令按程序序进 V
+  管线，既有 `WaitFlag<MTE2_V>`（输入就绪）与 `SetFlag<V_MTE3>`（输出搬运授权）
+  编排不变。`count = T*64` 取精确元素数，`UpdateMask<float>(remain)` 让短块的尾
+  repeat 掩码关闭（T∈[1,64]、repeatTimes≤`VECTOR_MAX_REPEAT`）；满块 T=64 时
+  全 lane 掩码与 membase repeat 包络覆盖同一 lane 集。
+- **decode 入口不 VF 化**：`SiLU64` 是 1-repeat 的 64-lane 小窗（单次迭代，
+  HardwareLoop 无意义），且 decode 每 batch 行的 SiLU 只占 2 条 V 指令（float）/4
+  条（非 float 含降精度 Cast），收益被 MTE 双缓冲流水封顶——与 silu_and_mul 先例
+  中 fp16/fp32 短链模板 A5 实测持平的结论一致（见该内核文档的 VF 章节）。decode
+  与 prefill 共享本头文件，decode 路径 2201/3510 均原文保留。
+- **数值 parity**：链上每条 Reg API 与 membase 调用降低到同一批硬件指令
+  （VMULS/VEXP/VADDS/VDIV），`Reg::Div` 与 membase `Div` 同侧共享 dav_c310 vdiv
+  的输入相关误差（issue #57），逐位一致；无 Cast 出入口（本段恒为 fp32 出入口，
+  dtype 转换仍走既有 `ConvertOutput`/`ConvertInput`），无位宽分布模式需求。
+- **UB 布局不变**：`pre_calc` 仍是 K 循环 tap 乘加的暂存（两侧路径共用），VF
+  中间量寄存器驻留不新增 UB 槽位，`Init` 的静态布局逐字节不变。
+- **C220（2201）零变化**：全部 VF 代码 `#if __NPU_ARCH__ == 3510` 守卫，2201
+  编译走原 membase 链（同路径 A/B 构建的设备符号 .text md5 清单 318/318 全等）。
+
+性能对拍：`tests/perf/conv1d_and_silu_paged.py`（msprof application 模式，覆盖
+decode 小 T 与 prefill 宽 T 两种 regime）；基线（membase 树）与 VF 树同参数各跑
+一轮，导出 timeline 对比 `conv1d_and_silu_prefill_paged_*` kernel 时长与 veccore
+busy（decode 入口两侧同码，可作为不变对照）。
+
 ## AscendC 迁移备注（路线 A，2026-11-26）
 
 本内核已按路线 A 从 CCE 内联 API 迁移到 AscendC 官方 API：函数骨架、UB
