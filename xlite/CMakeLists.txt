@@ -58,6 +58,7 @@ file(GLOB KERNEL_FILES_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/add_bias_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/group_matmul_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_float.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/compressor_slot_int32.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/silu_and_mul_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/softmax_topk_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sigmoid_topk_float.cpp
@@ -505,7 +506,6 @@ if(XLITE_BENCH_TIMED)
 endif()
 
 target_include_directories(xlite_sabi PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR}        # generated aclrtlaunch_all.h
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc
     ${TORCH_INCLUDE_DIRS}
     ${ASCEND_CANN_PACKAGE_PATH}/include

@@ -3336,6 +3336,32 @@ void QuantQC8(XRuntime &rt, at::Tensor &q, at::Tensor &headWeight, at::Tensor &q
     rt.Synchronize();
 }
 
+// Unit-test binding for the compressor_slot kernel: launches the
+// FLAT slot derivation directly so the kernel can be tested against a torch
+// reference without the full PrepareAttn path (tests/kernels/
+// test_compressor_slot.py).
+void CompressorSlot(XRuntime &rt, at::Tensor &kvBlockTable, at::Tensor &cachedLens,
+                    at::Tensor &qLens, at::Tensor &outSlots, uint32_t batch, uint32_t ratio,
+                    uint32_t storageBs)
+{
+    // The kernel divides by ratio/storageBs and indexes bt rows/ GM slots
+    // unchecked on device — reject degenerate shapes before the launch.
+    TORCH_CHECK(ratio > 0 && storageBs > 0, "compressor_slot: ratio/storage_bs must be > 0");
+    TORCH_CHECK(kvBlockTable.dim() == 2 && kvBlockTable.size(0) >= batch,
+                "compressor_slot: kv_block_table must be [>=batch, blocks], got ",
+                kvBlockTable.sizes());
+    TORCH_CHECK(cachedLens.numel() >= batch && qLens.numel() >= batch,
+                "compressor_slot: cached_lens/q_lens must cover batch");
+    TORCH_CHECK(outSlots.numel() > 0, "compressor_slot: out_slots must be non-empty");
+    XTensor _bt, _cl, _ql, _out;
+    InitXTensor(_bt, kvBlockTable, DBG_LOC);
+    InitXTensor(_cl, cachedLens, DBG_LOC);
+    InitXTensor(_ql, qLens, DBG_LOC);
+    InitXTensor(_out, outSlots, DBG_LOC);
+    XliteOpCompressorSlot(rt, _bt, _cl, _ql, _out, batch, ratio, storageBs);
+    rt.Synchronize();
+}
+
 void Compressor(XRuntime &rt, at::Tensor &kv, at::Tensor &score, std::optional<at::Tensor> ape,
                 std::optional<at::Tensor> norm, std::optional<at::Tensor> freqs,
                 at::Tensor &weightedSum, at::Tensor &queryStartLoc, at::Tensor &queryLens,
@@ -5690,6 +5716,10 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("quant_q_c8", op<&QuantQC8>,
              {torch::arg("rt"), torch::arg("q"), torch::arg("head_weight"), torch::arg("q8"),
               torch::arg("scaled_weights"), torch::arg("rotate_scale")})
+        .def("compressor_slot", op<&CompressorSlot>,
+             {torch::arg("rt"), torch::arg("kv_block_table"), torch::arg("cached_lens"),
+              torch::arg("q_lens"), torch::arg("out_slots"), torch::arg("batch"),
+              torch::arg("ratio"), torch::arg("storage_bs")})
         .def("compressor", op<&Compressor>,
              {torch::arg("rt"),
               torch::arg("kv"),

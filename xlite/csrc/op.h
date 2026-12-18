@@ -303,6 +303,9 @@ void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XT
                        XTensor &state, const XTensor &stateSlotMapping,
                        const XTensor &stateBlockTable, uint32_t stateBlockSize,
                        bool doRotate = false);
+void XliteOpCompressorSlot(XRuntime &rt, const XTensor &kvBlockTable, const XTensor &cachedLens,
+                           const XTensor &qLens, XTensor &outSlots, uint32_t batch, uint32_t ratio,
+                           uint32_t storageBs);
 
 void XliteOpQuant(XRuntime &rt, XTensor &x, XTensor &scale_reciprocal, XTensor &offset,
                   XTensor &out);
