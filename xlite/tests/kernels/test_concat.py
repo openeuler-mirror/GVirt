@@ -28,6 +28,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import concat
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("concat",)
+
 DTYPE_LIST = [torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int8]
 N_INPUTS_LIST = [1, 2, 3, 4, 5, 6, 7, 8]
 SEG_ELEMS_LIST = [1, 3, 7, 16, 100, 1024, 10000]

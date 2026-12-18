@@ -18,6 +18,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import linear_att_proj
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("concat_col", "matmul_", "split")
+
 DTYPES = [torch.bfloat16, torch.float16]
 
 M, N, V, H, K = 4096, 6144, 2048, 16, 1024

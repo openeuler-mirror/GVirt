@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import rope_and_cache
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("rope_and_cache_",)
+
 _freqs_cis_cache = {}
 
 ROPE_THETA = 10000.0

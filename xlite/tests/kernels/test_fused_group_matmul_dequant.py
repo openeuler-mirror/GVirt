@@ -20,6 +20,13 @@ import torch_npu  # noqa: F401
 
 from xlite._C import dequant, fused_group_matmul_dequant, group_matmul, quant_dynamic
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "dequant_",
+    "fused_group_matmul_dequant_",
+    "group_matmul_",
+    "quant_dynamic_",
+)
+
 # allow weight_nz: 29 is ACL_FORMAT_FRACTAL_NZ (tag checked by the kernel host entry).
 ACL_FORMAT_FRACTAL_NZ = 29
 

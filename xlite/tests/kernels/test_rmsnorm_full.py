@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 from tests.kernels.distributed import hccl_context, run_ranks
 from xlite._C import Runtime, all_reduce, rmsnorm, rmsnorm_variance_only
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("allreduce_", "norm_")
+
 BATCH_SIZE = 64
 DIM = 384
 NORMEPS = 1e-6

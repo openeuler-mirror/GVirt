@@ -18,6 +18,8 @@ import torch_npu  # noqa: F401
 from tests.kernels.distributed import comm_sizes, hccl_context, run_ranks
 from xlite._C import Runtime, all_gather
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("allgather_",)
+
 SHAPES = [(1, 1), (1, 37), (2, 4), (4, 16), (8, 16), (32, 32), (512, 7168)]
 
 

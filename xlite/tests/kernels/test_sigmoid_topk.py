@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import sigmoid_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("sigmoid_topk_",)
+
 N_TOKENS = 9
 SCALE = 2.5
 

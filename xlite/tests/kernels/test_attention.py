@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import attention
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("attention_", "flash_attention_")
+
 BLOCK_SIZE = 128
 
 # model configurations: name, n_heads, n_kv_heads, head_dim, dtype

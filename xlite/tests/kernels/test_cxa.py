@@ -49,6 +49,8 @@ import torch_npu  # noqa: F401
 from tests.models.deepseek_v4_kernel import sparse_attn
 from xlite._C import cxa
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("cxa_", "flash_cxa_", "gather_sparse_kv_cache_")
+
 MAX_SOFTMAX_PINGPONG_LEN = 10496
 
 # flash path: tiles the KV-len dimension; rows exceeding MAX_SOFTMAX_PINGPONG_LEN run

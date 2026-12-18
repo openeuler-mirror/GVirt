@@ -30,6 +30,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_pre, hc_split_sinkhorn
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_", "hc_pre_")
+
 HC_MULT = 4
 # Small (256), V4 real (4096, near the UB boundary), V4.1 real (5120). 5120 is the
 # tightest for the xFp32 single-row ping-pong staging (an [hcMult*hidden] fp32 row

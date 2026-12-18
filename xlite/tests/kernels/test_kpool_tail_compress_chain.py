@@ -15,6 +15,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import kpool_tail_compress_and_spill
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("kpool_tail_compress_", "kpool_tail_spill_")
+
 POOL, D, NUM_SPEC = 4, 128, 1
 CAP = POOL + NUM_SPEC
 IBS = 32

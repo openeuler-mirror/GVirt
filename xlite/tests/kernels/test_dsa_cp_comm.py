@@ -13,6 +13,8 @@ import torch_npu  # noqa: F401
 from tests.kernels.distributed import hccl_context, run_ranks
 from xlite._C import Runtime, add_and_rmsnorm, all_gather, matmul, reduce_scatter, rmsnorm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("allgather_", "matmul_", "norm_", "reduce_scatter_")
+
 
 def _run_case(rt, rank, tp, tokens, dtype):
     hidden, head_width = 128, 256

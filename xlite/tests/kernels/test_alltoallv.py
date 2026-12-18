@@ -18,6 +18,9 @@ import torch_npu  # noqa: F401
 from tests.kernels.distributed import comm_sizes, hccl_context, run_ranks
 from xlite._C import Runtime, alltoallv
 
+# HCCL's host path has no AscendC kernel to profile.
+XLITE_COVERAGE_KERNEL_PREFIXES = ()
+
 
 def _worker(rank, world_size, comm_type):
     with hccl_context(rank):

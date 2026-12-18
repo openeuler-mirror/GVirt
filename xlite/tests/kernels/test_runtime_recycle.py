@@ -34,6 +34,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import Runtime, add
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("add_",)
+
 DEVICE = 0
 POOL_MB = 500
 

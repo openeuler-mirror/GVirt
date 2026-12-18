@@ -38,6 +38,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import mla_v2
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("einsum_mht_htd_mhd_", "flash_mla_v2_")
+
 BLOCK_SIZE = 128
 TILE_SIZE = 8192
 ENABLE_FLASH = True

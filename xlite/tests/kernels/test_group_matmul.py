@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import group_matmul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("group_matmul_",)
+
 M = 20
 IN_DIM = 7168
 OUT_DIM = 18432

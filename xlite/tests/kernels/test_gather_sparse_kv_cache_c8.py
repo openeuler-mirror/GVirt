@@ -26,6 +26,8 @@ import torch_npu
 
 from xlite._C import gather_sparse_kv_cache
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("gather_sparse_kv_and_dequant_",)
+
 
 def quantize(latent, pe):
     latent_dim = latent.shape[-1]

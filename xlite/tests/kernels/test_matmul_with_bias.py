@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import matmul_with_bias
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("matmul_",)
+
 # Per-dtype comparison tolerances. torch_npu and xlite both accumulate in fp32
 # but split K differently (K up to 7616 here), so results differ by 1 output ULP
 # (bf16 ULP up to 2^-8 relative) and by ~1e-3 absolute at cancellation-heavy

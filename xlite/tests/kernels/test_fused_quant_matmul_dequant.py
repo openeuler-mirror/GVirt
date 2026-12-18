@@ -21,6 +21,14 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import dequant, fused_quant_matmul_dequant, matmul_dequant, quant, quant_dynamic
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "dequant_",
+    "fused_quant_matmul_dequant_",
+    "matmul_",
+    "quant_dynamic_",
+    "quant_static_",
+)
+
 # (m, n, k, weight_nz, transpose, dyn_quant)
 TEST_SIZES = [
     [1, 256, 1024, False, False, True],

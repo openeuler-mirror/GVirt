@@ -77,6 +77,9 @@ vllm serve path/to/Qwen3-32B --tensor-parallel-size 8 --additional-config='{"xli
 
 无 NPU 环境下在 CANN 模拟器上构建并运行 kernel 测试，请参考
 [模拟器指南](doc/developer_guide/simulator.md) 和 `tests/run_sim.sh`。
+在物理 NPU 上运行 pytest 并生成 AscendC 行覆盖率报告，请参考
+[物理 NPU 内核覆盖率指南](doc/developer_guide/kernel_coverage.md) 和
+`tests/kernel_coverage.py`。
 
 ## 环境变量
 

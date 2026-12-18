@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import unpack_activation
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("unpack_activation_",)
+
 CASES = [
     pytest.param(20, 64, id="m20-n64"),
     pytest.param(100, 6144, id="m100-n6144"),

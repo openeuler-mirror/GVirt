@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import transpose_1_2
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("transpose_1_2_",)
+
 DTYPES = [torch.bfloat16, torch.float16]
 CHANNELS = 6144
 SEQ_LENS = [2**i for i in range(13)]

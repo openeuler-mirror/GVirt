@@ -20,6 +20,13 @@ from xlite._C import (
     recurrent_gated_delta_rule_prefill_paged,
 )
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "conv1d_and_silu_paged_",
+    "conv1d_and_silu_prefill_paged_",
+    "recurrent_gated_delta_rule_paged_",
+    "recurrent_gated_delta_rule_prefill_paged_",
+)
+
 
 def _dtype_id(dtype):
     return str(dtype).removeprefix("torch.")

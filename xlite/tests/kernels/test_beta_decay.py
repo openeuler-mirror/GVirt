@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import Runtime, beta_decay
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("beta_decay_",)
+
 num_v_heads = 16
 
 DTYPES = [torch.bfloat16, torch.float16, torch.float32]

@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import softmax_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("softmax_topk_",)
+
 TOPK = 8
 N_TOKENS = 8
 

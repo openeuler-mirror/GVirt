@@ -66,6 +66,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import silu_and_mul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("silu_and_mul_",)
+
 M = 41  # rows (issue #40 repro shape)
 DIMS = [2304, 6400]
 

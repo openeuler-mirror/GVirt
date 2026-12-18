@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import quant_q_c8
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("quant_q_c8_",)
+
 QUANT_MAX = 127
 Q8_FILL = -101
 SW_FILL = -17

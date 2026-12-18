@@ -26,6 +26,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import sqrtsoftplus_hash_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("sqrtsoftplus_hash_topk_",)
+
 pytestmark = pytest.mark.slow
 
 

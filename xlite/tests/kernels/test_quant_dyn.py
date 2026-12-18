@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import quant_dynamic
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("quant_dynamic_",)
+
 DTYPES = [torch.bfloat16]  # add torch.float16 here once fp16 kernel is instantiated
 
 CASES = [

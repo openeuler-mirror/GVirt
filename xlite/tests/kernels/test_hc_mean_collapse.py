@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_mean_collapse
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_mean_collapse_",)
+
 DTYPES = [torch.bfloat16, torch.float16]
 
 CASES = [

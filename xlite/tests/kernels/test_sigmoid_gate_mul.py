@@ -14,6 +14,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import sigmoid_gate_mul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("sigmoid_gate_mul_",)
+
 
 def torch_sigmoid_gate_mul(attn, gate):
     return attn * torch.sigmoid(gate.float()).to(attn.dtype)

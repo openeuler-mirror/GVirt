@@ -24,6 +24,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import indexer_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_topk_",)
+
 DTYPES = [torch.bfloat16, torch.float16]
 
 

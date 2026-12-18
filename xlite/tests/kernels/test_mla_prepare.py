@@ -25,6 +25,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import mla_prepare
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("mla_prepare_",)
+
 # Norm refs can't be bit-matched: FP32 reduction order differs from torch,
 # so 1-ULP flips are inherent.
 ATOL_RTOL = {

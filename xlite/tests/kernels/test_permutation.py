@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import permutation, unpermutation
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("permutation", "unpermutation_")
+
 DIM = 7168
 N_GROUPS = 8
 TOPK_GROUPS = 4

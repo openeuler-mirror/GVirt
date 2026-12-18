@@ -32,6 +32,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import engram_gate
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("engram_gate_",)
+
 MASKS = ["all", "partial", "none"]
 
 # V4.1 topology: HC = 4, DIM = 5120 (Flash-1017-w8a8 checkpoint); the kernel loads

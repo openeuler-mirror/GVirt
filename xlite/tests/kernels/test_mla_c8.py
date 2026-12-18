@@ -20,6 +20,14 @@ import torch_npu  # noqa: F401
 
 from xlite._C import mla_v2
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "einsum_mht_htd_mhd_",
+    "flash_mla_v2_",
+    "gather_sparse_kv_and_dequant_",
+    "gather_sparse_kv_cache_",
+    "mla_v2_",
+)
+
 tile_size = 8192
 
 MAX_SOFTMAX_PINGPONG_LEN = 10496

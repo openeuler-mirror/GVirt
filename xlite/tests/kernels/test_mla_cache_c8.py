@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import mla_cache_c8, mla_prepare, rmsnorm_with_bias
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("mla_cache_c8_", "mla_prepare_", "norm_")
+
 
 def packed_width(latent_dim, rope_dim):
     return latent_dim + 2 * rope_dim + 4 * (latent_dim // 128)

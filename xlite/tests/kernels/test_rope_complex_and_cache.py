@@ -33,6 +33,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import rope_complex_and_cache
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("rope_complex_and_cache_",)
+
 ROPE_THETA = 10000.0
 MAX_SEQ_LEN = 1024
 NUM_TOKENS = 10  # = BATCH_SIZE * SEQ_LEN

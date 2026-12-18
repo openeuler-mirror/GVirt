@@ -36,6 +36,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import indexer_prepare
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_prepare_",)
+
 BLOCK_SIZE = 128
 NORM_EPS = 1e-6
 ROPE_THETA = 10000.0

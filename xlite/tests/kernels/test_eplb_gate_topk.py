@@ -29,6 +29,13 @@ import torch_npu  # noqa: F401
 
 from xlite._C import permutation, sigmoid_topk, softmax_topk, sqrtsoftplus_hash_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "permutation",
+    "sigmoid_topk_",
+    "softmax_topk_",
+    "sqrtsoftplus_hash_topk_",
+)
+
 N_LOGICAL = 64
 NUM_REDUNDANT = 16
 N_OUT = N_LOGICAL + NUM_REDUNDANT

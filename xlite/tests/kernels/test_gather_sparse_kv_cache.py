@@ -41,6 +41,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import gather_sparse_kv_cache
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("gather_sparse_kv_cache_",)
+
 pytestmark = pytest.mark.slow
 
 BLOCK_SIZE = 128

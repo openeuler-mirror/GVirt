@@ -76,7 +76,9 @@ For build and compilation, container images, source installation, code checks an
 
 To build xlite and run kernel tests on the CANN simulator without an NPU, see
 [Running kernels on the simulator](doc/developer_guide/simulator.md) and
-`tests/run_sim.sh`.
+`tests/run_sim.sh`. For AscendC line coverage from pytest on a physical NPU, see
+[Kernel coverage on a physical NPU](doc/developer_guide/kernel_coverage.md) and
+`tests/kernel_coverage.py`.
 
 ## Directory Structure
 

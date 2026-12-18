@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import matmul_dequant
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("matmul_",)
+
 CASES = [
     pytest.param(8192, 768, 2048, id="m8192-n768-k2048"),
     pytest.param(5, 6144, 1024, id="m5-n6144-k1024"),

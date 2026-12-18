@@ -36,6 +36,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import msd_merge_dequant
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("msd_merge_dequant_",)
+
 # (m, n) test cases — m output rows, n columns. Small N (n <= 8064,
 # MSD_MERGE_DEQUANT_MAX_N) to stay within the kernel's single-row UB layout
 # (24B/elem on n_pad + 32B counts slice, no N-tiling; larger n is host-rejected).

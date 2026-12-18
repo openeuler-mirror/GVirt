@@ -22,6 +22,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import indexer_scores
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_scores_",)
+
 BLOCK_SIZE = 128
 
 # model configurations: name, n_heads, head_dim, dtype

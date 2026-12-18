@@ -21,6 +21,8 @@ import torch_npu
 from tests.models.weight_utils import int4_matmul_skip_reason, nd2nz_or_skip, require_nz_format
 from xlite._C import group_matmul, msd_merge_dequant, unpack_activation
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("group_matmul_", "msd_merge_dequant_", "unpack_activation_")
+
 M = 20
 IN_DIM = 2048
 OUT_DIM = 512
