@@ -2667,6 +2667,17 @@ void XliteOpSigmoidTopK(XRuntime &rt, XTensor &scores, XTensor &indices, XTensor
     if (IsDummyRuntime(rt)) {
         return;
     }
+    // Weight-gather contract: the kernel's SelectTopK gather idiom only routes
+    // indicesTopK[0..7] into the weights (Muls srcBlkStride=0 block repeat), so a larger
+    // topK would silently duplicate the first 8 experts' weights and poison the
+    // ReduceSum(topK) normalization denominator (kernel_param.h MOE_GATE_MAX_TOPK,
+    // issue #70).
+    if (topK > MOE_GATE_MAX_TOPK) {
+        throw std::runtime_error(
+            std::string(__func__) + ": topK=" + std::to_string(topK) +
+            " exceeds the weight-gather contract topK <= " + std::to_string(MOE_GATE_MAX_TOPK) +
+            "; a larger topK gathers duplicated wrong weights (issue #70)");
+    }
     KERNEL_PTR_TYPE(sigmoid_topk) * launchKernel;
     if (scores.dtype == FP32 && indices.dtype == INT32 && outWeights.dtype == FP32 &&
         outRouting.dtype == BIT1) {
@@ -2694,6 +2705,17 @@ void XliteOpSqrtsoftplusHashTopK(XRuntime &rt, XTensor &scores, XTensor &indices
 {
     if (IsDummyRuntime(rt)) {
         return;
+    }
+    // Weight-gather contract: the kernel's GatherWeights idiom only routes indicesTopK[0..7]
+    // into the weights (Muls srcBlkStride=0 block repeat), so a larger topK would silently
+    // duplicate the first 8 experts' weights and poison the ReduceSum(topK) normalization
+    // denominator (kernel_param.h MOE_GATE_MAX_TOPK, issue #70). Applies to both the hash
+    // and non-hash paths: both feed the same GatherWeights.
+    if (topK > MOE_GATE_MAX_TOPK) {
+        throw std::runtime_error(
+            std::string(__func__) + ": topK=" + std::to_string(topK) +
+            " exceeds the weight-gather contract topK <= " + std::to_string(MOE_GATE_MAX_TOPK) +
+            "; a larger topK gathers duplicated wrong weights (issue #70)");
     }
     // dtype dispatch mirrors sigmoid_topk/softmax_topk: TWO outputs (sparse [M,N] weights + [M,N]
     // BIT1 routing bitmap); no dense indices output.

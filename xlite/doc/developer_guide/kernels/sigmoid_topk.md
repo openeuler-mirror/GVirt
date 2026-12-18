@@ -69,6 +69,10 @@ sigmoid_topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR bias, float scale,
 
 dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indices 须 INT32、routingMap 须 BIT1)。纯向量核。
 
+## topK 上限契约(issue #70)
+
+**`topK <= 8`(`csrc/kernels/kernel_param.h` 的 `MOE_GATE_MAX_TOPK`,host 侧 `XliteOpSigmoidTopK` 在 launch 前抛 RuntimeError)**。依据:`SelectTopK` 的权重收集习语用 `Muls<int32_t>(..., UnaryRepeatParams(1, 0, 0, 0))` 计算 Gather 字节偏移——`srcBlkStride=0` 使 repeat 的 8 个源 32B 块复读同一块,只有 `indicesTopK[0..7]` 参与偏移;随后 64 lane 的 `Gather` 按 `i % 8` 平铺源下标。`topK > 8` 时输出权重位置 `[8, topK)` 复读位置 `[0, 8)` 的下标——抽到的是前 8 个下标对应专家的权重、与输出 bitmap 的 expert id 错配,且 `ReduceSum(weightsTopK, topK)` 归一化分母吸收重复值后连前 8 个位置的权重也一并错(实测 910B master d4b3ef1b:topK=16 时 9/9 token 行呈"8 个值各出现 2 次"的重复对签名,与 fp32 参考链全量 mismatch;topK=8 对照组 PASS)。该非规范 stride 是迁移刻意保留的形态(Level-2 会将其规范化并改变行为),在役模型路由 topK 恰好全部 <= 8(DeepSeek V 系 6、GLM-4.7 4、V3 8),故修复选择 host fail-fast 把静默损坏变显式错误而非改 kernel 习语;未来 topK > 8 需求要求把 gather 改为逐 lane 偏移(canonical Muls stride + Gather 掩码重整窗),属行为扩展、需单独评估 codegen 与同步字布局影响。负向回归见 `tests/kernels/test_sigmoid_topk.py` 的 `test_sigmoid_topk_rejects_topk_above_8`(默认 gate,topK ∈ {9, 16} 断言 fail-fast)。
+
 ## 实现原理
 
 ### 任务划分
