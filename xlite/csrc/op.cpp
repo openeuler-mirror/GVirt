@@ -1330,10 +1330,16 @@ void XliteOpFlashAttention(XRuntime &rt, XTensor &qkv, XTensor &kCache, XTensor 
 // attnSink contract (cxa.h): [nHeads] fp32, one bias per head. The softmax kernels gate the
 // sink path on a non-null GM pointer and read one bias per head, so an under-length sink with
 // non-null storage reads past its allocation (issue #52); a null/empty sink means no sink path.
+// The kernels cast the GM address to `__gm__ float *`, so a bf16/fp16 sink would be silently
+// reinterpreted; reject any non-FP32 dtype on the host before the launch.
 static XTensor NormalizeAttnSink(const XTensor &attnSink, uint32_t nHeads, const char *op)
 {
     if (attnSink.ptr == nullptr || attnSink.numel == 0) {
         return {};
+    }
+    if (attnSink.dtype != FP32) {
+        throw std::runtime_error(std::string(op) + ": attnSink dtype (" +
+                                 XDtypeStr(attnSink.dtype) + ") must be FP32");
     }
     if (attnSink.numel < nHeads) {
         throw std::runtime_error(std::string(op) + ": attnSink numel (" +

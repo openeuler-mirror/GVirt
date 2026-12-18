@@ -676,6 +676,25 @@ def test_cxa_sink_numel_under_length(runtime_large, cxa_kwargs):
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-2)
 
 
+# Non-fp32 sink: the kernels read the GM pointer as `__gm__ float *`, so a
+# bf16/fp16 buffer would be silently reinterpreted instead of rejected. Both
+# sink-carrying entries must reject it on the host before the launch; the
+# reference side still gets a valid fp32 sink so only the kernel-side dtype is
+# under test. Stream stays usable afterwards.
+@pytest.mark.parametrize("cxa_kwargs", SINK_CONTRACT_ENTRIES)
+def test_cxa_sink_dtype_rejects_bf16(runtime_large, cxa_kwargs):
+    bf16_sink = torch.randn(SINK_HEADS, dtype=torch.bfloat16)
+    fp32_ref_sink = torch.randn(SINK_HEADS, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=r"attnSink dtype \(BF16\) must be FP32"):
+        run_sink_capacity_case(
+            runtime_large, 4096, query_len=1, attn_sink=bf16_sink, ref_sink=fp32_ref_sink, **cxa_kwargs
+        )
+
+    # Stream health after the contract guard: a valid fp32 sink case still matches.
+    output, reference = run_sink_capacity_case(runtime_large, 4096, query_len=1)
+    torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-2)
+
+
 # Empty sink (numel=0): treated as absent — output matches the no-sink reference
 # (sink term exactly zero via a -inf sink).
 @pytest.mark.parametrize("cxa_kwargs", SINK_CONTRACT_ENTRIES)
