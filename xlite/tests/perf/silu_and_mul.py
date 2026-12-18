@@ -16,7 +16,7 @@ inside the capture window. No checks, no syncs, no prints between launches.
 
 The default work set spans the kernel's regimes on every dtype: small/large
 token counts, the fp16/fp32 row-alignment contract dims (issue #38), the bf16
-single-segment vs row-split widths (dim 6544 vs 19520, issues #39/#55), and the
+single-segment vs row-split widths (dim 6400 vs 19520, issues #39/#55), and the
 hidden-slice budget edge. On fp16/fp32 the bf16-only 19520 split widths are
 replaced by the dtype's budget-edge width (19456/9728, issue #40). Use -L to
 exercise the SwiGLU clamp arm.
