@@ -487,6 +487,10 @@ public:
         PipeBarrier<PIPE_V>();
         DumpBuffer(indicesTopKUb, "indicesTopK 4", 160, 1, 0, true);
 
+        // topK <= 8 contract (MOE_GATE_MAX_TOPK, enforced by the XliteOpSigmoidTopK host
+        // guard, issue #70): the block repeat keeps only indicesTopK[0..7] live, so the
+        // Gather below fills weightsTopK[i] = calc_unbiased[indices[i % 8]] and a topK > 8
+        // would silently duplicate the first 8 experts into lanes [8, topK).
         // srcBlkStride=0 keeps the non-canonical stride (the 8 source blocks of the repeat
         // re-read the same 32B block; Level-2 would normalize it and change behavior).
         // isSetMask=false reads the full window, which holds on both paths: nGroup > 1

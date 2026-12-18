@@ -118,5 +118,27 @@ def test_sigmoid_topk(runtime, dtype, n_routed_experts, n_group, topk_group, top
     torch.testing.assert_close(standard_weights, xlite_weights, atol=1e-4, rtol=1e-2, msg=f"sigmoid_topk weights {cfg}")
 
 
+@pytest.mark.parametrize("topK", [9, 16], ids=["k9", "k16"])
+def test_sigmoid_topk_rejects_topk_above_8(runtime, topK):
+    """Negative gate: topK > 8 must fail fast at the host (issue #70).
+
+    The kernel's weight-gather idiom computes byte offsets with Muls
+    srcBlkStride=0, so only indicesTopK[0..7] ever reach the 64-lane Gather;
+    a larger topK would silently duplicate the first 8 experts' weights into
+    lanes [8, topK) and poison the ReduceSum(topK) normalization denominator.
+    XliteOpSigmoidTopK rejects it before launching (MOE_GATE_MAX_TOPK).
+    """
+    n_routed_experts = 256
+    scores = torch.randn(1, n_routed_experts, dtype=torch.float32)
+    bias = torch.randn(n_routed_experts, dtype=torch.float32)
+    indices = torch.arange(n_routed_experts, dtype=torch.int32)
+    weights_out = torch.empty(1, n_routed_experts, dtype=torch.float32)
+    indices_out = torch.empty(1, math.ceil(n_routed_experts / 32), dtype=torch.int32)
+
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match=rf"topK={topK} .*topK <= 8"):
+        sigmoid_topk(runtime, scores, indices, bias, SCALE, weights_out, indices_out, 1, 1, topK, True)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

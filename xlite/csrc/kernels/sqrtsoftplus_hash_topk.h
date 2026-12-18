@@ -476,6 +476,10 @@ public:
     }
 
     // vmuls(idx * 4) -> byte offset; vgather original weights into weightsTopK.
+    // topK <= 8 contract (MOE_GATE_MAX_TOPK, enforced by the XliteOpSqrtsoftplusHashTopK
+    // host guard, issue #70): the srcBlkStride=0 block repeat keeps only indicesTopK[0..7]
+    // live, so the Gather below fills weightsTopK[i] = weights[indices[i % 8]] and a
+    // topK > 8 would silently duplicate the first 8 experts into lanes [8, topK).
     // NB: the vmuls scalar must be bare `4` (INT, byte-offset multiply): vmuls
     // rejects a float ("need type 'int'") and aicore forbids unsigned->float casts.
     __aicore__ inline void GatherWeights()

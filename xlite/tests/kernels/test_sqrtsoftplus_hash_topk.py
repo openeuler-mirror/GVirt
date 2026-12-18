@@ -165,5 +165,38 @@ def test_sqrtsoftplus_hash_topk(runtime, dtype, config):
     assert not mismatches, f"sqrtsoftplus_hash_topk mismatch ({tag}): rows (m, max_abs_diff)={mismatches[:8]}"
 
 
+@pytest.mark.parametrize("use_hash", [False, True], ids=["nonhash", "hash"])
+@pytest.mark.parametrize("top_k", [9, 16], ids=["k9", "k16"])
+def test_sqrtsoftplus_hash_topk_rejects_topk_above_8(runtime, top_k, use_hash):
+    """Negative gate: topK > 8 must fail fast at the host (issue #70).
+
+    GatherWeights computes the gather byte offsets with Muls srcBlkStride=0,
+    so only indicesTopK[0..7] ever reach the 64-lane Gather on both the hash
+    and non-hash paths; a larger top_k would silently duplicate the first 8
+    experts' weights into lanes [8, top_k). XliteOpSqrtsoftplusHashTopK
+    rejects it before launching (MOE_GATE_MAX_TOPK). NB: rides this module's
+    file-level ``slow`` mark, so these 4 host-only cases opt into the default
+    pytest run only with ``-m slow``.
+    """
+    n_routed_experts = 256
+    scores = torch.randn(1, n_routed_experts, dtype=torch.float32)
+    indices_helper = torch.arange(n_routed_experts, dtype=torch.int32)
+    bias = torch.randn(n_routed_experts, dtype=torch.float32) if not use_hash else torch.empty(0, dtype=torch.float32)
+    input_ids = torch.randint(0, vocab_size, (1,), dtype=torch.int32) if use_hash else torch.empty(0, dtype=torch.int32)
+    tid2eid = (
+        torch.randint(0, n_routed_experts, (vocab_size, top_k), dtype=torch.int32)
+        if use_hash
+        else torch.empty(0, 0, dtype=torch.int32)
+    )
+    out_weights = torch.zeros(1, n_routed_experts, dtype=torch.float32)
+    routing_map = torch.zeros(1, (n_routed_experts + 31) // 32, dtype=torch.int32)
+
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match=rf"topK={top_k} .*topK <= 8"):
+        sqrtsoftplus_hash_topk(
+            runtime, scores, indices_helper, bias, input_ids, tid2eid, out_weights, routing_map, scale, top_k, use_hash
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

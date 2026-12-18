@@ -175,6 +175,18 @@ enum class NormKind {
 // rejects wider head counts instead of silently overflowing UB.
 #define BETA_DECAY_MAX_V_HEADS 5120
 
+// sigmoid_topk / sqrtsoftplus_hash_topk
+// Weight-gather contract (issue #70): both kernels compute the gather byte offsets with
+// Muls srcBlkStride=0, so the 8 source 32B blocks of the repeat re-read the same block and
+// only indicesTopK[0..7] ever reach the 64-lane Gather — weightsTopK[i] =
+// weights[indices[i % 8]]. With topK > 8 the routed weights at positions [8, topK)
+// silently duplicate the first 8 experts' weights (and mismatch the output bitmap), and
+// the ReduceSum(topK) normalization denominator absorbs the duplicates. Enforced by the
+// XliteOpSigmoidTopK / XliteOpSqrtsoftplusHashTopK host guards; widening beyond 8 needs
+// the kernel gather rewritten to per-lane offsets (canonical Muls stride plus a gather
+// mask re-window), which changes the codegen shape of both kernels.
+#define MOE_GATE_MAX_TOPK 8
+
 // bench micro-benchmark op selector: each merged bench_<ct> kernel (bench_aic /
 // bench_aiv / bench_mix) dispatches on this uint32_t; host (op.cpp) and kernel
 // (microbench.h) share the enum so the per-core-type dispatch stays in sync.
