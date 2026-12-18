@@ -14,6 +14,46 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
+#if __NPU_ARCH__ == 3510
+// One silu(x) = x / (1 + e^-x) chain over T*kChanTile fp32 lanes as a Reg-base
+// Vector Function (dav_c310 only, issue #47 T4). The membase form pays one UB
+// read+write per chain op (Muls/Exp/Adds/Div) plus a PipeBarrier between the
+// RAW neighbors; the VF form loads the accumulator tile into a register once,
+// keeps every intermediate (negation, exp, 1+exp, the quotient) register
+// resident, and stores the result lane back. Register arithmetic is
+// dual-issue on 950PR/950DT, so the chain runs at issue rate instead of the
+// UB's 2-VL-per-cycle read cap. The loop is HardwareLoop-shaped: uint16_t
+// induction from 0, step +1, no branches inside (the mask/address update is
+// branchless PLT/AddrReg hardware state). count is the exact element count
+// (T*64), so the tail repeat of a short block masks off; full blocks keep the
+// full-lane mask, which is the same lane set the membase repeat envelope
+// computed. Reg::Div is the same VDIV instruction the membase chain lowers
+// to, so per-lane numerics are unchanged (the dav_c310 vdiv input-dependent
+// error, issue #57, is shared bit-for-bit by both sides).
+template <typename T>
+__simd_vf__ inline void ConvSiluVF(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, uint32_t count,
+                                   uint16_t repeatTimes)
+{
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);  // 64 f32 lanes
+    AscendC::Reg::RegTensor<T> srcReg;
+    AscendC::Reg::RegTensor<T> dstReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, fOneRepeatSize);
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign(srcReg, srcAddr, addr);
+        AscendC::Reg::Muls(dstReg, srcReg, static_cast<T>(-1.0f), mask);
+        AscendC::Reg::Exp(dstReg, dstReg, mask);
+        AscendC::Reg::Adds(dstReg, dstReg, static_cast<T>(1.0f), mask);
+        // silu = src / (1 + e^-src).
+        AscendC::Reg::Div(dstReg, srcReg, dstReg, mask);
+        AscendC::Reg::StoreAlign(dstAddr, dstReg, addr, mask);
+    }
+}
+#endif
+
 // Fence vconv UB writeback before a following V-pipe instruction reads it.
 #ifndef XLITE_V_FENCE
 #define XLITE_V_FENCE()                      \
@@ -632,6 +672,23 @@ public:
                     XLITE_V_FENCE();
                 }
 
+#if __NPU_ARCH__ == 3510
+                // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
+                // over the T*kChanTile lanes, as one Reg-base VF call (ConvSiluVF
+                // above). count is the exact lane count (T is in 1..64, so
+                // count <= 4096 and repeatTimes <= VECTOR_MAX_REPEAT fits
+                // uint16_t); the tail repeat of a short block masks off, a full
+                // block keeps the full-lane mask -- the same lane set the membase
+                // repeat envelope computed. asc_vf_call is a synchronous
+                // in-order V-pipe call, so the V_MTE3 flag below still orders the
+                // VF stores before the copy-out.
+                {
+                    const uint32_t count = (uint32_t)T * kChanTile;
+                    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+                    const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, fOneRepeatSize);
+                    asc_vf_call<ConvSiluVF<float>>(pre_acc, pre_acc, count, repeatTimes);
+                }
+#else
                 // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
                 // over the T*kChanTile lane envelope. Level-0 under the ambient
                 // full window (T repeats x 64 lanes; one repeat per token row).
@@ -647,6 +704,7 @@ public:
                 Div<float, false>(preAccUb, preAccUb, preCalcUb, maskFull, (uint8_t)T,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
+#endif
 
                 // Store the T outputs.
                 if constexpr (std::is_same<Dtype, float>::value) {
