@@ -171,3 +171,41 @@ C220(`__DAV_C220_VEC__`,2201/A3,`__NPU_ARCH__ != 3510`)下 `UB_SIZE = 196608`(19
 | `block_idx` / `block_num` | 现为裸块几何 `block_idx` / `block_num`(`GetBlockIdx()` / `GetBlockNum()` 的等值原始形态,6e342119 恢复) | (token,branch) grid-stride 轮转不变 |
 
 验证:`tests/kernels/test_engram_gate.py` 迁移前后 46 项(unrotated 30 + rotated 12 + negative 4)PASS 日志逐行一致。另做位级 A/B:同 seed 输入下基线(81de42ea CCE)与迁移后二进制在 9 个代表场景(unrotated alias/nullopt × T=1/8/41 × D=128/5120、rotated all/none/partial)输出 `torch.equal` 逐位一致,迁移后二进制两次独立构建的输出亦逐位一致。注意 A/B dump 脚本必须在 launch 前后 `torch.npu.synchronize()`(与测试文件一致):kernel 跑在 xlite `rt.stream` 上,漏掉同步会读到 torch 流上尚未落地的输入(如 mask 未清零),得到随会话时序漂移的假性"不一致",与内核无关。
+
+## dav_c310（A5）Reg-base VF 计算路径
+
+issue #47 T4 的第三个落地内核（先例:`silu_and_mul`，范式见 `doc/developer_guide/reg_vector_compute.md`）。C220(2201) 逐字保留，全部新代码 `#if __NPU_ARCH__ == 3510` 守卫。
+
+### 站点宽度勘察（改写依据）
+
+membase 链的计算站点按宽度分两带：
+
+| 带 | 站点 | 宽度（repeat×lane） | 每工作项数据量（D=5120） |
+|---|---|---|---|
+| **宽向量带** | 8 处 bf16→f32 Cast-in、2 处 Squares、3 处链式 Mul、FMA 的 Muls+Add、1 处 f32→bf16 Cast-out | repeat×64 f32 lane（repeat=D/64=80） | 每行 10KB bf16 / 20KB f32，5 行 + 输出行 |
+| **标量槽小窗** | Sqrt（invSqrtDim 预计算 + rstdH/rstdK + mag）、sigmoid 的 Duplicate/Exp/Adds、倒数 `1.0f/x` | 1 lane（SetMask(1) pin 窗口） | 每 (t,b) 单标量 |
+
+宽向量带占比：membase 形态下每 op 一次 UB 往返（读 2 VL/写 1 VL）+ RAW 邻居间 PipeBarrier，D=5120 时 hh/kk/hk 三段共 8 次 Cast + 5 次 Mul + 2 次 ReduceSum + FMA 段 3 op，是 veccore 忙时的主体；标量槽的数据量可忽略但跨管线（V→S 读回 + S→V ack）成本固定。结论：**宽向量段占比可观 → VF 候选成立**，改写收益集中在减少 UB 往返；标量槽保持原样（理由见下）。
+
+### 改写结构（3 个 `__simd_vf__` free 模板函数 + 调用点）
+
+```text
+EngramSquaresVF   : bf16 行 → UNPACK_B16 载入 → Reg::Cast 加宽 → Reg::Mul 平方
+                    → Reg::Reduce（per-64-lane 寄存器归约）→ StoreUnAlign 每寄存器 1 个 f32 部分和
+EngramTripleDotVF : h/key 双 bf16 行 + qwF(fp32) 行 → 加宽 → h*(qw·kw) → *key → Reduce → 部分和
+EngramFmaVF       : res/val 双 bf16 行 → 加宽 → Muls(gate) + Add（独立 vmul+vadd,不收缩 FMA）
+                    → Cast<RINT> 收窄 → DIST_PACK_B32 存出
+```
+
+- **归约形态**:dav_3510 的 memory 形态 `WholeReduceSum` 内部即 `LoadAlign + Reg::ReduceSum(vcadd) + StoreUnAlign`（CANN impl 头实证），所以 VF 的 per-64-lane 寄存器归约与 membase 的 per-repeat 归约**同条 vcadd 指令、同树形**；部分和落 `calcH[0..repeat)` 后由共用 `ReduceSum(calcH, calcH, repeat)` 尾折叠（repeat==1 时无需折叠——单部分和即行和）。**坑（本轮实证）**：混 dtype 行的 `AddrReg` 必须按各自元素类型建——`EngramTripleDotVF` 里 qwF 是 fp32,用 bf16 元素步进的 addr 会在 repeat≥2 时错位 32 个 f32 槽（D=128 时 camodel 指纹 failed=33/512、max_diff=0.015625;修后 0/512）。
+- **数值 parity**：Reg::Mul/Reg::Muls/Reg::Add/Reg::Cast 与 membase 同条 VMUL/VMULS/VADD/VCVT;Sqrt/Sigmoid/倒数沿标量槽原路径（`Reg::Sqrt` 同 hw,倒数仍是宿主标量 `1.0f/x`,无 vdiv 引入）。
+- **标量槽不改写**：每工作项 gate 数学只有 3 个标量经 V→S 读回，1-lane VF 省不掉这对 flag,收益为零、还引入 `__simd_vf__` 调用开销；lane-0 pin 窗口链保持 CCE 原形态（1-ulp 语义零变化）。
+- **事件编排变化（仅 3510 路径）**:`EngramTripleDotVF` 的载入完成后才 `SetFlag<V_MTE2>(ID0+curr)` 释放 h/key 槽（membase 在 Cast-in 对后即可释放,copy-in 重叠窗口缩小,与 silu VF 的已知代价同型）;`EngramFmaVF` 之后才释放 val/res 槽（同型）。FMA 段的 reconvert 对（res/value → calcH/calcKey）在 3510 路径退役——VF 直接从 bf16 槽加宽。`SetFlag<V_MTE3>` 仍紧跟 VF 之后（asc_vf_call 同步直调,V 管线程序序保证 VF 存先于 copy-out）。
+- **UB 布局不变**：所有槽位偏移逐字节保留（`off` 累积顺序未动），单变量 A/B 成立;布局收缩（calcH/calcKey 在 3510 下用量减半）待 A5 实测定案后另做。
+
+### 验证
+
+- 2201 零变化：同路径 A/B 构建两轮,318/318 设备符号 .text md5 全等（`agent_log_scripts/a5_vf_engram/manifest_off/on.tsv`）。
+- 910B：`pytest tests/kernels/test_engram_gate.py` 31/31 全绿（C220 走原路径）。
+- 950 交叉编译 exit 0;camodel（Ascend950PR_9599）:D128 全子集 + D5120 单例通过（`wrap_pytest.py` + 扩展版 `sim_cpu_compat.py`,本目录副本新增 Tensor.matmul/__matmul__ 设备回迁与 `_arith` 设备回迁——测试的 `randn*0.1`/`@ rot` 构造链否则会把 CPU 张量喂给 kernel,在 camodel 上 SIGABRT 于 task 派发,两形态同指纹,属 shim 缺口非内核缺陷）。
+- A5 实机（用户执行）：`pytest tests/kernels/test_engram_gate.py` 全量 + `tests/perf/engram_gate.py` msprof before/after。
