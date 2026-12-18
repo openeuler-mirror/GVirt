@@ -135,3 +135,35 @@ fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `Cast`(f1
 beta 保留 activation dtype；A_log 和 dt_bias 可分别为 activation dtype 或 FP32，
 按真实 dtype 读取。原同精度入口保留，FP32 activation 使用原 FP32 实例。
 `tests/kernels/test_beta_decay.py` 的 `test_beta_decay_native` 覆盖这些组合。
+
+## dav_c310（A5）Reg-base VF 计算路径
+
+issue #47 T4：dav_c310（3510）上，Beta() 的 sigmoid 链与 Decay() 的门控链/softplus 行链由 membase 形态（每 op UB 往返 + 逐 op `PipeBarrier`）改写为 Reg-base Vector Function（`__simd_vf__` + `asc_vf_call` 同步直调），中间量全部驻留寄存器。全部新代码在 `csrc/kernels/beta_decay.h` 内以 `#if __NPU_ARCH__ == 3510` 守卫；2201 路径（含 issue #69 的 Cast stride/envelope 修复）逐字保留，2201 .text 零变化（同路径 A/B manifest 全等实证）。
+
+五个 VF 模板函数（编译期 dtype 臂）：
+
+| VF | 替换的 membase 段 | 说明 |
+|---|---|---|
+| `BetaSigmoidVF` | Beta() 入口 Cast + Muls/Exp/Adds/Div 链 + 出口 Cast | sigmoid 整链寄存器驻留；ones 分子改为 `Reg::Duplicate` 寄存器常量，`ones_buf` 暂存退役（槽位保留以保持 A/B 单变量）；fp16/bf16 的 dtype↔fp32 Cast 对以 UNPACK/PACK 位宽链范式内联（`DIST_UNPACK_B16` 加载 + `Cast` trait 加宽/收窄 + `DIST_PACK_B32` 存储） |
+| `DecayGateVF` | Decay() A_log 入口 Cast + Exp + Muls(-1) | 每头 -exp(A_log)；fp32 输入原地（A_log_buf），16-bit 输入从 conv_A_log 解包加宽 |
+| `CastWidenVF` | Decay() dt_bias 入口 Cast | 仅 16-bit 路径（fp32/native-fp32 输入直达 fp32 槽位） |
+| `DecayRowF32VF` | Decay() 行入口 Cast + Add/Exp/Adds/Ln/Mul 链 | g 输出为 fp32 的臂（fp32 行 + native fp32 gate）：结果写 a_buf 供 `CopyUbufToGmAligned` |
+| `DecayRowNarrowVF` | 同上 + 出口 Cast | 16-bit plain-dtype 输出臂：整链（加宽、softplus、收窄）在 conv_a 槽位上原地寄存器驻留，a_buf 往返与两个 Cast barrier 全部省去 |
+
+关键实现约束：
+
+- **位宽转换链范式**：链上最宽类型（float）决定掩码格式与每迭代 lane 数（64）；16-bit 端用 `DIST_UNPACK_B16`（每个 16-bit lane 占一个 32-bit 槽）加载、`DIST_PACK_B32` 存储；加宽 trait round/sat 为 UNKNOWN，收窄 trait `CAST_RINT`（与 membase 出口 `Cast<Dtype, float>` 的 RNE 一致——fp16 侧 membase 传 CAST_NONE，Reg 层映射到同一条 RNE 指令）。窄侧与 fp32 侧指针均按 64 元素/repeat 步进。
+- **寻址采用裸指针步进**（`srcAddr + i * 64`，CANN `CastIntrinsicsImplVF` 同款）：repeat>1 时 `CreateAddrReg` 的 index/stride 组合在 3510 的 vag 内建上只携带单一 stride、index 被丢弃（camodel 实证 heads=192 时第二个 repeat 窗口寻址错误、g 链失败；改指针步进后全绿）。注意与 silu_and_mul 先例的差异：silu 的同 dtype 单 AddrReg 形态可用，本算子混合 dtype 双 AddrReg 形态不可用。
+- **硬件循环形态**：`uint16_t` 归纳、步进 +1、循环内无跳转（dtype 臂与输出臂均为 `if constexpr` 编译期选择；membase 的 gFp32 运行期输出分支在调用点选模板实例）；尾 repeat `UpdateMask<float>(remain)` 掩码关闭。
+- **数值 parity**：`Reg::Div` 与 membase `Div` 降低到同条 vdiv（issue #57 误差两路径共享）；Exp/Ln 在 FTZ 构建下同条 vexp/vln（dav_3510 impl 头实证，membase 默认 config INTRINSIC 在 FTZ 下映射到 PRECISION_1ULP_FTZ_FALSE 分支）。
+- **同步编排**：`asc_vf_call` 为同步直调，VF 指令按程序序进 V 管线——既有 `WaitFlag<MTE2_V>`（VF 载入前）/`SetFlag<V_MTE3>`（VF 存储后）握手对 VF 同样成立，逐行 MTE2/MTE3 事件编排不变。
+- **RegTensor 配额**：单 VF 内 ≤8 个（含链上中间量与 side-input），远离 32 上限。
+
+验证（本机 A3 无 A5 卡；camodel 终点 + 2201 零变化 + 910B 回归 + 950 编译，详见 `agent_log_scripts/a5_vf_betadecay/EVIDENCE.md`）：
+
+1. 2201 .text 零变化：同路径 A/B 构建设备符号 md5 manifest 全等（318/318）；
+2. 910B pytest：`tests/kernels/test_beta_decay.py` 321/321 全绿（含 #69 边界与守卫负例）；
+3. 950 交叉编译：exit 0 零 error；
+4. camodel 对拍：15 用例（3 dtype × {h16 单行, h192 单行, h192 多行, h16 多行} + native fp32-gate 3 组合）全 PASS；期间发现并修复 VF 混合 dtype 双 AddrReg 寻址回归（membase 基线全绿、VF 失败 → 定位 → 指针步进修复 → VF 全绿）。
+
+A5 实机复验（用户执行）：`pytest tests/kernels/test_beta_decay.py` 全量 + `tests/perf/beta_decay.py` msprof before/after（基线树与 VF 树同参数各一轮，`msprof --delay=8 --duration=5 python tests/perf/beta_decay.py -T 10`，导出 timeline 后按 kernel 名对比时长与 veccore busy）。
