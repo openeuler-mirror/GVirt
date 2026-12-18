@@ -61,13 +61,3 @@ __simd_vf__ inline void XxxVF(__ubuf__ T *dstAddr, __ubuf__ T *src0Addr, /*...*/
 5. **A5 实机（用户执行）**：`pytest tests/kernels/test_<kernel>.py` 全量 + `tests/perf/<kernel>.py` msprof before/after（基线树与 VF 树同参数各一轮）：
    `msprof --delay=8 --duration=5 python tests/perf/<kernel>.py -T 10`
    导出 timeline 后按 kernel 名对比时长与 veccore busy；双发收益定案后再决定推广范围。
-
-## 候选清单（issue #47 T4）
-
-| 候选 | 状态 | 备注 |
-|---|---|---|
-| silu_and_mul（激活链） | 已落地（本文档 + `silu_and_mul.md`） | fp16/fp32/bf16 三变体；布局收缩（bf16 30B/列→10B/列）为后续项 |
-| sigmoid_gate_mul / hc_act（激活链族） | 待评估 | 与 silu 同构（exp→div→mul 链），注意 #57 的 vdiv 形态对齐 |
-| kda_gate | 待评估 | 标量门控链 |
-| softmax exp-sum-div 段 | 待评估 | reduce（单发表 VCADD/VCMAX）不是双发收益点，exp/div 广播段是；#821 已做倒数化，VF 沿用 |
-| gather+topk 后处理 | 待评估 | 掩码/Interleave 族多为单发表，收益需实测 |
