@@ -17,7 +17,9 @@ inside the capture window. No checks, no syncs, no prints between launches.
 The default work set spans the kernel's regimes on every dtype: small/large
 token counts, the fp16/fp32 row-alignment contract dims (issue #38), the bf16
 single-segment vs row-split widths (dim 6544 vs 19520, issues #39/#55), and the
-hidden-slice budget edge. Use -L to exercise the SwiGLU clamp arm.
+hidden-slice budget edge. On fp16/fp32 the bf16-only 19520 split widths are
+replaced by the dtype's budget-edge width (19456/9728, issue #40). Use -L to
+exercise the SwiGLU clamp arm.
 
 For the dav_c310 VF-chain before/after (issue #47 T4): run this script on the
 baseline (membase chain) tree and on the VF tree with identical flags, export
@@ -51,6 +53,8 @@ SCRIPT_START_TIME = time.time()
 
 # (num_tokens, dim): token counts paired with hidden sizes. Kept small enough
 # that every case's input fits in device memory at once, built before the delay.
+# The 19520-wide rows are the bf16 kernel-split regime; on fp16/fp32 they are
+# replaced by the dtype's hidden-slice budget edge (see budget_edge_work).
 DEFAULT_WORK = [
     (1, 2304),  # single token, narrow row
     (1, 6400),
@@ -62,6 +66,10 @@ DEFAULT_WORK = [
     (410, 6400),
     (19456, 2304),  # hidden-slice budget edge (38912B / 2 per fp16 row)
 ]
+
+# Mirror of SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (csrc/kernels/kernel_param.h):
+# the fp16/fp32 template's per-slice hidden budget (issue #40 host guard).
+MAX_HIDDEN_SLICE_BYTES = 38912
 
 DTYPES = {
     "bf16": torch.bfloat16,
@@ -139,16 +147,51 @@ def parse_args():
             raise SystemExit("[FATAL] --swiglu-limit must be >= 0")
         args.work = list(zip(args.num_tokens, args.hidden_dims))
     else:
-        args.work = DEFAULT_WORK
+        args.work = budget_edge_work(args.dtype)
     return args
 
 
+def budget_edge_work(test_dtype):
+    """Default work set adapted to the dtype's hidden-slice budget.
+
+    The default set's 19520-wide rows are the bf16 kernel-split regime (issues
+    #39/#55): the bf16 variant splits rows in-kernel and has no host width cap,
+    but the fp16/fp32 template stages one row per hidden slice and the host
+    rejects dim * sizeof(dtype) > SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (issue #40:
+    wider dims would leave tokens_per_tile == 0 and hang the tile loop). For
+    fp16/fp32 the bf16-only split widths are replaced by the dtype's budget-edge
+    width (19456 fp16 / 9728 fp32) so every default shape runs.
+    """
+    if test_dtype == torch.bfloat16:
+        return list(DEFAULT_WORK)
+    elem = torch.empty(0, dtype=test_dtype).element_size()
+    cap = MAX_HIDDEN_SLICE_BYTES // elem
+    work = []
+    for num_tokens, dim in DEFAULT_WORK:
+        if dim > cap:
+            print(
+                f"[INFO] {str(test_dtype).removeprefix('torch.')}: dim {dim} exceeds the hidden-slice budget "
+                f"(bf16-only split shape); using the budget-edge dim {cap} instead"
+            )
+            dim = cap
+        work.append((num_tokens, dim))
+    return work
+
+
 def build_case(test_dtype, num_tokens, dim):
-    # fp16/fp32 rows must keep the host row-alignment contract (issue #38:
-    # fp16 dim%16==0, fp32 dim%8==0); the bench only feeds aligned widths.
+    # fp16/fp32 rows must keep the host contracts the bench feeds aligned widths
+    # for: the 32B row alignment (issue #38: fp16 dim%16==0, fp32 dim%8==0) and
+    # the hidden-slice budget (issue #40: fp16 dim<=19456, fp32 dim<=9728; the
+    # bf16 variant splits rows in-kernel and is exempt).
     elem = torch.empty(0, dtype=test_dtype).element_size()
     if dim % (32 // elem) != 0:
         raise SystemExit(f"[FATAL] dim {dim} violates the 32B row-alignment contract for {test_dtype}")
+    if test_dtype != torch.bfloat16 and dim * elem > MAX_HIDDEN_SLICE_BYTES:
+        raise SystemExit(
+            f"[FATAL] dim {dim} exceeds the fp16/fp32 hidden-slice budget ({MAX_HIDDEN_SLICE_BYTES} B, "
+            f"dim <= {MAX_HIDDEN_SLICE_BYTES // elem} for {test_dtype}); the host guard rejects the launch "
+            "(issue #40) — the bf16-only split shapes need -D bf16"
+        )
     x = torch.randn(num_tokens, dim * 2, dtype=test_dtype).npu() * 20.0
     y = torch.empty(num_tokens, dim, dtype=test_dtype).npu()
     return (x, y)
