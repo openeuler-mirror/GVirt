@@ -27,6 +27,10 @@ num_v_heads = 16
 
 DTYPES = [torch.bfloat16, torch.float16, torch.float32]
 
+# The host envelope for num_v_heads (csrc/kernels/kernel_param.h
+# BETA_DECAY_MAX_V_HEADS); the guard rejects anything wider (issue #69).
+BETA_DECAY_MAX_V_HEADS = 5120
+
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x))
 @pytest.mark.parametrize("seq_len", range(13), ids=lambda x: f"seq_len{x}")
@@ -53,6 +57,66 @@ def test_beta_decay(runtime, batch, seq_len, dtype):
 
     torch.testing.assert_close(torch_beta, my_beta, rtol=1e-2, atol=1e-3)
     torch.testing.assert_close(torch_g, my_g, rtol=1e-2, atol=1e-3)
+
+
+@pytest.mark.parametrize("heads", [96, 192], ids=lambda x: f"h{x}")
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x))
+def test_beta_decay_vheads_boundary(runtime, dtype, heads):
+    """Multi-repeat Cast windows on the fp16/bf16 path (issue #69).
+
+    calcRepeat = ceil(num_v_heads / 64) spans two repeat windows at heads=96
+    and three at heads=192, so both the narrow-side repeat stride (4 blocks vs
+    the pre-fix symmetric 8/8) and the fp32-width envelope derivation are live;
+    pre-fix, the envelope covered only ceil(num_v_heads / 128) windows, leaving
+    the rest of the row unwritten or mis-addressed. fp32 has no Cast and must
+    be exact at any head count.
+    """
+    batch, seq_len = 2, 5
+    b = torch.randn(batch, seq_len, heads, dtype=dtype)
+    a = torch.randn(batch, seq_len, heads, dtype=dtype)
+    A_log = torch.randn(heads, dtype=dtype)
+    dt_bias = torch.randn(heads, dtype=dtype)
+
+    my_beta = torch.zeros(batch, seq_len, heads, dtype=dtype)
+    my_g = torch.zeros(batch, seq_len, heads, dtype=dtype)
+
+    torch.npu.synchronize()
+
+    beta_decay(runtime, b, a, A_log, dt_bias, my_beta, my_g, batch, seq_len, heads)
+
+    torch_beta = torch.sigmoid(b.float())
+    torch_beta = torch_beta.to(b.dtype)
+    soft = F.softplus(a.float() + dt_bias.float().unsqueeze(0).unsqueeze(0))
+    torch_g = -A_log.float().exp().unsqueeze(0).unsqueeze(0) * soft
+    torch_g = torch_g.to(a.dtype)
+
+    torch.testing.assert_close(torch_beta, my_beta, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(torch_g, my_g, rtol=1e-2, atol=1e-3)
+
+
+def test_beta_decay_vheads_envelope_guard(runtime):
+    """Host fail-fasts on num_v_heads beyond the kernel UB envelope (issue #69).
+
+    The kernel derives its zero-based UB layout and uint8 repeat counts from
+    num_v_heads; a wider head count silently overflows the UB budget, so the
+    host rejects it before launch instead of producing corrupt beta/gate.
+    """
+    heads = BETA_DECAY_MAX_V_HEADS + 1
+    b = torch.randn(1, 1, heads, dtype=torch.float16)
+    a = torch.randn(1, 1, heads, dtype=torch.float16)
+    A_log = torch.randn(heads, dtype=torch.float16)
+    dt_bias = torch.randn(heads, dtype=torch.float16)
+    beta = torch.zeros(1, 1, heads, dtype=torch.float16)
+    g = torch.zeros(1, 1, heads, dtype=torch.float16)
+
+    torch.npu.synchronize()
+    with pytest.raises(
+        RuntimeError,
+        match=r"exceeds the supported envelope \(num_v_heads <= "
+        rf"{BETA_DECAY_MAX_V_HEADS}\)",
+    ):
+        beta_decay(runtime, b, a, A_log, dt_bias, beta, g, 1, 1, heads)
+    torch.npu.synchronize()
 
 
 CASES = itertools.chain(itertools.product(DTYPES, [torch.float32]), zip(DTYPES, DTYPES))
