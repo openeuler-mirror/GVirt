@@ -207,12 +207,19 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     off += lenPrePost;
 
     const uint64_t residDtypeLen = ROUND_UP(hcMult * hidden * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
-    const uint64_t yDtypeLen = ROUND_UP(hidden * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
-    const uint64_t residFp32Len = ROUND_UP(hcMult * hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
-    const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
+    // yDtypeLen must hold the fp32->Dtype ConvertOutput's 64-lane envelope
+    // (vecRep x calcPad), else hidden%64 != 0 spills it into the next slot.
+    const uint64_t yDtypeLen = ROUND_UP(hidden * sizeof(Dtype), calcPad * sizeof(Dtype));
+    // xFp32 stages ONE h row only: the self-managed UB budget must stay under the
+    // dav_c220 user limit, which the whole [hcMult, hidden] fp32 block breaches for
+    // large hidden (hcDim 20480). The convert of row h interleaves with its Axpy
+    // below. Rounding to VECTOR_MAX_BYTESIZE keeps the 64-lane conv/Axpy envelope
+    // (calcPad=64 fp32) inside this and the adjacent yCalc segment — with only 32B
+    // rounding, the fill lanes of a hidden%64 != 0 row spill into yCalc's start and
+    // clobber the already-accumulated merge result.
+    const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), VECTOR_MAX_BYTESIZE);
     const uint32_t residElems = (uint32_t)(residDtypeLen / sizeof(Dtype));
     const uint32_t yElems = (uint32_t)(yDtypeLen / sizeof(Dtype));
-    const uint32_t residF32Elems = (uint32_t)(residFp32Len / sizeof(float));
     const uint32_t mergeF32Elems = (uint32_t)(mergeFp32Len / sizeof(float));
     __ubuf__ float *preOut0 = nullptr;  // bound when !preSum
     __ubuf__ float *preOut1 = nullptr;
@@ -232,8 +239,8 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         off += residDtypeLen;
         outDtype1 = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += yDtypeLen;
-        xFp32 = reinterpret_cast<__ubuf__ float *>(off);  // [hcMult, hidden] fp32
-        off += residFp32Len;
+        xFp32 = reinterpret_cast<__ubuf__ float *>(off);  // one h row, fp32
+        off += mergeFp32Len;
         yCalc = reinterpret_cast<__ubuf__ float *>(off);  // Σ_h pre[h]*x
         off += mergeFp32Len;
     } else {
@@ -285,8 +292,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID7);
     // Merge loop-invariant constants (hidden is the per-row merge dim, fixed across tokens).
     const int vecRep =
-        DIV_ROUND_UP(hidden, calcPad);     // vector repeats over hidden (calcPad=64 fp32/repeat)
-    const int totalRep = hcMult * vecRep;  // fp32 repeats over the whole [hcMult, hidden] residual
+        DIV_ROUND_UP(hidden, calcPad);  // vector repeats over hidden (calcPad=64 fp32/repeat)
     const uint32_t dBytes = hidden * sizeof(Dtype);
     int curr = 0;
     for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
@@ -315,18 +321,10 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                  maskCombArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
         }
         if (preSum) {
-            // Up-cast the [hcMult, hidden] bf16 residual to fp32, chunked because the
-            // conversion repeat count is 8-bit. ConvertInput's Cast reads the mask
-            // register, which still holds the sigmoid chain's gate mask; restore full.
+            // Pin the full window the Add/sigmoid chain below consumes, and zero the
+            // merge accumulator; the per-h residual convert runs next to its Axpy
+            // (see the merge loop below).
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
-            for (int chunk = 0; chunk < totalRep; chunk += VECTOR_MAX_REPEAT) {
-                const int rep =
-                    (totalRep - chunk) < VECTOR_MAX_REPEAT ? (totalRep - chunk) : VECTOR_MAX_REPEAT;
-                ConvertInput(UbView(xFp32, residF32Elems)[chunk * calcPad],
-                             UbView(inDtypeArr[curr], residElems)[chunk * calcPad], (uint16_t)rep);
-            }
-            // Level-0 under the full window restored above (count = vecRep x
-            // 64-lane envelope).
             Duplicate<float, false>(UbView(yCalc, yCalcElems), 0.0f, fullMask, (uint8_t)vecRep,
                                     (uint16_t)1, (uint8_t)8);
         }
@@ -388,9 +386,20 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                 // Raw UB deref: GetValue's __inout_pipe__(S) adds implicit
                 // per-read pipe handling; the V_S pair above orders the results.
                 float preH = calcUb[h];
-                Axpy<float, float, false>(UbView(yCalc, yCalcElems),
-                                          UbView(xFp32, residF32Elems)[h * hidden], preH, fullMask,
-                                          (uint8_t)vecRep, UnaryRepeatParams(1, 1, 8, 8));
+                // Convert row h's bf16 residual slice into the hidden-sized fp32
+                // buffer, then fold: xFp32 only ever holds one h, and convert+fold
+                // stay in the original h order (bitwise-equal). Chunked because the
+                // conversion repeat count is 8-bit.
+                for (int chunk = 0; chunk < vecRep; chunk += VECTOR_MAX_REPEAT) {
+                    const int rep =
+                        (vecRep - chunk) < VECTOR_MAX_REPEAT ? (vecRep - chunk) : VECTOR_MAX_REPEAT;
+                    ConvertInput(UbView(xFp32, mergeF32Elems)[chunk * calcPad],
+                                 UbView(inDtypeArr[curr], residElems)[h * hidden + chunk * calcPad],
+                                 (uint16_t)rep);
+                }
+                Axpy<float, float, false>(UbView(yCalc, yCalcElems), UbView(xFp32, mergeF32Elems),
+                                          preH, fullMask, (uint8_t)vecRep,
+                                          UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
         } else {

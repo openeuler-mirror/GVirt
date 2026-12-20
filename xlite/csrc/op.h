@@ -439,6 +439,17 @@ void XliteOpHcSplitSinkhorn(XRuntime &rt, XTensor &mixes, const XTensor &hcScale
                             uint32_t hcMult, float eps, uint32_t sinkhornIters, bool headOnly);
 void XliteOpHcPre(XRuntime &rt, XTensor &xResid, const XTensor &pre, XTensor &output, uint32_t m,
                   uint32_t hcMult, uint32_t hidden);
+// Whole ForwardHcPre pipeline in one mixed-core launch (rmsnorm -> matmul -> hc_act
+// gates -> merge): see kernels/hc_pre_fused.h. mergeMode: 0 = write pre/post/comb only
+// (hc_split_sinkhorn equivalent, pre is the output); 1 = merge with the in-kernel pre
+// (hc_act V4 equivalent, pre unused); 2 = write the sinkhorn pre and merge with the
+// external preMix routing weights (V4.1, replaces the trailing hc_pre launch; a null
+// pre is absorbed by an internal pooled scratch). headOnly is derived from
+// hcFn.shape[0] == hcMult. xNorm/mixes workspaces are pooled internally.
+void XliteOpHcPreFused(XRuntime &rt, XTensor &x, const XTensor &hcFn, const XTensor &hcScale,
+                       const XTensor &hcBase, XTensor &post, XTensor &comb, XTensor &output,
+                       uint32_t hcMult, float normEps, float hcEps, uint32_t sinkhornIters,
+                       uint32_t mergeMode, const XTensor *pre, const XTensor &preMix);
 // Benchmarks
 uint32_t XliteOpBenchEmpty(XRuntime &rt, const std::string &variant, uint32_t blockNum = 0);
 uint32_t XliteOpBenchScalar(XRuntime &rt, const std::string &variant, XTensor &out, double seed,

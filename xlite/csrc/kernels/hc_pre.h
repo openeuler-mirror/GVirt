@@ -24,10 +24,13 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
     const uint64_t lenPre = ROUND_UP(preBytes, VECTOR_MAX_BYTESIZE);
 
     const uint64_t residDtypeLen = ROUND_UP(hcMult * hidden * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
-    const uint64_t yDtypeLen = ROUND_UP(hidden * sizeof(Dtype), UB_BUF_ALIGN_SIZE);
+    // Every hidden-scale segment must hold the 64-lane envelope (vecRep x calcPad):
+    // with only 32B rounding, the fill lanes of a hidden%64 != 0 row spill into the
+    // NEXT segment (outDtype ping-pong, xFp32_1, yCalc) and clobber live data.
+    const uint64_t yDtypeLen = ROUND_UP(hidden * sizeof(Dtype), calcPad * sizeof(Dtype));
     const uint64_t rowFp32Len =
-        ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);  // one hc row of fp32
-    const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), UB_BUF_ALIGN_SIZE);
+        ROUND_UP(hidden * sizeof(float), VECTOR_MAX_BYTESIZE);  // one hc row of fp32
+    const uint64_t mergeFp32Len = ROUND_UP(hidden * sizeof(float), VECTOR_MAX_BYTESIZE);
 
     // UB layout: 0-based byte offsets (segments 32B-aligned after ROUND_UP);
     // segments stay raw __ubuf__ pointers, ping-pong pairs aggregate into
@@ -67,8 +70,10 @@ __aicore__ inline void hc_pre(__gm__ float *pre, __gm__ Dtype *xResid, __gm__ Dt
 
     const int vecRep = DIV_ROUND_UP(hidden, calcPad);  // vector repeats over one hidden row
     // The Duplicate/Axpy repeat envelope is vecRep full-mask repeats of 64 fp32
-    // lanes: tail lanes keep the legacy stale-UB bytes and never reach GM
-    // (stores are byte-exact).
+    // lanes: the final GM stores are byte-exact so tail lanes never reach GM, but
+    // inside UB they land on the next segment — every hidden-scale segment above
+    // is rounded to hold them (fill lanes of row h+1's convert also overlap row
+    // h's Axpy within V).
     const uint32_t dBytes = hidden * sizeof(Dtype);
     const uint32_t preBlocks = lenPre / BLOCK_SIZE;  // ub2ub burst count (b32)
 

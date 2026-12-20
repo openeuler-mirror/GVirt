@@ -3158,38 +3158,19 @@ void XModel::ForwardHcPre(XRuntime &rt, XTensor &input, XTensor &hcFn, XTensor &
                           const XTensor &preMix, XTensor *pre)
 {
     const uint32_t hcMult = _c.hcMult;
-    const uint32_t hiddenSize = _c.hiddenSize;
-    const uint32_t hcDim = hcMult * hiddenSize;
-    const uint32_t outFeatures = hcFn.shape[0];  // mix_hc for attn/ffn, hc_mult for head
-    const bool headOnly = (outFeatures == hcMult);
-
-    XTensor &mixes = rt.GetTensor({input.shape[0], outFeatures}, FP32, DBG_LOC);
+    const uint32_t hcDim = hcMult * _c.hiddenSize;
+    // One mixed-core launch for the whole pipeline (rmsnorm -> matmul -> hc_act gates
+    // -> merge): replaces the norm_bfloat16_t / matmul_float / hc_act_float (+
+    // hc_pre_bfloat16_t) chain. Bitwise-equal to it for m > 32 (same matmul class +
+    // tiling, and the norm/act row math replicates those kernels; m <= 32 split-K
+    // matches to tolerance; see kernels/hc_pre_fused.h).
+    // preMix empty (V4): merge with the in-kernel pre. preMix given (V4.1): also write
+    // the sinkhorn routing-weight `pre` (threads across layers) and merge with the
+    // external preMix.
     XTensor &xFlat = input.View({input.shape[0], hcDim});
-    XTensor &xNorm = rt.GetTensor({input.shape[0], hcDim}, FP32, DBG_LOC);
-    XliteOpRmsNorm(rt, xFlat, XTensor(), xNorm, _c.normEps, hcDim, true);
-    XliteOpMatmul(rt, xNorm, hcFn, mixes);
+    XliteOpHcPreFused(rt, xFlat, hcFn, hcScale, hcBase, post, comb, output, hcMult, _c.normEps,
+                      _c.hcEps, _c.hcSinkhornIters, preMix.ptr == nullptr ? 1u : 2u, pre, preMix);
     input.ResetView();
-    rt.PutTensor(xNorm);
-    // preMix empty (V4): the fused hc_act computes pre internally and merges in
-    // the same kernel. preMix given (V4.1): the merge weight is external, so
-    // split sinkhorn (post/comb) + merge with the external preMix.
-    if (preMix.ptr == nullptr) {
-        XliteOpHcAct(rt, mixes, hcScale, hcBase, post, comb, hcMult, _c.hcEps, _c.hcSinkhornIters,
-                     headOnly, input, output);
-        // V4's fused hc_act never writes a separate pre; callers pass pre==nullptr.
-    } else {
-        // sinkhorn also writes the routing-weight `pre` (threads across layers);
-        // a throwaway scratch absorbs it when the caller doesn't need pre.
-        XTensor &preSink =
-            (pre != nullptr) ? *pre : rt.GetTensor({input.shape[0], hcMult}, FP32, DBG_LOC);
-        XliteOpHcSplitSinkhorn(rt, mixes, hcScale, hcBase, preSink, post, comb, hcMult, _c.hcEps,
-                               _c.hcSinkhornIters, headOnly);
-        XliteOpHcPre(rt, input, preMix, output, input.shape[0], hcMult, hiddenSize);
-        if (pre == nullptr) {
-            rt.PutTensor(preSink);
-        }
-    }
-    rt.PutTensor(mixes);
 }
 
 void XModel::ForwardHcPost(XRuntime &rt, XTensor &input, XTensor &post, XTensor &comb,
