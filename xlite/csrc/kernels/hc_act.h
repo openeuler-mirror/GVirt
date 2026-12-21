@@ -489,18 +489,11 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
 
 #if __NPU_ARCH__ == 3510
         if (preSum) {
-            // Up-cast the [hcMult, hidden] bf16 residual to fp32, chunked because the
-            // conversion repeat count is 8-bit. ConvertInput's Cast reads the mask
-            // register, which still holds the sigmoid chain's gate mask; restore full.
+            // Zero the merge accumulator at the membase position: the per-h residual
+            // convert stays next to its Axpy in the merge loop below (xFp32 holds one
+            // h row only). The pin feeds the Level-0 Duplicate; the VF chain carries
+            // its own MaskReg predicates.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
-            for (int chunk = 0; chunk < totalRep; chunk += VECTOR_MAX_REPEAT) {
-                const int rep =
-                    (totalRep - chunk) < VECTOR_MAX_REPEAT ? (totalRep - chunk) : VECTOR_MAX_REPEAT;
-                ConvertInput(UbView(xFp32, residF32Elems)[chunk * calcPad],
-                             UbView(inDtypeArr[curr], residElems)[chunk * calcPad], (uint16_t)rep);
-            }
-            // Level-0 under the full window restored above (count = vecRep x
-            // 64-lane envelope).
             Duplicate<float, false>(UbView(yCalc, yCalcElems), 0.0f, fullMask, (uint8_t)vecRep,
                                     (uint16_t)1, (uint8_t)8);
         }
