@@ -14,6 +14,7 @@
 - VF 循环内 if/else/三元/跳转会阻碍 HardwareLoop 生成（编译器做部分消除但不保证）——分支用模板参数/`if constexpr` 提升到编译期，运行期分支在主侧调用点选模板实例。
 - VF 过长触发 ICache miss；指令过多/依赖过密也会抑制双发——适当拆分 VF、必要时中间量落 UB。
 - `asc_vf_call` 是**同步直调**（`impl` 为普通函数调用），VF 指令按程序序进 V 管线：主侧既有的 `WaitFlag<MTE2_V>` / `SetFlag<V_MTE3>` 等 HardEvent 编排对 VF 调用同样成立；VF 内部跨管线的同步用 `LocalMemBar`。C220（2201）无 Reg 层 API，全部 VF 代码必须 `#if __NPU_ARCH__ == 3510` 守卫。
+- VF 的 StoreAlign 写回**不会自动对紧随的 V 管线读可见**（950PR 实测依赖消费可脏读；CANN 自带 950 softmax 参考实现也在 VF 调用与后续 vconv 之间放 `PipeBarrier<PIPE_V>`）。调用点若在 `SetFlag<V_MTE3>` 等 HardEvent 之前有 V 管线指令回读 VF 输出（如 vconv Cast），必须在调用后补 `PipeBarrier<PIPE_V>`——这对应被替换 membase 链的尾部 barrier，不得随链一起删除。
 
 ## 已验证的改写模板
 

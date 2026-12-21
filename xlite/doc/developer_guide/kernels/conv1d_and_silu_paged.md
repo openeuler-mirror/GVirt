@@ -156,9 +156,13 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 - **调用点**（`csrc/kernels/conv1d_and_silu_paged.h` 的 `ProcessPrefill` 时间轴
   分块段，关键字 `asc_vf_call`）：`asc_vf_call` 为同步直调、指令按程序序进 V
   管线，既有 `WaitFlag<MTE2_V>`（输入就绪）与 `SetFlag<V_MTE3>`（输出搬运授权）
-  编排不变。`count = T*64` 取精确元素数，`UpdateMask<float>(remain)` 让短块的尾
-  repeat 掩码关闭（T∈[1,64]、repeatTimes≤`VECTOR_MAX_REPEAT`）；满块 T=64 时
-  全 lane 掩码与 membase repeat 包络覆盖同一 lane 集。
+  编排不变；VF 的矢量写回（StoreAlign）在调用后补一条 `PipeBarrier<PIPE_V>()`
+  排空——非 float dtype 的 round-trip `ConvertOutput` 在任何 HardEvent 之前就
+  以 V 管线指令回读 `pre_acc`，`V_MTE3` 只覆盖搬运出口，该屏障即 membase 链
+  尾部 `PipeBarrier` 所承担的 RAW 依赖。`count = T*64` 取精确元素数，
+  `UpdateMask<float>(remain)` 让短块的尾 repeat 掩码关闭（T∈[1,64]、
+  repeatTimes≤`VECTOR_MAX_REPEAT`）；满块 T=64 时全 lane 掩码与 membase repeat
+  包络覆盖同一 lane 集。
 - **decode 入口不 VF 化**：`SiLU64` 是 1-repeat 的 64-lane 小窗（单次迭代，
   HardwareLoop 无意义），且 decode 每 batch 行的 SiLU 只占 2 条 V 指令（float）/4
   条（非 float 含降精度 Cast），收益被 MTE 双缓冲流水封顶——与 silu_and_mul 先例

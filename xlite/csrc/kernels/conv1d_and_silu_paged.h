@@ -688,6 +688,11 @@ public:
                     const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, fOneRepeatSize);
                     asc_vf_call<ConvSiluVF<float>>(pre_acc, pre_acc, count, repeatTimes);
                 }
+                // Drain the VF's vector stores: the non-float round-trip Cast
+                // below reads pre_acc on the V pipe before any HardEvent fence
+                // (V_MTE3 only orders the copy-out) -- the RAW the membase
+                // chain's final PipeBarrier covered.
+                PipeBarrier<PIPE_V>();
 #else
                 // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
                 // over the T*kChanTile lane envelope. Level-0 under the ambient
