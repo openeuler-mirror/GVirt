@@ -4,6 +4,7 @@
 import pytest
 import torch
 import torch_npu  # noqa: F401
+
 from xlite._C import rms_norm_sigmoid_gate
 
 
