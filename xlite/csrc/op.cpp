@@ -2507,6 +2507,15 @@ void XliteOpQuantQC8(XRuntime &rt, const XTensor &q, const XTensor &headWeight, 
                                       rotateScale);
 }
 
+void XliteOpCompressorSlot(XRuntime &rt, const XTensor &kvBlockTable, const XTensor &cachedLens,
+                           const XTensor &qLens, XTensor &outSlots, uint32_t batch, uint32_t ratio,
+                           uint32_t storageBs)
+{
+    CHECK_ACL(aclrtlaunch_compressor_slot_int32(
+        rt.aivNum, rt.stream, kvBlockTable.ptr, static_cast<uint32_t>(kvBlockTable.stride[0]),
+        cachedLens.ptr, qLens.ptr, outSlots.ptr, batch, ratio, storageBs));
+}
+
 void XliteOpCompressor(XRuntime &rt, XTensor &kv, const XTensor &score, const XTensor &ape,
                        const XTensor &norm, const XTensor &freqs, XTensor &weightedSum,
                        const XTensor &queryStartLoc, const XTensor &queryLens,

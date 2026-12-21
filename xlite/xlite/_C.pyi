@@ -3501,6 +3501,31 @@ def compressor(
     """
     ...
 
+def compressor_slot(
+    rt: Runtime,
+    kv_block_table: torch.Tensor,
+    cached_lens: torch.Tensor,
+    q_lens: torch.Tensor,
+    out_slots: torch.Tensor,
+    batch: int,
+    ratio: int,
+    storage_bs: int,
+) -> None:
+    """FLAT compressed-slot derivation kernel: per request ``b`` and
+    compressed row ``j`` (``compressedPos = cachedLen/ratio + j``), writes
+
+        slot = block_table[b][compressedPos / storageBs] * storageBs
+               + compressedPos % storageBs
+
+    with the aclnnCompressorMetadata sentinel semantics (physical block id <= 0
+    -> -1). ``out_slots[:total]`` is filled where ``total`` is the host-side
+    ``sum(((cached + qlen) // ratio) - (cached // ratio))``; rows beyond the
+    launch's count stay untouched. Production consumers get the derivation
+    inside PrepareAttn — this binding exists for unit testing the kernel
+    against a torch reference.
+    """
+    ...
+
 def quant(
     rt: Runtime,
     x: torch.Tensor,

@@ -373,6 +373,12 @@ public:
                                  // int32, ref: v0/1 -> _queryStartLoc, v2 -> attnMeta.queryStartLoc
     std::vector<uint32_t> _distinctCompressRatios;  // [nGroups] sorted unique non-zero ratios
     std::vector<XTensor> _compressorPosBufs;  // [nGroups][maxNBlocks_r] int64, owning device bufs
+    // FLAT per-block write slots derived on device by the compressor_slot
+    // kernel, replacing the host-blocking python aclnnCompressorMetadata
+    // feed. PrepareAttn fills them row-major (2 per row, indexed row*2+plane),
+    // deduped across layers sharing a source; V4 keeps its python feed.
+    // [<= nRows*2][maxBatchedTokens/r + maxBatch + 2] int32.
+    std::vector<XTensor> _compressorSlotBufs;
     XTensor _position;     // [maxBatchedTokens] int64, internal buffer (malloc+free in dtor)
     XTensor _blockTables;  // [maxBatch * DIV_ROUND_UP(maxSeqLen, blockSize)] int32, internal buffer
     XTensor _slotMapping;  // [maxBatchedTokens] int32, internal buffer

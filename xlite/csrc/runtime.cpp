@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <tuple>
 #include <unistd.h>
 #include <sys/syscall.h>
 #include "ascend.h"
@@ -20,6 +21,7 @@
 #include "sock.h"
 #include "ccl.h"
 #include "auto_tuner.h"
+#include "aclrtlaunch_all.h"
 
 #include <dlfcn.h>
 
@@ -330,6 +332,11 @@ XRuntime::~XRuntime(void)
             (void)aclrtFree(t.ptr);
         }
     }
+    for (auto &t : _compressorSlotBufs) {
+        if (t.ptr) {
+            (void)aclrtFree(t.ptr);
+        }
+    }
     if (_tokensPerEpGroupAllEpHost.ptr) {
         (void)aclrtFreeHost(_tokensPerEpGroupAllEpHost.ptr);
     }
@@ -592,6 +599,26 @@ void XRuntime::InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uin
                     XTensor posT;
                     posT.Init({static_cast<size_t>(maxNBlocks)}, INT64, posPtr);
                     _compressorPosBufs.push_back(std::move(posT));
+                }
+                // Per-(row × plane) FLAT slot buffers, consumed sequentially by
+                // PrepareAttn's derivation (one per derived source plane, <= 2 per
+                // source row). Bound: Σ_b nB <= maxBatchedTokens/r + maxBatch. Allocated
+                // for every row (r==0 rows never gate; cap uses max(r,1)).
+                _compressorSlotBufs.clear();
+                for (size_t row = 0; row < compressRatios.size(); row++) {
+                    const uint32_t r = std::max<uint32_t>(compressRatios[row], 1);
+                    const uint32_t cap = static_cast<uint32_t>(DIV_ROUND_UP(maxBatchedTokens, r)) +
+                                         static_cast<uint32_t>(maxBatch) + 2;
+                    for (uint32_t plane = 0; plane < 2; plane++) {
+                        void *slotPtr = nullptr;
+                        if (!IsDummyRuntime()) {
+                            const size_t slotSz = static_cast<size_t>(cap) * XDtypeBit(INT32) / 8;
+                            CHECK_ACL(aclrtMalloc(&slotPtr, slotSz, ACL_MEM_MALLOC_NORMAL_ONLY));
+                        }
+                        XTensor slotT;
+                        slotT.Init({static_cast<size_t>(cap)}, INT32, slotPtr);
+                        _compressorSlotBufs.push_back(std::move(slotT));
+                    }
                 }
             }
             break;
@@ -1232,6 +1259,97 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
                     size_t sz = static_cast<size_t>(nTotalBlocks) * XDtypeBit(INT64) / 8;
                     CHECK_ACL(aclrtMemcpyAsync(_compressorPosBufs[g].ptr, sz, posHost.data(), sz,
                                                ACL_MEMCPY_HOST_TO_DEVICE, stream));
+                }
+            }
+
+            // C++-derived FLAT compressor slots replace the python
+            // aclnnCompressorMetadata feed. Gate is data-driven: a compress/indexer row whose
+            // python slot entry arrived EMPTY while its block table is present is a source row to
+            // derive (V4 feeds the rows its ops consume; those arrive non-empty and are skipped —
+            // V4's gated indexer rows may still trigger an unconsumed derivation).
+            // Layers sharing a source alias one python row, so dedup on
+            // (bt ptr, ratio, storageBs) keeps one kernel launch per distinct
+            // source plane; every layer of the source then views the same buffer.
+            if (attnMeta.attnType == XMODEL_ATTN_CXA && !IsDummyRuntime()) {
+                // InitAttn allocates 2 buffers per slot-mapping row; with fewer, python's
+                // empty rows would silently stay unfilled and the ops would read empty
+                // slot tensors — fail loud instead.
+                if (_compressorSlotBufs.size() < _attnSlotMappingPerLayer.size() * 2) {
+                    throw std::runtime_error(
+                        std::string(__func__) + ": compressor-slot buffers (" +
+                        std::to_string(_compressorSlotBufs.size()) + ") < slot-mapping rows*2 (" +
+                        std::to_string(_attnSlotMappingPerLayer.size() * 2) + ")");
+                }
+                std::vector<std::pair<std::tuple<const void *, uint32_t, uint32_t>, size_t>>
+                    derived;
+                const size_t nRows =
+                    std::min(_attnSlotMappingPerLayer.size(), compressRatios.size());
+                for (size_t row = 0; row < nRows; row++) {
+                    const uint32_t r = compressRatios[row];
+                    if (r == 0) {
+                        continue;
+                    }
+                    for (size_t planeIdx = 0; planeIdx < 2; planeIdx++) {
+                        const uint32_t plane = planeIdx == 0
+                                                   ? static_cast<uint32_t>(CXA_INDEXER_K)
+                                                   : static_cast<uint32_t>(CXA_COMPRESS_KV);
+                        // Short row without this plane: skip, mirroring LayerPlane's
+                        // tolerance (indexing [plane] on a short row would be UB).
+                        if (plane >= _attnBlockTablesPerLayer[row].size() ||
+                            plane >= _attnSlotMappingPerLayer[row].size()) {
+                            continue;
+                        }
+                        // Buffer index is (row, plane): its InitAttn cap is sized for THIS
+                        // row's ratio. A derived.size() counter drifts off that row-major
+                        // grid whenever one plane of an earlier row is python-fed and the
+                        // other derives, landing on a smaller-cap buffer.
+                        const size_t idx = row * 2 + planeIdx;
+                        XTensor &btT = _attnBlockTablesPerLayer[row][plane];
+                        XTensor &smT = _attnSlotMappingPerLayer[row][plane];
+                        if (btT.ptr == nullptr || btT.numel == 0 || btT.shape.size() < 2 ||
+                            smT.numel != 0) {
+                            continue;
+                        }
+                        if (btT.shape[0] < batch) {
+                            throw std::runtime_error(std::string(__func__) +
+                                                     ": derived-slot block table rows (" +
+                                                     std::to_string(btT.shape[0]) + ") < batch (" +
+                                                     std::to_string(batch) + ")");
+                        }
+                        // python _cxa_plane_slot_args parity: blockSizes[plane] // ratio.
+                        const uint32_t storageBs = blockSizes[plane] / r;
+                        const auto key = std::make_tuple(btT.ptr, r, storageBs);
+                        size_t hit = derived.size();
+                        for (size_t i = 0; i < derived.size(); i++) {
+                            if (derived[i].first == key) {
+                                hit = i;
+                                break;
+                            }
+                        }
+                        if (hit != derived.size()) {
+                            // Same key implies same ratio, so the earlier row's buffer
+                            // has the same cap as this row's would.
+                            smT = _compressorSlotBufs[derived[hit].second];
+                            continue;
+                        }
+                        uint32_t nTotalBlocks = 0;
+                        for (uint32_t b = 0; b < batch; b++) {
+                            const uint32_t cl = attnMeta.cachedLensCpu[b];
+                            nTotalBlocks += ((cl + attnMeta.lensCpu[b]) / r) - (cl / r);
+                        }
+                        // Explicit vector form: View({n}) binds the View(size_t, dim=0)
+                        // overload and inflates numel.
+                        _compressorSlotBufs[idx].View(
+                            std::vector<size_t>{static_cast<size_t>(nTotalBlocks)});
+                        if (nTotalBlocks > 0) {
+                            CHECK_ACL(aclrtlaunch_compressor_slot_int32(
+                                aivNum, stream, btT.ptr, static_cast<uint32_t>(btT.stride[0]),
+                                attnMeta.cachedLens.ptr, attnMeta.lens.ptr,
+                                _compressorSlotBufs[idx].ptr, batch, r, storageBs));
+                        }
+                        derived.emplace_back(key, idx);
+                        smT = _compressorSlotBufs[idx];
+                    }
                 }
             }
             break;
