@@ -33,7 +33,7 @@ from collections.abc import Iterable
 
 import pytest
 import torch
-import torch_npu  # noqa: F401  # torch.npu backend
+import torch_npu
 
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import (
@@ -109,11 +109,11 @@ LARGE_WORK = [
 ]
 
 
-def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int]) -> int:
+def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], block_size: int) -> int:
     query_lens = list(query_lens)
     cached_lens = list(cached_lens)
     max_sum = max(a + b for a, b in zip(query_lens, cached_lens))
-    return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
+    return (max_sum + block_size - 1) // block_size
 
 
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -121,7 +121,7 @@ def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x / rms
 
 
-def build_ab_inputs(model_cfg, work_cfg, topk):
+def build_ab_inputs(model_cfg, work_cfg, topk, block_size=BLOCK_SIZE):
     """Shared fixture for golden (mla_v2 dense) vs fused (gather_mla_v2) A/B.
 
     Both arms consume the exact same tensors (returned in the dict), so any
@@ -136,7 +136,7 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
     batch, cached_lens_list, query_len_list = work_cfg[:3]
     pitched = len(work_cfg) > 3 and bool(work_cfg[3])
     total_query_len = sum(query_len_list)
-    max_num_blocks = max_blocks(query_len_list, cached_lens_list)
+    max_num_blocks = max_blocks(query_len_list, cached_lens_list, block_size)
     label = (
         f"gather_mla_v2 {name} (batch={batch}, cached={cached_lens_list}, "
         f"query={query_len_list}, pitched={pitched}) topk={topk}"
@@ -147,9 +147,9 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
 
     q_with_qr = torch.randn(total_query_len, n_heads, nope_head_dim + rope_head_dim, dtype=test_dtype)
     q_with_qr = rms_norm_last_dim(q_with_qr)
-    k_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
+    k_cache = torch.randn(batch, max_num_blocks * block_size, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
     k_cache = rms_norm_last_dim(k_cache)
-    pe_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+    pe_cache = torch.randn(batch, max_num_blocks * block_size, rope_head_dim, dtype=test_dtype)
     pe_cache = rms_norm_last_dim(pe_cache)
     wkvb = torch.randn(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
     wkvb = wkvb.view(n_heads, nope_head_dim + v_head_dim, kv_lora_rank)
@@ -161,11 +161,11 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
 
     kvcache_block_num = batch * max_num_blocks
     if pitched:
-        k_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)[::2]
-        pe_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)[::2]
+        k_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, kv_lora_rank, dtype=test_dtype)[::2]
+        pe_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, rope_head_dim, dtype=test_dtype)[::2]
     else:
-        k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
-        pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+        k_cache_xlite = torch.randn(kvcache_block_num, block_size, kv_lora_rank, dtype=test_dtype)
+        pe_cache_xlite = torch.randn(kvcache_block_num, block_size, rope_head_dim, dtype=test_dtype)
 
     wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
     wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
@@ -185,10 +185,10 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
         current_pe = pe_cache[i : i + 1, : qlen + clen]
         sample_cache_start = i * max_num_blocks
         total_len = clen + qlen
-        num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        num_blocks_needed = (total_len + block_size - 1) // block_size
         for block_idx in range(num_blocks_needed):
-            seq_start = block_idx * BLOCK_SIZE
-            seq_end = min((block_idx + 1) * BLOCK_SIZE, total_len)
+            seq_start = block_idx * block_size
+            seq_end = min((block_idx + 1) * block_size, total_len)
             current_seq_len = seq_end - seq_start
             k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
             pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
@@ -226,6 +226,7 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
         "query_lens": query_lens,
         "cached_lens": cached_lens,
         "block_tables": block_tables,
+        "block_size": block_size,
         "topk_indices": topk_indices,
         "label": label,
         "scale": scale,
@@ -283,7 +284,7 @@ def call_golden(rt, inp, output, *, batch=0, rows=None):
         inp["nope_head_dim"],
         inp["v_head_dim"],
         inp["kv_lora_rank"],
-        BLOCK_SIZE,
+        inp["block_size"],
         1 if rows is not None else inp["batch"],
         inp["scale"],
         ti,
@@ -315,7 +316,7 @@ def call_fused(rt, inp, output):
         inp["nope_head_dim"],
         inp["v_head_dim"],
         inp["kv_lora_rank"],
-        BLOCK_SIZE,
+        inp["block_size"],
         inp["batch"],
         inp["scale"],
         inp["topk"],
@@ -349,7 +350,24 @@ def test_gather_mla_v2_dense_ab(runtime_large, model, work_cfg, topk):
             f"golden dense workspace {ws_bytes >> 20}MiB exceeds the direct-golden budget "
             f"({GOLDEN_DIRECT_BYTES >> 20}MiB) -- the row-blocked large-prefill test covers this shape"
         )
-    inp = build_ab_inputs(model, work_cfg, topk)
+    check_dense_ab(runtime_large, build_ab_inputs(model, work_cfg, topk))
+
+
+@pytest.mark.parametrize("block_size", [16, BLOCK_SIZE])
+def test_gather_mla_v2_c8(runtime_large, block_size):
+    # A partial dense chunk and enough sparse rows to wrap the three workspace phases.
+    inp = build_ab_inputs(MODELS[1], (2, [14, 4096], [3, 97]), 2048, block_size)
+    k, pe = inp["k_cache"], inp["pe_cache"]
+    q, scale = torch_npu.npu_dynamic_block_quant(
+        torch.randn_like(k).view(-1, 1, k.shape[-1]), dst_type=torch.int8, row_block_size=1, col_block_size=128
+    )
+    scale = scale.reshape(*k.shape[:-1], -1).float()
+    inp["k_cache"] = torch.cat((q.view_as(k), pe.view(torch.int8), scale.view(torch.int8)), dim=-1)
+    inp["pe_cache"] = pe.new_empty(0)
+    check_dense_ab(runtime_large, inp)
+
+
+def check_dense_ab(runtime_large, inp):
     if not inp["nz"]:
         pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
     if inp["wuv"] is None:

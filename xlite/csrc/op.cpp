@@ -1880,9 +1880,14 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // The fused kernel binds K/PE positionally (no host-side channel swap):
-    // a single-sided call would hand it nullptr pointers and default strides.
-    if (!useK || !usePe) {
+    const bool c8 = pagedKCache.dtype == INT8;
+    if (c8) {
+        if (!useK || pagedKCache.numel == 0 ||
+            !IsPackedMlaC8Cache(pagedKCache, kvLoraRank, ropeHeadDim) || pagedPeCache.numel != 0 ||
+            kvLoraRank > GATHER_MLA_C8_MAX_LATENT_DIM || ropeHeadDim > GATHER_MLA_C8_MAX_ROPE_DIM) {
+            throw std::invalid_argument("gather_mla_v2: unsupported SFA-C8 layout");
+        }
+    } else if (!useK || !usePe) {
         throw std::runtime_error(std::string(__func__) +
                                  ": requires both pagedKCache and pagedPeCache (fused kernel "
                                  "binds K/PE positionally)");
@@ -1923,10 +1928,12 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  "dense gather), got " +
                                  std::to_string(compressRatio));
     }
-    if (blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP != 0) {
+    const uint32_t chunkTokens =
+        c8 ? GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP : GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP;
+    if (blockSize == 0 || blockSize % chunkTokens != 0) {
         throw std::runtime_error(std::string(__func__) + ": blockSize (" +
-                                 std::to_string(blockSize) + ") must be a multiple of " +
-                                 std::to_string(GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
+                                 std::to_string(blockSize) + ") must be a positive multiple of " +
+                                 std::to_string(chunkTokens));
     }
     // The fused kernel binds K/PE positionally (no host-side channel swap), so
     // kvLoraRank >= ropeHeadDim (a device assert, compiled out under NDEBUG) is enforced
@@ -1962,10 +1969,8 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  "serial two-op path");
     }
     blockTables.AtLeast2D();
-    // useK/usePe are both true past the single-sided throw above, so the
-    // dtype check folds the two paged channels and the caller-allocated
-    // workspaces in directly.
-    if (!EachXDtype(BF16, qAbsorb, qr, oAbsorb, pagedKCache, pagedPeCache, kDense, peDense, qk)) {
+    if (!EachXDtype(BF16, qAbsorb, qr, oAbsorb, kDense, peDense, qk) ||
+        (!c8 && !EachXDtype(BF16, pagedKCache, pagedPeCache))) {
         std::string err_str = DBG_PREFIX + XT_STR(qAbsorb) + XT_STR(qr) + XT_STR(oAbsorb) +
                               XT_STR(pagedKCache) + XT_STR(pagedPeCache) + XT_STR(kDense) +
                               XT_STR(peDense) + XT_STR(qk);
@@ -1975,13 +1980,14 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     // Fused tile path only (no serial fallback; routing contract in op.h).
     // maxSeqLen for the cube dense view == indexTopK (dense cache tokens per query);
     // topK arg == indexTopK feeds gather's output width (gatherTopK).
-    aclrtlaunch_gather_mla_v2_bfloat16_t(
-        rt.aicNum, rt.stream, qAbsorb.ptr, qr.ptr, kDense.ptr, peDense.ptr, pagedKCache.ptr,
-        pagedPeCache.ptr, topkIndices.ptr, qk.ptr, oAbsorb.ptr, queryStartLoc.ptr, queryLens.ptr,
-        cachedLens.ptr, blockTables.ptr, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
-        static_cast<uint32_t>(blockTables.stride[0]), indexTopK, scale, indexTopK,
-        static_cast<uint32_t>(pagedKCache.stride[0]), static_cast<uint32_t>(pagedPeCache.stride[0]),
-        compressRatio, burstCopySize, rt._attnZeroBuffer.ptr);
+    auto launch = c8 ? aclrtlaunch_gather_mla_v2_int8_t : aclrtlaunch_gather_mla_v2_bfloat16_t;
+    launch(rt.aicNum, rt.stream, qAbsorb.ptr, qr.ptr, kDense.ptr, peDense.ptr, pagedKCache.ptr,
+           pagedPeCache.ptr, topkIndices.ptr, qk.ptr, oAbsorb.ptr, queryStartLoc.ptr, queryLens.ptr,
+           cachedLens.ptr, blockTables.ptr, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
+           static_cast<uint32_t>(blockTables.stride[0]), indexTopK, scale, indexTopK,
+           static_cast<uint32_t>(pagedKCache.stride[0]),
+           c8 ? 0u : static_cast<uint32_t>(pagedPeCache.stride[0]), compressRatio, burstCopySize,
+           rt._attnZeroBuffer.ptr);
 }
 
 // DSA sparse-gather attention, one call (see op.h). Large prefill fuses whenever eligible;

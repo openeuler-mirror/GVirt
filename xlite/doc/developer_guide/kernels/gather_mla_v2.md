@@ -1,10 +1,12 @@
 # gather_mla_v2（DSA 稀疏 gather 注意力融合核）
 
-DSA 大 prefill / 大 batch decode 的 tile 级融合算子：每 query 行的 gather DMA（MTE2/MTE3）与 softmax V 计算（AIV）流水交错，消除串行 gather-then-softmax 的等待。fused-only，无内部串行回退（`XliteOpGatherMLAV2`，`csrc/kernels/gather_mla_v2.h`）；几何/宽度前置由 host 路由谓词保证（违规配置在算子内 fail-loud）。
+## 功能概述
+
+DSA 大 prefill / 大 batch decode 的 tile 级融合算子：每 query 行的 gather DMA（MTE2/MTE3）与 softmax V 计算（AIV）流水交错，消除串行 gather-then-softmax 的等待。fused-only，无内部串行回退（`csrc/op.cpp` 的 `XliteOpGatherMLAV2`）；host 检查输入布局和分块约束。
 
 ## 输入输出参数
 
-kernel 签名（`csrc/kernels/gather_mla_v2.h` 的 `GATHER_MLA_V2_FUNC_DEFINE`；host 封装 `csrc/op.cpp` 的 `XliteOpGatherMLAV2`，workspace 由 `XliteOpGatherMLA` 的 fused 分支统一分配）：
+kernel 签名（`csrc/kernels/gather_mla_v2.h` 的 `GATHER_MLA_V2_FUNC_DEFINE`；host 封装 `csrc/op.cpp` 的 `XliteOpGatherMLAV2`，workspace 由调用方分配）：
 
 ```cpp
 gather_mla_v2_bfloat16_t(qAbsorb, qr, kDense, peDense, pagedKCache, pagedPeCache, topkIndices,
@@ -19,16 +21,17 @@ gather_mla_v2_bfloat16_t(qAbsorb, qr, kDense, peDense, pagedKCache, pagedPeCache
 | qAbsorb | 输入 | `[numQueryTokens, nHeads, kvLoraRank]` | BF16 | 吸收 WUK 后的 Q latent 部分 |
 | qr | 输入 | `[numQueryTokens, nHeads, ropeHeadDim]` | BF16 | Q 的 RoPE 部分 |
 | pagedKCache / pagedPeCache | 输入 | `[numBlocks, blockSize, kvLoraRank]` / `[..., ropeHeadDim]` | BF16 | paged latent K / RoPE K（gather 源；两通道必须同时在场，融合核按位置绑定不换位） |
+| pagedKCache / pagedPeCache（SFA-C8） | 输入 | `[numBlocks, blockSize, packedBytes]` / 空 | INT8 / — | 连续打包的 latent、PE 和 FP32 scale，行布局见 [mla_cache_c8](mla_cache_c8.md) |
 | topkIndices | 输入 | `[numQueryTokens, indexTopK]` | INT32 | 每行 query 的 top-k token 下标（升序，indexer 契约；顺序任意亦可，dense 行不读） |
 | kDense / peDense | workspace | `[tileWsRows, indexTopK, kvLoraRank]` / `[..., ropeHeadDim]`，`tileWsRows = XLITE_GATHER_MLA_TILE_WS_PHASES(3) × XLITE_GATHER_MLA_ROW_TILE(1) × aicNum` | BF16 | 三相位 tile dense 工作区：gather 写 tile N 到相位 `N%3`，QK 读一拍前的相位，延迟 SV 读两拍前的相位（两相位会撞：tile N-2 的 SV 会读 tile N 的 gather 写）；相位内行 `r*block_num + block_idx`（组对齐，组间不别名） |
 | qk | workspace | `[aicNum × XLITE_MAX_M0 × 2, indexTopK]` | BF16 | 每核两槽乒乓（各 `XLITE_MAX_M0=128` 行，`qk[0/1]` 基址 = `qk + (block_idx [+ block_num]) × XLITE_MAX_M0 × maxSeqLen`）；QK 写入、softmax 原位覆写；行 `[nHeads, nHeads+4)` 是 softmax expBuf 停靠区（host 校验 `ROW_TILE·nHeads+4 ≤ XLITE_MAX_M0` 保证停靠不越槽，无停靠空间时 expBuf 置空走免暂存路径） |
 | oAbsorb | 输出 | `[numQueryTokens, nHeads, kvLoraRank]` | BF16 | `softmax(QK)·kCache` |
 | queryStartLoc / queryLens / cachedLens | 输入 | `[batch]` | INT32 | 变长 batch 元数据 |
 | blockTables | 输入 | `[rows >= batch, blockTableStride]` | INT32 | 逻辑块 → 物理块；gather 按行 `blockTableStride*batchIdx` 取视图 |
-| nHeads / ropeHeadDim / kvLoraRank / blockSize / batch / blockTableStride | 标量 | - | uint32 | 本卡头数 / RoPE 维 / latent 秩 / KV 块大小 / batch 数 / 表行距；host 校验 `nHeads <= XLITE_MAX_M0`、`blockSize % 32 == 0`、`kvLoraRank >= ropeHeadDim` 且两通道 16 元素(32B)对齐 |
+| nHeads / ropeHeadDim / kvLoraRank / blockSize / batch / blockTableStride | 标量 | - | uint32 | 本卡头数 / RoPE 维 / latent 秩 / KV 块大小 / batch 数 / 表行距；host 校验 `nHeads <= XLITE_MAX_M0`、`blockSize` 为 32（SFA-C8 为 16）的正整数倍、`kvLoraRank >= ropeHeadDim` 且两通道 16 元素(32B)对齐 |
 | maxSeqLen / topK | 标量 | - | uint32 | fused 路径两者同为 `indexTopK`（dense cache 每 query 容量 = gather 输出宽）；`indexTopK <= MAX_TOPK_NUM=2048` 且为 16 的倍数（32B 块对齐的 QK 行读） |
 | scale | 标量 | - | float | softmax 缩放 |
-| pagedKCacheStride / pagedPeCacheStride | 标量 | - | uint32 | 两 paged 通道的 dim-0 跨度（元素数） |
+| pagedKCacheStride / pagedPeCacheStride | 标量 | - | uint32 | 两 paged 通道的 dim-0 跨度（元素数）；SFA-C8 按打包行宽寻址 |
 | compressRatio | 标量 | - | uint32 | fused 路径必须为 1（host fail-loud；压缩 gather 属 cxa 路线） |
 | burstCopySize | 标量 | - | uint32 | gather 每 burst 拷入上限（字节），只能收紧（见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md)） |
 | zeroGm | 输入 | 零缓冲 | BF16 | host 提供（`rt._attnZeroBuffer`），`MlaAicHelper::Init` 用它预填零 L1B 防 mmad NaN |
@@ -38,15 +41,16 @@ gather_mla_v2_bfloat16_t(qAbsorb, qr, kDense, peDense, pagedKCache, pagedPeCache
 | dtype | 实例化文件 | kernel 符号 |
 |---|---|---|
 | bfloat16_t | `csrc/kernels/gather_mla_v2_bfloat16_t.cpp` | `gather_mla_v2_bfloat16_t` |
+| int8_t（输出 bfloat16_t） | `csrc/kernels/gather_mla_v2_int8_t.cpp` | `gather_mla_v2_int8_t` |
 
-仅 BF16 单路径（host dtype 校验 fail-loud）；C8 反量化未接入融合路径。
+SFA-C8 仅通过独立的 `gather_mla_v2` 入口启用。`kvLoraRank` 为 128 的正整数倍且不超过 512，`ropeHeadDim` 为 16 的正整数倍且不超过 128。两种输入共用 BF16 工作区和 MLA 计算。
 
 ## 路由（谁进入这个核）
 
-两层判定，单一来源：
+以下模型路由仅对 BF16 缓存启用融合，SFA-C8 的模型路径不变：
 
 1. **家族选择**（`csrc/model.cpp` 的 `ForwardAttnMLAV2`）：DSA 且 `topkIndices != nullptr`，且 cached KV 越过 tile（大 prefill / 长序列）或 `per-seq cached KV > XLITE_MLA_DENSE_THRESHOLD(280)·batch`（dense 短 prompt 大 batch）。**大 prefill（`maxQueryLen > XLITE_SMALL_PREFILL_THRESHOLD(6)`）额外要求 cost model 判 fused 有收益**（见下节），否则留在 mla 家族（flash）。
-2. **家族内部**（`csrc/op.cpp` 的 `XliteOpGatherMLA`）：`GatherMlaV2FusedEligible`（`csrc/op.h`，覆盖 `XliteOpGatherMLAV2` 的全部 throw 前置：`indexTopK ≤ MAX_TOPK_NUM` 且 16 对齐、`ROW_TILE·nHeads+4 ≤ XLITE_MAX_M0`、`kvLoraRank ≥ ropeHeadDim`、`blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP == 0`、`kvLoraRank/ropeHeadDim` 32B 对齐）且（大 prefill 恒真——家族门控已放行；或 `batch ≥ XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD(12)`）。小 batch 走串行两算子（`XliteOpGatherSparseKVCache` → `XliteOpMLAV2` dense，实测 910B3 decode 小 batch 强制融合 wall 劣化至 0.77–0.99×）。
+2. **家族内部**（`csrc/op.cpp` 的 `XliteOpGatherMLA`）：`GatherMlaV2FusedEligible`（`csrc/op.h`，检查 BF16 融合几何条件：`indexTopK ≤ MAX_TOPK_NUM` 且 16 对齐、`ROW_TILE·nHeads+4 ≤ XLITE_MAX_M0`、`kvLoraRank ≥ ropeHeadDim`、`blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP == 0`、`kvLoraRank/ropeHeadDim` 32B 对齐）且（大 prefill 恒真——家族门控已放行；或 `batch ≥ XLITE_GATHER_MLA_FUSED_BATCH_THRESHOLD(12)`）。小 batch 走串行两算子（`XliteOpGatherSparseKVCache` → `XliteOpMLAV2` dense，实测 910B3 decode 小 batch 强制融合 wall 劣化至 0.77–0.99×）。
 
 ## cost model：`GatherMlaLargePrefillFusedPays`（`csrc/auto_tuner.{h,cpp}`）
 
@@ -121,7 +125,7 @@ fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma�
 
 单次 `KERNEL_TYPE_MIX_AIC_1_2` launch（一个 CUBE 核 + 2 个 VEC subcore）融合 DSA dense 注意力的全部四个阶段，以 `ROW_TILE=1` 行的 tile 为流水单位（`csrc/kernels/gather_mla_v2.h` 的 `FusionGatherMLAV2::RunTileByIdx`）：
 
-- **数据流（GM 级）**：paged K/PE --AIV gather（MTE2/MTE3，32 槽 chunk burst 合段）--> kDense/peDense 三相位 tile 工作区 --AIC QK--> qk 工作区（每核 2×`XLITE_MAX_M0` 行乒乓）--AIV softmax 原位覆写--> --AIC SV--> oAbsorb。全部阶段共享同一份 GM 工作区，无中间回读。
+- **数据流（GM 级）**：paged K/PE --AIV gather（MTE2/MTE3，32 槽 chunk burst 合段；SFA-C8 为 16 槽，另做反量化）--> kDense/peDense 三相位 tile 工作区 --AIC QK--> qk 工作区（每核 2×`XLITE_MAX_M0` 行乒乓）--AIV softmax 原位覆写--> --AIC SV--> oAbsorb。全部阶段共享同一份 GM 工作区，无中间回读。
 - **任务划分**：`Run` 按 batch 扫描，组对齐 `firstCore = (block_idx − aicCoreOffset) mod block_num`（`aicCoreOffset` 跨 batch 累计 `queryLen` 轮转，负载均衡）；组内行是等差数列 `firstCore + k·block_num`（`nGroupRows` 计算式推导，无行数上限），连续 `ROW_TILE` 行组成一个 tile。CUBE 与 VEC 两半边对每个 tile 各执行一次 `RunTileByIdx`。
 - **tile 流水与两条延迟链**：CUBE 侧先 wait flag2（本 tile gather 完成）→ 上一 tile 的延迟 SV（wait flag1）→ 本 tile 各行 QK（每行 set flag0）→ `aicWsPhase` 前进；VEC 侧先 gather 本 tile 各行（槽位 0/1 轮转，行 i+1 的 MTE2 与行 i 的 MTE3 重叠）→ set flag2 → 上一 tile 的延迟 softmax（wait flag0 × curRows → 批量 softmax → 末尾 set flag1，`AivSoftmaxBatch` 内置，骑 `PIPE_MTE3`）→ 暂存本 tile 的 softmax 几何 ctx（`AivBuildSoftmaxCtx`）→ `aivWsPhase` 前进。尾批由 `WaitFlags` 两侧对称 flush（CUBE 冲尾批延迟 SV、VEC 冲尾批暂存 softmax 并排空 gather 管道 flag）。flag0/flag1 的 set/wait 计数逐核 1:1 配平。
 - **跨核同步**：三个 inner-group mode=2 flag 通道——flag2（AIV→AIC，gather tile 完成）与 flag1（AIV→AIC，softmax 完成）骑 `PIPE_MTE3`（存储退役后才触发），flag0（AIC→AIV，逐行 QK 完成）骑 `PIPE_FIX`（`CopyToGm` 退役后触发），与 FusedQuantMatmulDequant 的通知形式同构。
@@ -129,7 +133,7 @@ fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma�
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
-AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`（`csrc/kernels/mla_aic_helper.h`）手动排布：QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`) 上从偏移 0 累进 `bufferAddr`，L0 三级物理独立、各自从 0 重排；**QK 组与 SV 组复用同一物理空间**（`AicRunDeferredSV` 与 `AicQkRows` 在 CUBE 上严格串行、各阶段尾部等待排空 MTE 管线），各存储级物理占用按两相位取 max。AIV 侧 UB 由 `FusionGatherMLAV2::LayoutAivFusedUb` 一次排布：softmax 区域在前（大小 = `PlanSoftmaxLongUb` 的 `.total`，按 `ROUND_UP(maxSeqLen, 128)` 的钳制 maxSubCtx 单源派生，与 `RunAivSoftmaxLong` 运行期布局同源），其后 2 组 gather pingpong 槽（槽大小 = `GatherSparseKVCache::KSlotBytes/PeSlotBytes/TopkSlotBytes` 静态助手，32B 对齐）；`assert(off <= UB_SIZE)` 是布局断言（debug 构建），对应 host 门控 `indexTopK <= MAX_TOPK_NUM`。硬件容量基准（910B/dav C220，NpuArch 2201，CANN 平台配置）：L1 512KB、L0A 64KB、L0B 64KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1`；AIV UB 192KB（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`），MIX_AIC_1_2 下每个 VEC subcore 各持一份独立 UB、布局相同。仅 BF16 单路径（`Dtype=bfloat16_t`，2B）。典型配置取 GLM-5.2-w8a8 大 prefill 视角：kvLoraRank=512、ropeHeadDim=64、blockSize=128、indexTopK=topK=maxSeqLen=2048（AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim，与 nHeads 无关）。
+AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`（`csrc/kernels/mla_aic_helper.h`）手动排布：QK 组与 SV 组各自在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`) 上从偏移 0 累进 `bufferAddr`，L0 三级物理独立、各自从 0 重排；**QK 组与 SV 组复用同一物理空间**（`AicRunDeferredSV` 与 `AicQkRows` 在 CUBE 上严格串行、各阶段尾部等待排空 MTE 管线），各存储级物理占用按两相位取 max。AIV 侧 UB 由 `FusionGatherMLAV2::LayoutAivFusedUb` 一次排布：softmax 区域在前（大小 = `PlanSoftmaxLongUb` 的 `.total`，按 `ROUND_UP(maxSeqLen, 128)` 的钳制 maxSubCtx 单源派生，与 `RunAivSoftmaxLong` 运行期布局同源），其后 2 组 gather pingpong 槽（K、PE 和索引大小由 `GatherSparseKVCache::KSlotBytes/PeSlotBytes/TopkSlotBytes` 计算，32B 对齐；C8 另需反量化空间）；`assert(off <= UB_SIZE)` 是布局断言（debug 构建），对应 host 门控 `indexTopK <= MAX_TOPK_NUM`。硬件容量基准（910B/dav C220，NpuArch 2201，CANN 平台配置）：L1 512KB、L0A 64KB、L0B 64KB，L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1`；AIV UB 192KB（`csrc/kernels/kernel_param.h` 的 `UB_SIZE`），MIX_AIC_1_2 下每个 VEC subcore 各持一份独立 UB、布局相同。下表以 BF16 缓存为例（`Dtype=bfloat16_t`，2B）。典型配置取 GLM-5.2-w8a8 大 prefill 视角：kvLoraRank=512、ropeHeadDim=64、blockSize=128、indexTopK=topK=maxSeqLen=2048（AIC 缓冲大小只依赖 `XLITE_MAX_M0`/kvLoraRank/ropeHeadDim，与 nHeads 无关）。
 
 **AIC L1(A1,容量 512KB;QK/SV 两相位自偏移 0 复用)**
 
@@ -169,7 +173,7 @@ AIC 侧 12 个 L1/L0 缓冲由共用的 `MlaAicHelper::Init`（`csrc/kernels/mla
 | `svl0cBuf` | SV | `(XLITE_MAX_M0, svn0)`=(128,256) | float | 1(事件0) | `XLITE_MAX_M0*svn0*sizeof(float)` | 131072 |
 | **合计(峰值 = max(两相位))** | | | | | | **131072** |
 
-**AIV UB(容量 192KB,每 VEC subcore 一份;`LayoutAivFusedUb` 排布)**
+**BF16 AIV UB(容量 192KB,每 VEC subcore 一份;`LayoutAivFusedUb` 排布)**
 
 softmax 区域按 `maxSubCtx = ROUND_UP(maxSeqLen=2048, 128)` 代入 `PlanSoftmaxLongUb`（`totalSubBlockNum = DIV_ROUND_UP(2048, 2048) = 1`，单子块契约）：in/out/calc/calcDst 定长随钳制 maxSubCtx 缩放（与 mla_v2 全量路径的 16256 上限不同，融合路径被 indexTopK 压到 2048），max/sum 各 `totalSubBlockNum+1 = 2` 个 256B 槽，sink 槽 `hasSink=false` 不分配。gather 槽按 `cnt = GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP = 32` 槽代入。
 
@@ -198,4 +202,5 @@ softmax 区域按 `maxSubCtx = ROUND_UP(maxSeqLen=2048, 128)` 代入 `PlanSoftma
 
 - AIC 侧 L1/L0 布局与 [mla_v2](mla_v2.md) 完全同源（同一 `MlaAicHelper`、dense 路径 `qkn0=MAX_N0=128`），L0 三级峰值顶满 100%、L1 峰值在 QK 相位 442368 B（84.4%，大头是双份 K 预取 `akl1bBuf`）——M/N/K 任一维度增大都会先撞 L0；host 侧 `nHeads <= XLITE_MAX_M0` 校验是「单 token 全部头落进一个 M0 tile」的容量前提；
 - AIV UB 的占用大头是双组 gather K 槽 `kBufs`（65536 B，53%）：逐行 32 槽 × kvLoraRank=512 的 latent 搬运暂存；softmax 区域 49920 B（40%）被 indexTopK=2048 钳制后远小于 mla_v2 全量路径（16256 上限时 163584 B）——**融合路径的 softmax 区按 indexTopK 而非 16256 上限分配**，这正是 host 门控 `indexTopK <= MAX_TOPK_NUM` 的容量动机（该门控保证 softmax 区 + gather 槽整体落进 UB，`LayoutAivFusedUb` 的 `assert(off <= UB_SIZE)` 是其设备侧镜像）；
-- UB 布局对 dtype 单路径（BF16）；占用不随 batch/nHeads 变化（softmax 行按子核分裂、gather chunk 按奇偶分裂，均复用同一 UB 布局）。
+- 固定缓存类型、Top-K 和维度时，UB 占用不随 batch/nHeads 变化（softmax 行按子核分裂、gather chunk 按奇偶分裂，均复用同一 UB 布局）。
+- SFA-C8 每槽另有 `inputBufs`（INT8 输入和 scale）及 `xBufs`（FP32 临时区），由 `RunRow` 接收对应槽的地址。FP16 中间值转为 FP32 后，原位置复用为 BF16 K 输出。上述配置下含对齐共占 170560 B。`CopyChunk` 通过 MTE2→V、MTE2→S 等待数据和 scale 就绪，V→MTE3 后写回，沿用融合核的 EVENT_ID6/7。

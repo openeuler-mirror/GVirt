@@ -184,7 +184,7 @@ inline bool GatherMlaV2FusedEligible(uint32_t indexTopK, uint32_t nHeads, uint32
 // gather DMA (MTE2/MTE3) overlaps per-row softmax V-compute on the AIV. Geometry
 // preconditions (GatherMlaV2FusedEligible) throw inside the op as the fail-loud
 // backstop; the model call site routes to the serial two-op path instead. K/PE are
-// bound positionally, so BOTH paged caches are required; kDense/peDense is the
+// bound positionally for BF16; packed SFA-C8 takes an empty pagedPeCache. kDense/peDense is the
 // caller-allocated tile-local triple buffer ([3*ROW_TILE*aicNum, topK, dim], O(1) in
 // m). QK/softmax/SV math matches XliteOpMLAV2(dense=true) per query row, so outputs
 // are bit-identical to the serial reference. indexTopK is both gather's output width
