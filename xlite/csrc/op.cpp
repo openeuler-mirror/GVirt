@@ -3778,7 +3778,12 @@ void XliteOpRmsNormSigmoidGate(XRuntime &rt, XTensor &in, XTensor &gate, const X
         return;
     }
     const uint32_t tileRows = std::min<uint32_t>(RMS_NORM_SIGMOID_GATE_TILE_ROWS, 4096 / headDim);
-    const uint32_t rowsPerTile = rows <= 256 ? 1 : (rows <= 768 ? 8 : tileRows);
+    uint32_t rowsPerTile = tileRows;
+    if (rows <= 256) {
+        rowsPerTile = 1;
+    } else if (rows <= 768) {
+        rowsPerTile = 8;
+    }
     const uint32_t blocks =
         static_cast<uint32_t>(std::min<uint64_t>(rt.aivNum, DIV_ROUND_UP(rows, rowsPerTile)));
     launchKernel(blocks, rt.stream, in.ptr, gate.ptr, norm.ptr, out.ptr, rows, headDim, normEps);

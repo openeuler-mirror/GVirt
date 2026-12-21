@@ -64,7 +64,12 @@ __aicore__ void rms_norm_sigmoid_gate(GM_ADDR input, GM_ADDR gate, GM_ADDR weigh
 
     // Small decode batches need more programs; long prefill batches use full
     // tiles to amortize DMA and vector instruction setup over multiple heads.
-    const uint32_t rowsPerTile = rows <= 256 ? 1 : (rows <= 768 ? 8 : tileRows);
+    uint32_t rowsPerTile = tileRows;
+    if (rows <= 256) {
+        rowsPerTile = 1;
+    } else if (rows <= 768) {
+        rowsPerTile = 8;
+    }
     uint32_t slot = 0;
     uint64_t fullMask[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
     constexpr uint8_t rowStride = HeadDim / 8;
