@@ -2438,7 +2438,6 @@ def rms_norm_sigmoid_gate(
     """
     ...
 
-
 def rope_and_cache(
     rt: Runtime,
     inout: torch.Tensor,
