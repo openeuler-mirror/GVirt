@@ -3089,9 +3089,11 @@ void XliteOpIndexerExpandPoolTopk(XRuntime &rt, XTensor &gathered, XTensor &posi
                                   XTensor &identity, XTensor &out,
                                   const std::vector<uint32_t> &bounds, uint32_t capacity)
 {
+    const bool positionsRankOk =
+        positions.shape.size() == 1 || (positions.shape.size() == 2 && positions.shape[0] == 1);
     if (bounds.size() < 3 || bounds.size() > 9 || bounds.front() != 0 ||
         bounds.back() != out.shape[0] || gathered.dtype != INT32 || out.dtype != INT32 ||
-        positions.dtype != INT64 || positions.numel < out.shape[0] ||
+        positions.dtype != INT64 || !positionsRankOk || positions.numel < out.shape[0] ||
         gathered.shape[0] != capacity * (bounds.size() - 1) || gathered.shape[1] != 512 ||
         out.shape[1] != 2176) {
         throw std::invalid_argument("IndexerExpandPoolTopk requires GLM pool4/top512 TP rows");

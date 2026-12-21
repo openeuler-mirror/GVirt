@@ -10,6 +10,7 @@ import torch
 import torch_npu  # noqa: F401
 
 import xlite
+import xlite._C  # noqa: F401
 
 
 @pytest.mark.parametrize("lengths", [[13, 19], [1, 64, 3, 7, 2, 31, 8, 5]])

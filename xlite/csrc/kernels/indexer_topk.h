@@ -374,7 +374,6 @@ public:
         SetFlag<HardEvent::FIX_M>(EVENT_ID3);
         SetFlag<HardEvent::MTE1_FIX>(EVENT_ID2);
         SetFlag<HardEvent::MTE1_FIX>(EVENT_ID3);
-        // do queryTileSize's QK^T * weight
         for (int mIdx = 0; mIdx < mLoop; mIdx++) {  // kvLen
             int mOffset = mIdx * chunkRows;
             if (mOffset + mSize > kvLen) {
@@ -489,7 +488,7 @@ public:
                 SetFlag<HardEvent::MTE1_M>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::MTE1_M>(EVENT_ID2 + curr);
 
-                // mmad scores (1, blockSize)
+                // mmad scores (1, chunkRows)
                 int bank = ScoreGroup == 4 ? (q / 4) % 2 : 0;
                 int slot = ScoreGroup == 4 ? bank * 4 + q % 4 : q % 8;
                 if (batchScores) {
@@ -510,7 +509,7 @@ public:
                 SetFlag<HardEvent::M_FIX>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::M_FIX>(EVENT_ID2 + curr);
 
-                // copy scores (1, blockSize) from L0C to GM
+                // copy scores (1, chunkRows) from L0C to GM
                 if (batchScores) {
                     if (q % ScoreGroup == ScoreGroup - 1 || q + 1 == queryLen) {
                         int rows = q % ScoreGroup + 1;

@@ -308,15 +308,15 @@ uint32_t PickIndexerQTile(const std::vector<uint32_t> &cachedLens,
             maxSparseQueryLen = std::max(maxSparseQueryLen, queryLen);
         }
     }
-    // GLM-5.3-Flash prefill measurement (910B3, fused indexer_topk, production
-    // geometry, median of 15): one tile for every tier. The macro default 24 is
-    // never slower than the legacy 22/17 tiers (3584-row prefill: 1.949/1.967 vs
-    // 1.963/1.993 at 17; 8192-row: 1.879/1.876 vs 1.922/1.929), because a
-    // smaller tile only adds per-task L1 reloads and AIC scalar work while the
-    // per-row score math is tile-invariant. The 22/17 tiers came from the older
-    // kernel shape; drop them and use the macro tile for all prefill sizes.
-    (void)maxSparseQueryLen;
-    return MAX_INDEXER_Q_TILE_LEN;
+    // Measured on 910B (interleaved same-window A/B, medians, vs macro default 24): tile
+    // 17 gains 6.9% on mixed batches and 3.2% on chunked prefill, while 2048-row prefill
+    // is flat at 22 (-0.6%, noise); >4096-row prefill prefers a large tile (17 is 2.95%
+    // slower than tile 25). Tile-flat tiers (decode-only, >4096) keep the macro default:
+    // tile 25 regressed 1.6-2.8% there.
+    if (maxSparseQueryLen == 0 || maxSparseQueryLen > 4096) {
+        return MAX_INDEXER_Q_TILE_LEN;
+    }
+    return maxSparseQueryLen <= 2048 ? 22 : 17;
 }
 
 uint8_t PickIndexerKvSplit(const std::vector<uint32_t> &cachedLens,
