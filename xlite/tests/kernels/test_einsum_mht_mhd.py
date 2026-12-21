@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import einsum_mht_hdt_mhd, einsum_mht_htd_mhd
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("einsum_mht_hdt_mhd_", "einsum_mht_htd_mhd_")
+
 DTYPES = [torch.float16, torch.bfloat16]
 
 # (m, h, t, d)

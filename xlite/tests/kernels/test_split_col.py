@@ -18,6 +18,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import split_col
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("split",)
+
 DTYPES = [torch.bfloat16, torch.float16]
 ROWS = 8
 SEQ_LEN = 4096

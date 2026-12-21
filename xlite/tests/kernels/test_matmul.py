@@ -24,6 +24,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import matmul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("matmul_",)
+
 # Per-dtype comparison tolerances. For k up to ~7.6k an exact result can land on
 # an output-dtype rounding tie, which xlite and the torch_npu reference round in
 # opposite directions (~1 output ulp), so allow ~2 ulp relative error; the

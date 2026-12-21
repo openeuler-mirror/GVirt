@@ -21,6 +21,8 @@ import torch_npu
 from tests.models.weight_utils import int4_matmul_skip_reason, nd2nz_or_skip, require_nz_format
 from xlite._C import matmul_dequant
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("matmul_",)
+
 # [M, N, K]; the [64, 64, 2048] geometry appears twice on purpose.
 CASES = [
     pytest.param(1078, 512, 1024, id="case00-m1078-n512-k1024"),

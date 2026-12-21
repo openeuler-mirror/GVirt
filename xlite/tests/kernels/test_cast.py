@@ -25,6 +25,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import cast_down, cast_up, matmul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("cast_", "matmul_")
+
 
 @pytest.mark.parametrize("seed", range(20), ids=lambda x: f"seed{x}")
 def test_cast_up(runtime, seed):

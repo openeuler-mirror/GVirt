@@ -14,6 +14,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import rmsnorm, sigmoid_gate_mul, silu_gate_mul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("norm_", "sigmoid_gate_mul_", "silu_gate_mul_")
+
 DTYPES = (torch.bfloat16, torch.float16)
 SHAPES = ((1, 1), (1, 128), (17, 6144), (129, 64), (2, 2080))
 GATE_KINDS = ("full", "first_col")

@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import rmsnorm, rmsnorm_with_bias
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("norm_",)
+
 DTYPES = [torch.float16, torch.bfloat16]
 BATCH = 64
 NORM_EPS = 1e-6

@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import attention
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("attention_", "flash_attention_")
+
 DTYPES = [torch.bfloat16, torch.float16]
 LENGTHS = [
     pytest.param([24], id="l24"),

@@ -14,6 +14,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import l2norm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("norm_",)
+
 
 def standard_l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     inv_norm = torch.rsqrt(x.pow(2).sum(dim=-1, keepdim=True) + eps)

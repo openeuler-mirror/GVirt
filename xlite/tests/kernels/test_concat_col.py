@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import concat_col
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("concat_col",)
+
 DTYPES = [torch.bfloat16, torch.float16]
 
 # (leading shape, column widths). The odd widths produce arbitrary byte

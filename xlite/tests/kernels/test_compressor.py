@@ -28,6 +28,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import compressor, quant_cache_c8
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("compressor_", "quant_cache_c8_")
+
 HEAD_DIM = 512
 ROPE_HEAD_DIM = 64
 NORM_EPS = 1e-6

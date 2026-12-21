@@ -38,6 +38,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_act, matmul, rmsnorm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_", "matmul_", "norm_")
+
 
 def hc_head_ref(x_3d, hc_fn, hc_scale, hc_base, hc_mult, norm_eps, hc_eps):
     """Pure-PyTorch reference — verbatim deepseek_v4.hc_head (deepseek_v4.py:725-732).

@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import dequant
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("dequant_",)
+
 cases = [
     [8192, 768],
     [16, 2048],

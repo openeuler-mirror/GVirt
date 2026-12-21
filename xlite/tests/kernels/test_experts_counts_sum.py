@@ -36,6 +36,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import bench_empty, experts_counts_sum
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("bench_aiv", "experts_counts_sum")
+
 # Cross-block shapes (ep_size below the block count): the production
 # single-node regime, plus a 384-expert ep16 scenario.
 CROSS_BLOCK_SHAPES = [(160, 8), (160, 16), (256, 8), (256, 16), (384, 16)]

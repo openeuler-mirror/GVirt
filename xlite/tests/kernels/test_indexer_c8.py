@@ -23,6 +23,8 @@ from test_indexer_k_cache_c8 import NORM_EPS, check_values, frequencies, referen
 
 from xlite._C import indexer_prepare, indexer_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_prepare_c8_", "indexer_topk_")
+
 HEAD_DIM = 128
 ROPE_DIM = 64
 TOP_K = 2048

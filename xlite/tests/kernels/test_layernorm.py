@@ -15,6 +15,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import layernorm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("norm_",)
+
 
 def stand_layernorm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return F.layer_norm(x, (x.size(-1),), weight, bias, eps)

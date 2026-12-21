@@ -43,6 +43,13 @@ from xlite._C import (
     mla_v2,
 )
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "einsum_mht_htd_mhd_",
+    "flash_mla_v2_",
+    "gather_",
+    "mla_v2_",
+)
+
 BLOCK_SIZE = 128
 # One golden row block for the large-prefill A/B: [rows, topk, rank+rope] of
 # dense workspace per serial call -- 256 rows keeps even topk=2048 at ~604MB,

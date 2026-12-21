@@ -27,6 +27,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import reorder_moe
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("reorder_moe",)
+
 HIDDEN_SIZE = 3072
 DTYPE_LIST = [torch.float, torch.float16, torch.bfloat16]
 

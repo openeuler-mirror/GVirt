@@ -24,6 +24,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import indexer_k_cache_c8
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_prepare_c8_",)
+
 HEAD_DIM = 128
 ROPE_DIM = 64
 NORM_EPS = 1e-6

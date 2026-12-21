@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import add_and_rmsnorm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("norm_",)
+
 DTYPES = [torch.float16, torch.bfloat16]
 BATCH = 64
 DIM = 6144

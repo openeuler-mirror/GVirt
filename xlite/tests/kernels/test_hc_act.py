@@ -28,6 +28,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_act
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_",)
+
 
 def hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, eps=1e-6):
     """Pure-PyTorch reference. Matches deepseek_v4_kernel.py:hc_split_sinkhorn.

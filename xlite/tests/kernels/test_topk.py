@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import topk as xlite_topk
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("topk_",)
+
 K = 2048
 MAX_SEQ_LEN = 131072
 

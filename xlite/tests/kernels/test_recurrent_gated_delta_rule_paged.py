@@ -15,6 +15,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import recurrent_gated_delta_rule_paged
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("recurrent_gated_delta_rule_paged_",)
+
 
 def _dtype_id(dtype):
     return str(dtype).removeprefix("torch.")

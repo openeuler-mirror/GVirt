@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import softmax
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("softmax_",)
+
 DTYPES = [torch.float16, torch.bfloat16]
 TOKENS = 1
 SHORT_SIZES = [3, 78, 1035, 10489, 13952]

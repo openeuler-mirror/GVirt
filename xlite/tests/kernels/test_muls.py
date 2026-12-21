@@ -20,6 +20,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import muls
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("muls_",)
+
 DTYPES = [torch.float16, torch.bfloat16]
 
 

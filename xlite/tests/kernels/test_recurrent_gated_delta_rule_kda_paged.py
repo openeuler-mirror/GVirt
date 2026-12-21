@@ -16,6 +16,11 @@ import torch_npu  # noqa: F401
 
 from xlite._C import recurrent_gated_delta_rule_kda_paged, recurrent_gated_delta_rule_kda_prefill_paged
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "recurrent_gated_delta_rule_kda_paged_",
+    "recurrent_gated_delta_rule_kda_prefill_paged_",
+)
+
 NORM_EPS = 1e-6
 
 

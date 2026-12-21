@@ -35,6 +35,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_post
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_post_",)
+
 HC_MULT = 4
 HC_EPS = 1e-6
 

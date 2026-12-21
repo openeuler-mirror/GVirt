@@ -23,6 +23,8 @@ import torch_npu  # noqa: F401
 from tests.kernels.distributed import hccl_context, run_ranks
 from xlite._C import Runtime, all_reduce, embed
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("allreduce_", "embed_kernel_")
+
 VOCAB_SIZE = 32000
 # 4112 (dim % 128 == 16) exercises the zero-template tail lanes.
 DIMS = (4096, 4112)

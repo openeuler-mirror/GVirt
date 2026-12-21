@@ -14,6 +14,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import add_bias
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("add_bias_",)
+
 REAL_M = 1024
 HIDDEN_SIZE = 7168
 dtype_list = [torch.float32, torch.float16, torch.bfloat16]

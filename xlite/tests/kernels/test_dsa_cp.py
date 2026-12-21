@@ -17,6 +17,15 @@ import torch_npu  # noqa: F401
 
 from xlite._C import dsa_cp_metadata, dsa_cp_reorder_wo, dsa_cp_write_kv_cache_by_slot, mla_v2
 
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "dsa_cp_metadata",
+    "dsa_cp_reorder_wo",
+    "dsa_cp_write_kv_cache_by_slot",
+    "einsum_mht_htd_mhd_",
+    "flash_mla_v2_",
+    "mla_v2_",
+)
+
 
 def tensor(values):
     return torch.tensor(values, dtype=torch.int32)

@@ -28,6 +28,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import split
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("split",)
+
 DTYPE_LIST = [torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int8]
 PACKETS_LIST = [1, 2, 4, 8]
 

@@ -21,6 +21,8 @@ import torch_npu  # noqa: F401
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import group_matmul
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("group_matmul_",)
+
 M = 20
 IN_DIM = 2048
 OUT_DIM = 512
