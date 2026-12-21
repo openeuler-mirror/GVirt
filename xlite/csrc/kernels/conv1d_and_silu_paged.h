@@ -15,8 +15,12 @@
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #if __NPU_ARCH__ == 3510
+// F32 lanes in one full VF repeat (one vector register window); shared by the
+// ConvSiluVF template and its call site below.
+constexpr uint32_t kSiluVFRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+
 // One silu(x) = x / (1 + e^-x) chain over T*kChanTile fp32 lanes as a Reg-base
-// Vector Function (dav_c310 only, issue #47 T4). The membase form pays one UB
+// Vector Function (dav_c310 only). The membase form pays one UB
 // read+write per chain op (Muls/Exp/Adds/Div) plus a PipeBarrier between the
 // RAW neighbors; the VF form loads the accumulator tile into a register once,
 // keeps every intermediate (negation, exp, 1+exp, the quotient) register
@@ -29,19 +33,18 @@
 // full-lane mask, which is the same lane set the membase repeat envelope
 // computed. Reg::Div is the same VDIV instruction the membase chain lowers
 // to, so per-lane numerics are unchanged (the dav_c310 vdiv input-dependent
-// error, issue #57, is shared bit-for-bit by both sides).
+// error is shared bit-for-bit by both sides).
 template <typename T>
 __simd_vf__ inline void ConvSiluVF(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, uint32_t count,
                                    uint16_t repeatTimes)
 {
-    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);  // 64 f32 lanes
     AscendC::Reg::RegTensor<T> srcReg;
     AscendC::Reg::RegTensor<T> dstReg;
     AscendC::Reg::MaskReg mask;
     AscendC::Reg::AddrReg addr;
     for (uint16_t i = 0; i < repeatTimes; ++i) {
-        addr = AscendC::Reg::CreateAddrReg<T>(i, fOneRepeatSize);
-        uint32_t remain = count - i * fOneRepeatSize;
+        addr = AscendC::Reg::CreateAddrReg<T>(i, kSiluVFRepeatSize);
+        uint32_t remain = count - i * kSiluVFRepeatSize;
         mask = AscendC::Reg::UpdateMask<T>(remain);
         AscendC::Reg::LoadAlign(srcReg, srcAddr, addr);
         AscendC::Reg::Muls(dstReg, srcReg, static_cast<T>(-1.0f), mask);
@@ -684,8 +687,7 @@ public:
                 // VF stores before the copy-out.
                 {
                     const uint32_t count = (uint32_t)T * kChanTile;
-                    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
-                    const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, fOneRepeatSize);
+                    const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, kSiluVFRepeatSize);
                     asc_vf_call<ConvSiluVF<float>>(pre_acc, pre_acc, count, repeatTimes);
                 }
                 // Drain the VF's vector stores: the non-float round-trip Cast

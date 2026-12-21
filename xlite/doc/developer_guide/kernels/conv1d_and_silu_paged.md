@@ -142,8 +142,7 @@ q/k/v 三流共享 interleaved page（prefill 与 decode 各自独立对拍同�
 ## dav_c310（A5）Reg-base VF 计算路径（issue #47 T4）
 
 3510（950PR/950DT）的 Vector Core 是 Regbase 架构：寄存器间运算不受"UB 每 cycle
-只读 2 个 VL"带宽约束、基础算术指令可双发（范式总览见
-`doc/developer_guide/reg_vector_compute.md`）。本内核在 dav_c310 上把 **prefill 入口
+只读 2 个 VL"带宽约束、基础算术指令可双发。本内核在 dav_c310 上把 **prefill 入口
 时间轴分块里的批式 SiLU 段**改写为一个 Reg-base Vector Function：
 
 - **`ConvSiluVF<float>`**（`csrc/kernels/conv1d_and_silu_paged.h`，关键字
