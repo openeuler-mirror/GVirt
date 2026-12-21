@@ -334,6 +334,10 @@ void XliteOpFusedQuantMatmulDequant(XRuntime &rt, XTensor &x, const XTensor &qua
                                     uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                                     uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                                     uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE);
+constexpr uint32_t DEQUANT_SWIGLU_QUANT_MAX_DIM = 8192;
+void XliteOpDequantSwiGLUQuant(XRuntime &rt, const XTensor &in, const XTensor &inScale,
+                               XTensor &out, XTensor &outScale, const XTensor &num,
+                               float swigluLimit);
 // Routed-expert W8A8 remainder: in is already-quantized INT8 (QuantDyn or the MoE
 // dispatch permutation-quant); dispatches between the fused (group_matmul + dequant)
 // MIX kernel and the serial 2-launch chain. expectedRows: host-side estimate of

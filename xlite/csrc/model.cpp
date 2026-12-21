@@ -2754,49 +2754,53 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
     uint64_t expectedRows = static_cast<uint64_t>(m) * _c.defDpSize * _c.nActExperts / _c.moeEpSize;
 
     // routed experts
+    const size_t routedRows = expertsSorted.shape[0];
+    // Keep the existing Cube + dequant fusion when its dispatch selects it.
+    const bool fuseSwiGLU =
+        !rt.disableMoeSwiGLUFusion && moeReDtype == INT8 && hiddenState.dtype == BF16 &&
+        intermediateSize <= DEQUANT_SWIGLU_QUANT_MAX_DIM && intermediateSize % UB_BLOCK_SIZE == 0 &&
+        (_moeREUpGateDeqScale[layer].ptr == nullptr ||
+         !FusedGroupMatmulDequantBeneficial(expectedRows, intermediateSize * 2, _c.hiddenSize));
     XTensor *h13Ptr;
+    XTensor *upScale = nullptr;
     if (moeReDtype == INT4) {
         // MSD W4A8: QuantDyn → Unpack → INT4 group_matmul → merge_dequant
-        XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                    hiddenState.dtype, DBG_LOC);
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2}, hiddenState.dtype, DBG_LOC);
         // NOTE: expertsSorted is released inside ForwardMoEMSD
         ForwardMoEMSD(rt, layer, expertsSorted, expertsCounts, num, start, end,
                       intermediateSize * 2, _moeREUpGate, _moeREUpGateDeqScale,
                       _moeREUpGateScaleBias, h13, moeREUpGate[layer][start].nz);
         h13Ptr = &h13;
     } else if (moeReDtype == INT8) {
-        // The op dispatches fused vs serial via its benefit function. The INT8 input has
-        // exactly two producers: hoisted (quantized during permutation, scale in
-        // *expertsScalePtr) or QuantDyn on BF16 expertsSorted.
-        if (quantHoisted) {
-            XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                        hiddenState.dtype, DBG_LOC);
-            XliteOpGroupMatmulDeQuant(
-                rt, expertsSorted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
-                start, end, moeREUpGate[layer][start].dtype, intermediateSize * 2, _c.hiddenSize,
-                h13, *expertsScalePtr, num, moeREUpGate[layer][start].nz, _c.expertsWeightTrans,
-                expectedRows);
+        // When dispatch hoists quantization, it already supplies INT8 and per-token scale.
+        XTensor *xQuanted = &expertsSorted;
+        XTensor *scale = expertsScalePtr;
+        if (!quantHoisted) {
+            xQuanted = &rt.GetTensor(expertsSorted.shape, INT8, DBG_LOC);
+            scale = &rt.GetTensor({routedRows}, FP32, DBG_LOC);
+            XliteOpQuantDyn(rt, expertsSorted, *scale, *xQuanted, num);
             rt.PutTensor(expertsSorted);
-            rt.PutTensor(*expertsScalePtr);
-            h13Ptr = &h13;
-        } else {
-            XTensor &xQuanted = rt.GetTensor(expertsSorted.shape, moeReDtype, DBG_LOC);
-            XTensor &scale = rt.GetTensor({expertsSorted.shape[0]}, FP32, DBG_LOC);
-            XliteOpQuantDyn(rt, expertsSorted, scale, xQuanted, num);
-            rt.PutTensor(expertsSorted);
-            XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                        hiddenState.dtype, DBG_LOC);
-            XliteOpGroupMatmulDeQuant(
-                rt, xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
-                start, end, moeREUpGate[layer][start].dtype, intermediateSize * 2, _c.hiddenSize,
-                h13, scale, num, moeREUpGate[layer][start].nz, _c.expertsWeightTrans, expectedRows);
-            rt.PutTensor(xQuanted);
-            rt.PutTensor(scale);
-            h13Ptr = &h13;
         }
+
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2},
+                                    fuseSwiGLU ? FP16 : hiddenState.dtype, DBG_LOC);
+        if (fuseSwiGLU) {
+            XliteOpGroupMatmul(rt, *xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer],
+                               expertsCounts, start, end, moeReDtype, intermediateSize * 2,
+                               _c.hiddenSize, h13, moeREUpGate[layer][start].nz,
+                               _c.expertsWeightTrans);
+            upScale = scale;
+        } else {
+            XliteOpGroupMatmulDeQuant(
+                rt, *xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
+                start, end, moeReDtype, intermediateSize * 2, _c.hiddenSize, h13, *scale, num,
+                moeREUpGate[layer][start].nz, _c.expertsWeightTrans, expectedRows);
+            rt.PutTensor(*scale);
+        }
+        rt.PutTensor(*xQuanted);
+        h13Ptr = &h13;
     } else {
-        XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                    hiddenState.dtype, DBG_LOC);
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2}, hiddenState.dtype, DBG_LOC);
         XliteOpGroupMatmul(rt, expertsSorted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer],
                            expertsCounts, start, end, moeREUpGate[layer][start].dtype,
                            intermediateSize * 2, _c.hiddenSize, h13, moeREUpGate[layer][start].nz,
@@ -2805,30 +2809,35 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         h13Ptr = &h13;
     }
 
-    XTensor &h2 =
-        rt.GetTensor({expertsSorted.shape[0], intermediateSize}, hiddenState.dtype, DBG_LOC);
-    XliteOpSiluAndMul(rt, *h13Ptr, h2, num, _c.swigluLimit);
-    rt.PutTensor(*h13Ptr);
+    XTensor *h2 = nullptr;
+    if (!fuseSwiGLU) {
+        h2 = &rt.GetTensor({routedRows, intermediateSize}, hiddenState.dtype, DBG_LOC);
+        XliteOpSiluAndMul(rt, *h13Ptr, *h2, num, _c.swigluLimit);
+        rt.PutTensor(*h13Ptr);
+    }
 
     XTensor *outPtr;
     if (moeReDtype == INT4) {
         // MSD W4A8: QuantDyn → Unpack → INT4 group_matmul → merge_dequant (w2/down)
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
         // NOTE: h2 is released inside ForwardMoEMSD
-        ForwardMoEMSD(rt, layer, h2, expertsCounts, num, start, end, _c.hiddenSize, _moeREDown,
+        ForwardMoEMSD(rt, layer, *h2, expertsCounts, num, start, end, _c.hiddenSize, _moeREDown,
                       _moeREDownDeqScale, _moeREDownScaleBias, out, moeREDown[layer][start].nz);
         outPtr = &out;
     } else if (moeReDtype == INT8) {
-        // quant(x) -> group_matmul(xQuanted * w2 * w2Scale) * perTokenScale -> out;
-        // h2 is always BF16 (fresh from SiluAndMul), never hoisted: QuantDyn
-        // first, then the benefit-dispatched group_matmul + dequant.
-        XTensor &xQuanted = rt.GetTensor(h2.shape, moeReDtype, DBG_LOC);
-        XTensor &scale = rt.GetTensor({h2.shape[0]}, FP32, DBG_LOC);
-        XliteOpQuantDyn(rt, h2, scale, xQuanted, num);
-        rt.PutTensor(h2);
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XTensor &xQuanted = rt.GetTensor({routedRows, intermediateSize}, INT8, DBG_LOC);
+        XTensor &scale = rt.GetTensor({routedRows}, FP32, DBG_LOC);
+        if (fuseSwiGLU) {
+            XliteOpDequantSwiGLUQuant(rt, *h13Ptr, *upScale, xQuanted, scale, num, _c.swigluLimit);
+            rt.PutTensor(*h13Ptr);
+            rt.PutTensor(*upScale);
+        } else {
+            XliteOpQuantDyn(rt, *h2, scale, xQuanted, num);
+            rt.PutTensor(*h2);
+        }
+
+        // group_matmul(xQuanted * w2 * w2Scale) * perTokenScale -> out
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
         XliteOpGroupMatmulDeQuant(rt, xQuanted, _moeREDown[layer], _moeREDownDeqScale[layer],
                                   expertsCounts, start, end, moeREDown[layer][start].dtype,
                                   _c.hiddenSize, intermediateSize, out, scale, num,
@@ -2837,13 +2846,12 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         rt.PutTensor(scale);
         outPtr = &out;
     } else {
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
-        XliteOpGroupMatmul(rt, h2, _moeREDown[layer], _moeREDownDeqScale[layer], expertsCounts,
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XliteOpGroupMatmul(rt, *h2, _moeREDown[layer], _moeREDownDeqScale[layer], expertsCounts,
                            start, end, moeREDown[layer][start].dtype, _c.hiddenSize,
                            intermediateSize, out, moeREDown[layer][start].nz,
                            _c.expertsWeightTrans);
-        rt.PutTensor(h2);
+        rt.PutTensor(*h2);
         outPtr = &out;
     }
 

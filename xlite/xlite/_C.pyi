@@ -3818,6 +3818,22 @@ def fused_group_matmul_dequant(
     """
     ...
 
+def dequant_swiglu_quant(
+    rt: Runtime,
+    in_: torch.Tensor,
+    in_scale: torch.Tensor,
+    out: torch.Tensor,
+    out_scale: torch.Tensor,
+    num: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> None:
+    """Fuse FP16 per-token dequantization, BF16 SwiGLU and dynamic INT8 quantization.
+
+    Pass contiguous ND tensors on the runtime NPU. The row count is clamped
+    to the input capacity and zero. An empty INT32 num selects all rows.
+    """
+    ...
+
 def dequant(rt: Runtime, in_: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, has_scale: bool) -> None:
     """Dequantize tensor values into output precision.
 
