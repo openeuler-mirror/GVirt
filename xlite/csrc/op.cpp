@@ -4200,8 +4200,8 @@ void XliteOpHcPreFused(XRuntime &rt, XTensor &x, const XTensor &hcFn, const XTen
     uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
     uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
     uint32_t aicLaunch;
-    PickMatmulTiling(rt.aicNum, m, mixHc, hcDim, XDtypeBit(hcFn.dtype), false, false, m0, n0, k0,
-                     aicLaunch);
+    PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, mixHc,
+                     hcDim, XDtypeBit(hcFn.dtype), false, false, m0, n0, k0, aicLaunch);
     // m > 32 keeps PickMatmulTiling's tiling verbatim (bitwise vs the chain: same
     // k0 -> same L0C accumulation order); the m <= 32 path below overrides m0/n0 and
     // split-K re-associates the k-sum (tolerance vs bitwise, see the UT). The launch
