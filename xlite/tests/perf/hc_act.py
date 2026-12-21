@@ -156,13 +156,10 @@ def build_case(num_tokens, hidden, mode):
         mixes = (torch.randn(num_tokens, MIX_HC, dtype=torch.float32) * 20.0).npu()
         hc_scale = torch.randn(3, dtype=torch.float32).npu()
         hc_base = torch.randn(MIX_HC, dtype=torch.float32).npu()
-    post = torch.empty(num_tokens, HC_MULT, dtype=torch.float32).npu() if mode != "head" else None
-    comb = torch.empty(num_tokens, HC_MULT * HC_MULT, dtype=torch.float32).npu() if mode != "head" else None
-    # post/comb must be real tensors in head mode too (pybind signature), the
-    # kernel skips them.
-    if mode == "head":
-        post = torch.empty(num_tokens, HC_MULT, dtype=torch.float32).npu()
-        comb = torch.empty(num_tokens, HC_MULT * HC_MULT, dtype=torch.float32).npu()
+    # post/comb must be real tensors in every mode (pybind signature); the
+    # kernel skips them in head mode.
+    post = torch.empty(num_tokens, HC_MULT, dtype=torch.float32).npu()
+    comb = torch.empty(num_tokens, HC_MULT * HC_MULT, dtype=torch.float32).npu()
     x_resid = (torch.randn(num_tokens, HC_MULT, hidden, dtype=torch.bfloat16) * 10.0).npu()
     y_out = torch.empty(num_tokens, hidden, dtype=torch.bfloat16).npu()
 

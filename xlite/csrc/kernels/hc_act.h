@@ -489,10 +489,12 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
 
 #if __NPU_ARCH__ == 3510
         if (preSum) {
-            // Zero the merge accumulator at the membase position: the per-h residual
-            // convert stays next to its Axpy in the merge loop below (xFp32 holds one
-            // h row only). The pin feeds the Level-0 Duplicate; the VF chain carries
-            // its own MaskReg predicates.
+            // Zero the merge accumulator; the per-h residual convert runs next
+            // to its Axpy in the merge loop below (xFp32 stages one h row
+            // only). The pin feeds the isSetMask=false Duplicate: the VF never
+            // programs the Level-0 mask register (it carries its own MaskReg
+            // predicates), so in non-head mode the register still holds the
+            // previous iteration's sinkhorn col-normalize lane mask.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             Duplicate<float, false>(UbView(yCalc, yCalcElems), 0.0f, fullMask, (uint8_t)vecRep,
                                     (uint16_t)1, (uint8_t)8);
