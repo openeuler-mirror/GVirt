@@ -1059,11 +1059,12 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // violations into degradation, not throws.
     bool fusedTopkOk = !c8 && GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
                                                        _c.ropeHeadDim, _c.blockSizes[0]);
-    // Fused-route economics for large prefill (auto_tuner): the cost model and
-    // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
-    // (GatherMlaLargePrefillFusedPays; per-part ratio from rt.socName, read in XRuntime::Init).
-    const bool fusedPays = GatherMlaLargePrefillFusedPays(rt.socName, rt._maxQueryLen,
-                                                          rt._maxCachedLen, topkWidth, nLocalHeads);
+    // Fused-route economics for large prefill: the verdict is computed per step in
+    // XRuntime::PrepareAttn (per-entry walk inputs via GatherMlaLargePrefillWalkMax +
+    // the part/context split ratio -- see GatherMlaLargePrefillFusedPays), read
+    // straight from the runtime field. The gate below never consults it for steps
+    // without per-layer topk rows.
+    const bool fusedPays = rt._fusedPays;
     // Route DSA to dense only when it pays: dense regresses below ~280 tokens/seq, so
     // short-prompt+large-batch and in-tile chunked prefill stay paged; kvCapacity > tile is
     // the long-seq fallback (large prefill rides the fused-eligibility fold above). Decode and

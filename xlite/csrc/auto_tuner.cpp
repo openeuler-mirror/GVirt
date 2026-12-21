@@ -343,7 +343,7 @@ bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k)
     return m >= 4096 && k >= 1024 && n >= 2048;
 }
 
-uint32_t GatherMlaFusedWalkEquiv(const std::string &socName)
+uint32_t GatherMlaFusedWalkEquiv(const std::string &socName, bool mixedStep)
 {
     // Classifier input is XRuntime's socName member (aclrtGetSocName() read
     // once in XRuntime::Init -- no per-op query). A single reduced-bandwidth
@@ -351,27 +351,75 @@ uint32_t GatherMlaFusedWalkEquiv(const std::string &socName)
     // measured daily-regression host). Everything else -- the full-bandwidth
     // 93xx generation, 910B3 (same 20 cores but 1.6T), 1.8T 910Bx-class
     // parts, an empty or unknown name -- keeps the default ratio.
+    // 910B4 splits by step composition: pure large-prefill steps keep the
+    // offline anchor (78, fused chunk-3 won 1.57x in the offline 32k prefill);
+    // mixed decode+chunk steps use the mixed ratio (200) -- at the same walk
+    // the fused route also serves the co-batched decode entries and measured
+    // slower than flash across the chunk-3/4 band (26.12.18 box A/B). Rationale
+    // and anchors at the WALK_EQUIV macros in auto_tuner.h.
     if (socName == "Ascend910B4") {
-        return XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4;
+        return mixedStep ? XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4_MIXED
+                         : XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4;
     }
     return XLITE_GATHER_MLA_FUSED_WALK_EQUIV;
 }
 
-bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQueryLen,
-                                    uint32_t maxCachedLen, uint32_t topkWidth, uint32_t nLocalHeads)
+std::pair<uint32_t, uint32_t> GatherMlaLargePrefillWalkMax(const std::vector<uint32_t> &lens,
+                                                           const std::vector<uint32_t> &cachedLens,
+                                                           uint32_t batch,
+                                                           uint32_t smallPrefillThreshold)
+{
+    // The walk the fused-vs-flash economics actually hinge on is each large-prefill
+    // entry's own cached + q/2 (see the rationale at the auto_tuner.h declaration).
+    // The batch maxima cannot stand in for it: in a mixed step a decoder's cached
+    // (largest in the batch) pairs with a chunker's query (also largest, different
+    // sequence) and the fictional walk over-fuses. Walks are compared in uint64:
+    // cached + q/2 fits uint32 on the supported maxModelLen range, but the sum is
+    // compared against L* arithmetic done in the same width there.
+    uint32_t walkQuery = 0;
+    uint32_t walkCached = 0;
+    uint64_t maxWalk = 0;
+    for (uint32_t i = 0; i < batch; i++) {
+        if (i >= lens.size() || i >= cachedLens.size()) {
+            break;
+        }
+        const uint32_t q = lens[i];
+        if (q <= smallPrefillThreshold) {
+            continue;
+        }
+        const uint64_t walk = static_cast<uint64_t>(cachedLens[i]) + static_cast<uint64_t>(q) / 2;
+        if (walk > maxWalk) {
+            maxWalk = walk;
+            walkQuery = q;
+            walkCached = cachedLens[i];
+        }
+    }
+    return {walkQuery, walkCached};
+}
+
+bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t walkQuery,
+                                    uint32_t walkCached, uint32_t topkWidth, uint32_t nLocalHeads,
+                                    bool mixedStep)
 {
     // Fused pays iff the effective walk c+q/2 clears L* = WALK_EQUIV*topk/nHeads
-    // (derivation and per-part calibration at the WALK_EQUIV macros in auto_tuner.h).
+    // (derivation and per-part calibration at the WALK_EQUIV macros in auto_tuner.h;
+    // the walk inputs are per-entry -- see GatherMlaLargePrefillWalkMax).
     // At the GLM calibration point (T=2048/H=8): default L*=10240 — 8k/16k single-step
-    // stays flash, 32k+ single-step and chunk-2+ go fused; 910B4 L*=19968 — 8k/16k/32k
-    // single-step stays flash, 49k+ single-step and chunk-3+ go fused.
+    // stays flash, 32k+ single-step and chunk-2+ go fused. 910B4 splits by step
+    // composition: pure large-prefill steps L*=19968 — 8k/16k/32k single-step
+    // flash (the offline -29% shape stays excluded), chunk-3+ fused (the offline
+    // 32k prefill anchor: fused chunk-3 won 1.57x); mixed decode+chunk steps
+    // L*=51200 — 8k/16k/32k flash
+    // throughout (the fused route also serves the co-batched decode entries and
+    // measured slower than flash across the chunk-3/4 band), chunk-7 (walk ≥ 53248)
+    // and beyond fused.
     // nLocalHeads == 0 (nHeads == 0 with defTpSize > 0) would SIGFPE the host below; fail
     // safe to the flash baseline — ForwardAttnMLACommonV2's divisibility check passes
     // 0 % defTpSize == 0, so a 0-head config can reach this predicate.
     if (nLocalHeads == 0) {
         return false;
     }
-    uint32_t walkEquiv = GatherMlaFusedWalkEquiv(socName);
-    return static_cast<uint64_t>(maxCachedLen) + static_cast<uint64_t>(maxQueryLen) / 2 >
+    uint32_t walkEquiv = GatherMlaFusedWalkEquiv(socName, mixedStep);
+    return static_cast<uint64_t>(walkCached) + static_cast<uint64_t>(walkQuery) / 2 >
            static_cast<uint64_t>(walkEquiv) * topkWidth / nLocalHeads;
 }

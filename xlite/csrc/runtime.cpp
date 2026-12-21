@@ -1076,6 +1076,42 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     _linearDecodeStep = allCached && !anyMultiToken && batch > 0;
     _cachedLensHost = cachedLens;
 
+    // Large-prefill fused-vs-flash verdict for the family gate (ForwardAttnMLAV2
+    // reads _fusedPays). The walk inputs are per-entry (GatherMlaLargePrefillWalkMax):
+    // the batch maxima would pair a decoder's cached with a chunker's query in mixed
+    // decode+chunk steps and over-fuse chunks whose real walk is tiny. mixedStep: a
+    // decode entry (q <= SMALL_PREFILL, cached > 0) co-batched with a chunk changes
+    // the fused-route economics -- the step serves the decode entries too, and the
+    // on-line A/B measured the fused route slower than flash across the chunk-3/4
+    // walk band; mixed steps use the part's mixed ratio (910B4: 200) while pure
+    // large-prefill steps keep the offline anchor (910B4: 78). topkWidth mirrors
+    // ForwardAttnMLAV2's consumed value (_dsaTopkWidth, a model-level constant set
+    // during pool shaping); the verdict is only consulted when the per-layer topk
+    // rows exist, so models without an indexer (indexTopK == 0) never read it.
+    // nLocalHeads = nHeads / tpSize: the runtime's TP is the model's defTpSize (the
+    // caller passes _c.nHeads and builds this runtime with _c.defTpSize).
+    _fusedPays = false;
+    if (indexTopK > 0) {
+        bool mixedStep = false;
+        for (uint32_t i = 0; i < batch; i++) {
+            if (lens[i] <= XLITE_SMALL_PREFILL_THRESHOLD && cachedLens[i] > 0) {
+                mixedStep = true;
+                break;
+            }
+        }
+        const auto [walkQuery, walkCached] =
+            GatherMlaLargePrefillWalkMax(lens, cachedLens, batch, XLITE_SMALL_PREFILL_THRESHOLD);
+        _fusedPays = GatherMlaLargePrefillFusedPays(socName, walkQuery, walkCached, _dsaTopkWidth,
+                                                    nHeads / _tpSize, mixedStep);
+#ifdef XLITE_DEBUG_ON
+        if (walkQuery > 0) {
+            XDebugStream s(_rankId, "PrepareAttn");
+            s << "large-prefill verdict: mixedStep=" << mixedStep << " walkQuery=" << walkQuery
+              << " walkCached=" << walkCached << " fusedPays=" << _fusedPays;
+        }
+#endif
+    }
+
     if (batchedTokens == 0 || batchedTokens > maxBatchedTokens) {
         throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +
                                  ": invalid attnMeta batched tokens(" +

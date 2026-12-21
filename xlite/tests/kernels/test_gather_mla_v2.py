@@ -38,6 +38,7 @@ import torch_npu  # noqa: F401  # torch.npu backend
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import (
     gather_mla_fused_pays,
+    gather_mla_large_prefill_walk_max,
     gather_mla_v2,
     gather_mla_v2_fused_eligible,
     mla_v2,
@@ -677,18 +678,19 @@ class TestGatherMlaFusedPaysPinning:
     """Pin the large-prefill cost-model flip points (host predicate, no NPU work).
 
     The cost model (GatherMlaLargePrefillFusedPays) gates the fused routing via the
-    part-specific WALK_EQUIV (soc_name: only 910B4 = 78, everything else = 40; the 910B4
-    flip is spot-checked in test_part_flip). These cases pin the calibrated boundary --
-    L* = 10240 at the GLM calibration point (topk 2048 / 8 local heads) -- so any change
-    to the model shows up here instead of as a serving regression. Derivation and the
-    full calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
+    part-specific WALK_EQUIV (soc_name: only 910B4 splits by step composition --
+    pure large-prefill steps = 78, mixed decode+chunk steps = 200; every other part
+    = 40 for both). These cases pin the calibrated boundaries -- L* = 10240 at the
+    GLM calibration point (topk 2048 / 8 local heads) -- so any change to the model
+    shows up here instead of as a serving regression. Derivation and the full
+    calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
     """
 
     # GLM per-card geometry, default part: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
     TOPK, HEADS = 2048, 8
 
-    def pay(self, q, c, topk=TOPK, heads=HEADS, soc="Ascend910_9382"):
-        return gather_mla_fused_pays(soc, q, c, topk, heads)
+    def pay(self, q, c, topk=TOPK, heads=HEADS, soc="Ascend910_9382", mixed=False):
+        return gather_mla_fused_pays(soc, q, c, topk, heads, mixed)
 
     def test_boundary_strict_inequality(self):
         # walk = c + q//2 must EXCEED L* (strict >): equality stays flash.
@@ -717,31 +719,110 @@ class TestGatherMlaFusedPaysPinning:
         assert self.pay(q=8192, c=2048, heads=16)  # L* = 5120 < walk 6144
 
     def test_part_flip(self):
-        # 910B4 ("Ascend910B4", the ~0.8T part) resolves to WALK_EQUIV = 78
-        # (L* = 19968): 32k single-step stays flash (the daily -29% shape
-        # excluded), 49k+ is fused; chunk-2 stays flash, chunk-3 is fused.
-        assert not self.pay(q=32768, c=0, soc="Ascend910B4")
-        assert self.pay(q=49152, c=0, soc="Ascend910B4")
-        assert not self.pay(q=8192, c=8192, soc="Ascend910B4")
-        assert self.pay(q=8192, c=16384, soc="Ascend910B4")
+        # 910B4 ("Ascend910B4", the ~0.8T part) splits by step composition.
+        # PURE large-prefill steps resolve to WALK_EQUIV = 78 (L* = 19968): the
+        # offline 32k prefill anchor (fused chunk-3 won 1.57x there) -- 8k/16k/32k
+        # single-step flash (the -29% shape stays excluded), chunk-3+ fused.
+        assert not self.pay(q=16384, c=0, soc="Ascend910B4")
+        assert not self.pay(q=32768, c=0, soc="Ascend910B4")  # walk 16384 < L* (the daily -29% shape stays excluded)
+        assert not self.pay(q=8192, c=8192, soc="Ascend910B4")  # walk 12288 < L*
+        assert self.pay(q=8192, c=16384, soc="Ascend910B4")  # walk 20480 > L*
+        # MIXED decode+chunk steps resolve to WALK_EQUIV = 200 (L* = 51200,
+        # recalibrated 26.12.18 on per-entry walks): the fused route also serves
+        # the co-batched decode entries and measured slower than flash across the
+        # chunk-3/4 band (walks 20480/28672), while the 60k chunk-7 design win
+        # (walk 53248) stays fused.
+        assert not self.pay(q=32768, c=0, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=49152, c=0, soc="Ascend910B4", mixed=True)  # walk 24576 < L*
+        assert not self.pay(q=8192, c=8192, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=8192, c=16384, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=8192, c=24576, soc="Ascend910B4", mixed=True)  # walk 28672 < L*
+        assert self.pay(q=8192, c=49152, soc="Ascend910B4", mixed=True)  # walk 53248 > L*
         # Every other part -- 910B3 (same 20 cores, 1.6T), the 93xx
-        # generation, an unknown name -- keeps the default 40.
+        # generation, an unknown name -- keeps the default 40 for both contexts.
         assert self.pay(q=32768, c=0, soc="Ascend910B3")
         assert self.pay(q=32768, c=0, soc="Ascend910_9382")
         assert self.pay(q=32768, c=0, soc="")
+        assert self.pay(q=32768, c=0, soc="Ascend910B3", mixed=True)
+        assert self.pay(q=32768, c=0, soc="Ascend910_9382", mixed=True)
+        assert self.pay(q=32768, c=0, soc="", mixed=True)
 
     def test_910b4_boundary_strict_inequality(self):
-        # The 910B4 mirror of test_boundary_strict_inequality: L*(910B4) =
-        # 78 * 2048 / 8 = 19968 must be EXACT, so equality stays flash and
-        # +1 flips -- any W in [64, 80) other than 78 fails one of these.
+        # The 910B4 mirrors of test_boundary_strict_inequality: both L* values
+        # must be EXACT -- pure 78 * 2048 / 8 = 19968 and mixed 200 * 2048 / 8
+        # = 51200 -- so equality stays flash and +1 flips; any W other than
+        # 78/200 fails one of these.
         assert not self.pay(q=32768, c=3584, soc="Ascend910B4")  # 16384+3584 = 19968 == L*
         assert self.pay(q=32768, c=3585, soc="Ascend910B4")  # 19969 > L*
         assert not self.pay(q=32768, c=3583, soc="Ascend910B4")  # 19967 < L*
+        assert not self.pay(q=8192, c=47104, soc="Ascend910B4", mixed=True)  # +4096 = 51200
+        assert self.pay(q=8192, c=47105, soc="Ascend910B4", mixed=True)  # 51201 > L*
+        assert not self.pay(q=8192, c=47103, soc="Ascend910B4", mixed=True)  # 51199 < L*
 
     def test_invalid_head_config_fails_safe(self):
         # nLocalHeads == 0 (defTpSize > nHeads / non-divisible TP) must not
         # SIGFPE the host; it fails safe to the flash baseline.
         assert not self.pay(q=32768, c=49152, heads=0)
+
+
+class TestGatherMlaLargePrefillWalkMaxPinning:
+    """Pin the per-entry walk aggregation (host probe, no NPU work).
+
+    The large-prefill cost model consumes the PER-ENTRY walk argmax, not the
+    batch maxima: in mixed decode+chunk steps the old batch-maxima pairing
+    (a decoder's cached + a chunker's query) forms a fictional walk that
+    over-fused chunks whose real walk is tiny -- the 16k/32k regression root
+    cause (26.12.18). These pins hold the aggregation contract: decode rows
+    (q <= 6) are excluded, the argmax large-prefill entry wins, single-entry
+    pure prefill steps match the old batch maxima exactly, and pure-decode
+    steps return (0, 0) (the family gate's small branch decides without the
+    cost model). The mixed/pure WALK_EQUIV split itself is pinned in
+    TestGatherMlaFusedPaysPinning above via mixed=True/False.
+    """
+
+    def walk(self, lens, cached, threshold=6):
+        # explicit device="cpu": torch_npu's import retargets the default device,
+        # and this probe is a pure host predicate (see the pyi docstring).
+        out = gather_mla_large_prefill_walk_max(
+            torch.tensor(lens, dtype=torch.int64, device="cpu"),
+            torch.tensor(cached, dtype=torch.int64, device="cpu"),
+            len(lens),
+            threshold,
+        )
+        return int(out[0]), int(out[1])
+
+    def test_decode_entry_excluded(self):
+        # The 26.12.18 diag2 mixed step: the q=1 decode entry's cached (16469)
+        # must not leak into the walk -- the chunk's own geometry decides.
+        assert self.walk([1, 1411, 6780], [16469, 0, 8107]) == (6780, 8107)
+
+    def test_mtp_entry_counts_as_large_prefill_today(self):
+        # q=85 MTP entries pass the q > 6 filter, so their walk participates.
+        # Known residual: harmless while cached + q/2 stays below L*; if a
+        # long-context MTP entry ever over-fuses a low-walk chunk, the planned
+        # extension excludes decode-style entries by a cached/q ratio test.
+        assert self.walk([85, 8107], [16384, 0]) == (85, 16384)
+
+    def test_single_entry_pure_prefill(self):
+        # Single geometry: per-entry == the old batch maxima (offline parity).
+        assert self.walk([32768], [0]) == (32768, 0)
+        assert self.walk([8192], [16384]) == (8192, 16384)
+
+    def test_multi_entry_takes_argmax(self):
+        # Two chunks: the larger walk (cached + q/2) wins, not the first entry.
+        assert self.walk([6780, 1411], [8107, 0]) == (6780, 8107)
+
+    def test_no_large_entry_returns_zero(self):
+        # Pure decode step: no large-prefill entry -> (0, 0); the family gate's
+        # small branch decides without consulting the cost model.
+        assert self.walk([1, 1], [5000, 6000]) == (0, 0)
+
+    def test_threshold_respected(self):
+        # small_prefill_threshold flips inclusion: q=50 counts as large at the
+        # production threshold (6) but is skipped at 100, demoting the argmax
+        # to the remaining chunk.
+        assert self.walk([50, 8107], [20000, 0]) == (50, 20000)
+        assert self.walk([50, 8107], [20000, 0], threshold=100) == (8107, 0)
 
 
 class TestGatherMlaV2FusedEligiblePinning:

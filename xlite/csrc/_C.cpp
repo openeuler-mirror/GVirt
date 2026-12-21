@@ -4476,6 +4476,35 @@ struct CoreAssignerHolder : torch::CustomClassHolder {
     }
 };
 
+// Host probe adapter for the per-entry walk aggregation (GatherMlaLargePrefillWalkMax):
+// exposes the mixed-step routing fix to the pinning tests. lens/cached_lens are 1-D
+// CPU int64 tensors (one slot per batch entry); returns a 1-D int64 tensor
+// [walk_query, walk_cached] -- (0, 0) when the step has no large-prefill entry.
+static at::Tensor GatherMlaLargePrefillWalkMaxBind(const at::Tensor &lens,
+                                                   const at::Tensor &cachedLens, int64_t batch,
+                                                   int64_t smallPrefillThreshold)
+{
+    TORCH_CHECK(lens.is_cpu() && cachedLens.is_cpu(), "lens/cached_lens must be CPU tensors");
+    TORCH_CHECK(lens.scalar_type() == at::kLong && cachedLens.scalar_type() == at::kLong,
+                "lens/cached_lens must be int64");
+    TORCH_CHECK(batch >= 0 && lens.numel() >= batch && cachedLens.numel() >= batch,
+                "lens/cached_lens shorter than batch");
+    std::vector<uint32_t> lensV, cachedV;
+    lensV.reserve(batch);
+    cachedV.reserve(batch);
+    for (int64_t i = 0; i < batch; i++) {
+        lensV.push_back(static_cast<uint32_t>(lens[i].item<int64_t>()));
+        cachedV.push_back(static_cast<uint32_t>(cachedLens[i].item<int64_t>()));
+    }
+    const auto [walkQuery, walkCached] = GatherMlaLargePrefillWalkMax(
+        lensV, cachedV, static_cast<uint32_t>(batch), static_cast<uint32_t>(smallPrefillThreshold));
+    auto out = at::empty({2}, lens.options());
+    auto outAcc = out.accessor<int64_t, 1>();
+    outAcc[0] = static_cast<int64_t>(walkQuery);
+    outAcc[1] = static_cast<int64_t>(walkCached);
+    return out;
+}
+
 // ===========================================================================
 // Op call bridge: call_op<&Fn> adapts dispatcher-level types (RuntimeHolder,
 // int64_t, double) to the ops' types via OpWrap; opreg adapters and the
@@ -5714,8 +5743,12 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("query_lens"), torch::arg("cached_lens"), torch::arg("block_tables"),
               torch::arg("topk_indices"), torch::arg("scale")})
         .def("gather_mla_fused_pays", op<&GatherMlaLargePrefillFusedPays>,
-             {torch::arg("soc_name"), torch::arg("max_query_len"), torch::arg("max_cached_len"),
-              torch::arg("topk_width"), torch::arg("n_local_heads")})
+             {torch::arg("soc_name"), torch::arg("walk_query"), torch::arg("walk_cached"),
+              torch::arg("topk_width"), torch::arg("n_local_heads"),
+              torch::arg("mixed_step") = false})
+        .def("gather_mla_large_prefill_walk_max", op<&GatherMlaLargePrefillWalkMaxBind>,
+             {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("batch"),
+              torch::arg("small_prefill_threshold")})
         .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
              {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
               torch::arg("rope_head_dim"), torch::arg("block_size")})
