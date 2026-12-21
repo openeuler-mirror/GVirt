@@ -172,4 +172,4 @@ dtype 记法（宏 `FUSION_OPERATOR_MATMUL_DEQUANT_PIPELINE_FUNC_DEFINE` 固定�
 - **AIV UB 由 `DEQUANT_N_TILE=12288` 恰好填满**（100%）：两套 in/tmp/out 乒乓共 8B/元素×2×12288=192KB，UB 是 AIV 侧唯一也是最紧的级，n 维按 12288 元素列块循环、不随 n 扩张；
 - AIC 侧默认分块恰好同时顶满 L1、L0B 与 L0C CO1（同 [matmul.md](matmul.md)），L0A 半满——AIC 与 AIV 两级容量各自独立预算，跨核流水不产生挤占；
 - **融合零新增缓冲**：编排层只加 `CrossCoreSetFlag/WaitFlag`（占 ffts flagId 8/9 编号空间，不占存储），两侧布局与独立 matmul/dequant 完全一致；
-- `n0 ≤ 256` 钳制与 bias/deqScale 专用区（C2 Bias Table——数据块 `C2_DATABLOCK`：2201 64B / 3510 32B，见 [matmul.md](matmul.md) 的 bias staging 说明；C2PIPE2GM fixpipe buffer 2KB，均在 CO1 之外）同 [matmul.md](matmul.md)，是 host 分块的容量来源。
+- `n0` 钳制（2201 256；3510 host 钳 512）与 bias/deqScale 专用区（C2 Bias Table——数据块 `C2_DATABLOCK`：2201 64B / 3510 32B，见 [matmul.md](matmul.md) 的 bias staging 说明；C2PIPE2GM fixpipe buffer 2201 2KB / 3510 deq 钳 512 列，均在 CO1 之外）同 [matmul.md](matmul.md)，是 host 分块的容量来源。
