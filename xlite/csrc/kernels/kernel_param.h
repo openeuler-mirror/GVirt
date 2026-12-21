@@ -30,6 +30,9 @@ struct XcclParam {
 };
 
 // norm
+#define RMS_NORM_SIGMOID_GATE_TILE_ROWS 32
+#define RMS_NORM_SIGMOID_GATE_MAX_HEAD_DIM 256
+
 enum class NormKind {
     Rms,
     Layer,
