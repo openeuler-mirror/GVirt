@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-对融合 QKV 张量中的 Q 和 K 做 NeoX 风格的旋转位置编码(RoPE),对 Q 追加 `1/sqrt(headDim)` 缩放,并将旋转后的 K 以及未旋转的 V 按 `slot_mapping` 写入 paged KV cache;同时把旋转后的 K、缩放旋转后的 Q 原地写回 QKV 张量。支持多模态 MroPE(文本/高/宽三路位置)与标准单路 RoPE 两种模式。该算子由小艺团队贡献,参考论文《XY-Serve: End-to-End Versatile Production Serving for Dynamic LLM Workloads》[ASPLOS 2026]([csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 文件头注释,关键字 `XY-Serve`)。
+对融合 QKV 张量中的 Q 和 K 做 NeoX 风格的旋转位置编码(RoPE),对 Q 追加 `1/sqrt(headDim)` 缩放,并将旋转后的 K 以及未旋转的 V 按 `slot_mapping` 写入 paged KV cache;同时把旋转后的 K、缩放旋转后的 Q 原地写回 QKV 张量。支持多模态 MroPE(文本/高/宽三路位置)与标准单路 RoPE 两种模式。该算子由小艺团队贡献,参考论文《XY-Serve: End-to-End Versatile Production Serving for Dynamic LLM Workloads》[ASPLOS 2026](https://arxiv.org/abs/2412.18106),见 [csrc/kernels/rope_and_cache.h](../../../csrc/kernels/rope_and_cache.h) 文件头注释,关键字 `XY-Serve`。
 
 数学语义(NeoX 半旋转,`half = rotDim / 2`):
 
