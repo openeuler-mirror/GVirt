@@ -4135,6 +4135,39 @@ void HcPre(XRuntime &rt, at::Tensor &xResid, at::Tensor &pre, at::Tensor &output
     rt.Synchronize();
 }
 
+void HcPreFused(XRuntime &rt, at::Tensor &x, at::Tensor &hcFn, at::Tensor &hcScale,
+                at::Tensor &hcBase, at::Tensor &post, at::Tensor &comb, at::Tensor &output,
+                uint32_t hcMult, float normEps, float hcEps, uint32_t sinkhornIters,
+                uint32_t mergeMode, const std::optional<at::Tensor> &pre,
+                const std::optional<at::Tensor> &preMix)
+{
+    XTensor _x, _hcFn, _hcScale, _hcBase, _post, _comb, _output, _pre, _preMix;
+    InitXTensor(_x, x, DBG_LOC);
+    InitXTensor(_hcFn, hcFn, DBG_LOC);
+    InitXTensor(_hcScale, hcScale, DBG_LOC);
+    InitXTensor(_hcBase, hcBase, DBG_LOC);
+    // post/comb/output are only bound when given: head mode ignores post/comb and
+    // mergeMode 0 ignores output (the op validates emptiness itself).
+    if (TensorUsable(post)) {
+        InitXTensor(_post, post, DBG_LOC);
+    }
+    if (TensorUsable(comb)) {
+        InitXTensor(_comb, comb, DBG_LOC);
+    }
+    if (TensorUsable(output)) {
+        InitXTensor(_output, output, DBG_LOC);
+    }
+    if (pre.has_value()) {
+        InitXTensor(_pre, pre.value(), DBG_LOC);
+    }
+    if (preMix.has_value()) {
+        InitXTensor(_preMix, preMix.value(), DBG_LOC);
+    }
+    XliteOpHcPreFused(rt, _x, _hcFn, _hcScale, _hcBase, _post, _comb, _output, hcMult, normEps,
+                      hcEps, sinkhornIters, mergeMode, pre.has_value() ? &_pre : nullptr, _preMix);
+    rt.Synchronize();
+}
+
 void EngramGate(XRuntime &rt, at::Tensor &hidden, at::Tensor &kv, at::Tensor &qWeight,
                 at::Tensor &kWeight, at::Tensor &mask, at::Tensor &out, uint32_t hcMult,
                 uint32_t dim, double eps, std::optional<at::Tensor> hiddenResidual)
@@ -6000,6 +6033,12 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("hc_pre", op<&HcPre>,
              {torch::arg("rt"), torch::arg("x_resid"), torch::arg("pre"), torch::arg("output"),
               torch::arg("m"), torch::arg("hc_mult"), torch::arg("hidden")})
+        .def("hc_pre_fused", op<&HcPreFused>,
+             {torch::arg("rt"), torch::arg("x"), torch::arg("hc_fn"), torch::arg("hc_scale"),
+              torch::arg("hc_base"), torch::arg("post"), torch::arg("comb"), torch::arg("output"),
+              torch::arg("hc_mult"), torch::arg("norm_eps"), torch::arg("hc_eps"),
+              torch::arg("sinkhorn_iters"), torch::arg("merge_mode"),
+              torch::arg("pre") = torch::arg::none(), torch::arg("pre_mix") = torch::arg::none()})
         .def("silu_gate_mul", op<&SiluGateMul>,
              {torch::arg("rt"), torch::arg("normed"), torch::arg("gate"), torch::arg("out")})
         .def("recurrent_gated_delta_rule_prefill_paged", op<&RecurrentGatedDeltaRulePrefillPaged>,

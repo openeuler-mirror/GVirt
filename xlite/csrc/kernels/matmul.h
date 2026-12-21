@@ -151,10 +151,14 @@ public:
 
     // Bind GM addresses + shape for one GEMM batch and return the number of
     // (m0 x n0) output tiles to dispatch.  Call between the (once) Init and
-    // the per-tile RunTileByIdx calls.
+    // the per-tile RunTileByIdx calls.  xSrcDValue/bSrcDValue override the A/B
+    // GM row pitches (split-K slices read a column range of a [., k]-major
+    // matrix: base pointer + kOffset, pitch = the parent k); -1 keeps the k
+    // pitch.  zDstDValue overrides the C row pitch the same way.
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR bias,
                                             GM_ADDR deqScale, uint64_t m, uint64_t n, uint64_t k,
-                                            int xSrcDValue = -1, int zDstDValue = -1)
+                                            int xSrcDValue = -1, int zDstDValue = -1,
+                                            int bSrcDValue = -1)
     {
         this->aGmBuf.SetGlobalBuffer((__gm__ Dtype *)x);
         this->bGmBuf.SetGlobalBuffer((__gm__ Dtype *)y);
@@ -165,6 +169,12 @@ public:
         this->n = n;
         this->k = k;
         this->srcDValue = xSrcDValue == -1 ? static_cast<int>(k) : xSrcDValue;
+        this->bSrcDValue = bSrcDValue == -1 ? static_cast<int>(k) : bSrcDValue;
+        // The B pitch override is only wired into the transpose==0 && nz==0 load
+        // branch; the NZ/transposed branches still derive their pitches from the
+        // sliced k, so honoring the override there would pair a parent-pitch base
+        // offset with sliced-k row pitches. Reject the untested combinations.
+        assert((nz == 0 && transpose == 0) || this->bSrcDValue == static_cast<int>(k));
         this->dstDValue = zDstDValue == -1 ? static_cast<int>(n) : zDstDValue;
         this->nLoop = DIV_ROUND_UP(n, n0);
         this->mLoop = DIV_ROUND_UP(m, m0);
@@ -383,8 +393,10 @@ private:
                     }
                     k4TileActualBlockNum[pingpongL1B] = DIV_ROUND_UP(kRemSize, kBlockSize);
                     if (transpose == 0 && nz == 0) {
-                        CopyGmToL1Nd2Nz(l1bBuf[pingpongL1B], bGmBuf[nOffset * k + kOffset], nActual,
-                                        kRemSize, k, nActualBlockPad);
+                        // Pitch is bSrcDValue (the parent k for split-K slices), NOT the
+                        // sliced k: they differ whenever a caller overrides bSrcDValue.
+                        CopyGmToL1Nd2Nz(l1bBuf[pingpongL1B], bGmBuf[nOffset * bSrcDValue + kOffset],
+                                        nActual, kRemSize, bSrcDValue, nActualBlockPad);
                     } else if (transpose == 0 && nz == 1) {
                         CopyGmToL1(l1bBuf[pingpongL1B],
                                    bGmBuf[kOffset * nStride + nOffset * kBlockSize], nActual,
@@ -519,6 +531,7 @@ private:
     uint64_t nBlockSize;
     uint64_t kBlockSize;
     int srcDValue;
+    int bSrcDValue;
     int dstDValue;
     int k8TileSize;
     int k4TileSize;

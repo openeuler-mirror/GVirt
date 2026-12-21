@@ -131,6 +131,7 @@
 | hc_split_sinkhorn | [hc_act.md](hc_act.md) | HC 拆分路径(hc_act preSum=0:写 pre,pre sum 由 hc_pre 完成) |
 | hc_post | [hc_post.md](hc_post.md) | HC 模型后处理融合 |
 | hc_pre | [hc_pre.md](hc_pre.md) | HC pre sum操作(消费 hc_split_sinkhorn 的 pre) |
+| hc_pre_fused | [hc_pre_fused.md](hc_pre_fused.md) | ForwardHcPre 全链路融合(norm+matmul+hc_act(+merge),AIC/AIV MIX 单 launch) |
 
 ### 微基准与工具
 

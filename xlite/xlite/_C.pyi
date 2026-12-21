@@ -5243,6 +5243,73 @@ def hc_pre(
     """
     ...
 
+def hc_pre_fused(
+    rt: Runtime,
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    output: torch.Tensor,
+    hc_mult: int,
+    norm_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    merge_mode: int,
+    pre: Optional[torch.Tensor] = None,
+    pre_mix: Optional[torch.Tensor] = None,
+) -> None:
+    """Whole ForwardHcPre pipeline in one mixed-core launch (DeepSeek-V4).
+
+    Fuses the ``rmsnorm -> matmul -> hc_act gates -> merge`` operator chain
+    (norm_bfloat16_t / matmul_float / hc_act_float / hc_pre_bfloat16_t) into a
+    single ``KERNEL_TYPE_MIX_AIC_1_2`` kernel: AIVs RMSNorm row tiles into an fp32
+    workspace, the paired AIC runs the fp32 GEMM per tile, then the AIVs run the
+    hc_act gates + Sinkhorn and the pre-sum merge on the tile's rows::
+
+        x_norm[m, hc_dim]  = rmsnorm(x[m, hc_dim])                  # bf16 -> fp32
+        mixes[m, mix_hc]   = x_norm @ hc_fn.T
+        pre[m, K]          = sigmoid(mixes[:, :K] * scale[0] + base[:K]) + eps
+        post[m, K]         = 2 * sigmoid(mixes[:, K:2K] * scale[1] + base[K:2K])
+        comb[m, K*K]       = sinkhorn(softmax(mixes[:, 2K:] * scale[2] + base[2K:]) + eps)
+        y[m, hidden]       = sum_h pre[m, h] * x[m, h, hidden]
+
+    Bitwise-equal to the composed host-op chain for m > 32 (same matmul class + tiling;
+    the norm/act row math replicates norm.h / hc_act.h). The decode split-K path at
+    m <= 32 re-associates the fp32 k-sum and matches to tolerance instead; see
+    kernels/hc_pre_fused.h.
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Residual ``[m, hc_mult * hidden]`` bf16 (the norm input and
+            merge source; 3-D callers flatten first, as ForwardHcPre does).
+        hc_fn (torch.Tensor): GEMM weight ``[mix_hc, hc_dim]`` fp32.
+        hc_scale (torch.Tensor): Per-segment scale ``[3]`` fp32 (``[1]`` in head mode).
+        hc_base (torch.Tensor): Per-segment bias ``[mix_hc]`` fp32.
+        post (torch.Tensor): Post gate ``[m, hc_mult]`` fp32 out (unused in head mode).
+        comb (torch.Tensor): Sinkhorn matrix ``[m, hc_mult * hc_mult]`` fp32 out
+            (unused in head mode).
+        output (torch.Tensor): Merge output ``[m, hidden]`` bf16 out (merge_mode 1/2).
+        hc_mult (int): Hyper-connection multiplier K (1..7).
+        norm_eps (float): RMSNorm epsilon.
+        hc_eps (float): Epsilon added to pre and to every Sinkhorn denominator.
+        sinkhorn_iters (int): Sinkhorn normalization iterations.
+        merge_mode (int): 0 = write pre/post/comb only (hc_split_sinkhorn equivalent,
+            ``pre`` is the output, ``output`` unused); 1 = merge with the in-kernel pre
+            (hc_act V4 equivalent, ``pre`` unused); 2 = write the sinkhorn ``pre`` AND
+            merge with the external ``pre_mix`` routing weights (V4.1, replaces the
+            trailing :func:`hc_pre` launch).
+        pre (Optional[torch.Tensor]): ``[m, hc_mult]`` fp32 pre out (merge_mode 0/2);
+            a scratch is pooled internally when omitted under merge_mode 2.
+        pre_mix (Optional[torch.Tensor]): ``[m, hc_mult]`` fp32 external merge
+            coefficients (merge_mode 2 only).
+
+    Returns:
+        None: `post`/`comb`/`pre`/`output` written in place per merge_mode.
+    """
+    ...
+
 def silu_gate_mul(
     *,
     rt: Runtime,

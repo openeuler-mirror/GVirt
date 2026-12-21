@@ -4127,6 +4127,171 @@ void XliteOpHcPre(XRuntime &rt, XTensor &xResid, const XTensor &pre, XTensor &ou
                                   output.ptr, m, hcMult, hidden);
 }
 
+void XliteOpHcPreFused(XRuntime &rt, XTensor &x, const XTensor &hcFn, const XTensor &hcScale,
+                       const XTensor &hcBase, XTensor &post, XTensor &comb, XTensor &output,
+                       uint32_t hcMult, float normEps, float hcEps, uint32_t sinkhornIters,
+                       uint32_t mergeMode, const XTensor *pre, const XTensor &preMix)
+{
+    if (x.numel == 0) {
+        return;
+    }
+    if (hcMult == 0 || x.shape.size() != 2) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) +
+                                 " must be 2-D [m, hcMult*hidden] with hcMult > 0!");
+    }
+    const uint32_t m = x.shape[0];
+    const uint32_t hcDim = x.shape[1];
+    // hc_act's gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult);
+    // hcMult == 8 hits the len == typeLen special case and becomes a full mask, so the
+    // gathers would collect 64 lanes instead of 8. Routed configs use hcMult == 4.
+    if (hcMult > 7) {
+        throw std::runtime_error(DBG_PREFIX + "hcMult must be in [1, 7] (hcMult == 8 hits the "
+                                              "SetMask full-mask special case)");
+    }
+    if (hcDim % hcMult != 0) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) +
+                                 " shape[1] must be a multiple of hcMult!");
+    }
+    if (mergeMode > 2) {
+        throw std::runtime_error(DBG_PREFIX + "mergeMode must be 0 (split pre out), 1 (in-kernel "
+                                              "pre merge) or 2 (external preMix merge)");
+    }
+    // head mode: hcFn is [hcMult, hcDim] (hc_head weight); attn/ffn is
+    // [(2 + hcMult) * hcMult, hcDim]. Same derivation as the hc_act model path.
+    const uint32_t mixHc = hcFn.shape[0];
+    const bool headOnly = mixHc == hcMult;
+    const bool doMerge = mergeMode != 0;
+    const bool writePre = mergeMode != 1;
+
+    // Dtype path (matches the composed chain): x bf16 (norm in / merge I/O); hcFn /
+    // hcScale / hcBase / post / comb / pre / preMix fp32; output bf16 (merge).
+    if (x.dtype != BF16) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) + " must be BF16!");
+    }
+    if (!EachXDtype(FP32, hcFn, hcScale, hcBase)) {
+        std::string err_str = DBG_PREFIX + XT_STR(hcFn) + XT_STR(hcScale) + XT_STR(hcBase);
+        throw std::runtime_error(err_str + " must all be FP32!");
+    }
+    if (!headOnly &&
+        (post.ptr == nullptr || comb.ptr == nullptr || !EachXDtype(FP32, post, comb))) {
+        std::string err_str = DBG_PREFIX + XT_STR(post) + XT_STR(comb);
+        throw std::runtime_error(err_str + " must all be non-empty FP32!");
+    }
+    if (mergeMode == 0 && (pre == nullptr || pre->ptr == nullptr)) {
+        throw std::runtime_error(DBG_PREFIX + "mergeMode 0 needs an FP32 pre output tensor");
+    }
+    if (pre != nullptr && pre->ptr != nullptr && pre->dtype != FP32) {
+        throw std::runtime_error(DBG_PREFIX + "pre (mergeMode 0/2) must be FP32");
+    }
+    if (mergeMode == 2 && (preMix.ptr == nullptr || preMix.dtype != FP32)) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(preMix) +
+                                 " (mergeMode 2) must be FP32 routing weights");
+    }
+    if (doMerge && (output.ptr == nullptr || output.dtype != BF16)) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(output) + " (merge) must be BF16!");
+    }
+
+    // Keep the AIC matmul tiling identical to XliteOpMatmul so the fused kernel never
+    // changes matmul's tiling policy (and the mixes stay bitwise-equal to the chain:
+    // same k0 -> same L0C accumulation order). nLoop == 1 is required by the per-tile
+    // pipeline: one tile must cover a whole mixes row (PickMatmulTiling's n0 floors at
+    // 64 >= mixHc for every hcMult <= 7 shape, so this never triggers in practice).
+    uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint32_t aicLaunch;
+    PickMatmulTiling(rt.aicNum, m, mixHc, hcDim, XDtypeBit(hcFn.dtype), false, false, m0, n0, k0,
+                     aicLaunch);
+    // m > 32 keeps PickMatmulTiling's tiling verbatim (bitwise vs the chain: same
+    // k0 -> same L0C accumulation order); the m <= 32 path below overrides m0/n0 and
+    // split-K re-associates the k-sum (tolerance vs bitwise, see the UT). The launch
+    // is the FULL AIC/AIV grid regardless of the tile count: the kernel's two SyncAll
+    // barriers count the whole core array (a partial-grid launch hangs the barrier),
+    // and the norm/act phases spread rows across every AIV instead of scaling with
+    // mTiles.
+    aicLaunch = rt.aicNum;
+    // Decode split-K: for a single m-tile (m <= 32) the GEMM is bound by the per-AIC
+    // B-matrix DMA + k-loop pipeline latency (~50us at hcDim=16384 for ANY k0).
+    // Split the K range across splitK AICs (one slice each; the AIV act sums the
+    // per-slice partials): the per-AIC B traffic and k-step count shrink
+    // proportionally. Changes the fp32 k-accumulation order vs the single-slice GEMM
+    // -> tolerance vs bitwise for these shapes (see the UT). Large m keeps the
+    // single-slice path (throughput-bound, bitwise vs the chain).
+    uint32_t splitK = 1;
+    if (m <= 32) {
+        // n0 stays >= 64: the B Nd2Nz fractal footprint is
+        // ceil(n/16) * nActualBlockPad * kRem * 4B (= 32KB at n=24/kRem=128), so the
+        // l1BTile (n0 * k4Tile * 4B) underflows at n0=32. L1 at m0=32/n0=64/k0=32:
+        // A 2*32KB + B 2*32KB (ping-pong), within the default tiling budget.
+        m0 = 32;
+        n0 = 64;
+        // k0 stays 32 (deep-k tilings trip 507057 in the hand-rolled Matmul); the
+        // split-K latency win comes from the per-AIC kLoop shrinking to kSlice/32.
+        // Cap the slices so each keeps a multi-tile k range (per-slice pipeline
+        // amortization) and fits the AIC array; the re-derivation normalizes splitK
+        // so every slice is non-empty (the kernel relies on that host contract).
+        splitK = static_cast<uint32_t>(
+            std::min<uint64_t>(rt.aicNum, std::max<uint64_t>(2ULL, hcDim / 1024)));
+        const uint64_t kSlice = DIV_ROUND_UP(hcDim, (uint64_t)splitK);
+        splitK = static_cast<uint32_t>(DIV_ROUND_UP(hcDim, kSlice));
+        // AICs beyond splitK join the barriers without slicing.
+    }
+    if (DIV_ROUND_UP(mixHc, n0) != 1) {
+        throw std::runtime_error(DBG_PREFIX + "hc_pre_fused requires n0 (" + std::to_string(n0) +
+                                 ") >= mixHc (" + std::to_string(mixHc) +
+                                 ") so one matmul tile covers a whole mixes row");
+    }
+
+    // Inter-stage workspaces (same fp32 xNorm/mixes footprint the composed chain
+    // materializes): AIV norm -> fp32 ws -> AIC GEMM -> fp32 ws -> AIV act. In split-K
+    // mode the kernel ABI budget is fixed, so the per-slice fp32 partials are carved
+    // from the tail of mixesWs (final mixes rows [0, m), partials rows
+    // [m, (1+splitK)*m)) -- the kernel derives the partials base from the encoded
+    // splitK.
+    XTensor &xNormWs = rt.GetTensor({m, hcDim}, FP32, DBG_LOC);
+    XTensor &mixesWs = rt.GetTensor({(splitK > 1 ? splitK + 1 : 1) * m, mixHc}, FP32, DBG_LOC);
+    // mergeMode 2 scratch for the sinkhorn pre when the caller doesn't keep it
+    // (mirrors ForwardHcPre's throwaway preSink).
+    const bool preGiven = pre != nullptr && pre->ptr != nullptr;
+    const bool preScratch = writePre && !preGiven;
+    XTensor *preSink = nullptr;
+    if (preScratch) {
+        preSink = &rt.GetTensor({m, hcMult}, FP32, DBG_LOC);
+    }
+    if (IsDummyRuntime(rt)) {
+        // Accounted, not launched: the pool-sizing dummy pass only measures
+        // maxUsedSize (InitTensorPoolFor sizes the fixed arena from it), so these
+        // workspaces must be measured here — dropping them under-sizes the HC
+        // model pool (xNorm alone is m*hcDim*4B) and real prefill peaks would
+        // throw "no free tensor". PutTensor order mirrors the launch path.
+        if (preSink != nullptr) {
+            rt.PutTensor(*preSink);
+        }
+        rt.PutTensor(mixesWs);
+        rt.PutTensor(xNormWs);
+        return;
+    }
+    // De-nested for clang-tidy (readability-avoid-nested-conditional-operator).
+    XTensor const *preSel = preGiven ? pre : preSink;
+    const XTensor *preOut = writePre ? preSel : nullptr;
+
+    // splitK rides m0's high bits (the kernel ABI delivers a fixed arg budget; see the
+    // kernel Init comment). The kernel decodes m0 &= 0xffff.
+    const uint64_t m0Enc = m0 | (static_cast<uint64_t>(splitK) << 16);
+    aclrtlaunch_hc_pre_fused_bfloat16_t(
+        aicLaunch, rt.stream, x.ptr, hcFn.ptr, hcScale.ptr, hcBase.ptr, xNormWs.ptr, mixesWs.ptr,
+        headOnly ? nullptr : post.ptr, headOnly ? nullptr : comb.ptr,
+        writePre ? preOut->ptr : nullptr, mergeMode == 2 ? preMix.ptr : nullptr,
+        doMerge ? output.ptr : nullptr, m, mixHc, hcDim, hcMult, normEps, hcEps, sinkhornIters,
+        mergeMode, m0Enc, n0, k0);
+
+    if (preSink != nullptr) {
+        rt.PutTensor(*preSink);
+    }
+    rt.PutTensor(mixesWs);
+    rt.PutTensor(xNormWs);
+}
+
 // Empty-kernel launch-overhead probes
 uint32_t XliteOpBenchEmpty(XRuntime &rt, const std::string &variant, uint32_t blockNum)
 {
