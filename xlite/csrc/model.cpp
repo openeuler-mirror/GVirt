@@ -1579,15 +1579,14 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     }
     uint64_t maxKvLen = 0;
     for (uint32_t i = 0; i < rt._batch; ++i) {
-        maxKvLen = std::max(maxKvLen,
-                           uint64_t(rt._hostLens[i]) + rt._cachedLensHost[i]);
+        maxKvLen =
+            std::max(maxKvLen, static_cast<uint64_t>(rt._hostLens[i]) + rt._cachedLensHost[i]);
     }
     const bool selectTopk = hasTail && maxKvLen > _c.indexTopK;
     static const bool shardIndexer =
         isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
-    const bool pureTp = _c.defDpSize == 1 && !_c.enableDsaCp &&
-                        _c.defTpSize > 1 && _c.defTpSize <= 8 &&
-                        _c.indexKpool == 4 && _c.indexTopK == 2048;
+    const bool pureTp = _c.defDpSize == 1 && !_c.enableDsaCp && _c.defTpSize > 1 &&
+                        _c.defTpSize <= 8 && _c.indexKpool == 4 && _c.indexTopK == 2048;
     // Account for a future long-context exchange in the allocator dry run,
     // even when this planning step has no cached history yet. Query scratch is
     // released before the real exchange, so the two peaks do not overlap.
@@ -1608,7 +1607,8 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     // Indexer q = wq_b(qr); wq_b is replicated (full nHeads), so no TP shard on heads.
     XTensor *q = nullptr;
     if (selectTopk) {
-        q = &rt.GetTensor({queryRows, _c.indexNHeads * _c.indexHeadDim}, hiddenState.dtype, DBG_LOC);
+        q = &rt.GetTensor({queryRows, _c.indexNHeads * _c.indexHeadDim}, hiddenState.dtype,
+                          DBG_LOC);
         auto queryInput = DsaCpTensorRows(attnNormQc, queryBegin, queryEnd);
         ForwardLinear(rt, layer, queryInput, indexQB, *q);
     }
@@ -1616,17 +1616,16 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     // conversion alive across them instead of materializing it in each Matmul.
     XTensor *projectionInput = &hiddenState;
     XTensor empty;
-    if (m != 0 && hiddenState.dtype == BF16 &&
-        indexWK[layer].dtype == FP32 && indexKpoolGate[layer].dtype == FP32 &&
-        (!selectTopk || indexWeightsProj[layer].dtype == FP32) &&
-        !indexWK[layer].nz && !indexKpoolGate[layer].nz &&
-        (!selectTopk || !indexWeightsProj[layer].nz)) {
+    if (m != 0 && hiddenState.dtype == BF16 && indexWK[layer].dtype == FP32 &&
+        indexKpoolGate[layer].dtype == FP32 &&
+        (!selectTopk || indexWeightsProj[layer].dtype == FP32) && !indexWK[layer].nz &&
+        !indexKpoolGate[layer].nz && (!selectTopk || !indexWeightsProj[layer].nz)) {
         projectionInput = &rt.GetTensor(hiddenState.shape, FP32, DBG_LOC);
         XliteOpCastUp(rt, hiddenState, empty, *projectionInput);
     }
     auto project = [&](XTensor &weight, XTensor &out, bool queryOnly = false) {
-        auto input = DsaCpTensorRows(*projectionInput, queryOnly ? queryBegin : 0,
-                                   queryOnly ? queryEnd : m);
+        auto input =
+            DsaCpTensorRows(*projectionInput, queryOnly ? queryBegin : 0, queryOnly ? queryEnd : m);
         if (projectionInput == &hiddenState || out.dtype == FP32) {
             XliteOpMatmul(rt, input, weight, out);
         } else {
@@ -1702,8 +1701,8 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
         lens = &rt.GetTensor({rt._batch}, INT32, DBG_LOC);
         cached = &rt.GetTensor({rt._batch}, INT32, DBG_LOC);
         mapping = &rt.GetTensor({1}, INT32, DBG_LOC);
-        XliteOpDsaCpMetadata(rt, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens,
-                             *starts, *lens, *cached, *mapping, rt._batch, queryBegin, queryEnd);
+        XliteOpDsaCpMetadata(rt, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, *starts,
+                             *lens, *cached, *mapping, rt._batch, queryBegin, queryEnd);
         for (uint32_t r = 0; r < _c.defTpSize; ++r) {
             cap = std::max(cap, bounds[r + 1] - bounds[r]);
         }
@@ -1713,11 +1712,10 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     auto &scores = rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
                                 hiddenState.dtype, DBG_LOC);
     auto &lastTopk = rt.GetTensor({queryRows, 2 * poolTopK}, INT32, DBG_LOC);
-    XliteOpIndexerTopK(rt, *q, indexKCache, *weights, scores, lastTopk, _dsaSeqPositions,
-                       *output, *starts, *lens, *cached,
-                       rt._attnBlockTables[0], _sync, _c.indexNHeads, _c.indexHeadDim,
-                       _c.blockSizes[1], rt._batch, poolTopK, 0, XTensor(), _c.indexKpool,
-                       rt._indexerKvSplit, rt._indexerQTile,
+    XliteOpIndexerTopK(rt, *q, indexKCache, *weights, scores, lastTopk, _dsaSeqPositions, *output,
+                       *starts, *lens, *cached, rt._attnBlockTables[0], _sync, _c.indexNHeads,
+                       _c.indexHeadDim, _c.blockSizes[1], rt._batch, poolTopK, 0, XTensor(),
+                       _c.indexKpool, rt._indexerKvSplit, rt._indexerQTile,
                        /*packTail=*/shardQueries ? 0 : 1, /*reluQk=*/0);
     rt.PutTensor(lastTopk);
     rt.PutTensor(scores);

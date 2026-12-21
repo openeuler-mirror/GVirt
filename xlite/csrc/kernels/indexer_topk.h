@@ -304,9 +304,8 @@ public:
     // Each query retains its original 16xN score GEMM in an 8 KiB L0C slot.
     // Only row 0 is valid. A2's matrix source stride is in 1024-byte FP32 units;
     // the destination stride is in BF16 elements. Preserve the caller's GM layout.
-    __aicore__ inline void CopyScoreBatchToGm(GlobalTensor<ScoreDtype> dst,
-                                              LocalTensor<float> src, int rows,
-                                              int columns, int rowStride)
+    __aicore__ inline void CopyScoreBatchToGm(GlobalTensor<ScoreDtype> dst, LocalTensor<float> src,
+                                              int rows, int columns, int rowStride)
     {
         DataCopyCO12DstParams params(columns, 1, rowStride, MBLOCKSIZE, F322BF16, 0, 0, 1);
         SetFixpipeNz2ndFlag(rows, 8, rowStride);
@@ -349,14 +348,16 @@ public:
         // This overlaps the ordinary score buffers, which are unused on this path.
         // Two 4-row banks use FIX_M events 4/5; QK and legacy scores retain 0..3.
         LocalTensor<float> batchScoreBuf(TPosition::CO1,
-            2 * INDEXER_QK_ROWS * nHeads * sizeof(MatDtype), 8 * MBLOCKSIZE * INDEXER_QK_ROWS);
+                                         2 * INDEXER_QK_ROWS * nHeads * sizeof(MatDtype),
+                                         8 * MBLOCKSIZE * INDEXER_QK_ROWS);
         constexpr int ScoreGroup = 4;
         bool batchScores = std::is_same<Dtype, bfloat16_t>::value && nHeads == 32 &&
-                           headDim == 128 && compressRatio == 4 && packTail &&
-                           candidateMode == 0 && queryLen > 1;
+                           headDim == 128 && compressRatio == 4 && packTail && candidateMode == 0 &&
+                           queryLen > 1;
         if (batchScores) {
             SetFlag<HardEvent::FIX_M>(EVENT_ID4);
-            if constexpr (ScoreGroup == 4) SetFlag<HardEvent::FIX_M>(EVENT_ID5);
+            if constexpr (ScoreGroup == 4)
+                SetFlag<HardEvent::FIX_M>(EVENT_ID5);
         }
         int kPingpong = 0;
         int curr = 0;
@@ -492,11 +493,13 @@ public:
                 int bank = ScoreGroup == 4 ? (q / 4) % 2 : 0;
                 int slot = ScoreGroup == 4 ? bank * 4 + q % 4 : q % 8;
                 if (batchScores) {
-                    if (q % ScoreGroup == 0) WaitFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
+                    if (q % ScoreGroup == 0)
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
                 } else {
                     WaitFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
                 }
-                LocalTensor<float> scoreDst = batchScores ? batchScoreBuf[slot * MBLOCKSIZE * INDEXER_QK_ROWS] : l0cBuf[curr];
+                LocalTensor<float> scoreDst =
+                    batchScores ? batchScoreBuf[slot * MBLOCKSIZE * INDEXER_QK_ROWS] : l0cBuf[curr];
                 CalMmad(scoreDst, wl0aBuf[curr], kql0bBuf[curr], MBLOCKSIZE, wnBlockPad, nHeads,
                         true);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID2 + curr);
@@ -514,8 +517,8 @@ public:
                         int firstQ = q + 1 - rows;
                         int firstSlot = slot + 1 - rows;
                         CopyScoreBatchToGm(scores[firstQ * tileSizeOfCachedKV + mOffset],
-                            batchScoreBuf[firstSlot * MBLOCKSIZE * INDEXER_QK_ROWS], rows,
-                            mSize, tileSizeOfCachedKV);
+                                           batchScoreBuf[firstSlot * MBLOCKSIZE * INDEXER_QK_ROWS],
+                                           rows, mSize, tileSizeOfCachedKV);
                         SetFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
                     }
                 } else {
@@ -530,7 +533,8 @@ public:
         }
         if (batchScores) {
             WaitFlag<HardEvent::FIX_M>(EVENT_ID4);
-            if constexpr (ScoreGroup == 4) WaitFlag<HardEvent::FIX_M>(EVENT_ID5);
+            if constexpr (ScoreGroup == 4)
+                WaitFlag<HardEvent::FIX_M>(EVENT_ID5);
         }
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID3);
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID2);
@@ -1439,11 +1443,11 @@ public:
                         ShiftRight(offsets, ramp.ReinterpretCast<uint32_t>(), uint32_t(2),
                                    uint64_t(64), uint8_t(32), UnaryRepeatParams(1, 1, 8, 8));
                         PipeBarrier<PIPE_V>();
-                        Muls(offsets.ReinterpretCast<int32_t>(),
-                             offsets.ReinterpretCast<int32_t>(), int32_t(4), packedCount);
+                        Muls(offsets.ReinterpretCast<int32_t>(), offsets.ReinterpretCast<int32_t>(),
+                             int32_t(4), packedCount);
                         PipeBarrier<PIPE_V>();
-                        Gather(expanded.ReinterpretCast<uint32_t>(), outUb, offsets,
-                               0, packedCount);
+                        Gather(expanded.ReinterpretCast<uint32_t>(), outUb, offsets, 0,
+                               packedCount);
                         PipeBarrier<PIPE_V>();
                         Sub(ramp, ramp, offsets.ReinterpretCast<int32_t>(), packedCount);
                         PipeBarrier<PIPE_V>();

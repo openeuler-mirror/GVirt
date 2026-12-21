@@ -1153,8 +1153,8 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     _indexerQueryRowBounds.clear();
     static const bool shardIndexer =
         isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
-    if (shardIndexer && !IsDummyRuntime() && !_linearDecodeStep && defDpSize == 1 &&
-        _tpSize > 1 && _tpSize <= 8 && indexKpoolCompress && indexKpool > 1) {
+    if (shardIndexer && !IsDummyRuntime() && !_linearDecodeStep && defDpSize == 1 && _tpSize > 1 &&
+        _tpSize <= 8 && indexKpoolCompress && indexKpool > 1) {
         aclmdlRICaptureStatus status;
         aclmdlRI capture = nullptr;
         // A captured prefill would freeze the host cost split while KV lengths

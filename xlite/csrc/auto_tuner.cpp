@@ -395,8 +395,8 @@ bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQuer
 }
 
 std::vector<uint32_t> PlanIndexerQueryRows(const std::vector<uint32_t> &lens,
-                                          const std::vector<uint32_t> &cached,
-                                          uint32_t ranks, uint32_t pool)
+                                           const std::vector<uint32_t> &cached, uint32_t ranks,
+                                           uint32_t pool)
 {
     if (ranks < 2 || ranks > 8 || pool == 0 || lens.size() != cached.size()) {
         return {};

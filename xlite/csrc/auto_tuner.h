@@ -114,6 +114,6 @@ uint32_t GatherMlaFusedWalkEquiv(const std::string &socName);
 // Contiguous query-row boundaries for a replicated GLM indexer. Empty means
 // the saved scoring work cannot amortize an extra TP index exchange.
 std::vector<uint32_t> PlanIndexerQueryRows(const std::vector<uint32_t> &lens,
-                                           const std::vector<uint32_t> &cached,
-                                           uint32_t ranks, uint32_t pool);
+                                           const std::vector<uint32_t> &cached, uint32_t ranks,
+                                           uint32_t pool);
 #endif

@@ -3086,8 +3086,8 @@ void XliteOpGroupMatmulDeQuant(XRuntime &rt, XTensor &in, XTensor &weights, XTen
 }
 
 void XliteOpIndexerExpandPoolTopk(XRuntime &rt, XTensor &gathered, XTensor &positions,
-                                  XTensor &identity, XTensor &out, const std::vector<uint32_t> &bounds,
-                                  uint32_t capacity)
+                                  XTensor &identity, XTensor &out,
+                                  const std::vector<uint32_t> &bounds, uint32_t capacity)
 {
     if (bounds.size() < 3 || bounds.size() > 9 || bounds.front() != 0 ||
         bounds.back() != out.shape[0] || gathered.dtype != INT32 || out.dtype != INT32 ||
@@ -3103,10 +3103,10 @@ void XliteOpIndexerExpandPoolTopk(XRuntime &rt, XTensor &gathered, XTensor &posi
     for (uint32_t i = 0; i < 7; ++i) {
         ends[i] = i + 1 < bounds.size() ? bounds[i + 1] : bounds.back();
     }
-    aclrtlaunch_indexer_expand_pool_topk(
-        PickMinBlockNum(rt.aivNum, out.shape[0]), rt.stream, gathered.ptr, positions.ptr,
-        out.ptr, identity.ptr, out.shape[0], capacity,
-        ends[0], ends[1], ends[2], ends[3], ends[4], ends[5], ends[6]);
+    aclrtlaunch_indexer_expand_pool_topk(PickMinBlockNum(rt.aivNum, out.shape[0]), rt.stream,
+                                         gathered.ptr, positions.ptr, out.ptr, identity.ptr,
+                                         out.shape[0], capacity, ends[0], ends[1], ends[2], ends[3],
+                                         ends[4], ends[5], ends[6]);
 }
 
 void XliteOpConcat(XRuntime &rt, const std::vector<XTensor> &inputs, XTensor &out)

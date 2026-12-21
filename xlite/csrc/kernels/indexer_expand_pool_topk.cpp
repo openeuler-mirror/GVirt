@@ -5,9 +5,9 @@
 // GLM pool4/top512: exchange pool ids, then expand locally. This also removes
 // ragged AllGather row padding and emits the existing 2176-column ABI.
 extern "C" __global__ __aicore__ void indexer_expand_pool_topk(
-    GM_ADDR input, GM_ADDR positions, GM_ADDR output, GM_ADDR identity,
-    uint32_t rows, uint32_t capacity, uint32_t end0, uint32_t end1,
-    uint32_t end2, uint32_t end3, uint32_t end4, uint32_t end5, uint32_t end6)
+    GM_ADDR input, GM_ADDR positions, GM_ADDR output, GM_ADDR identity, uint32_t rows,
+    uint32_t capacity, uint32_t end0, uint32_t end1, uint32_t end2, uint32_t end3, uint32_t end4,
+    uint32_t end5, uint32_t end6)
 {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     SetAtomicNone();
@@ -26,11 +26,10 @@ extern "C" __global__ __aicore__ void indexer_expand_pool_topk(
     DataCopy(rem.ReinterpretCast<uint32_t>(), seq, 2048);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    ShiftRight(offsets, rem.ReinterpretCast<uint32_t>(), uint32_t(2),
-               uint64_t(64), uint8_t(32), UnaryRepeatParams(1, 1, 8, 8));
+    ShiftRight(offsets, rem.ReinterpretCast<uint32_t>(), uint32_t(2), uint64_t(64), uint8_t(32),
+               UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
-    Muls(offsets.ReinterpretCast<int32_t>(), offsets.ReinterpretCast<int32_t>(),
-         int32_t(4), 2048);
+    Muls(offsets.ReinterpretCast<int32_t>(), offsets.ReinterpretCast<int32_t>(), int32_t(4), 2048);
     PipeBarrier<PIPE_V>();
     Sub(rem, rem, offsets.ReinterpretCast<int32_t>(), 2048);
     const uint32_t ends[7] = {end0, end1, end2, end3, end4, end5, end6};
