@@ -98,7 +98,9 @@ def parse_args():
         default=None,
         help="Hidden dim(s); zipped with --num-tokens and --hc-mults (see above)",
     )
-    parser.add_argument("-N", "--num-duplicates", type=int, default=3, help="Number of duplicates per shape (default: 3)")
+    parser.add_argument(
+        "-N", "--num-duplicates", type=int, default=3, help="Number of duplicates per shape (default: 3)"
+    )
     args = parser.parse_args()
 
     counts = (args.num_tokens, args.hc_mults, args.hidden_dims)
@@ -112,8 +114,10 @@ def parse_args():
                 "[FATAL] --num-tokens, --hc-mults and --hidden-dims must have the same length "
                 f"(got {len(args.num_tokens)}/{len(args.hc_mults)}/{len(args.hidden_dims)})"
             )
-        if any(m <= 0 for m in args.num_tokens) or any(c <= 0 for c in args.hc_mults) or any(
-            h <= 0 for h in args.hidden_dims
+        if (
+            any(m <= 0 for m in args.num_tokens)
+            or any(c <= 0 for c in args.hc_mults)
+            or any(h <= 0 for h in args.hidden_dims)
         ):
             raise SystemExit("[FATAL] token counts, hc_mults and hidden dims must be positive")
         if any(h % 64 != 0 for h in args.hidden_dims):

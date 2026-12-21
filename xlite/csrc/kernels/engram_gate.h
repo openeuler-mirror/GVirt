@@ -95,7 +95,7 @@ __simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dst
         // Widest type in the cast chain (float) sets the mask format.
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(rowBfReg, srcAddr,
-                                                                           addr);
+                                                                            addr);
         AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(rowReg, rowBfReg, mask);
         AscendC::Reg::Mul(rowReg, rowReg, rowReg, mask);
         AscendC::Reg::Reduce<AscendC::ReduceType::SUM, float>(sumReg, rowReg, mask);
@@ -139,7 +139,7 @@ __simd_vf__ inline void EngramTripleDotVF(__ubuf__ T *hAddr, __ubuf__ T *keyAddr
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(hBfReg, hAddr, addr);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(keyBfReg, keyAddr,
-                                                                           addr);
+                                                                            addr);
         AscendC::Reg::LoadAlign(qwFReg, qwFAddr, addrF);
         AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(hReg, hBfReg, mask);
         AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(keyReg, keyBfReg, mask);
@@ -176,17 +176,17 @@ __simd_vf__ inline void EngramFmaVF(__ubuf__ T *dstAddr, __ubuf__ T *resAddr, __
         uint32_t remain = count - i * fOneRepeatSize;
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(resBfReg, resAddr,
-                                                                           addr);
+                                                                            addr);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(valBfReg, valAddr,
-                                                                           addr);
+                                                                            addr);
         AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(resReg, resBfReg, mask);
         AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(valReg, valBfReg, mask);
         // out = res + gate * value (independent Muls + Add, no FMA contraction)
         AscendC::Reg::Muls(prodReg, valReg, gate, mask);
         AscendC::Reg::Add(resReg, resReg, prodReg, mask);
         AscendC::Reg::Cast<T, float, ENGRAM_VF_NARROW_F32_TO_BF16>(outBfReg, resReg, mask);
-        AscendC::Reg::StoreAlign<T, AscendC::Reg::StoreDist::DIST_PACK_B32>(dstAddr, outBfReg,
-                                                                           addr, mask);
+        AscendC::Reg::StoreAlign<T, AscendC::Reg::StoreDist::DIST_PACK_B32>(dstAddr, outBfReg, addr,
+                                                                            mask);
     }
 }
 #endif
