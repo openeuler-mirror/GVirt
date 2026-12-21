@@ -207,5 +207,5 @@ EngramFmaVF       : res/val 双 bf16 行 → 加宽 → Muls(gate) + Add（独�
 
 - 2201 零变化：同路径 A/B 构建两轮,318/318 设备符号 .text md5 全等（`agent_log_scripts/a5_vf_engram/manifest_off/on.tsv`）。
 - 910B：`pytest tests/kernels/test_engram_gate.py` 31/31 全绿（C220 走原路径）。
-- 950 交叉编译 exit 0;camodel（Ascend950PR_9599）:D128 全子集 + D5120 单例通过（`wrap_pytest.py` + 扩展版 `sim_cpu_compat.py`,本目录副本新增 Tensor.matmul/__matmul__ 设备回迁与 `_arith` 设备回迁——测试的 `randn*0.1`/`@ rot` 构造链否则会把 CPU 张量喂给 kernel,在 camodel 上 SIGABRT 于 task 派发,两形态同指纹,属 shim 缺口非内核缺陷）。
+- 950 交叉编译 exit 0;camodel（Ascend950PR_9599）:D128 全子集 + D5120 单例通过（`wrap_pytest.py` + 扩展版 `sim_cpu_compat.py`,本目录副本新增 `Tensor.matmul/__matmul__` 设备回迁与 `_arith` 设备回迁——测试的 `randn*0.1`/`@ rot` 构造链否则会把 CPU 张量喂给 kernel,在 camodel 上 SIGABRT 于 task 派发,两形态同指纹,属 shim 缺口非内核缺陷）。
 - A5 实机（用户执行）：`pytest tests/kernels/test_engram_gate.py` 全量 + `tests/perf/engram_gate.py` msprof before/after。
