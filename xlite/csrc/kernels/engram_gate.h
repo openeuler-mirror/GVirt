@@ -49,16 +49,6 @@
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #if __NPU_ARCH__ == 3510
-// Site-width survey of the membase chain (why this kernel is a VF candidate):
-// every Repeat-site op (8 bf16->f32 Cast-in, 2 Squares, 3 chain Muls, 2 Muls,
-// Add, f32->bf16 Cast-out) walks the full DIM row = repeat repeats of 64 f32
-// lanes (DIM=5120 -> 80); the sigmoid/Sqrt/rstd Exp-Div band lives in 1-lane
-// scalar slots pinned through SetMask(1) lane windows. The scalar band stays
-// byte-identical (per-work-item scalars: a 1-lane VF would pay the same
-// V↔S flag pairs and save nothing — the cross-pipe S readback is the cost,
-// not the arithmetic); the DIM-wide band rewrites into 3 VF calls, each
-// folding per-64-lane register reduces (Reg::Reduce = the vcadd the membase
-// WholeReduceSum lowers to on dav_3510) with a small tail fold outside.
 // Cast traits (cast-vf parity with the CANN arch35 reference kernels):
 // widening needs no rounding; narrowing rounds nearest-even to match the
 // membase Cast<bfloat16_t, float, CAST_RINT> exit bit for bit.
@@ -68,6 +58,11 @@ static constexpr AscendC::Reg::CastTrait ENGRAM_VF_WIDEN_BF16_TO_F32 = {
 static constexpr AscendC::Reg::CastTrait ENGRAM_VF_NARROW_F32_TO_BF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
     AscendC::Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+// Elements per VF register repeat, counted in the widest cast-chain type
+// (float); unpacked bf16 rows take one 32-bit slot per element, so bf16 and
+// fp32 address registers step the same count.
+static constexpr uint32_t ENGRAM_VF_F32_ELEMS_PER_REPEAT = VECTOR_MAX_BYTESIZE / sizeof(float);
 
 // (A) row-squares VF: reads a bf16 row, widens it to f32 registers, squares,
 // and tree-reduces each 64-lane register (Reg::Reduce = the same vcadd the
@@ -81,7 +76,6 @@ template <typename T>
 __simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dstSumAddr,
                                         uint32_t count, uint16_t repeatTimes)
 {
-    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
     AscendC::Reg::RegTensor<T> rowBfReg;
     AscendC::Reg::RegTensor<float> rowReg;
     AscendC::Reg::RegTensor<float> sumReg;
@@ -90,8 +84,8 @@ __simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dst
     AscendC::Reg::UnalignReg ureg;
     __ubuf__ float *dstSum = dstSumAddr;
     for (uint16_t i = 0; i < repeatTimes; ++i) {
-        addr = AscendC::Reg::CreateAddrReg<T>(i, fOneRepeatSize);
-        uint32_t remain = count - i * fOneRepeatSize;
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
         // Widest type in the cast chain (float) sets the mask format.
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(rowBfReg, srcAddr,
@@ -117,7 +111,6 @@ __simd_vf__ inline void EngramTripleDotVF(__ubuf__ T *hAddr, __ubuf__ T *keyAddr
                                           __ubuf__ float *qwFAddr, __ubuf__ float *dstSumAddr,
                                           uint32_t count, uint16_t repeatTimes)
 {
-    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
     AscendC::Reg::RegTensor<T> hBfReg;
     AscendC::Reg::RegTensor<T> keyBfReg;
     AscendC::Reg::RegTensor<float> hReg;
@@ -130,12 +123,12 @@ __simd_vf__ inline void EngramTripleDotVF(__ubuf__ T *hAddr, __ubuf__ T *keyAddr
     AscendC::Reg::UnalignReg ureg;
     __ubuf__ float *dstSum = dstSumAddr;
     for (uint16_t i = 0; i < repeatTimes; ++i) {
-        addr = AscendC::Reg::CreateAddrReg<T>(i, fOneRepeatSize);
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
         // qwF is fp32: its address register must step in fp32 elements (the
         // bf16-typed addr steps in 16-bit elements and misaligns qwF for
         // every repeat past the first).
-        addrF = AscendC::Reg::CreateAddrReg<float>(i, fOneRepeatSize);
-        uint32_t remain = count - i * fOneRepeatSize;
+        addrF = AscendC::Reg::CreateAddrReg<float>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(hBfReg, hAddr, addr);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(keyBfReg, keyAddr,
@@ -162,7 +155,6 @@ template <typename T>
 __simd_vf__ inline void EngramFmaVF(__ubuf__ T *dstAddr, __ubuf__ T *resAddr, __ubuf__ T *valAddr,
                                     float gate, uint32_t count, uint16_t repeatTimes)
 {
-    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
     AscendC::Reg::RegTensor<T> resBfReg;
     AscendC::Reg::RegTensor<T> valBfReg;
     AscendC::Reg::RegTensor<T> outBfReg;
@@ -172,8 +164,8 @@ __simd_vf__ inline void EngramFmaVF(__ubuf__ T *dstAddr, __ubuf__ T *resAddr, __
     AscendC::Reg::MaskReg mask;
     AscendC::Reg::AddrReg addr;
     for (uint16_t i = 0; i < repeatTimes; ++i) {
-        addr = AscendC::Reg::CreateAddrReg<T>(i, fOneRepeatSize);
-        uint32_t remain = count - i * fOneRepeatSize;
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
         mask = AscendC::Reg::UpdateMask<float>(remain);
         AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(resBfReg, resAddr,
                                                                             addr);
