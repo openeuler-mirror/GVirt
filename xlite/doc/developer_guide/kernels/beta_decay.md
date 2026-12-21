@@ -159,7 +159,7 @@ issue #47 T4：dav_c310（3510）上，Beta() 的 sigmoid 链与 Decay() 的门�
 - **同步编排**：`asc_vf_call` 为同步直调，VF 指令按程序序进 V 管线——既有 `WaitFlag<MTE2_V>`（VF 载入前）/`SetFlag<V_MTE3>`（VF 存储后）握手对 VF 同样成立，逐行 MTE2/MTE3 事件编排不变。
 - **RegTensor 配额**：单 VF 内 ≤8 个（含链上中间量与 side-input），远离 32 上限。
 
-验证（本机 A3 无 A5 卡；camodel 终点 + 2201 零变化 + 910B 回归 + 950 编译，详见 `agent_log_scripts/a5_vf_betadecay/EVIDENCE.md`）：
+验证（本机 A3 无 A5 卡；camodel 终点 + 2201 零变化 + 910B 回归 + 950 编译）：
 
 1. 2201 .text 零变化：同路径 A/B 构建设备符号 md5 manifest 全等（318/318）；
 2. 910B pytest：`tests/kernels/test_beta_decay.py` 321/321 全绿（含 #69 边界与守卫负例）；
