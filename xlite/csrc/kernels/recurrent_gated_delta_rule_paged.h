@@ -555,6 +555,25 @@ public:
             Muls<float, false>(deltaUb, deltaUb, beta, fullMaskHead, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+            // The VF carries its own count-parameterized MaskReg, so no ambient
+            // pin is needed (MatVec re-pins its window at entry). The trailing
+            // PipeBarrier drains the VF stores before MatVec's V-pipe read of
+            // the state tile; the StoreStateIssue MTE3 read is fenced by the
+            // existing V_MTE3 events.
+            uint32_t fullEnd = kDim & ~(64u - 1);
+            if (fullEnd > 0) {
+                for (uint32_t col = 0; col < fullEnd; col += 64) {
+                    asc_vf_call<OuterProductAccVF<float>>(sf + col, delta, kF + col, 64, kDim, 64);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            if (fullEnd < kDim) {
+                asc_vf_call<OuterProductAccVF<float>>(sf + fullEnd, delta, kF + fullEnd,
+                                                      kDim - fullEnd, kDim, 64);
+                PipeBarrier<PIPE_V>();
+            }
+#else
             // Each delta scalar becomes one 32B block, reused across K blocks;
             // delta/deltaBlocks carry same-address uint32 views of the fp32
             // buffers.
@@ -590,6 +609,7 @@ public:
                                   BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                 PipeBarrier<PIPE_V>();
             }
+#endif
             MatVec(sfUb, qUb, outUb[row]);
             StoreStateIssue(headOffset + (uint64_t)row * kDim, cur);
         }
@@ -649,7 +669,6 @@ public:
                 PipeBarrier<PIPE_V>();
             }
             uint32_t kh = h / (vHeads / kHeads);
-            uint32_t rowStride = kDim / 8;
             uint32_t gateChunk = MIN(256u, GATE_CAP / vHeads);
             uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
             LocalTensor<float> stateUb = UbView(stateF, STATE_ELEMS);
@@ -701,6 +720,26 @@ public:
                     Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                        UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+                    // Same VF swap as decode; the trailing PipeBarrier drains
+                    // the VF stores before the next MatVec state read (the
+                    // snapshot StoreState MTE3 read is fenced by the existing
+                    // V_MTE3 events).
+                    uint32_t fullEnd = kDim & ~(64u - 1);
+                    if (fullEnd > 0) {
+                        for (uint32_t col = 0; col < fullEnd; col += 64) {
+                            asc_vf_call<OuterProductAccVF<float>>(stateF + col, delta, k + col, 64,
+                                                                  kDim, 64);
+                            PipeBarrier<PIPE_V>();
+                        }
+                    }
+                    if (fullEnd < kDim) {
+                        asc_vf_call<OuterProductAccVF<float>>(stateF + fullEnd, delta, k + fullEnd,
+                                                              kDim - fullEnd, kDim, 64);
+                        PipeBarrier<PIPE_V>();
+                    }
+#else
+                    uint32_t rowStride = kDim / 8;
                     Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
                     PipeBarrier<PIPE_V>();
                     // One {full, 0} pin covers the full 64-col chunks; an
@@ -734,6 +773,7 @@ public:
                             BinaryRepeatParams(1, 1, 1, rowStride, rowStride, rowStride));
                         PipeBarrier<PIPE_V>();
                     }
+#endif
                     MatVec(stateUb, qUb, outUb);
                     StoreVector(GmView(outGm + vo), outUb, 64);
                     // MTP widened table: snapshot to col 1+(t-start) within [1, C-4];
