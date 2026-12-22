@@ -14,6 +14,36 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
+#if __NPU_ARCH__ == 3510
+// F32 lanes in one full VF repeat (one vector register window); shared by the
+// ConvSiluVF template and its call site below.
+constexpr uint32_t kSiluVFRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+
+// silu(x) over T*kChanTile fp32 lanes as a Reg-base VF (dav_c310 only): HardwareLoop contract --
+// exact count, branchless mask/addr update; vdiv error shared bit-for-bit with the membase chain.
+template <typename T>
+__simd_vf__ inline void ConvSiluVF(__ubuf__ T *dstAddr, __ubuf__ T *srcAddr, uint32_t count,
+                                   uint16_t repeatTimes)
+{
+    AscendC::Reg::RegTensor<T> srcReg;
+    AscendC::Reg::RegTensor<T> dstReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, kSiluVFRepeatSize);
+        uint32_t remain = count - i * kSiluVFRepeatSize;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign(srcReg, srcAddr, addr);
+        AscendC::Reg::Muls(dstReg, srcReg, static_cast<T>(-1.0f), mask);
+        AscendC::Reg::Exp(dstReg, dstReg, mask);
+        AscendC::Reg::Adds(dstReg, dstReg, static_cast<T>(1.0f), mask);
+        // silu = src / (1 + e^-src).
+        AscendC::Reg::Div(dstReg, srcReg, dstReg, mask);
+        AscendC::Reg::StoreAlign(dstAddr, dstReg, addr, mask);
+    }
+}
+#endif
+
 // Fence vconv UB writeback before a following V-pipe instruction reads it.
 #ifndef XLITE_V_FENCE
 #define XLITE_V_FENCE()                      \
@@ -632,6 +662,17 @@ public:
                     XLITE_V_FENCE();
                 }
 
+#if __NPU_ARCH__ == 3510
+                // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
+                // over the T*kChanTile lanes, as one Reg-base VF call (ConvSiluVF above).
+                {
+                    const uint32_t count = (uint32_t)T * kChanTile;
+                    const uint16_t repeatTimes = (uint16_t)DIV_ROUND_UP(count, kSiluVFRepeatSize);
+                    asc_vf_call<ConvSiluVF<float>>(pre_acc, pre_acc, count, repeatTimes);
+                }
+                // Drain the VF stores: the Cast below re-reads pre_acc on V before any fence.
+                PipeBarrier<PIPE_V>();
+#else
                 // Batched SiLU over the T tokens: pre_acc = pre_acc / (1 + e^-pre_acc)
                 // over the T*kChanTile lane envelope. Level-0 under the ambient
                 // full window (T repeats x 64 lanes; one repeat per token row).
@@ -647,6 +688,7 @@ public:
                 Div<float, false>(preAccUb, preAccUb, preCalcUb, maskFull, (uint8_t)T,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
+#endif
 
                 // Store the T outputs.
                 if constexpr (std::is_same<Dtype, float>::value) {
