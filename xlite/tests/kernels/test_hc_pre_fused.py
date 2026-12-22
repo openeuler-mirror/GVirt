@@ -39,6 +39,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import hc_act, hc_pre, hc_pre_fused, hc_split_sinkhorn, matmul, rmsnorm
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_", "hc_pre_", "matmul_", "norm_")
+
 
 def hc_split_sinkhorn_ref(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, eps=1e-6):
     """Pure-PyTorch reference (tests/kernels/test_hc_pre.py:hc_split_sinkhorn)."""

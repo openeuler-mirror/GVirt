@@ -7,6 +7,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import rms_norm_sigmoid_gate
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("rms_norm_sigmoid_gate_",)
+
 
 def reference(x, gate, weight, head_dim, eps):
     x = x.float().reshape(x.shape[0], -1, head_dim)
