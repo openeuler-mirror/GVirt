@@ -4068,25 +4068,52 @@ def dsa_cp_gather_mla(
 
 def gather_mla_fused_pays(
     soc_name: str,
-    max_query_len: int,
-    max_cached_len: int,
+    walk_query: int,
+    walk_cached: int,
     topk_width: int,
     n_local_heads: int,
+    mixed_step: bool = False,
 ) -> bool:
     """Host cost-model probe: fused-vs-flash for a large-DSA prefill.
 
     Whether the tile-pipelined fused gather_mla_v2 kernel pays over the
     flash (online-softmax) MLA family for a large prefill whose cached KV
     already exceeded the tile: the effective walk
-    ``max_cached_len + max_query_len/2`` must clear
-    ``WALK_EQUIV * topk_width / n_local_heads``. WALK_EQUIV is per
-    part, selected by ``soc_name`` (the runtime's ``aclrtGetSocName``
-    value): only 910B4 ("Ascend910B4", ~0.8T) = 78 (L* = 19968 at
-    T=2048/H=8); every other part keeps the default 40 (L* = 10240);
-    derivation and calibration grids in
+    ``walk_cached + walk_query/2`` must clear
+    ``WALK_EQUIV * topk_width / n_local_heads``. The walk inputs are
+    PER-ENTRY -- the large-prefill entry (``q > SMALL_PREFILL_THRESHOLD``)
+    with the max walk in the step (``GatherMlaLargePrefillWalkMax``);
+    batch maxima would pair a decoder's cached with a chunker's query in
+    mixed decode+chunk steps and over-fuse. WALK_EQUIV is per part and
+    per step composition, selected by ``soc_name`` (the runtime's
+    ``aclrtGetSocName`` value) and ``mixed_step``: only 910B4
+    ("Ascend910B4", ~0.8T) splits -- pure large-prefill steps = 78
+    (L* = 19968 at T=2048/H=8), mixed decode+chunk steps = 200
+    (L* = 51200); every other part keeps the default 40 (L* = 10240) for
+    both contexts; derivation and calibration grids in
     doc/developer_guide/kernels/gather_mla_v2.md.
     Pure host predicate -- no tensors involved. ``n_local_heads`` of 0
     (invalid TP/head config) returns False (fail-safe flash).
+    """
+    ...
+
+def gather_mla_large_prefill_walk_max(
+    lens: torch.Tensor,
+    cached_lens: torch.Tensor,
+    batch: int,
+    small_prefill_threshold: int,
+) -> torch.Tensor:
+    """Host probe: per-entry walk argmax for the large-prefill cost model.
+
+    Mirrors ``GatherMlaLargePrefillWalkMax`` (auto_tuner.cpp): skips entries
+    with ``q <= small_prefill_threshold`` (decode/small rows), computes each
+    remaining entry's walk ``cached_i + q_i // 2`` and returns the argmax
+    entry's ``(walk_query, walk_cached)`` as a 1-D int64 CPU tensor
+    (``[0, 0]`` when the step has no large-prefill entry). The batch maxima
+    would pair a decoder's cached with a chunker's query in mixed
+    decode+chunk steps and over-fuse -- the 16k/32k regression root cause.
+    Pure host probe -- ``lens``/``cached_lens`` are 1-D CPU int64 tensors,
+    one slot per batch entry.
     """
     ...
 

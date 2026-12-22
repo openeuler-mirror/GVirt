@@ -373,6 +373,12 @@ public:
     uint32_t _maxTotalLens;
     uint32_t _maxQueryLen;   // max query length across the batch this step (1 = pure decode)
     uint32_t _maxCachedLen;  // max cached KV length across the batch this step
+    // Large-prefill fused-vs-flash verdict for this step, computed in PrepareAttn from
+    // the per-entry walk (GatherMlaLargePrefillWalkMax) and the part/context split
+    // ratio (GatherMlaFusedWalkEquiv). Consumed by ForwardAttnMLAV2's family gate --
+    // only read for DSA steps whose per-layer topk rows exist, so a stale verdict
+    // from a step without topk is never consulted.
+    bool _fusedPays = false;
     uint32_t _tileSizeOfCachedKV;
     // indexer_topk partitioning mode for this step (PickIndexerKvSplit):
     // 0 = serial (batch, query tile) tasks, 1 = (tile, chunk) with cross-core relay.

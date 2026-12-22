@@ -5,6 +5,7 @@
 #define XLITE_AUTO_TUNER_H
 
 #include <string>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <cmath>
@@ -25,15 +26,27 @@
 // GatherMlaFusedWalkEquiv) — bandwidth, not generation, drives the ratio. Default
 // (every part except 910B4, incl. the 93xx generation): WALK_EQUIV = 40, L* = 10240 at
 // T=2048/H=8, from the op-level device-time A/B (GLM per-card geometry; grid in
-// doc/developer_guide/kernels/gather_mla_v2.md). 910B4 (~0.8T HBM vs 910B3's 1.6T):
-// WALK_EQUIV = 78, L* = 19968, from that part's daily-bench anchors — 32k single-step
-// fused lost 29% (needs W >= 64), 73k fused won 6% (W < 144), chunk-3 fused 1.57x
-// faster (W < 80): intersection [64, 80), bandwidth ratio predicts ~80. The T/H
-// scaling is the model's prediction: higher head count raises flash's per-token
-// compute while the fused gather stays head-shared; wider topk raises the
-// materialization.
+// doc/developer_guide/kernels/gather_mla_v2.md). 910B4 (~0.8T HBM vs 910B3's 1.6T)
+// splits the ratio by step composition (mixedStep, see GatherMlaLargePrefillWalkMax):
+// PURE large-prefill steps keep WALK_EQUIV = 78, L* = 19968 — the offline 32k
+// prefill anchor (fused chunk-3 measured 1.57x over flash there); MIXED decode+chunk
+// steps use XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4_MIXED = 200, L* = 51200. The
+// split exists because the two contexts measure OPPOSITE outcomes at the same walk:
+// in mixed steps the fused route also serves the co-batched decode entries and lost
+// to flash by ~0.46ms TPOT across the 32k cell's chunk-3/4 band (real walks
+// 20437-28629, on-line box A/B 26.12.18), while the 60k chunked-prefill design win
+// (walk ~53248, chunk-7) stays fused under both ratios. The historical single-ratio
+// anchors ([64, 80) -> 78) were measured in a deployment where mixed steps were
+// chronically over-fused by the batch-maxima walk, so they cannot serve as clean
+// pure-walk anchors for the mixed context; a fused-vs-flash walk-grid sweep should
+// eventually replace both. The T/H scaling is the model's prediction: higher head
+// count raises flash's per-token compute while the fused gather stays head-shared;
+// wider topk raises the materialization. Other parts keep their earlier anchors for
+// both contexts -- those were measured against the same over-fusing regime and may
+// need the same split.
 #define XLITE_GATHER_MLA_FUSED_WALK_EQUIV 40
 #define XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4 78
+#define XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4_MIXED 200
 
 // Sentinel for "use the auto tiling policy"; m0/n0/k0 passed as this value
 // (or left 0) make PickMatmulTiling derive the tiling itself.
@@ -90,16 +103,20 @@ bool FusedMatmulDeQuantBeneficial(uint64_t m, uint64_t k, bool dynQuant);
 // does not move the boundary) lives in the kernel doc (fused_group_matmul_dequant.md).
 bool FusedGroupMatmulDequantBeneficial(uint64_t m, uint64_t n, uint64_t k);
 
-// Large-prefill route dispatch for the DSA fused gather_mla_v2 kernel (ForwardAttnMLAV2):
-// whether the fused gather pays over the flash (online-softmax) MLA family once the cached
-// KV exceeds the tile (past the paged route). Single cost-model comparison (derivation and
-// calibration at the WALK_EQUIV macros above): chunked prefill ramps c past L* by its second
-// chunk; an un-chunked single step needs q > 2*(L* - c). nLocalHeads is the per-card head
-// count; maxCachedLen/maxQueryLen are the batch-max from the attn-meta prep; socName selects
-// the part-specific WALK_EQUIV.
-bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQueryLen,
-                                    uint32_t maxCachedLen, uint32_t topkWidth,
-                                    uint32_t nLocalHeads);
+// Large-prefill route dispatch for the DSA fused gather_mla_v2 kernel: whether the
+// fused gather pays over the flash (online-softmax) MLA family once the cached KV
+// exceeds the tile (past the paged route). The verdict is computed per step in
+// XRuntime::PrepareAttn and consumed by ForwardAttnMLAV2's family gate. Single cost-model
+// comparison (derivation and calibration at the WALK_EQUIV macros above): chunked prefill ramps c
+// past L* by its second chunk; an un-chunked single step needs q > 2*(L* - c). nLocalHeads is the
+// per-card head count; walkCached/walkQuery are the PER-ENTRY walk inputs (the large-prefill entry
+// with the max walk -- GatherMlaLargePrefillWalkMax; batch maxima would pair a decoder's cached
+// with a chunker's query in mixed steps); socName selects the part-specific WALK_EQUIV,
+// mixedStep selects that part's mixed-step ratio (decode co-batched with the chunk changes
+// the fused-route economics).
+bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t walkQuery,
+                                    uint32_t walkCached, uint32_t topkWidth, uint32_t nLocalHeads,
+                                    bool mixedStep);
 
 // The walk-equivalence ratio for the part socName identifies. socName comes
 // from XRuntime's socName member (aclrtGetSocName(), read once in
@@ -109,5 +126,23 @@ bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t maxQuer
 // B4 but 1.6T), and 1.8T 910Bx-class parts, or an empty/unknown name --
 // keeps the default ratio (fail safe on the listed low-bandwidth part
 // only: the observed regression mode was fused losing on 910B4).
-uint32_t GatherMlaFusedWalkEquiv(const std::string &socName);
+uint32_t GatherMlaFusedWalkEquiv(const std::string &socName, bool mixedStep);
+
+// Per-entry walk inputs for the large-prefill cost model. _maxCachedLen/_maxQueryLen
+// are BATCH maxima, and in mixed decode+chunk steps (the norm under chunked prefill)
+// they come from DIFFERENT sequences -- a decoder's cached plus a chunker's query
+// forms a fictional walk above L* that over-fused chunks whose real walk is tiny,
+// where the fused kernel loses to flash by ~500ms/step (26.12.18 box A/B; the cost
+// model itself was calibrated on pure prefill steps and never saw mixed steps).
+// Returns the (queryLen, cachedLen) of the large-prefill entry (queryLen >
+// smallPrefillThreshold) with the max walk cached + q/2; (0, 0) when the step has no
+// large-prefill entry. SINGLE-entry pure prefill steps are unchanged (their geometry
+// IS the batch max, so the verdict matches the pre-fix one); multi-entry pure steps
+// decide on the max-walk entry, which can differ from the old cross-entry batch-maxima
+// pairing wherever that pairing was itself inflated -- the per-entry walk is the
+// more faithful metric.
+std::pair<uint32_t, uint32_t> GatherMlaLargePrefillWalkMax(const std::vector<uint32_t> &lens,
+                                                           const std::vector<uint32_t> &cachedLens,
+                                                           uint32_t batch,
+                                                           uint32_t smallPrefillThreshold);
 #endif

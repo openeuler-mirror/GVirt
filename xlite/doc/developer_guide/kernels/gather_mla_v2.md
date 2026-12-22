@@ -53,8 +53,10 @@ gather_mla_v2_bfloat16_t(qAbsorb, qr, kDense, peDense, pagedKCache, pagedPeCache
 单条 query 行上，融合核逐行物化 indexTopK 个 latent-KV（MTE2、head-shared、对 cached 基底平坦，成本 = 矩形 `q·μ`）；flash 逐行因果 walk（mma-bound、L2 常驻 K，成本 = 三角 `γ·q·(c+q/2)`）。行数与维度抵消后，fused 占优 iff 有效 walk 超过拐点 L\*：
 
 ```text
-c + q/2 > L* = WALK_EQUIV · topkWidth / nLocalHeads     (WALK_EQUIV 按部件: 默认 40, 910B4=78)
+c + q/2 > L* = WALK_EQUIV · topkWidth / nLocalHeads     (WALK_EQUIV 按部件: 默认 40, 910B4 纯 prefill 78 / 混合步 200)
 ```
+
+walk 的取值口径是**逐 entry**:对步内每个大 prefill entry(`queryLen > XLITE_SMALL_PREFILL_THRESHOLD(6)`)各自算 `cached_i + q_i/2` 取最大(`GatherMlaLargePrefillWalkMax`)。混合步(decode 与 chunk 同调度,chunked prefill 常态)不得用批次最大值拼接——那是解码者的 cached 配上切块者的 query,一个不存在的几何,曾把真实 walk 只有 4053 的 chunk 推进融合(26.12.18 定位)。
 
 - 同时覆盖两种 regime：chunked prefill 的 c 随 chunk 递增逐步越过 L\*；单步 prefill（c=0）需 q/2 > L\*。
 - `nLocalHeads == 0`（非法 TP/head 配置）返回 false（fail-safe 走 flash）。
@@ -89,7 +91,7 @@ fused 对 cached 平坦（~23–24 ms/launch），flash 随 cached 单调增长�
 
 ### WALK_EQUIV 可行区间
 
-fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma（对带宽不敏感），因此低带宽部件上物化成本约 ×2、L\* 相应约 ×2。该差异是**单部件级而非代际级**（910B3 与 910B4 同为 20 核而带宽 1.6T/0.8T；910Bx 类也有 1.8T 机型），故按 SoC 名字做**点名匹配**：运行期由 `GatherMlaFusedWalkEquiv`（auto_tuner.cpp）判别（`XRuntime::Init` 经 `aclrtGetSocName` 读一次存 `socName` 成员，算子侧不再查询），仅 `Ascend910B4` → 78，**其余一律默认 40**。
+fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma（对带宽不敏感），因此低带宽部件上物化成本约 ×2、L\* 相应约 ×2。该差异是**单部件级而非代际级**（910B3 与 910B4 同为 20 核而带宽 1.6T/0.8T；910Bx 类也有 1.8T 机型），故按 SoC 名字做**点名匹配**：运行期由 `GatherMlaFusedWalkEquiv`（auto_tuner.cpp）判别（`XRuntime::Init` 经 `aclrtGetSocName` 读一次存 `socName` 成员，算子侧不再查询），仅 `Ascend910B4` 有自己的比值（纯 large-prefill 步 78 / 混合步 200，见下节），**其余一律默认 40**。
 
 **默认（`XLITE_GATHER_MLA_FUSED_WALK_EQUIV` = 40；含 `Ascend910_93xx` 代如 9382、910B3 及全部未点名部件；上述本机算子级网格）**，以「全部实测点最优」为约束：
 
@@ -99,15 +101,14 @@ fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma�
 
 取中值 **WALK_EQUIV = 40（L\* = 10240）**。标定口径为算子级 device-time（不含 host 开销）。
 
-**910B4（`XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4` = 78；~0.8T HBM 带宽；标定锚点为该部件的 daily bench 实测）**：
+**910B4（~0.8T HBM 带宽；按步构成分裂：纯 large-prefill 步 `XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4` = 78,混合步 `XLITE_GATHER_MLA_FUSED_WALK_EQUIV_910B4_MIXED` = 200）**：
 
-- 32768 单步（walk 16384）fused 亏 29% → L\* ≥ 16384 → WALK_EQUIV ≥ 64
-- 73728 单步（walk 36864）fused 赢 6% → L\* < 36864 → WALK_EQUIV < 144
-- chunk-3（walk 20480）fused 实测快 1.57× → L\* < 20480 → WALK_EQUIV < 80
+两个上下文在同一 walk 上实测出相反结果，故分裂：
 
-交集 [64, 80)，理论值（带宽 ×1/2 → L\* ×2 ≈ 80）恰在界上；取 **WALK_EQUIV(910B4) = 78（L\* = 19968）**（也是合并者 c69cec1a 在同一 daily e2e 上的原始标定值）。910B4 路由结果：8k/16k/32k 单步 flash，49k+ 单步 fused，chunk-1/2 flash、chunk-3+ fused。
+- **纯 large-prefill 步（步内无 decode entry）= 78（L\* = 19968）**：离线 32k prefill 锚点（fused chunk-3 实测快 1.57×）原样保留；路由结果 8k/16k/32k 单步 flash（-29% 形状继续避开）,chunk-3 起 fused。
+- **混合步（decode 与 chunk 同调度,chunked prefill 常态）= 200（L\* = 51200）**：fused 路由还要服务同步的 decode entry,26.12.18 箱上单变量 A/B 实测该带（真实 walk 20437~28629,即 32k 格 chunk-3/4）fused 亏于 flash ~90ms/chunk（W=78 下 32k TPOT +0.46ms）→ L\* > 28629；60k chunk-7 设计收益（walk ~53248）→ L\* ≤ 53248；取 51200。路由结果 8k/16k/32k 全程 flash,chunk-7 起 fused。
 
-部署侧若观察到某配置实际收益与所属部件的标定不符，应从 host 侧排查，而非调整本标定。
+历史单一锚点（交集 [64,80) → 78）测量于混合步被批次最大值假 walk 慢性过融合的部署态,不能作混合语境的纯 walk 锚点;最终拐点待 fused-vs-flash walk 网格扫描精标。其余部件的旧锚点同样测量于污染口径,需要时按同法分裂重标。
 
 ## softmax 契约（`gather_mla_v2.h` 私有实现）
 
