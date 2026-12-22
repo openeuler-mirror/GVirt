@@ -104,6 +104,54 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 pytest tests/kernels -n 2   # 也可显式指定�
 
 xdist 默认会重启崩溃的 worker，而重生 worker 的编号会超出初始设备列表；调试此类故障时可附加 `--max-worker-restart 0`，避免重生级联。`XLITE_SAVE_CASE` 在并行运行时会自动在输出路径后追加 `.<worker-id>`（例如 `.gw0`），避免多个 worker 交错写入同一个 dump 文件。
 
+### 精简内核 smoke 集
+
+`tests/kernel_smoke.py` 按 `tests/kernel_smoke_cases.json` 中的精确 pytest node ID 运行精简集，并自动加入所有带 `@pytest.mark.smoke` 的语义用例。普通 `pytest tests/kernels` 不受该清单影响，完整稳定集仍是周期性验证的基准。单卡直接运行，或按可见 NPU 数并行：
+
+```bash
+python tests/kernel_smoke.py
+python tests/kernel_smoke.py -n auto
+GRES=npu:8 TIME=01:00:00 ./job_smoke.sh -n auto  # Slurm/Docker
+```
+
+清单中的每个用例都记录选择原因。`dtype-baseline` / `function-baseline` 分别为每个测试函数的完整 dtype 组合（或无 dtype 的函数）保留一个代表；有 profiling 耗时数据时选耗时最短者，否则按 node ID 确定性选择。`smoke-marker` 用于必须保留的边界、回归和 host 参数校验用例，即使它们不增加设备行覆盖。`unique-coverage` 用例由贪心集覆盖算法加入，最后执行反向删除以去掉后来变得冗余的非强制用例。覆盖模式下 dtype 代表和 `smoke-marker` 始终保留；有设备覆盖的 function 代表仅作初始候选，可被反向删除，空指纹的 function 代表则作为 host 合约保留。
+
+初次引导可在不执行测试的情况下收集 pytest 并生成基线清单：
+
+```bash
+python tests/select_kernel_smoke.py --baseline-only
+```
+
+基线清单会明确写入 `coverage_equivalent: false`，运行时页头也会显示 `NOT VERIFIED`，不能据此宣称覆盖等价。需要先将已有分组迁移到更新的代码基线、但尚未重新 profiling 时，可使用 `status: provisional-unverified`；历史验证数据保存在 `verified_generation`，不代表当前 revision 的覆盖结论。覆盖等价清单采用两级选择。第一步对小 group profiling，删除不可能贡献新覆盖的 group，并生成可运行的 group-equivalent 清单和精简候选：
+
+```bash
+python tests/kernel_coverage.py --emit-work-coverage --shard-size 10
+python tests/select_kernel_smoke_groups.py \
+    --work-coverage <run-dir>/work-coverage.jsonl \
+    --collection <run-dir>/collected-tests.json \
+    --output <run-dir>/group-smoke.json \
+    --nodeids-output <run-dir>/candidate-nodeids.json \
+    --target-output <run-dir>/target-lines.json
+```
+
+`group-smoke.json` 已保留完整稳定集的正覆盖行，但 group 内仍可能冗余。第二步只对候选运行 singleton profiling，并使用第一步的固定覆盖目标生成最终清单：
+
+```bash
+python tests/kernel_coverage.py \
+    --nodeid-file <run-dir>/candidate-nodeids.json \
+    --emit-test-coverage --shard-size 1 \
+    --run-dir <refine-dir>
+python tests/select_kernel_smoke.py \
+    --coverage <refine-dir>/test-coverage.jsonl \
+    --collection <refine-dir>/collected-tests.json \
+    --target-lines <run-dir>/target-lines.json \
+    --force
+```
+
+`--emit-test-coverage` 和 `--emit-work-coverage` 都会增量写入对应 JSONL，原始 profile 仍按原逻辑删除。选择器要求 collection 与覆盖记录一致且所有用例通过，并校验 `<run-dir>/summary.json` 中所有 test/filter 均完成、collection 与 fingerprint 哈希匹配；覆盖目标是完整稳定集实际覆盖行的固定并集，而不是让精简集通过缩小分母提高百分比。最终清单只有保留该并集全部行时，才会写入 `coverage_equivalent: true`。
+
+内核、参数或 node ID 变化后，应重新运行完整 profiling 并更新清单；日常 smoke job 不运行 `msprof`。清单引用的用例消失时 smoke 会直接报错，避免静默少跑。完整套件继续周期性运行，用于发现新增覆盖缺口和刷新精简集。
+
 单文件迁移清单（`op.py` -> `test_op.py`）：
 
 1. `git mv tests/kernels/op.py tests/kernels/test_op.py`；
