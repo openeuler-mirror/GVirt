@@ -16,34 +16,8 @@
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
 #if __NPU_ARCH__ == 3510
-// Sigmoid gate chain as one Reg-base Vector Function (dav_c310 only, issue #47
-// T4). The membase form pays a UB round trip plus a PipeBarrier per chain op
-// (three scale Muls, the +base Add, the -1/Exp/+1/Div sigmoid body, the pre
-// +eps Adds and the post x2 Muls); the VF form loads the mixes segment and its
-// base counterpart once, keeps every intermediate register-resident, and
-// stores the single calc segment back. Register arithmetic is dual-issue on
-// 950PR/950DT, so the chain runs at issue rate instead of the UB's 2-VL-per-
-// cycle read cap.
-// Numerical parity: every Reg op here lowers to the same hardware instruction
-// as its membase counterpart (VMULS/VADD/VEXP/VDIV) with the same default
-// INTRINSIC algo config on dav_3510, so the vdiv input-dependent error
-// (issue #57) is shared bit for bit. The segment lane windows are bit-identical
-// to the membase 64-bit masks: UpdateMask(count) reproduces maskAll =
-// lanes [0, mixHc), UpdateMask(hcMult) reproduces maskPre = [0, hcMult), and
-// the Xor compositions reproduce maskPost = [hcMult, 2*hcMult) and maskComb =
-// [2*hcMult, mixHc). Disjoint membase writes become Select merges (vsel:
-// dst = mask ? src0 : dst), which copy lanes bit for bit without arithmetic,
-// and the sigmoid Div keeps the membase operand shape Div(ones, calc) via a
-// register-resident onesReg (Duplicate of 1.0f) as the dividend. StoreAlign
-// masks off the lanes past count, so the calc tail keeps its membase
-// stale-lane content.
-// Shape invariant: the kernel-entry assert hcMult in [1,7] bounds mixHc =
-// (2+hcMult)*hcMult <= 63 < 64 lanes, so the whole gate segment lives in one
-// fp32 VF register and the chain needs no repeat loop (the membase repeat is
-// likewise 1). count is the segment's exact valid element count.
-// HC_HEAD selects the head-mode arm (pre-only: count = hcMult, single scale)
-// at compile time; the runtime headOnly flag picks the template instance at
-// the single call site.
+// Sigmoid gate chain as one Reg-base VF (dav_c310 only, issue #47 T4): every Reg op lowers
+// to the same instruction as its membase counterpart, so results stay bit-identical (issue #57).
 template <bool HC_HEAD>
 __simd_vf__ inline void HcSigmoidVF(__ubuf__ float *calcAddr, __ubuf__ float *mixesAddr,
                                     __ubuf__ float *baseAddr, float scalePre, float scalePost,
@@ -132,14 +106,8 @@ __simd_vf__ inline void HcSigmoidVF(__ubuf__ float *calcAddr, __ubuf__ float *mi
     }
 }
 
-// Sinkhorn normalize Div stage as one Reg-base Vector Function (dav_c310
-// only, issue #47 T4): one LoadAlign pair (numerator + broadcast denominator),
-// one in-register Div, one StoreAlign per repeat. The membase form pays the
-// same three UB round trips per repeat plus a PipeBarrier. count is the
-// caller's combRep x 64-lane envelope (combElems, a 64-lane multiple), so the
-// VF's UpdateMask windows match the membase full-mask repeat envelope bit for
-// bit, stale tail lanes included. outReg keeps the Reg Div destination
-// separate from both sources.
+// Sinkhorn normalize Div stage as one Reg-base VF (dav_c310 only, issue #47 T4): one
+// load/Div/store per repeat, UpdateMask windows matching the membase envelope bit for bit.
 __simd_vf__ inline void HcNormalizeDivVF(__ubuf__ float *combAddr, __ubuf__ float *denAddr,
                                          uint32_t count, uint16_t repeatTimes)
 {
@@ -215,14 +183,7 @@ __aicore__ inline void hc_row_normalize(__ubuf__ float *comb, __ubuf__ float *sc
          BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
 #if __NPU_ARCH__ == 3510
-    // dav_c310: the row-normalize Div runs as one Reg-base VF (HcNormalizeDivVF
-    // above): the comb row and its broadcast denominator load into registers
-    // once, the Div computes in-register, one store back. count = combElems
-    // covers the same combRep x 64-lane envelope the membase fullMask repeat
-    // writes, so the per-lane results and the stale tail lanes are bit-identical.
-    // asc_vf_call is a synchronous in-order V-pipe call; the trailing shared
-    // PipeBarrier below still drains the VF's store before the caller's next
-    // consumer reads comb.
+    // asc_vf_call is an in-order V-pipe call; the shared PipeBarrier below still drains its store.
     asc_vf_call<HcNormalizeDivVF>(comb, brcbBuf, combElems, (uint16_t)combRep);
 #else
     Div<float, false>(UbView(comb, combElems), UbView(comb, combElems), UbView(brcbBuf, combElems),
@@ -264,11 +225,7 @@ __aicore__ inline void hc_softmax_rows(__ubuf__ float *comb, __ubuf__ float *sca
     PipeBarrier<PIPE_V>();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 #if __NPU_ARCH__ == 3510
-    // dav_c310: the softmax row Div runs as one Reg-base VF (HcNormalizeDivVF
-    // above); count = combElems covers the membase combRep x 64-lane envelope
-    // bit for bit. The VF carries its own MaskReg predicates, so the full
-    // window is re-pinned after it for the Level-0 isSetMask=false Adds below
-    // (the membase form relied on the pin above surviving the Div).
+    // The VF carries its own MaskReg; re-pin the full window for the Level-0 Adds below.
     asc_vf_call<HcNormalizeDivVF>(comb, brcbBuf, combElems, (uint16_t)combRep);
     PipeBarrier<PIPE_V>();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
@@ -308,10 +265,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     int repeat = DIV_ROUND_UP(hcMult, calcPad);
 
 #if !(__NPU_ARCH__ == 3510)
-    // Level-0 bit-mask operands of the membase gate chain (mask[0]=lo,
-    // mask[1]=hi); the dav_c310 VF derives its lane windows in registers
-    // (UpdateMask/Xor), so the membase-only scalars/arrays drop out of the
-    // 3510 build.
+    // Level-0 bit-mask operands of the membase gate chain (mask[0]=lo, mask[1]=hi).
     const uint64_t maskPre = (hcMult >= 64) ? (uint64_t)-1 : ((1ULL << hcMult) - 1);
     const uint64_t maskPost = maskPre << hcMult;
     const uint64_t maskPrePost = maskPre | (headOnly ? 0 : maskPost);
@@ -489,24 +443,12 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
 
 #if __NPU_ARCH__ == 3510
         if (preSum) {
-            // Zero the merge accumulator; the per-h residual convert runs next
-            // to its Axpy in the merge loop below (xFp32 stages one h row
-            // only). The pin feeds the isSetMask=false Duplicate: the VF never
-            // programs the Level-0 mask register (it carries its own MaskReg
-            // predicates), so in non-head mode the register still holds the
-            // previous iteration's sinkhorn col-normalize lane mask.
+            // VF leaves the Level-0 mask register stale; pin before the isSetMask=false Duplicate.
             set_vector_mask((uint64_t)-1, (uint64_t)-1);
             Duplicate<float, false>(UbView(yCalc, yCalcElems), 0.0f, fullMask, (uint8_t)vecRep,
                                     (uint16_t)1, (uint8_t)8);
         }
-        // dav_c310: one Reg-base VF call (HcSigmoidVF above) replaces the three
-        // scale Muls, the +base Add, the -1/Exp/+1/Div sigmoid body and the
-        // pre +eps / post x2 tails — the whole wide-vector gate chain runs
-        // register-resident, writing calcUb once (StoreAlign) instead of one
-        // read+write round trip per op. count is the segment's exact lane
-        // count (mixHc non-head, hcMult head); the entry assert hcMult in [1,7]
-        // keeps both under 64 lanes (single VF register). headOnly selects the
-        // HC_HEAD template arm here at the call site.
+        // Whole gate chain in one register-resident VF call (HcSigmoidVF above).
         if (headOnly) {
             asc_vf_call<HcSigmoidVF<true>>(calcUb, mixesUb[curr], baseUb, scalePre, scalePost,
                                            scaleComb, eps, hcMult, hcMult, (uint16_t)repeat);
@@ -517,12 +459,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         // Drain the VF's stores before the comb/post Gathers and the preSum
         // scalar reads consume calcUb.
         PipeBarrier<PIPE_V>();
-        // WAR release of mixesUb[curr] for the next ping-pong MTE2 copy: the
-        // membase form released right after the scale Muls drained (overlap
-        // across the whole chain); the fused VF reads mixesUb inside the call,
-        // so the release follows the whole in-order VF (the copy-in overlap
-        // window shrinks by the chain duration while the chain drops ~10 UB
-        // element round trips).
+        // WAR release of mixesUb[curr]: the VF reads it, so the release follows the whole VF call.
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
 #else
         Muls(UbView(calcUb, baseElems), UbView(mixesUb[curr], baseElems), scalePre, maskPreArr,
@@ -574,8 +511,6 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
 #endif
         if (!headOnly) {
 #if !(__NPU_ARCH__ == 3510)
-            // dav_c310: the post x2 Muls runs inside HcSigmoidVF above; only
-            // the comb Gather staging stays here.
             set_vector_mask(maskPostArr[1], maskPostArr[0]);
             Muls<float, false>(UbView(calcUb, baseElems), UbView(calcUb, baseElems), 2.0f,
                                maskPostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
