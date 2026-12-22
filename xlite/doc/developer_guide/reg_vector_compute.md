@@ -18,7 +18,11 @@
 
 ## 已验证的改写模板
 
-首例落地：`silu_and_mul`（fp16/fp32 模板 + bf16 变体，见 `doc/developer_guide/kernels/silu_and_mul.md` 的"dav_c310（A5）Reg-base VF 计算路径"）。结构（与 CANN arch35 参考算子 dawsn/scale 的范式一致）：
+首例落地：`silu_and_mul`（fp16/fp32 模板 + bf16 变体，见 `doc/developer_guide/kernels/silu_and_mul.md` 的"dav_c310（A5）Reg-base VF 计算路径"）。
+
+后续落地：engram_gate / hc_act / conv1d_and_silu_paged / beta_decay（!875–!878，均 dav_c310 守卫）。
+
+结构（与 CANN arch35 参考算子 dawsn/scale 的范式一致）：
 
 ```cpp
 #if __NPU_ARCH__ == 3510
@@ -45,6 +49,16 @@ __simd_vf__ inline void XxxVF(__ubuf__ T *dstAddr, __ubuf__ T *src0Addr, /*...*/
 ```
 
 **位宽转换链**（bf16/fp16 输入、fp32 计算）：链上最宽类型决定掩码格式与每迭代 lane 数（fp32 即 64 lane/迭代）；小位宽类型用分布模式搬入/搬出——`LoadAlign<T, LoadDist::DIST_UNPACK_B16>`（16bit 元素各占一个 32bit 槽）+ `Cast<float, T, trait>` 加宽（trait RoundMode 可 UNKNOWN），计算后 `Cast<T, float, trait>` 收窄（trait RoundMode 与 membase 出口一致，如 bf16 出口 `CAST_RINT`）+ `StoreAlign<T, StoreDist::DIST_PACK_B32>`。地址步进按 64 元素（最宽类型 lane 数）计。
+
+## AddrReg/VAG 寻址陷阱与循环形态约束
+
+3510 上 `CreateAddrReg`/VAG 有两条已实证陷阱与一条硬约束（第一梯队四内核落地时逐一撞过，修复形态可直接照抄）：
+
+- **AddrReg 步进按自身类型元素宽度计，逐流建 typed AddrReg**：位宽混合链（bf16 输入 + fp32 中间量）不能让多条流共用一个 AddrReg——bf16 类型的 addr 按 16-bit 元素步进，fp32 流从第二个 repeat 起全部错位（`engram_gate` triple-dot 实证）。修复=每条流各建自己 dtype 的 AddrReg（`addr`/`addrF` 形态，见 `EngramTripleDotVF`）。
+- **vag 内建丢 index，指针步进兜底**：repeat>1 时 vag 的 index/stride 组合在 3510 上只携带单一 stride、index 被丢弃，第二个 repeat 窗口寻址错误（camodel 实证：`beta_decay` heads=192 时第二 repeat 窗口错位、g 链失败；同形双 AddrReg 在 engram 却正常——触发边界未定，勿依赖）。稳妥形态=裸指针步进：`ptr + i * lanesPerRepeat`（lanesPerRepeat=最宽类型 lane 数，混合链为 64；CANN `CastIntrinsicsImplVF` 同款），`LoadAlign`/`StoreAlign` 直接接受裸指针（beta_decay 终态）。从第二个 repeat 窗口起数据错位/寻址跳变时优先怀疑本条。
+- **循环形态承重（trip=1 也须保持循环）**：`CreateAddrReg` 降为 VAG 寻址内建，编译器只在循环体内接受——即使某调用点运行期 repeatTimes 恒为 1，VF 源码也必须保持 for 循环形态，不得直线展开或加 `repeatTimes==1` 早退直线臂（`hc_act` 实证）。
+
+内核侧细则见 `kernels/engram_gate.md`、`kernels/beta_decay.md`、`kernels/hc_act.md` 对应小节。
 
 ## 数值 parity 须知
 
