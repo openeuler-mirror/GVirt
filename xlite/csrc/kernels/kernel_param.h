@@ -77,6 +77,10 @@ enum class NormKind {
 #define MLA_PREPARE_C8_MAX_LATENT_DIM 6784
 #define MLA_CACHE_C8_MAX_LATENT_DIM 10624
 #define MLA_C8_MAX_ROPE_DIM 256
+// Fused C8: softmax + two gather slots use 174656 B at topK=2048 and the
+// dimension limits below. MlaAicHelper loads the whole RoPE head in one L0 tile.
+#define GATHER_MLA_C8_MAX_LATENT_DIM 512
+#define GATHER_MLA_C8_MAX_ROPE_DIM 128
 #define XLITE_MAX_M0 128
 // mmad k/n granularity in elements for a 2-byte dtype (BLOCK_SIZE / 2); the lead-in
 // RunAicQK/RunAicSV round windowStart down to is always less than this.

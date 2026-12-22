@@ -568,7 +568,7 @@ inline __aicore__ void RunAivSoftmaxLongCapped(
 // cross-group workspace sharing, no all-core sync. The AIV-half UB (softmax region +
 // gather slots) is laid out by LayoutAivFusedUb from PlanSoftmaxLongUb + the subOp's
 // slot helpers.
-template <typename Dtype>
+template <typename CacheDtype, typename Dtype = bfloat16_t>
 class FusionGatherMLAV2
 {
 public:
@@ -702,7 +702,7 @@ public:
             int32_t offsetInQuery = firstIdx + (int32_t)r * rowStride;
             gatherOp.RunRow(batchIdx, offsetInQuery, queryStart, cachedLen, rowBase,
                             kBufs[gatherSlot], peBufs[gatherSlot], topkBufs[gatherSlot],
-                            gatherSlot);
+                            inputBufs[gatherSlot], xBufs[gatherSlot], gatherSlot);
             gatherSlot = 1 - gatherSlot;
         }
 
@@ -894,7 +894,7 @@ private:
     // AIV-half fused UB: softmax region + gather pingpong slots (gather MTE overlaps the
     // softmax V pipe). Sizes are DERIVED — the softmax region from the worst-case
     // PlanSoftmaxLongUb total (single source alongside RunAivSoftmaxLongCapped above),
-    // slot sizes from the subOp's static helpers.
+    // slot sizes from the subOp's helpers.
     __aicore__ inline void LayoutAivFusedUb()
     {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
@@ -908,16 +908,23 @@ private:
             PlanSoftmaxLongUb<Dtype>(softmaxMaxSubCtx, maxSeqLen, /*hasSink=*/false);
         uint64_t off = sm.total;
 
-        uint32_t kSlotBytes =
-            GatherSparseKVCache<Dtype>::KSlotBytes(kvLoraRank, GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP);
-        uint32_t peSlotBytes = GatherSparseKVCache<Dtype>::PeSlotBytes(
-            ropeHeadDim, GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP);
-        uint32_t topkSlotBytes =
-            GatherSparseKVCache<Dtype>::TopkSlotBytes(GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP);
+        constexpr bool c8 = std::is_same<CacheDtype, int8_t>::value;
+        constexpr uint32_t cnt =
+            c8 ? GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP : GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP;
+        uint32_t kSlotBytes = GatherOp::KSlotBytes(kvLoraRank, cnt);
+        uint32_t peSlotBytes = GatherOp::PeSlotBytes(ropeHeadDim, cnt);
+        uint32_t topkSlotBytes = GatherOp::TopkSlotBytes(cnt);
 
         // 2 slots for cross-row pingpong: gather row i+1 into slot 1 while
         // gather row i's MTE3 drains (disjoint pipes, disjoint regions).
-        for (uint32_t b = 0; b < 2; b++) {
+        for (uint32_t b = 0; b < PINGPONG_BUF_NUM; b++) {
+            if constexpr (c8) {
+                off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
+                inputBufs[b] = reinterpret_cast<__ubuf__ int8_t *>((uintptr_t)off);
+                off += gatherOp.C8InputSlotBytes();
+                xBufs[b] = reinterpret_cast<__ubuf__ float *>((uintptr_t)off);
+                off += cnt * kvLoraRank * sizeof(float);
+            }
             kBufs[b] = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
             off += kSlotBytes;
             peBufs[b] = reinterpret_cast<__ubuf__ Dtype *>((uintptr_t)off);
@@ -1114,12 +1121,15 @@ private:
     // path (the class template lives in gather_sparse_kv_cache.h's VEC build
     // branch, hence the #if around every gatherOp reference). ----
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-    GatherSparseKVCache<Dtype> gatherOp;
+    using GatherOp = GatherSparseKVCache<CacheDtype, Dtype, PINGPONG_BUF_NUM>;
+    GatherOp gatherOp;
 
     // Gather pingpong slots, laid out by LayoutAivFusedUb.
-    __ubuf__ Dtype *kBufs[2] = {nullptr, nullptr};
-    __ubuf__ Dtype *peBufs[2] = {nullptr, nullptr};
-    __ubuf__ uint32_t *topkBufs[2] = {nullptr, nullptr};
+    __ubuf__ Dtype *kBufs[PINGPONG_BUF_NUM] = {};
+    __ubuf__ Dtype *peBufs[PINGPONG_BUF_NUM] = {};
+    __ubuf__ uint32_t *topkBufs[PINGPONG_BUF_NUM] = {};
+    __ubuf__ int8_t *inputBufs[PINGPONG_BUF_NUM] = {};
+    __ubuf__ float *xBufs[PINGPONG_BUF_NUM] = {};
 #endif
 
     // ---- VEC-half gather state (declared on both halves for #if references; CUBE never

@@ -4126,7 +4126,7 @@ def gather_mla_v2_fused_eligible(
 ) -> bool:
     """Host geometry probe: eligibility for the tile-pipelined fused kernel.
 
-    Mirrors every geometry condition ``XliteOpGatherMLAV2`` throws on
+    Mirrors the BF16 geometry checks in ``XliteOpGatherMLAV2``
     (``op.h``'s ``GatherMlaV2FusedEligible``): ``index_topk <=
     MAX_TOPK_NUM`` and 16-aligned, ``ROW_TILE * n_heads + 4 <=
     XLITE_MAX_M0``, ``kv_lora_rank >= rope_head_dim``, both dims 32B
@@ -4172,9 +4172,14 @@ def gather_mla_v2(
     there is no batch routing. Host guards throw at any batch on: null
     ``topk_indices``; ``top_k`` of 0, above MAX_TOPK_NUM, or not a multiple
     of 16; ``kv_lora_rank``/``rope_head_dim`` not multiples of 16, or
-    ``kv_lora_rank < rope_head_dim``; ``block_size % 32``; head counts
-    failing the ROW_TILE*nHeads+4 <= XLITE_MAX_M0 geometry (nHeads over
-    XLITE_MAX_M0 included). The result is written in place to ``output``.
+    ``kv_lora_rank < rope_head_dim``; ``block_size`` not a positive multiple
+    of 32 (16 for SFA-C8); head counts failing the ROW_TILE*nHeads+4 <=
+    XLITE_MAX_M0 geometry (nHeads over XLITE_MAX_M0 included). The result
+    is written in place to ``output``.
+
+    For packed SFA-C8, pass a contiguous INT8 ``k_cache`` (see :func:`mla_cache_c8`)
+    and an empty ``pe_cache``. The latent rank must be a positive multiple of
+    128 up to 512 and the RoPE dimension a positive multiple of 16 up to 128.
     """
     ...
 

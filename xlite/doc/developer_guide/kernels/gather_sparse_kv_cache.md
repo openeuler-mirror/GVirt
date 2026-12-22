@@ -94,7 +94,7 @@ BF16 分支的 kernel 在 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_V
 
 ## 实现原理
 
-纯 AIV kernel。kernel 为 dequant.h 式类结构(`GatherSparseKVCache`):`Init` 做纯形状 setup(`SetAtomicNone` + mask 入口 pin(norm 模式 + 全窗,防同核上一 kernel 的掩码残留)+ UB 布局 + burst 常量,尾参 `isFused` 选择融合模式),`SetFlags`/`WaitFlags` 按模式预 arm/drain 管道 flag(standalone:EVENT_ID0 × 2 缓冲;融合:EVENT_ID6/7 × 2 槽),`TaskTilesInit`(单签名,按 `Init` 置位的 `isFused` 分支)绑定 GM 指针:standalone 分支另绑 lens 并扫 GM lens 数 tile,fused 分支只绑收集源/宿、跳过计数(lens/batch 形参传入但不用,见下文融合路径)。`RunTileByIdx` 解码线性 tile 索引(空 tile 早退),`Run` 串起 grid-stride 主循环。standalone 的 chunk 原子为私有 `RunChunk`(逐 tile 由 `RunTileByIdx` 调用);融合侧是独立孪生 `RunChunkRow`(`RunRow` 调用,公式与 `RunChunk` 逐项一致,但槽位缓冲/flag 通道/rowBase 相位偏移按融合路径参数化,且不支持 C8 反量化)。BF16 路径的每 tile 流水四步与轮转缓冲见下文 `### BF16`;C8(INT8 K + FP32 scale 反量化)变体见 `### SFA-C8`。
+纯 AIV kernel。kernel 为 dequant.h 式类结构(`GatherSparseKVCache`):`Init` 做纯形状 setup(`SetAtomicNone` + mask 入口 pin(norm 模式 + 全窗,防同核上一 kernel 的掩码残留)+ UB 布局 + burst 常量,尾参 `isFused=true` 时跳过独立 UB 布局，由 `LayoutAivFusedUb` 分配融合槽),`SetFlags`/`WaitFlags` 按模式预 arm/drain 管道 flag(standalone:EVENT_ID0 × 2 缓冲;融合:EVENT_ID6/7 × 2 槽),`TaskTilesInit`(单签名,按 `Init` 置位的 `isFused` 分支)绑定 GM 指针:standalone 分支另绑 lens 并扫 GM lens 数 tile,fused 分支只绑收集源/宿、跳过计数(lens/batch 形参传入但不用,见下文融合路径)。`RunTileByIdx` 解码线性 tile 索引(空 tile 早退),`Run` 串起 grid-stride 主循环。standalone 的 chunk 原子为私有 `RunChunk`(逐 tile 由 `RunTileByIdx` 调用);融合侧为 `RunChunkRow`(`RunRow` 调用,槽位缓冲/flag 通道/rowBase 相位偏移按融合路径参数化)。两者共用 `CopyChunk` 完成搬入、可选的 C8 反量化和写回。BF16 路径的每 tile 流水四步与轮转缓冲见下文 `### BF16`;C8(INT8 K + FP32 scale 反量化)变体见 `### SFA-C8`。
 
 ### SFA-C8
 
@@ -150,7 +150,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 ## 关键代码位置
 
 - 主内核类与五阶段协议:`csrc/kernels/gather_sparse_kv_cache.h` 的 `GatherSparseKVCache`(`Init` 形状 setup/UB 布局、`SetFlags`/`WaitFlags` 管道 flag 预 arm/drain、`TaskTilesInit` GM 绑定与 tile 计数、`RunTileByIdx` tile 解码、`Run` grid-stride 主循环)
-- chunk 双原子:`GatherSparseKVCache::RunChunk`(standalone 逐 tile:解析→burst 拷入→拷出)与 `GatherSparseKVCache::RunChunkRow`(融合孪生,槽位缓冲/flag 通道/rowBase 相位偏移参数化)
+- chunk 处理:`GatherSparseKVCache::RunChunk`(standalone 逐 tile)与 `GatherSparseKVCache::RunChunkRow`(融合逐行)，共用 `GatherSparseKVCache::CopyChunk` 完成搬运与可选反量化
 - 源 token 解析与 burst 合段:`GatherSparseKVCache::ResolveSourceTokens`(dense 恒等模板 / sparse 逐槽读)与 `GatherSparseKVCache::DetectSequantialBurst`(同块升降序游程检测,段长 ≤ burstCopyCnt)
 - lens 滚动窗口:`GatherSparseKVCache::PrefetchLensWindow`(EVENT_ID4 续载、`b < batchStart` 回滚分支,计数与定位共用)
 - per_query 变体:`csrc/kernels/gather_sparse_kv_cache_per_query.h` 的 `gather_sparse_kv_cache_per_query`(单函数实现,DSA-CP 每 query Top-K 内循环)
