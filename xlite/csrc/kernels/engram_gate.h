@@ -64,14 +64,8 @@ static constexpr AscendC::Reg::CastTrait ENGRAM_VF_NARROW_F32_TO_BF16 = {
 // fp32 address registers step the same count.
 static constexpr uint32_t ENGRAM_VF_F32_ELEMS_PER_REPEAT = VECTOR_MAX_BYTESIZE / sizeof(float);
 
-// (A) row-squares VF: reads a bf16 row, widens it to f32 registers, squares,
-// and tree-reduces each 64-lane register (Reg::Reduce = the same vcadd the
-// membase WholeReduceSum lowers to on dav_3510); the per-register sums emit
-// one f32 each via StoreUnAlign (the same emission the membase reduce's
-// ReduceUnalignCall uses), landing contiguously in dstSumAddr[0..repeatTimes).
-// The call site then folds those partials with the shared ReduceSum helper —
-// the same fold the membase form runs over its own per-repeat partials, over
-// bit-identical values (same vcadd tree, same VMUL square, same vconv widen).
+// (A) row-squares VF: widens the bf16 row to f32, squares it, tree-reduces each 64-lane
+// register; partials in dstSumAddr are bit-identical to the membase reduce (call site folds them).
 template <typename T>
 __simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dstSumAddr,
                                         uint32_t count, uint16_t repeatTimes)
@@ -98,14 +92,8 @@ __simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dst
     AscendC::Reg::StoreUnAlignPost<float>(dstSum, ureg, 0);
 }
 
-// (B) triple-dot VF: hk chain h·(qw·kw)·key. One pass over the three rows
-// (bf16 h, bf16 key, f32 qwF) replaces the membase Cast-in pair + 2 Muls +
-// PipeBarriers; per-lane op order and VMUL rounding match the membase chain
-// (h*(qw*kw) then *key, one rounding per Mul), then each 64-lane register of
-// the product tree-reduces (Reg::Reduce = the membase WholeReduceSum's vcadd)
-// and emits one f32 partial via StoreUnAlign, landing contiguously in
-// dstSumAddr[0..repeatTimes). The call site folds them with the shared
-// ReduceSum helper over bit-identical partials.
+// (B) triple-dot VF: hk = h·(qw·kw)·key, one pass over bf16 h, bf16 key, f32 qwF; per-lane Mul
+// order and rounding match the membase chain; the dstSumAddr partials are bit-identical.
 template <typename T>
 __simd_vf__ inline void EngramTripleDotVF(__ubuf__ T *hAddr, __ubuf__ T *keyAddr,
                                           __ubuf__ float *qwFAddr, __ubuf__ float *dstSumAddr,
@@ -354,26 +342,13 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         // hh = Σ h², kk = Σ key².
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
 #if __NPU_ARCH__ == 3510
-        // dav_c310: the square + tree-reduce head of the membase chain becomes
-        // one Reg-base VF call per row (EngramSquaresVF above). The VF widens
-        // each 64-lane register of the bf16 row, squares it in registers and
-        // tree-reduces it into one lane; those per-register partial sums land
-        // in calcH[0..repeat) / calcKey[0..repeat) (repeat * 64 == dim, host
-        // contract), and the tail tree reduce below folds them the same way
-        // the membase helper folded its raw row. The scalar readback and the
-        // slot-release flag ordering are identical to the membase form.
         {
             const uint32_t count = dim;
             const uint16_t repeatTimes = (uint16_t)repeat;
             asc_vf_call<EngramSquaresVF<Dtype>>(hIn[curr], calcH, count, repeatTimes);
             asc_vf_call<EngramSquaresVF<Dtype>>(keyIn[curr], calcKey, count, repeatTimes);
             PipeBarrier<PIPE_V>();
-            // Tail tree reduce over the VF's per-register partial sums (for
-            // repeat==1 the single partial in lane 0 already is the row sum —
-            // the membase helper's single masked WholeReduceSum and the VF's
-            // single full-mask Reg::Reduce lower to the same vcadd); the fold
-            // balance below matches the membase helper's own fold over its
-            // per-repeat partials.
+            // Tail reduce over VF partials; repeat==1 needs none (lane 0 already is the row sum).
             if (repeat > 1) {
                 ReduceSum(calcH, calcH, repeat);
                 ReduceSum(calcKey, calcKey, repeat);
@@ -411,24 +386,15 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         // hk = Σ (h · (qw·kw) · key). Reconvert h/key from UB (overwrite the
         // reduce scalars). h/key slot curr's last V read.
 #if __NPU_ARCH__ == 3510
-        // dav_c310: the reconvert pair + hk chain Muls run as one Reg-base VF
-        // call (EngramTripleDotVF above) over the bf16 h/key slots. The VF's
-        // loads of hIn/keyIn must complete before the slot release fires, so
-        // the V_MTE2 SetFlag moves after the call (the membase form could
-        // release right after the Cast-in pair). The hk partials land in
-        // calcH[0..repeat); the tail tree reduce folds them exactly like the
-        // membase helper folds its own per-repeat partials, and the scalar
-        // readback is unchanged.
         {
             const uint32_t count = dim;
             const uint16_t repeatTimes = (uint16_t)repeat;
             asc_vf_call<EngramTripleDotVF<Dtype>>(hIn[curr], keyIn[curr], qwF, calcH, count,
                                                   repeatTimes);
             PipeBarrier<PIPE_V>();
+            // Slot release must stay after the call: the VF's loads read the slot.
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release h/key slot curr
-            // Tail tree reduce over the VF's per-register partial sums (same
-            // fold balance as the membase helper; repeat==1 needs none — the
-            // single partial in lane 0 already is the row sum).
+            // Tail reduce over VF partials; repeat==1 needs none (lane 0 already is the row sum).
             if (repeat > 1) {
                 ReduceSum(calcH, calcH, repeat);
             }
@@ -464,11 +430,8 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         // Convert res/value into calcH/calcKey (reused scratch — holding res/value).
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID5 + curr);
 #if __NPU_ARCH__ == 3510
-        // dav_c310: the reconvert pair retires — the FMA VF below widens the
-        // bf16 res/value slots in registers instead. The slots stay held
-        // until the VF's loads complete (the V_MTE2 release moves after the
-        // FMA call below), and calcH/calcKey stay free for the next work
-        // item's square VF (the S_V ack above already drained their hk reads).
+        // dav_c310: the reconvert pair retires — the FMA VF below widens the bf16 res/value
+        // slots in registers; the slot release below moves after the call to cover the VF's loads.
 #else
         Cast<float, Dtype, false>(UbView(calcH, f32Elems), UbView(resIn[curr], dtypeElems),
                                   RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
@@ -547,17 +510,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // --- FMA + store: out = res + gate·value. ---
 #if __NPU_ARCH__ == 3510
-        // dav_c310: the FMA + narrow tail becomes one Reg-base VF call
-        // (EngramFmaVF above). It loads the bf16 res/value slots directly
-        // (the membase reconvert pair retired — the widening happens in
-        // registers), computes res + gate*value as an independent Muls+Add
-        // (the doc contract's no-FMA-contraction order), narrows to bf16 with
-        // the CAST_RINT trait and stores the output row; the masked tail
-        // lanes never reach GM (exact-burst DataCopy contract, host
-        // dim%64==0). The V_MTE3 wait below guards the previous copy-out of
-        // outIn[curr] from the VF stores; asc_vf_call is a synchronous
-        // in-order V-pipe call, so the V_MTE3 SetFlag still orders the VF
-        // stores before the copy-out.
+        // In-order VF: the V_MTE3 SetFlag below still orders the VF stores before the copy-out.
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
         {
             const uint32_t count = dim;
@@ -565,10 +518,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
             asc_vf_call<EngramFmaVF<Dtype>>(outIn[curr], resIn[curr], valIn[curr], gate, count,
                                             repeatTimes);
         }
-        // WAR release of the bf16 val/res slots for the next work item's
-        // copy-in: fires once the VF's loads are done (the flag follows the
-        // in-order VF, mirroring the membase form's release after the
-        // reconvert pair).
+        // WAR release of val/res slots for the next copy-in: fires once the VF's loads are done.
         SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
         PipeBarrier<PIPE_V>();
 #else
