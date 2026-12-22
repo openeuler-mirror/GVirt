@@ -85,7 +85,7 @@ BF16、32 heads、head_dim=128、compress_ratio=4、packTail开启、candidateMo
 
 单query task（包括decode）、其他dtype/head维度以及candidate路径使用原逐行搬出。没有新增服务环境变量。默认索引模板输出不经过score计算，因此短上下文高并发的这部分开销不会由本优化解决。
 
-blueMc 910B4-1上，使用预分配工作区、相同Q/K/weights/页表、q_tile=24和三轮交错设备kernel计时：B1/Q8192/prefix57344由10.446 ms降到9.293 ms，约降时11.0%；同条件原生PoolKeyIndexer为11.733 ms。该数字只覆盖indexer kernel，不是模型TTFT；XLite GLM的`relu_qk=0`与原生固定ReLU存在计分语义差异，对照数据应注明此区别。独立接口的seqPositions缓存收益也应单列，不计入本内核收益。
+blueMc 910B4-1 实测（基线官方 master `c4ee939`，修改后本 PR head `ec0ee8c9`；同输入、同页表，`msprof kernel_details.csv` 中 `indexer_topk_bfloat16_t_7` 的设备 kernel Duration，每 shape 7 次取中位数）：GLM-5.3-Flash prefill 形状（B1、32 heads、head_dim=128、kpool=4、pool top-k=512、out_stride=2176、compress_ratio=4、relu_qk=0、pack_tail=1、kv_split=0，q_tile 按模型 `PickIndexerQTile` 取 22/17/24）下，B1/Q8192/prefix57344/block_size=128 由 17.362 ms 降到 9.329 ms（-8.033 ms，-46.3%，1.861×）；Q1024/2048/4096/8192（prefix 57344）分别降 47.6%/47.2%/47.6%/46.3%；prefix 32768/57344/131072（Q8192）分别降 52.2%/46.3%/29.2%；Q4096/prefix8192 降 82.6%（5.757×）；block_size=32 的 B1/Q8192/prefix57344 由 33.797 ms 降到 9.302 ms（-72.5%，3.633×）。公开绑定 `xlite._C.indexer_topk` 端到端（含 host 同步、workspace 获取与 seqPositions 缓存）趋势一致，B1/Q8192/prefix57344 由 17.786 ms 降到 9.582 ms（-46.1%，1.856×）；该端到端收益中的 seqPositions 缓存部分不计入设备 kernel 数据。上述数字只覆盖 `indexer_topk` 算子，不是模型 TTFT；XLite GLM 的 `relu_qk=0` 与原生固定 ReLU 存在计分语义差异。模型级 BF16->FP32 共享 cast、`XLITE_INDEXER_TP_SHARD` 的 TP query 分片、`indexer_expand_pool_topk` 与 `XLITE_INDEXER_QB_BF16` 的收益未计入本表。
 
 正确性回归见`test_indexer_topk_score_batch.py`：覆盖分组尾部、KV分块、混合请求及kv_split，利用单query原路径逐位验证多query结果，并以CPU参考检查选中池质量、因果尾部和padding。
 
