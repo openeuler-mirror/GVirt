@@ -32,32 +32,8 @@ static constexpr AscendC::Reg::CastTrait BETA_VF_NARROW_TO_DT = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
     RoundMode::CAST_RINT};
 
-// Sigmoid chain beta = 1 / (1 + e^-x) as one Reg-base Vector Function (dav_c310
-// only, issue #47 T4). The membase form pays one UB read+write per chain op
-// (Muls/Exp/Adds/Div) plus a PipeBarrier between RAW neighbors — and for the
-// 16-bit dtypes two more for the dtype<->fp32 Cast pair; the VF form loads the
-// row once, keeps every intermediate (negated input, exp, 1+exp, the ones
-// constant and the quotient) register-resident, and stores the single result
-// lane back. Register arithmetic is dual-issue on 950PR/950DT, so the chain
-// runs at issue rate instead of the UB's 2-VL-per-cycle read cap.
-// Cast-chain rules: the widest type (float) sets both the mask format and the
-// per-iteration lane count (64), so the 16-bit loads use DIST_UNPACK_B16 (each
-// 16-bit lane into a 32-bit slot) and the store uses DIST_PACK_B32. Iteration
-// addressing advances the raw pointers by 64 elements per repeat (the
-// CastIntrinsicsImplVF pattern); the per-repeat offset via CreateAddrReg's
-// index/stride pair was measured on the 950 camodel to address only the first
-// repeat window (the vag intrinsic on arch 3510 carries a single stride and
-// drops the index), so plain pointer advancement is used instead.
-// The ones numerator is a Reg::Duplicate in-register, so the membase ones_buf
-// staging is retired on this arch. Reg::Div keeps the same VDIV lowering the
-// membase chain maps to, so per-lane numerics are unchanged. The loop is
-// HardwareLoop-shaped: uint16_t induction from 0, step +1, no jumps inside
-// (the dtype cast arms are compile-time if constexpr on the template
-// parameter); the tail repeat masks off instead of computing the full envelope.
-// count is the exact valid element count (num_v_heads); lanes past it are
-// never copied out for 32B-aligned head counts (the in-service shapes), and
-// for non-aligned counts the block-rounded DataCopy writeback already
-// over-writes neighboring rows in the membase form as well.
+// Sigmoid chain beta = 1 / (1 + e^-x) as a dav_c310 VF (issue #47 T4): float-wide 64 lanes,
+// count is exact; pointers step +64/repeat (CreateAddrReg's vag drops the index on 3510).
 template <typename Dtype>
 __simd_vf__ inline void BetaSigmoidVF(__ubuf__ Dtype *dstAddr, __ubuf__ Dtype *srcAddr,
                                       uint32_t count, uint16_t repeatTimes)
@@ -98,13 +74,8 @@ __simd_vf__ inline void BetaSigmoidVF(__ubuf__ Dtype *dstAddr, __ubuf__ Dtype *s
     }
 }
 
-// Per-head decay gate -exp(A_log) as one Reg-base Vector Function (dav_c310
-// only, issue #47 T4): Exp + Muls(-1) in registers, with the dtype<->fp32
-// cast-in fused for the 16-bit dtypes (the narrow A_log row is loaded with
-// DIST_UNPACK_B16 and widened in-register). The dst is always the fp32
-// A_log_buf slot; the src is A_log_buf itself for the fp32/native-fp32 input
-// and the conv_A_log staging for the 16-bit input. Pointer advancement per
-// repeat: 64 narrow elements on the src, 64 floats on the dst.
+// Per-head decay gate -exp(A_log) as a dav_c310 VF (issue #47 T4), cast-in fused for the
+// 16-bit dtypes; dst is always the fp32 A_log_buf slot, src A_log_buf or conv_A_log staging.
 template <typename Dtype>
 __simd_vf__ inline void DecayGateVF(__ubuf__ float *dstAddr, __ubuf__ Dtype *srcAddr,
                                     uint32_t count, uint16_t repeatTimes)
@@ -156,17 +127,8 @@ __simd_vf__ inline void CastWidenVF(__ubuf__ float *dstAddr, __ubuf__ Dtype *src
     }
 }
 
-// Per-row decay chain g = -e^A_log * softplus(a + dt_bias) as one Reg-base
-// Vector Function (dav_c310 only, issue #47 T4): Add/Exp/Adds/Ln/Mul in
-// registers with the dt_bias and -exp(A_log) operands loaded from their fp32
-// staging slots. Two output arms replace the membase runtime output branch:
-// DecayRowF32VF below stores the fp32 result to a_buf for the fp32-gate
-// copy-out (fp32 rows and the native fp32 gate), DecayRowNarrowVF narrows
-// back to the row dtype in-register and stores conv_a for the plain dtype
-// copy-out. The 16-bit input is loaded with DIST_UNPACK_B16 and widened
-// in-register; for Dtype=float the widen is the identity load. All pointers
-// advance 64 elements per repeat (narrow on the 16-bit slots, floats on the
-// fp32 side inputs and output).
+// Per-row decay chain g = -e^A_log * softplus(a + dt_bias) as a dav_c310 VF (issue
+// #47 T4): the fp32 result always stores to a_buf for the fp32-gate copy-out.
 template <typename Dtype>
 __simd_vf__ inline void DecayRowF32VF(__ubuf__ float *dstAddr, __ubuf__ Dtype *srcAddr,
                                       __ubuf__ float *dtBiasAddr, __ubuf__ float *negExpALogAddr,
@@ -206,12 +168,8 @@ __simd_vf__ inline void DecayRowF32VF(__ubuf__ float *dstAddr, __ubuf__ Dtype *s
     }
 }
 
-// Narrow-out variant of the per-row decay chain (16-bit dtypes only, plain
-// dtype copy-out): in-place on the conv_a staging slot — the entry widen, the
-// whole softplus chain and the exit narrow all stay register-resident, so the
-// a_buf round trip and both Cast barriers of the membase form drop out. The
-// narrow in/out advance 64 narrow elements per repeat, the fp32 side inputs
-// 64 floats.
+// Narrow-out twin of DecayRowF32VF (16-bit dtypes only, plain dtype copy-out): the whole
+// chain — entry widen, softplus, exit narrow — stays in-place on the conv_a staging slot.
 template <typename Dtype>
 __simd_vf__ inline void DecayRowNarrowVF(__ubuf__ Dtype *dstAddr, __ubuf__ Dtype *srcAddr,
                                          __ubuf__ float *dtBiasAddr, __ubuf__ float *negExpALogAddr,
@@ -340,11 +298,7 @@ public:
         PipeBarrier<PIPE_V>();
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
 #else
-        // dav_c310: the sigmoid chain runs as one Reg-base VF (BetaSigmoidVF
-        // above); its constant numerator is a Reg::Duplicate in-register, so the
-        // ones_buf staging init is retired here (the slot stays allocated so the
-        // two paths remain a single-variable A/B). calcRepeat already equals the
-        // VF trip count ceil(num_v_heads / 64) — see the Init comment.
+        // BetaSigmoidVF duplicates its ones numerator in-register: ones_buf init retired here.
         const uint32_t vfCount = num_v_heads;
         const uint16_t vfRepeat = static_cast<uint16_t>(calcRepeat);
 #endif
@@ -371,14 +325,7 @@ public:
             }
 
 #if __NPU_ARCH__ == 3510
-            // dav_c310: one Reg-base VF call replaces the entry Cast, the sigmoid
-            // chain and (for the 16-bit dtypes) the exit Cast (BetaSigmoidVF
-            // above). The VF loads the copy-in's conv_b/b_buf lanes — the
-            // MTE2_V wait above orders them — and stores the result lanes back
-            // in-place. asc_vf_call is a synchronous in-order V-pipe call, so
-            // the V_MTE3 flag below still orders the VF stores before the
-            // copy-out; the V_MTE2 handshake above still guards the WAR of
-            // conv_b against the previous row's copy-out.
+            // asc_vf_call is in-order: MTE2_V above orders copy-in, V_MTE3 below orders copy-out.
             if constexpr (std::is_same<Dtype, float>::value) {
                 asc_vf_call<BetaSigmoidVF<float>>(b_buf, b_buf, vfCount, vfRepeat);
             } else {
@@ -546,14 +493,8 @@ public:
             }
 
 #if __NPU_ARCH__ == 3510
-            // dav_c310: one Reg-base VF call replaces the entry Cast, the
-            // softplus chain and (for the plain dtype output) the exit Cast
-            // (DecayRowF32VF/DecayRowNarrowVF above). The runtime gate output
-            // branch picks the VF: the fp32-gate path stores the fp32 result
-            // lanes to a_buf for CopyUbufToGmAligned, the plain dtype path
-            // narrows back in-register and stores conv_a. asc_vf_call is a
-            // synchronous in-order V-pipe call, so the V_MTE3 flag inside
-            // each arm still orders the VF stores before the copy-out.
+            // The gate-output branch picks the VF arm; asc_vf_call is in-order, so the
+            // V_MTE3 flag inside each arm still orders the VF stores before the copy-out.
             if (gFp32 || std::is_same<Dtype, float>::value) {
                 if constexpr (std::is_same<Dtype, float>::value) {
                     asc_vf_call<DecayRowF32VF<float>>(a_buf, a_buf, dt_bias_buf, A_log_buf, vfCount,
