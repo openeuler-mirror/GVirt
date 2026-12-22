@@ -3521,6 +3521,37 @@ void DeQuant(XRuntime &rt, at::Tensor &in, at::Tensor &scale, at::Tensor &out, b
     rt.Synchronize();
 }
 
+static void CheckRuntimeNpuDevices(XRuntime &rt, std::initializer_list<const at::Tensor *> tensors,
+                                   const char *opName)
+{
+    rt.SetCurrentContext();
+    int32_t device;
+    CHECK_ACL(aclrtGetDevice(&device));
+    for (const at::Tensor *tensor : tensors) {
+        if (tensor != nullptr && (tensor->device().type() != c10::DeviceType::PrivateUse1 ||
+                                  tensor->device().index() != device)) {
+            throw std::runtime_error(std::string(opName) + " tensors must be on the runtime NPU");
+        }
+    }
+}
+
+void DequantSwiGLUQuant(XRuntime &rt, at::Tensor &in, at::Tensor &inScale, at::Tensor &out,
+                        at::Tensor &outScale, at::Tensor &num, float swigluLimit)
+{
+    CheckRuntimeNpuDevices(rt, {&in, &inScale, &out, &outScale, num.numel() != 0 ? &num : nullptr},
+                           "dequant_swiglu_quant");
+    XTensor _in, _inScale, _out, _outScale, _num;
+    InitXTensor(_in, in, DBG_LOC);
+    InitXTensor(_inScale, inScale, DBG_LOC);
+    InitXTensor(_out, out, DBG_LOC);
+    InitXTensor(_outScale, outScale, DBG_LOC);
+    if (num.numel() != 0) {
+        InitXTensor(_num, num, DBG_LOC);
+    }
+    XliteOpDequantSwiGLUQuant(rt, _in, _inScale, _out, _outScale, _num, swigluLimit);
+    rt.Synchronize();
+}
+
 void FusionOperatorMatmulDequantPipeline(XRuntime &rt, at::Tensor &x, at::Tensor &weight,
                                          at::Tensor &out, at::Tensor &bias, at::Tensor &deqScale,
                                          bool weightNZ, bool transpose, at::Tensor &outScale,
@@ -3800,15 +3831,7 @@ void Transpose_1_2(XRuntime &rt, at::Tensor &input, at::Tensor &output)
 
 static void CheckGdnDevices(XRuntime &rt, std::initializer_list<const at::Tensor *> tensors)
 {
-    rt.SetCurrentContext();
-    int32_t device;
-    CHECK_ACL(aclrtGetDevice(&device));
-    for (const at::Tensor *tensor : tensors) {
-        if (tensor != nullptr && (tensor->device().type() != c10::DeviceType::PrivateUse1 ||
-                                  tensor->device().index() != device)) {
-            throw std::runtime_error("paged GDN tensors must be on the runtime NPU");
-        }
-    }
+    CheckRuntimeNpuDevices(rt, tensors, "paged GDN");
 }
 
 void LinearAttConv1dAndSiLUPaged(XRuntime &rt, at::Tensor &input, at::Tensor &state,
@@ -5866,6 +5889,9 @@ TORCH_LIBRARY(xlite_sabi, m)
               torch::arg("in_dim"), torch::arg("output"),
               torch::arg("out_scale") = torch::arg::none(), torch::arg("weight_nz") = false,
               torch::arg("transpose") = false})
+        .def("dequant_swiglu_quant", op<&DequantSwiGLUQuant>,
+             {torch::arg("rt"), torch::arg("in_"), torch::arg("in_scale"), torch::arg("out"),
+              torch::arg("out_scale"), torch::arg("num"), torch::arg("swiglu_limit") = 0.0})
         .def("dequant", op<&DeQuant>,
              {torch::arg("rt"), torch::arg("in_"), torch::arg("scale"), torch::arg("out"),
               torch::arg("has_scale")})

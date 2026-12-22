@@ -329,6 +329,7 @@ public:
     bool disableSwizzleTable = false;
     bool enableMoEAllToAll = false;
     bool disableMoeQuantHoist = false;
+    bool disableMoeSwiGLUFusion = false;
     double activeTokensRatioPerEp = 1.0f;
 
     // cross-layer buffer

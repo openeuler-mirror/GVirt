@@ -3032,6 +3032,30 @@ void XliteOpFusedQuantMatmulDequant(XRuntime &rt, XTensor &x, const XTensor &qua
         throw std::runtime_error(err_str + "not supported!");
     }
 }
+void XliteOpDequantSwiGLUQuant(XRuntime &rt, const XTensor &in, const XTensor &inScale,
+                               XTensor &out, XTensor &outScale, const XTensor &num,
+                               float swigluLimit)
+{
+    if (IsDummyRuntime(rt) || in.numel == 0) {
+        return;
+    }
+    if (in.nz || inScale.nz || out.nz || outScale.nz || num.nz) {
+        throw std::invalid_argument(std::string(__func__) + ": requires ND storage");
+    }
+    if (in.dtype != FP16 || out.dtype != INT8 || inScale.dtype != FP32 || outScale.dtype != FP32 ||
+        in.shape.size() != 2 || out.shape.size() != 2 || in.shape[0] != out.shape[0] ||
+        in.shape[1] != 2 * out.shape[1] || inScale.numel != in.shape[0] ||
+        outScale.numel != in.shape[0] || out.shape[1] > DEQUANT_SWIGLU_QUANT_MAX_DIM ||
+        out.shape[1] % UB_BLOCK_SIZE != 0 ||
+        (num.ptr != nullptr && (num.dtype != INT32 || num.numel != 1))) {
+        throw std::invalid_argument(std::string(__func__) + ": invalid input or output");
+    }
+    const uint32_t rows = in.shape[0];
+    aclrtlaunch_dequant_swiglu_quant_bfloat16_t(PickMinBlockNum(rt.aivNum, rows), rt.stream, in.ptr,
+                                                inScale.ptr, out.ptr, outScale.ptr, num.ptr, rows,
+                                                out.shape[1], swigluLimit);
+}
+
 void XliteOpFusedGroupMatmulDequant(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &deqScales,
                                     XTensor &counts, uint32_t start, uint32_t end,
                                     XDtype weightDtype, long outDim, long inDim, XTensor &output,

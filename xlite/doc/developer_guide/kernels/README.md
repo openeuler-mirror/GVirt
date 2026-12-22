@@ -38,6 +38,7 @@
 | quant_q_c8 | [quant_q_c8.md](quant_q_c8.md) | C8 Indexer Q 量化(INT8 q8 + 融合逐行 scale 的 fp16 scaledWeights) |
 | quant_dyn | [quant_dyn.md](quant_dyn.md) | 动态量化 |
 | dequant | [dequant.md](dequant.md) | 反量化 |
+| dequant_swiglu_quant | [dequant_swiglu_quant.md](dequant_swiglu_quant.md) | W8A8 MoE 反量化、BF16 SwiGLU 和动态 INT8 量化 |
 | msd_merge_dequant | [msd_merge_dequant.md](msd_merge_dequant.md) | MSD 多份合并反量化 |
 | unpack_activation | [unpack_activation.md](unpack_activation.md) | 激活值解包(int8) |
 | beta_decay | [beta_decay.md](beta_decay.md) | beta 衰减 |

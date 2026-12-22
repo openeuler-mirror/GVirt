@@ -240,6 +240,8 @@ void XRuntime::ParseRuntimeEnv(void)
         isEnvironmentVariableTrue(std::getenv("XLITE_DISABLE_MOE_QUANT_HOIST"))) {
         disableMoeQuantHoist = true;
     }
+    disableMoeSwiGLUFusion =
+        isEnvironmentVariableTrue(std::getenv("XLITE_DISABLE_MOE_SWIGLU_FUSION"));
 }
 
 XRuntime::~XRuntime(void)
