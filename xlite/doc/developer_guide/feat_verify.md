@@ -70,7 +70,7 @@ python3 feat_verify.py --feature cpu_binding --xlite-mode xlite_full_mode
 | dsacp | DSA Context Parallel | `--prefill-context-parallel-size 1 --decode-context-parallel-size 1`, tp=16, enable_dsa_cp+enable_flashcomm1 |
 | lmhead_tp | Lmhead TP(Fine-grained TP) | finegrained_tp_config: lmhead_tp=4, dp=4/tp=4, max_model_len=3584(decode)/2048(full), max_num_batched_tokens=2048；注: full_mode max_model_len=2048 < long_single=2816，long_single 因输入超长失败（非启动问题） |
 | shared_expert_dp | Shared Expert DP | additional_config: enable_shared_expert_dp（full max_model_len=16384） |
-| eplb | Eplb(动态专家负载均衡 MRV2) | `--enable-eplb --eplb-config '{"num_redundant_experts":16,"step_interval":50,"window_size":25}'` + env: VLLM_USE_V2_MODEL_RUNNER=1（上游 MRV2 动态 EPLB；启动日志应见 "xlite: EPLB active"，step_interval 小到必发生重排，校验重排跨步精度；模型=Qwen3-30B-A3B BF16 MoE、TP=8——量化模型动态重排有 packed deq scale 已知滞后，严格等值门控以 BF16 为准） |
+| eplb | Eplb(动态专家负载均衡 MRV2) | `--enable-eplb --eplb-config '{"num_redundant_experts":16,"step_interval":50,"window_size":25}'` + env: VLLM_USE_V2_MODEL_RUNNER=1（上游 MRV2 动态 EPLB；启动日志应见 "xlite: EPLB active"，step_interval 小到必发生重排，校验重排跨步精度；模型=Qwen3-30B-A3B BF16 MoE、TP=8——量化模型动态重排的 packed deq scale 由前端适配器在重排提交点就地回放（vllm-ascend PR #26452），严格等值门控仍以 BF16 为准） |
 | eplb_static | Eplb(Static 绑定不重排 MRV2) | `--enable-eplb --eplb-config '{"num_redundant_experts":16,"step_interval":1000000000}'` + env: VLLM_USE_V2_MODEL_RUNNER=1（绑定表/负载视图/录制 flag 但不重排，静态 EPLB 对所有量化精度精确；默认 GLM-5.2-w8a8 即量化验证路径） |
 | multistream_moe | Multistream Moe | additional_config: multistream_overlap_shared_expert |
 | dsv4_dsa_overlap_off | Dsv4 Dsa Overlap(关闭) | additional_config: `multistream_dsv4_dsa_overlap=False`（代码默认 True，GLM-5.2 走 dsa_v1 注意力路径，本用例测关闭场景） |
