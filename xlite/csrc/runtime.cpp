@@ -150,11 +150,13 @@ void XRuntime::Init(size_t sizeMB)
     // Matmul capacities (hwCap in runtime.h): conservative C220 defaults, the
     // widened C310/3510 column for "Ascend950*" — one host binary serves both
     // generations.
-    hw = hwCap{aicNum, 512 * 1024, 64 * 1024, 64 * 1024, 128 * 1024, 1 * 1024, 2 * 1024};
+    hw =
+        hwCap{aicNum, 512 * 1024, 64 * 1024, 64 * 1024, 128 * 1024, 1 * 1024, 2 * 1024, 192 * 1024};
     if (socName.rfind("Ascend950", 0) == 0) {
         hw.l0cBytes = 256 * 1024;
         hw.biasBufBytes = 4 * 1024;
         hw.deqBufBytes = 4 * 1024;
+        hw.ubSize = 253952;
     }
 
     CHECK_ACL(aclrtCreateStream(&hcclSideStream));
@@ -2041,11 +2043,13 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
 
     // Same capacity defaults as XRuntime::Init: the dummy pool's op walk
     // reaches PickMatmulTiling, whose derivation divides by these.
-    hw = hwCap{aicNum, 512 * 1024, 64 * 1024, 64 * 1024, 128 * 1024, 1 * 1024, 2 * 1024};
+    hw =
+        hwCap{aicNum, 512 * 1024, 64 * 1024, 64 * 1024, 128 * 1024, 1 * 1024, 2 * 1024, 192 * 1024};
     if (socName.rfind("Ascend950", 0) == 0) {
         hw.l0cBytes = 256 * 1024;
         hw.biasBufBytes = 4 * 1024;
         hw.deqBufBytes = 4 * 1024;
+        hw.ubSize = 253952;
     }
 
     ParseRuntimeEnv();

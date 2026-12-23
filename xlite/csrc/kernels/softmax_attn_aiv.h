@@ -1073,7 +1073,7 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
  * n <= 2048256). C310's 248KB would fit more, but the stage1/stage2 merge flags
  * hold one slot per sub-block, capping any long-path row at 128 sub-blocks (the
  * sink bound is clamped to that in kernel_param.h). Enforced by the host guard
- * (XliteOpCXA, SOFTMAX_LONG_SINK_MAX_N) and the off asserts below (issue #36).
+ * (XliteOpCXA, the runtime sink-row bound) and the off asserts below (issue #36).
  */
 template <typename Dtype>
 inline __aicore__ void RunAivSoftmaxLong(

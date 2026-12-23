@@ -30,13 +30,13 @@ Python 入口 `msd_merge_dequant(rt, y_merged, scale_biases, counts, per_token_s
 | counts | 输入 | `[numExperts]` | uint32 | 每专家 token 数(未翻倍,与 out 行轴一致);按全局专家 id 索引,仅 `[startIdx, endIdx)` 有 token |
 | startIdx / endIdx | 标量 | - | uint32_t | 本次 pass 处理的专家范围(EP 分片);numExperts = endIdx - startIdx ≤ 8 |
 
-测试参考:[tests/kernels/test_msd_dequant.py](../../../tests/kernels/test_msd_dequant.py),单专家覆盖 `[8, 96]`、`[40, 512]`、`[200, 2048]`、`[1, 2048]`、`[8192, 6144]`、`[8, 8064]`(n=8064 钉住 host 上界 `MSD_MERGE_DEQUANT_MAX_N`:上限回退或 UB 布局回归时该用例失败);多专家覆盖 `(200, 4096, E=4 均分)`、`(200, 4096, E=8 倾斜 [80,40,20,18,15,12,10,5])`、`(8192, 4096, E=3 [4096,3072,1024])`(倾斜分片迫使每个 block 的跨步行序列内频繁切换专家);单/多专家用例均与纯 torch 参考对齐,另有 10 次重复 launch 的 bit 级确定性验证(运行间自比对,不与 torch 参考比较;压测 bias_buf 每行重载时 MTE2 覆写与 V 读的交错)。
+测试参考:[tests/kernels/test_msd_dequant.py](../../../tests/kernels/test_msd_dequant.py),单专家覆盖 `[8, 96]`、`[40, 512]`、`[200, 2048]`、`[1, 2048]`、`[8192, 6144]`、`[8, MSD_MERGE_DEQUANT_MAX_N]`(钉住 host 上界：上限回退或 UB 布局回归时该用例失败；按 SoC 取 arch 角点 8064/10496);多专家覆盖 `(200, 4096, E=4 均分)`、`(200, 4096, E=8 倾斜 [80,40,20,18,15,12,10,5])`、`(8192, 4096, E=3 [4096,3072,1024])`(倾斜分片迫使每个 block 的跨步行序列内频繁切换专家);单/多专家用例均与纯 torch 参考对齐,另有 10 次重复 launch 的 bit 级确定性验证(运行间自比对,不与 torch 参考比较;压测 bias_buf 每行重载时 MTE2 覆写与 V 读的交错)。
 
 ## 支持的数据类型
 
 - `int8_t` 实例(算子语义为 fp16 输入 → bf16 输出;[msd_merge_dequant_int8_t.cpp](../../../csrc/kernels/msd_merge_dequant_int8_t.cpp))
 
-host 校验 `yMerged.dtype == FP16 && perTokenScale.dtype == FP32 && out.dtype == BF16`,且 yMerged 为 2D、行数为偶数(`csrc/op.cpp` 的 `XliteOpMSDMergeDequant`,关键字 `yMerged.shape[0] % 2`);n 超出单行 UB 预算 `MSD_MERGE_DEQUANT_MAX_N = 8064`(`csrc/kernels/kernel_param.h`)时抛错(kernel 侧另有 `assert(end_addr <= UB_SIZE)` 布局断言)。
+host 校验 `yMerged.dtype == FP16 && perTokenScale.dtype == FP32 && out.dtype == BF16`,且 yMerged 为 2D、行数为偶数(`csrc/op.cpp` 的 `XliteOpMSDMergeDequant`,关键字 `yMerged.shape[0] % 2`);n 超出单行 UB 预算 `MSD_MERGE_DEQUANT_MAX_N`(C220 8064 / C310 10496,issue #47,`csrc/kernels/kernel_param.h`)时抛错(kernel 侧另有 `assert(end_addr <= UB_SIZE)` 布局断言)。
 
 ## 实现原理
 
@@ -44,7 +44,7 @@ host 校验 `yMerged.dtype == FP16 && perTokenScale.dtype == FP32 && out.dtype =
 
 ### 分块与多 Block 并行
 
-- **无 n 切块**:整行一次搬入,`n_pad = ROUND_UP(n, 128)`;单行 UB 布局为 24B/元素(low/high fp16 ×2 + low_fp32/merged/bias fp32 ×3 + out bf16 ×2)+ 32B counts 切片,安全上界 `n ≤ MSD_MERGE_DEQUANT_MAX_N = 8064`(`csrc/kernels/kernel_param.h`;24×8064+32=193568 ≤ UB_SIZE 196608,再上一档 n_pad=8192 即越界),host 超界抛错、kernel 以布局末偏移断言兜底;
+- **无 n 切块**:整行一次搬入,`n_pad = ROUND_UP(n, 128)`;单行 UB 布局为 24B/元素(low/high fp16 ×2 + low_fp32/merged/bias fp32 ×3 + out bf16 ×2)+ 32B counts 切片,安全上界 `n ≤ MSD_MERGE_DEQUANT_MAX_N`(C220 8064(24×8064+32=193568 ≤ 196608)/ C310 10496(251936 ≤ 253952),issue #47;`csrc/kernels/kernel_param.h`,C220 再上一档 n_pad=8192 即越界),host 超界抛错、kernel 以布局末偏移断言兜底;
 - **多 Block 并行**:`for (row = block_idx; row < m; row += block_num)`(`csrc/kernels/msd_merge_dequant.h` 的 `msd_merge_dequant`,关键字 `for (uint32_t row = block_idx`),行间轮转,low/high/out 三组缓冲 ping-pong。
 
 ### UB 内存布局(`csrc/kernels/msd_merge_dequant.h` 的 `msd_merge_dequant`)
@@ -53,7 +53,7 @@ host 校验 `yMerged.dtype == FP16 && perTokenScale.dtype == FP32 && out.dtype =
 |---|---|---|
 | low0/1, high0/1 | n_pad (half) | 交错输入双行的 ping-pong(low/high 在 UB 相邻,n 为 128 元素整数倍时可一次 DMA 搬两行) |
 | low_fp32_buf | n_pad (float) | Y_low → fp32 |
-| merged_fp32 | n_pad (float) | 合并 + bias + scale 的主计算缓冲(与 low_fp32 相邻,一次 vconv 同时填好两段) |
+| merged_fp32 | n_pad (float) | 合并 + bias + scale 的主计算缓冲(与 low_fp32 相邻,Y_high 的 fp32 直接落在本段) |
 | bias_buf | n_pad (float) | 专家 scale_bias 行(单缓冲,行循环内每行重载) |
 | out0/1 | n_pad (bfloat16) | 输出 ping-pong |
 | counts_buf | ROUND_UP(numExperts×4, 32) | 本地专家 counts 切片(≤8 项) |
@@ -71,7 +71,7 @@ per-token scale 不占 UB:S 管线直接从 GM 标量地址读(`scaleGm.GetValue
 ### 关键计算步骤(`csrc/kernels/msd_merge_dequant.h` 的 `msd_merge_dequant`)
 
 1. 搬入 `mergedGm[2r]`(low)与 `mergedGm[2r+1]`(high):n 为 128 元素(VECTOR_MAX_NUM_OF_FP16)整数倍时 GM 两行连续、UB low/high 相邻,一次 `CopyGmToUbufAligned` 搬 2n 元素;否则分两次(分派内置于 helper,`csrc/kernels/msd_merge_dequant.h` 的 `msd_merge_dequant`,关键字 `n % VECTOR_MAX_NUM_OF_FP16`);
-2. **一次转换填两段**:`ConvertInput(low_fp32_buf, low_bufs[event_id], fp32_rep * 2)`(kernel_macro.h 共享 helper 直调)——low/high 两行 fp16 连续、`low_fp32_buf` 与 `merged_fp32` 两段 fp32 也相邻,fullRepeat 覆盖两段一次转换同时得到 Y_low 的 fp32 与 Y_high 的 fp32(后者直接落在 `merged_fp32`,关键字 `fp32_rep * 2`);
+2. **逐行转换**:`ConvertInput(low_fp32_buf, low_bufs[event_id], fp32_rep)` + `ConvertInput(merged_fp32, high_bufs[event_id], fp32_rep)`(kernel_macro.h 共享 helper 直调)——Y_low 的 fp32 落 `low_fp32_buf`、Y_high 的 fp32 直接落 `merged_fp32`。切勿把两行合并成一次 `fp32_rep * 2` 转换:Cast 的 repeat 计数是 uint8 字段,合并 repeat 在 n_pad ≥ 8128 时回绕为 0、整个转换被静默跳过(n=8192 起输出全垃圾,回归钉子 `m8-n8192-castwrap`);
 3. `Muls(merged_fp32, merged_fp32, 16.0)` 原位 ×16 → `Add(merged_fp32, merged_fp32, low_fp32_buf)` 得 `Y_high×16 + Y_low`;
 4. **滚动式专家定位**:`expert_id`/`curr_expert_row` 跨行携带(循环外初始化),行号单调递增且专家按 counts 前缀和划分行轴,扫描只前进:每行从上次的 `expert_id` 起推进 `while (expert_id + 1 < numExperts && row >= curr_expert_row + countsPtr[expert_id])`,均摊 O(1)/行(替代旧版每行从头线性扫描,关键字 `expert_id`);`countsPtr` 为 counts 切片经 `counts_buf.GetPhyAddr()` 一次性绑成的 `__ubuf__ uint32_t*` 裸指针视图——表只在入口搬入一次、从不重写,逐行 `GetValue` 的隐式 pipe 处理纯属开销,读取次序由入口 `MTE2_S` 栅栏保证;本地 id `+ startIdx` 得全局 id,据此取 `biasPtrsGm.GetValue(startIdx + expert_id)` 拿到该专家 scale_bias 行的 GM 地址(见第 5 步的重绑);
 5. 搬入该专家 `[n]` 的 scale_bias 到单缓冲 bias_buf(EVENT_ID2 握手,见流水线同步):S 管线从指针表标量读出行地址 `static_cast<uintptr_t>(biasPtrsGm.GetValue(...))` 后 `reinterpret_cast<__gm__ float *>` 逐行重绑进新的 `GlobalTensor<float>`(`bias_row_gm`),再 `CopyGmToUbufAligned` 载入;`Add` 加到 merged(低 nibble -8 偏移补偿);
@@ -113,7 +113,7 @@ per-token scale 不占 UB：S 管线直接从 GM 标量地址读（`tokenScale`�
 
 要点：
 
-- **行布局 24B/元素是 n 上限的容量来源**：4×fp16（low/high 乒乓）+3×fp32（low_fp32/merged/bias）+2×bf16（out 乒乓）共 24B/元素，加 counts 槽位须 ≤192KB——n_pad ≤ 约 8.1K，128 对齐后实际 n ≤ 8064 才安全（n_pad 进位到 8192 时 24×8192=192KB 已容不下 counts 区）；测试注释的「n < ~12288」未随当前布局更新，单专家最大用例 n=6144 对应 147488 B（75.1%）仍在界内；
+- **行布局 24B/元素是 n 上限的容量来源**：4×fp16（low/high 乒乓）+3×fp32（low_fp32/merged/bias）+2×bf16（out 乒乓）共 24B/元素，加 counts 槽位须 ≤ arch UB——C220 下 n_pad ≤ 约 8.1K，128 对齐后实际 n ≤ 8064 才安全（n_pad 进位到 8192 时 24×8192=192KB 已容不下 counts 区）；C310(3510)248KB 下同式重定为 n ≤ 10496（issue #47）；单专家最大用例 n=6144 对应 147488 B（75.1%）仍在界内；
 - fp32 三缓冲（`low_fp32_buf`/`merged_fp32`/`bias_buf`，共 12B/元素、占 50%）是占用大头，fp16/bf16 输入输出各占 4B/元素；
 - **host 侧已校验 n 上限**（`csrc/op.cpp` 的 `XliteOpMSDMergeDequant` 查 `n > MSD_MERGE_DEQUANT_MAX_N` 即抛错，见"支持的数据类型"），kernel 侧另有布局末偏移断言 `assert(off <= UB_SIZE)` 兜底：超限不会静默越界写；
 - `bias_buf` 单缓冲每行重载（EVENT_ID2 独立握手）与 `counts_buf`（≤32B，本地专家数 ≤8）均不随 m/E 增长，不影响量级。

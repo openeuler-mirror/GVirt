@@ -36,7 +36,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from tests.models.weight_utils import nd2nz_or_skip
+from tests.models.weight_utils import nd2nz_or_skip, npu_soc_name
 from xlite._C import mla_v2
 
 XLITE_COVERAGE_KERNEL_PREFIXES = (
@@ -52,7 +52,9 @@ enable_flash = True
 tile_size = 8192
 
 BLOCK_SIZE = 128
-MAX_SOFTMAX_PINGPONG_LEN = 10496
+# kernel_param.h MAX_SOFTMAX_PINGPONG_LEN: RunAivSoftmaxPingPong's row bound —
+# 10496 on the 192KB C220 UB / 14592 on the 248KB C310 one (issue #47).
+MAX_SOFTMAX_PINGPONG_LEN = 14592 if (npu_soc_name() or "").startswith("Ascend950") else 10496
 # dense (gather) path supports decode and small prefill; mirrors the model's
 # XLITE_SMALL_PREFILL_THRESHOLD gating (csrc/model.cpp).
 MAX_DENSE_QUERY_LEN = 6

@@ -32,13 +32,8 @@ typedef void *aclrtEvent;
 typedef void *aclmdlRI;
 typedef void *HcclComm;
 
-// Host-side matmul data-path capacities of the visible device, set once in
-// XRuntime::Init: the conservative C220/2201 column by default, the widened
-// C310/3510 one for "Ascend950*" SoC names — one host binary serves both
-// generations (replaces the compile-time XLITE_SOC_3510 gate). L1/L0A/L0B are
-// identical across the generations and carried for the capacity contract's
-// documentation; PickMatmulTiling keys on aicNum, l0cBytes and the two
-// staging windows.
+// Host-side capacities of the visible device, set once in XRuntime::Init: the C220/2201
+// column by default, the widened C310/3510 one for "Ascend950*" SoC names.
 struct hwCap {
     uint32_t aicNum;        // AIC block count (aclGetDeviceCapability)
     uint64_t l1Bytes;       // L1 staging budget (512KB both generations)
@@ -47,6 +42,8 @@ struct hwCap {
     uint64_t l0cBytes;      // L0C accumulate budget (2201: 128KB; 3510: 256KB)
     uint64_t biasBufBytes;  // C2 BiasTable window (1KB; 4KB)
     uint64_t deqBufBytes;   // fixpipe FB deqTensor window (2KB; 4KB, A5-measured)
+    uint64_t ubSize;  // unified-buffer budget (2201: 192KB; 3510: 248KB) — host UB guards' mirror
+                      // of the device UB_SIZE
 };
 
 class XTensorPool;

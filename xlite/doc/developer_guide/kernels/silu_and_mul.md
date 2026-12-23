@@ -38,7 +38,7 @@ fp16 变体的 CalType 也是 fp16，即 silu 的中间计算（exp、div 等）
 
 ### 数据流与 UB 布局
 
-UB 分成 5 等份，每份 `MAX_HIDDENSIZE_PER_PIECE = 38912` 字节（≈ UB_SIZE 196608 / 5 向下取整到 128 的倍数；注意单位是字节而非元素，元素容量 = 38912 / sizeof(元素类型)，`csrc/kernels/silu_and_mul.h` 的 `MAX_HIDDENSIZE_PER_PIECE` 宏定义与 `silu_and_mul` 函数体 UB 偏移分配段，关键字 `ubuf0`/`ubuf1`/`ubuf2`/`ubuf3`/`cal_ubuf`）：
+UB 分成 5 等份，每份 `SILU_AND_MUL_MAX_HIDDENSIZE_BYTES` 字节（C220 38912 = (196608 - 2048 尾部余量) / 5，恰为 256B 倍数；C310(3510) 248KB 同式为 50176，issue #47；注意单位是字节而非元素，元素容量 = 该值 / sizeof(元素类型)，`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体 UB 偏移分配段，关键字 `ubuf0`/`ubuf1`/`ubuf2`/`ubuf3`/`cal_ubuf`）：
 
 | 缓冲区 | 作用 |
 |--------|------|
@@ -46,7 +46,7 @@ UB 分成 5 等份，每份 `MAX_HIDDENSIZE_PER_PIECE = 38912` 字节（≈ UB_S
 | ubuf1 / ubuf3 | up 半区（x 后 dim 列），ping-pong 双缓冲 |
 | cal_ubuf | 中间计算缓冲（e^-x、1+e^-x、silu 结果） |
 
-每个 tile 一次搬运 `tokens_per_tile = 38912 / token_len` 个 token，行在 UB 内以 32B 块粒度紧密暂存（每行占 `ceil32(token_len)` 字节）。搬运形态：读侧每半区一条按 token 的多 burst `DataCopy`（`token_copy_config(tokens_per_tile, token_len_burst, token_len_burst, 0)`，blockCount=行数、blockLen/srcStride=`token_len_burst = DIV_ROUND_UP(token_len, BLOCK_SIZE)` 个 32B 块；gate 半区源 `GmView((__gm__ SrcType *)x + x_offset)`、up 半区源 `GmView((__gm__ SrcType *)x + x_offset + dim)`），写侧一条整 tile 块拷贝 `out_copy_config(1, DIV_ROUND_UP(to_copy * token_len, BLOCK_SIZE), 0, 0)`（目的 `GmView((__gm__ SrcType *)y + y_offset)`；尾 tile 就地改写 blockLen/blockCount 缩小规模）。操作数均以使用点视图 `UbView`/`GmView` 寻址——PR !791 位置不透明修复后的存储形态：五段为裸 `__ubuf__` 指针、GM 为裸 `__gm__` 指针。
+每个 tile 一次搬运 `tokens_per_tile = SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / token_len` 个 token，行在 UB 内以 32B 块粒度紧密暂存（每行占 `ceil32(token_len)` 字节）。搬运形态：读侧每半区一条按 token 的多 burst `DataCopy`（`token_copy_config(tokens_per_tile, token_len_burst, token_len_burst, 0)`，blockCount=行数、blockLen/srcStride=`token_len_burst = DIV_ROUND_UP(token_len, BLOCK_SIZE)` 个 32B 块；gate 半区源 `GmView((__gm__ SrcType *)x + x_offset)`、up 半区源 `GmView((__gm__ SrcType *)x + x_offset + dim)`），写侧一条整 tile 块拷贝 `out_copy_config(1, DIV_ROUND_UP(to_copy * token_len, BLOCK_SIZE), 0, 0)`（目的 `GmView((__gm__ SrcType *)y + y_offset)`；尾 tile 就地改写 blockLen/blockCount 缩小规模）。操作数均以使用点视图 `UbView`/`GmView` 寻址——PR !791 位置不透明修复后的存储形态：五段为裸 `__ubuf__` 指针、GM 为裸 `__gm__` 指针。
 
 **行宽对齐契约（issue #38）**：上述形态要求 `token_len = dim * sizeof(CalType)` 是 32B 整倍数（fp16 dim%16==0、fp32 dim%8==0）。`DataCopyParams` 的行长与行距以 32B 块计，非整倍数行宽把每行 burst 量化到 ceil32(token_len)：行搬运逐行漂移越过行边界（读到错位数据）、块取整写回越过输出行尾（issue #38 原缺陷，基线实测 fp16 dim=2306 max_err 7.49、fp32 5.99 且 16/41 行坏）。内核侧不存在该行宽的正确替代形态（实测契约证据，留作守卫依据）：字节粒度 `DataCopyPad` 要求 UB 侧基址 32B 对齐、且每个非 32B 块长的行落 UB 时硬件补齐到 32B（Atlas A2 文档）——密集 `i * dim` 布局实测即触发 vector core exception（507035，fp16 dim=1025 M=100、fp32 dim=2306 M=410，单 block 搬多行余数行宽必现；行距补齐后写侧也无连续源：UB→GM 的 `srcStride` 以 32B 块计，0~31B 垫片间隙无法表达，单条连续写会把垫片字节带进 GM）；多 burst `DataCopyPad` blockCount ≥ 3 实测不可靠（奇数序 burst 迟到 ceil32(token_len) − token_len 字节）；C220 向量算子要求 UB 操作数基址 32B 对齐（不拆行的交错暂存不可行）。真实模型的行宽天然满足契约（fp16 dim%16==0、fp32 dim%8==0），因此修复方向为 host 侧拦截：`XliteOpSiluAndMul`（`csrc/op.cpp`）对 fp16/fp32 非对齐行宽在 launch 前抛 RuntimeError（见"边界处理"），内核保持原形态零改动。
 
@@ -81,7 +81,7 @@ ping-pong 双缓冲 + 2 个 event id（`csrc/kernels/silu_and_mul.h` 的 `silu_a
 - 最后一个 tile 的 token 数不足 tokens_per_tile 时就地缩小搬运规模：`out_copy_config.blockLen` 与 `token_copy_config.blockCount` 改写为实际 `to_copy`（`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体，关键字 `if (copied + to_copy > tokens_to_copy)`）；
 - token 数小于本 block 分段起点时直接 return；
 - **行宽对齐契约（issue #38）**：fp16/fp32 模板的多 burst 搬运与块取整写回要求 `dim * sizeof(CalType)` 是 32B 整倍数——fp16 dim 必须是 16 的倍数、fp32 必须是 8 的倍数（真实模型天然满足；契约依据与实测证据见"数据流与 UB 布局"）。违反时（如 fp16/fp32 dim=2306/2311/1025）host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`，守卫紧随 issue #40 宽度守卫之后）在 launch 前抛 RuntimeError，报错文本钉死 32B 契约、每 dtype 元素模数、漂移后果（MTE 块搬运行距量化逐行漂移越过行边界）与 issue #38 指引，不提交任何设备工作；bf16 变体走 kernel 内拆段路径，不受 fp16/fp32 宽度上限守卫（issue #40 豁免先例），但有自己的 16 元素对齐守卫（issue #55，见下）。
-- dim 上限：单个 hidden 半区（dim 个 CalType，即输出列宽）暂存需放入一个子缓冲，即 `dim * sizeof(CalType) <= SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`（`csrc/kernels/kernel_param.h`，38912 字节且为 32B 整倍数，模板内 `MAX_HIDDENSIZE_PER_PIECE` 别名同值）。超限时 `tokens_per_tile = 38912 / token_len` 整除为 0，tile 循环推进条件永不成立、kernel 挂起不返回（fp32 dim≥9729、fp16 dim≥19457 触发，issue #40）；因此 host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`）对 fp16/fp32 超限 hidden 宽直接抛异常 fail fast（bf16 变体在 kernel 内按行拆段，不受此限）。回归测试见 `tests/kernels/test_silu_and_mul.py`。
+- dim 上限：单个 hidden 半区（dim 个 CalType，即输出列宽）暂存需放入一个子缓冲，即 `dim * sizeof(CalType) <= SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`（`csrc/kernels/kernel_param.h`，C220 38912 / C310 50176 字节且为 32B 整倍数）。超限时 `tokens_per_tile = SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / token_len` 整除为 0，tile 循环推进条件永不成立、kernel 挂起不返回（fp32 dim≥9729、fp16 dim≥19457 触发，issue #40）；因此 host 侧 `XliteOpSiluAndMul`（`csrc/op.cpp`）对 fp16/fp32 超限 hidden 宽直接抛异常 fail fast（bf16 变体在 kernel 内按行拆段，不受此限）。回归测试见 `tests/kernels/test_silu_and_mul.py`。
 
 ## 实现原理（bf16 变体，`csrc/kernels/silu_and_mul_bfloat16_t.cpp`）
 
@@ -98,7 +98,7 @@ bf16 采用不同的切分与布局：
 六个缓冲每"padded 列"消耗 30 字节（5 个 fp32 视图：x32 双缓冲 2×2、tmp 1；5 个 bf16 视图：output 1、bf16 双缓冲 2×2），且布局内所有偏移/大小都是 `padded_dim = ROUND_UP(dim_split, 64)` 的整倍数，总布局恰为 `30 × padded_dim` 字节。因此单段容量上限须按 padded 预算推导（`csrc/kernels/silu_and_mul_bfloat16_t.cpp` 文件级 `SILU_AND_MUL_BF16_MAX_SPLIT_DIM` 常量与两条 static_assert，关键字 `SILU_AND_MUL_BF16_BYTES_PER_COL`）：
 
 ```text
-max_dim = ROUND_DOWN(UB_SIZE / 30, 64)          # C220: 6528（30×6528=195840 ≤ 196608）
+max_dim = ROUND_DOWN(UB_SIZE / 30, 64)          # C220: 6528（30×6528=195840 ≤ 196608）; C310: 8448
 ```
 
 旧实现取裸列预算 `DIV_ROUND_UP(UB_SIZE, 30) = 6554`，忽略了 `ROUND_UP(dim_split, 64)` 的垫片：`dim_split ∈ (6528, 6554]` 时 `padded_dim = 6592`，布局 `30×6592 = 197760B` 超出 UB 1152B（issue #39）。危险形状不只有单段 `dim ∈ (6528, 6554]`：对半拆分链若停在 `dim_split ∈ (6528, 6554]` 同样越界，即 `dim ∈ ∪k [6529·2^k, 6554·2^k + 2^k - 1]`（如 13058~13109、26116~26219……实测 507035 向量核异常挂死或静默越界）。收紧后这些形状多拆一段即回到 UB 内，bf16 仍无 host 侧宽度上限。PR#753 的 19520 用例能通过的原因：拆分链 19520→9760→4880，`dim_split = 4880`（64 对齐，30×4880=146400B）远在预算内，从未踩到越界区间。
@@ -124,7 +124,7 @@ host 守卫（`csrc/op.cpp` 的 `XliteOpSiluAndMul`，紧随 fp16/fp32 行对齐
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `ubuf0`/`ubuf2`(gate 半区) | `tokens_per_tile × dim` | CalType | 2(事件0/1) | `MAX_HIDDENSIZE_PER_PIECE=38912` B | 77824 |
+| `ubuf0`/`ubuf2`(gate 半区) | `tokens_per_tile × dim` | CalType | 2(事件0/1) | `SILU_AND_MUL_MAX_HIDDENSIZE_BYTES=38912` B | 77824 |
 | `ubuf1`/`ubuf3`(up 半区) | 同上 | CalType | 2(事件0/1) | 38912 B | 77824 |
 | `cal_ubuf`(e^-x 等中间量) | 同上 | CalType | 1 | 38912 B | 38912 |
 | **合计** | | | | | **194560** |

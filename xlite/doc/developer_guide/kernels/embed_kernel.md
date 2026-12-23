@@ -79,7 +79,7 @@ Python 接口:`embed(rt, weight, in_, out, start, end)`(`XliteOpEmbed`,见 `csrc
 
 要点:
 
-- **占用极小且线性于 dim**:3×dim 个 2B 元素(dim=4096 时 24576 B、12.5%),远低于 192KB 预算;容量约束为 3×dim 元素 ≤ `EMBED_UB_BUDGET`(`csrc/kernels/kernel_param.h`,当前架构下 = `UB_SIZE` 192KB),host 侧(`csrc/op.cpp` 的 `XliteOpEmbed`)与 kernel 内 assert 共用同一常量、不会漂移(assert 在 NDEBUG 下被编译掉,host 检查是唯一守卫),并与 `dim % 16 == 0` 一并强制;
+- **占用极小且线性于 dim**:3×dim 个 2B 元素(dim=4096 时 24576 B、12.5%),远低于 UB 预算;容量约束为 3×dim 元素 ≤ `EMBED_UB_BUDGET`(`csrc/kernels/kernel_param.h`,= `UB_SIZE`:C220 192KB / dim ≤ 32768,C310(3510)248KB / dim ≤ 42320,issue #47),host 侧(`csrc/op.cpp` 的 `XliteOpEmbed`)与 kernel 内 assert 共用同一常量、不会漂移(assert 在 NDEBUG 下被编译掉,host 检查是唯一守卫),并与 `dim % 16 == 0` 一并强制;
 - `zero_ub` 全零行仅 `tp_size > 1` 时由 `Duplicate` 预填充一次,之后区间外 token 直接整行写出(见上文「UB 内存布局」);
 - 按每核行数二选一(`PIPE_MIN_ROWS_PER_CORE=4`):小批量(每核 < 4 行,典型 decode batch)沿用逐行 `PipeBarrier<PIPE_ALL>()` 串行、只用单个暂存;大批量(prefill / 大 decode batch)走 MTE2/MTE3 ping-pong 事件流水(EVENT_ID0/1),第 `i` 行的读入与第 `i-1` 行的写出重叠(见上文「数据流」)。
 

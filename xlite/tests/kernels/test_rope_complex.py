@@ -19,6 +19,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import muls, rope_complex
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("muls_", "rope_complex_")
@@ -29,6 +30,9 @@ BATCH_SIZE = 8
 SEQ_LEN = 10
 N_LOCAL_HEADS = 64
 NUM_TOKENS = BATCH_SIZE * SEQ_LEN
+# ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN corner (kernel_param.h, issue #47): the widest
+# even-head Q row staged in one pass at ropeDim=64 — 64 heads on C220, 86 on C310.
+ROPE_UB_HEADS = 86 if (npu_soc_name() or "").startswith("Ascend950") else 64
 
 CASES = [
     (torch.float16, 64, 64),
@@ -96,31 +100,31 @@ def apply_rotary_emb(
     return y if keep_fp32 else y.to(dtype)
 
 
-def check_rope_complex(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleaved):
+def check_rope_complex(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleaved, n_local_heads=N_LOCAL_HEADS):
     freqs_cis = precompute_freqs_cis(64, MAX_SEQ_LEN, ROPE_THETA)[0:SEQ_LEN]
     position = torch.arange(SEQ_LEN, dtype=torch.int64).repeat(BATCH_SIZE)
 
-    attnQWithQr = torch.randn(NUM_TOKENS, N_LOCAL_HEADS, q_dim, dtype=test_dtype)
+    attnQWithQr = torch.randn(NUM_TOKENS, n_local_heads, q_dim, dtype=test_dtype)
     attnQWithQr_xlite = attnQWithQr.clone()
     freqs_cis_xlite = freqs_cis.clone()
-    output_xlite = torch.randn(NUM_TOKENS, N_LOCAL_HEADS, rope_dim, dtype=test_dtype)
+    output_xlite = torch.randn(NUM_TOKENS, n_local_heads, rope_dim, dtype=test_dtype)
 
     # standard
     # Reshape to (bsz, seqlen, n_local_heads, q_dim) for apply_rotary_emb
-    attnQWithQr_reshaped = attnQWithQr.view(BATCH_SIZE, SEQ_LEN, N_LOCAL_HEADS, q_dim)
+    attnQWithQr_reshaped = attnQWithQr.view(BATCH_SIZE, SEQ_LEN, n_local_heads, q_dim)
     # Extract only the rope part (last rope_dim elements)
     q_pe_input = attnQWithQr_reshaped[..., -rope_dim:]
     # Reshape to (bsz, seqlen, n_local_heads, rope_dim) for apply_rotary_emb
     q_pe_input = q_pe_input.contiguous()
     q_pe_standard = apply_rotary_emb(q_pe_input, freqs_cis, inverse=inverse, interleaved=out_interleaved)
     # Reshape back to (num_tokens, n_local_heads, rope_dim)
-    q_pe_standard = q_pe_standard.view(NUM_TOKENS, N_LOCAL_HEADS, rope_dim)
+    q_pe_standard = q_pe_standard.view(NUM_TOKENS, n_local_heads, rope_dim)
 
     # xlite
     torch.npu.synchronize()
     rope_complex(
         runtime,
-        N_LOCAL_HEADS,
+        n_local_heads,
         q_dim,
         rope_dim,
         attnQWithQr_xlite,
@@ -198,6 +202,20 @@ def check_combined(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleave
 @pytest.mark.parametrize("test_dtype,rope_dim,q_dim", CASES, ids=[_case_id(c) for c in CASES])
 def test_rope_complex(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleaved):
     check_rope_complex(runtime, test_dtype, rope_dim, q_dim, inverse, out_interleaved)
+
+
+@pytest.mark.parametrize("out_interleaved", INTERLEAVED)
+@pytest.mark.parametrize("test_dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_rope_complex_ub_boundary(runtime, test_dtype, out_interleaved):
+    """Multi-head Q row at the ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN corner.
+
+    64 heads (4096 elements/ token, 178.5 KiB) on the 192KB C220 UB, 86 heads
+    (5504, 239 KiB) on the 248KB C310 one (issue #47): the widest single-pass
+    row the kernel's UB layout admits, matching model.cpp's headsPerTile
+    tiling bound. ropeDim=64 with out_interleaved=True is the flat-vgather
+    worst case (the table is 4 bytes per rope element).
+    """
+    check_rope_complex(runtime, test_dtype, 64, 64, False, out_interleaved, n_local_heads=ROPE_UB_HEADS)
 
 
 @pytest.mark.parametrize("out_interleaved", INTERLEAVED)

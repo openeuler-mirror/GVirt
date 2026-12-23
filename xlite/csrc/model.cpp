@@ -826,7 +826,7 @@ void XModel::ForwardAttnMLAV2DsaCp(XRuntime &rt, uint32_t layer,
         oAbsorb = &rt.GetTensor({shardLen, _c.nHeads * _c.kvLoraRank}, dtype, DBG_LOC);
         ForwardLinear(rt, layer, attnNormQc, mlaQB, q);
         const size_t headsPerTile =
-            std::max<size_t>(1, ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN / _c.ropeHeadDim);
+            std::max<size_t>(1, ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN(rt.hw.ubSize) / _c.ropeHeadDim);
         if (_c.nHeads <= headsPerTile) {
             XliteOpRopeComplex(rt, _c.nHeads, _c.nopeHeadDim + _c.ropeHeadDim, _c.ropeHeadDim,
                                _c.ropeHeadDim, _c.nopeHeadDim, 0, q, freqsCis, position, qPe);
@@ -2019,7 +2019,8 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
         StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]);
     // Route, in priority order: dense-gather → non-flash → flash.
     const uint32_t scoreRowWidth = swaSegWidth + kvsize;
-    const bool useFlash = (ratio != 0 && scoreRowWidth > MAX_SOFTMAX_PINGPONG_LEN);
+    const bool useFlash =
+        (ratio != 0 && scoreRowWidth > SoftmaxPingPongLenCap(rt.hw.ubSize));
     // Dense-gather: gather the compress top-k into a contiguous cache, then run
     // the dense CXA branch (no block table, no top-k mask, clamped to
     // indexTopK). Needs an indexer selection (long seq), decode/MTP-shaped

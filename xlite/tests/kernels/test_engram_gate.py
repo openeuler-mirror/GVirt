@@ -30,6 +30,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import engram_gate
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("engram_gate_",)
@@ -248,14 +249,19 @@ def test_rotated(runtime, num_tokens, hc_mult, dim, mask_mode):
     run_test_rotated(runtime, num_tokens, hc_mult, dim, torch.bfloat16, msg, mask_mode=mask_mode)
 
 
+# UB-budget negative dim per arch (issue #47): first dim where
+# EngramGateUbNeed(dim, 2) + 512 exceeds the arch UB_SIZE.
+_UB_NEG_DIM = 7040 if (npu_soc_name() or "").startswith("Ascend950") else 5504
+
 # Negative cases: pin the host-side guards (dim % 64, UB budget, hiddenResidual
 # shape/dtype). Removing any guard without a matching expect-throw here would
 # silently re-open the kernel to UB corruption / OOB reads.
 NEGATIVE_CASES = [
     # dim not a multiple of 64.
     pytest.param("dim must be a multiple of 64", 100, None, id="dim-not-multiple-64"),
-    # dim over the UB budget (EngramGateUbNeed(5504, 2) + 512 > UB_SIZE).
-    pytest.param("exceeds kernel UB budget", 5504, None, id="ub-budget"),
+    # dim over the UB budget (EngramGateUbNeed(dim, 2) + 512 > UB_SIZE):
+    # 5504 on the 192KB C220 UB, 7040 on the 248KB C310 one (issue #47).
+    pytest.param("exceeds kernel UB budget", _UB_NEG_DIM, None, id="ub-budget"),
     # hidden_residual shape mismatch.
     pytest.param(
         "hiddenResidual must match hidden shape/dtype",

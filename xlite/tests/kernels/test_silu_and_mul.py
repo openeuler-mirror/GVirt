@@ -64,6 +64,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import silu_and_mul
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("silu_and_mul_",)
@@ -108,30 +109,28 @@ CLAMP_TOLERANCES = {
     torch.bfloat16: (2e-2, 1e-2),
 }
 
-# Hidden-size byte budget of one UB piece (SILU_AND_MUL_MAX_HIDDENSIZE_BYTES,
-# issue #40): fp16/fp32 slices wider than 38912 bytes hang the tile loop, so the
-# host rejects them; bf16 splits wide rows (19520 = 4 x 4880; unaligned widths
-# fall to the alignment guard below).
+# Hidden-size byte budget of one UB piece (SILU_AND_MUL_MAX_HIDDENSIZE_BYTES, issue #40):
+# wider fp16/fp32 slices hang the tile loop so the host rejects them; per-arch budget below.
+HIDDEN_BUDGET_BYTES = 50176 if (npu_soc_name() or "").startswith("Ascend950") else 38912
 HIDDEN_BUDGET_DIMS = [
-    (torch.float, 9728, True),
-    (torch.float16, 19456, True),
+    (torch.float, HIDDEN_BUDGET_BYTES // 4, True),
+    (torch.float16, HIDDEN_BUDGET_BYTES // 2, True),
     (torch.bfloat16, 19520, True),
-    (torch.float, 9729, False),  # issue #40 repro
-    (torch.float16, 19457, False),
+    (torch.float, HIDDEN_BUDGET_BYTES // 4 + 1, False),  # issue #40 repro
+    (torch.float16, HIDDEN_BUDGET_BYTES // 2 + 1, False),
 ]
 HIDDEN_BUDGET_IDS = [
-    "fp32-9728",
-    "fp16-19456",
+    f"fp32-{HIDDEN_BUDGET_BYTES // 4}",
+    f"fp16-{HIDDEN_BUDGET_BYTES // 2}",
     "bf16-19520-split",
-    "fp32-9729-rejected",
-    "fp16-19457-rejected",
+    f"fp32-{HIDDEN_BUDGET_BYTES // 4 + 1}-rejected",
+    f"fp16-{HIDDEN_BUDGET_BYTES // 2 + 1}-rejected",
 ]
 
 # bf16 single-segment UB capacity (issue #39): the six staging buffers cost 30 bytes
 # per *padded* column (padded_dim = ROUND_UP(dim_split, 64)), so the widest single
-# segment is ROUND_DOWN(UB_SIZE / 30, 64) = 6528 on C220 (the raw-column bound 6554
-# overshot UB by 1152B). 13024 splits at padded_dim = 6528; 13056 at dim_split
-# = 6528 exactly; all 32B-aligned.
+# segment is ROUND_DOWN(UB_SIZE / 30, 64) = 6528 on C220 / 8448 on C310; 13024 splits
+# at padded_dim = 6528 on C220; 13056 at dim_split = 6528 exactly; all 32B-aligned.
 BF16_SPLIT_CAP_DIMS = [6528, 13024, 13056]
 BF16_SPLIT_CAP_IDS = ["single-6528", "split-padded6528-13024", "split-dimsplit6528-13056"]
 
@@ -362,7 +361,7 @@ def test_silu_and_mul_swiglu_limit(runtime, dtype, dim, swiglu_limit):
 
 @pytest.mark.parametrize("dtype,dim,accepted", HIDDEN_BUDGET_DIMS, ids=HIDDEN_BUDGET_IDS)
 def test_hidden_budget(runtime, dtype, dim, accepted):
-    """At the 38912B hidden-slice budget: compute, or get host-rejected."""
+    """At the arch hidden-slice budget: compute, or get host-rejected."""
     input = torch.randn(M, dim * 2, dtype=dtype)
     output = torch.empty(M, dim, dtype=dtype)
 
@@ -376,7 +375,7 @@ def test_hidden_budget(runtime, dtype, dim, accepted):
         torch.testing.assert_close(standard, output, atol=atol, rtol=rtol)
     else:
         _sync_before_call()
-        with pytest.raises(RuntimeError, match="must be <= 38912 bytes"):
+        with pytest.raises(RuntimeError, match=f"must be <= {HIDDEN_BUDGET_BYTES} bytes"):
             silu_and_mul(runtime, input, output)
         torch.npu.synchronize()
 

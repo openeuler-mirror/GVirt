@@ -47,11 +47,14 @@ import torch
 import torch_npu  # noqa: F401
 
 from tests.models.deepseek_v4_kernel import sparse_attn
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import cxa
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("cxa_", "flash_cxa_", "gather_sparse_kv_cache_")
 
-MAX_SOFTMAX_PINGPONG_LEN = 10496
+# kernel_param.h MAX_SOFTMAX_PINGPONG_LEN: RunAivSoftmaxPingPong's row bound —
+# 10496 on the 192KB C220 UB / 14592 on the 248KB C310 one (issue #47).
+MAX_SOFTMAX_PINGPONG_LEN = 14592 if (npu_soc_name() or "").startswith("Ascend950") else 10496
 
 # flash path: tiles the KV-len dimension; rows exceeding MAX_SOFTMAX_PINGPONG_LEN run
 # via flash instead of being skipped.
@@ -482,8 +485,9 @@ def test_cxa(runtime_large, request, model, work):
 
 # ---- long-softmax sink row capacity (issue #36) ----
 # RunAivSoftmaxLong's 192KB UB fits 127 compute sub-blocks, but the sink slot leaves
-# no room at 127, so the sink path caps at 126 sub-blocks (SOFTMAX_LONG_SINK_MAX_N =
-# 2048256, host-guarded in XliteOpCXA); every arch also caps sub-blocks at 128 (one
+# no room at 127, so the sink path caps at 126 sub-blocks (126 x 16256 = 2048256,
+# host-guarded in XliteOpCXA via runtime SoftmaxLongSinkMaxN); every arch also caps
+# sub-blocks at 128 (one
 # maxFlag[] slot each), so C310 (248KB UB) clamps to 128 / n <= 2080768. c4a-ntok is
 # the only family reaching this path with a sink; the no-sink 127 bound is covered
 # by test_softmax.py's 2064512 long case.
@@ -491,8 +495,8 @@ _, SINK_HEADS, SINK_DIM, SINK_WINDOW, SINK_RATIO, _, SINK_DTYPE = next(m for m i
 SINK_SCALE = SINK_DIM**-0.5
 # swaSegWidth = windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B (cxa.h Init).
 SINK_SWA_SEG_WIDTH = SINK_WINDOW + 128 + 16
-# SOFTMAX_LONG_SINK_MAX_N (kernel_param.h): 126 sub-blocks on C220 (the test
-# hardware); C310 clamps to 128 sub-blocks / 2080768 via the maxFlag capacity.
+# Sink row bound (kernel_param.h SoftmaxLongSinkMaxN): 126 sub-blocks on C220 (the
+# test hardware); C310 clamps to 128 sub-blocks / 2080768 via the maxFlag capacity.
 SINK_MAX_N = 2048256
 
 
@@ -586,7 +590,7 @@ def test_cxa_sink_capacity_within_bound(runtime_large, total_len, sub_block_num)
     row_width = SINK_SWA_SEG_WIDTH + -(-n_compress // 256) * 256
     assert row_width <= SINK_MAX_N, (
         f"cxa sink-capacity (total_len={total_len}, subBlockNum={sub_block_num}) misconfigured: "
-        f"row width {row_width} > SOFTMAX_LONG_SINK_MAX_N"
+        f"row width {row_width} > SoftmaxLongSinkMaxN"
     )
     output, reference = run_sink_capacity_case(runtime_large, total_len, query_len=1)
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=5e-2)
@@ -594,7 +598,7 @@ def test_cxa_sink_capacity_within_bound(runtime_large, total_len, sub_block_num)
 
 def test_cxa_sink_capacity_over_bound(runtime_large):
     # Over-bound sink row: total_len 8322048 gives row width 2080784, the smallest
-    # 256-aligned width exceeding SOFTMAX_LONG_SINK_MAX_N on both arches. The host
+    # 256-aligned width exceeding the sink row bound on both arches. The host
     # guard fires after the scores workspace alloc (aicNum*256 rows x row width) but
     # before any launch, so dummy one-block caches suffice; at full core count that
     # workspace busts the 3000MB tensor pool (a pool error would preempt the guard),
@@ -616,7 +620,7 @@ def test_cxa_sink_capacity_over_bound(runtime_large):
     assert cube_core_num > 0, "cube_core_num must be queryable to shrink the runtime core count"
     runtime_large.update_core_num(1 / cube_core_num)
     try:
-        with pytest.raises(RuntimeError, match="SOFTMAX_LONG_SINK_MAX_N"):
+        with pytest.raises(RuntimeError, match="SoftmaxLongSinkMaxN"):
             cxa(
                 runtime_large,
                 q,
