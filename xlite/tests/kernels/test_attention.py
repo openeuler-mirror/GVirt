@@ -179,20 +179,32 @@ def check_attention(
         k_cache[i : i + 1, clen : clen + qlen] = k_chunk
         v_cache[i : i + 1, clen : clen + qlen] = v_chunk
 
-        # unsqueeze(2) gives the matmul batch dims [1, n_kv, 1] so the rep dim
-        # of the grouped q broadcasts (stride-0 batched GEMM, no copy); without
-        # it matmul left-pads [1, n_kv] to [1, 1, n_kv] and crosses the n_kv dims
-        keys = k_cache[i : i + 1, : clen + qlen].permute(0, 2, 3, 1).unsqueeze(2)  # [1, n_kv, 1, head_dim, kv]
-        values = v_cache[i : i + 1, : clen + qlen].permute(0, 2, 1, 3).unsqueeze(2)  # [1, n_kv, 1, kv, head_dim]
-        # [1, n_kv, rep, ql, head_dim]; head index = kv_idx * rep + rep_idx,
-        # matching repeat_interleave's consecutive-duplicate head order
-        q_grouped = q_chunk.view(1, qlen, n_kv_heads, rep, head_dim).permute(0, 2, 3, 1, 4)
+        if rep == 1:
+            # MHA fast path: the original repeat_interleave(1) was a pure copy;
+            # plain 4-D matmul on the permuted views skips both that copy and
+            # the 5-D broadcast-GEMM slowdown of the grouped form below
+            keys = k_cache[i : i + 1, : clen + qlen].permute(0, 2, 3, 1)  # [1, h, head_dim, kv]
+            values = v_cache[i : i + 1, : clen + qlen].permute(0, 2, 1, 3)  # [1, h, kv, head_dim]
+            q_mat = q_chunk.transpose(1, 2)  # [1, h, ql, head_dim]
+        else:
+            # GQA: unsqueeze(2) gives the matmul batch dims [1, n_kv, 1] so the
+            # rep dim of the grouped q broadcasts (stride-0 batched GEMM, no
+            # copy); without it matmul left-pads [1, n_kv] to [1, 1, n_kv] and
+            # crosses the n_kv dims. Head index = kv_idx * rep + rep_idx,
+            # matching repeat_interleave's consecutive-duplicate head order.
+            keys = k_cache[i : i + 1, : clen + qlen].permute(0, 2, 3, 1).unsqueeze(2)  # [1, n_kv, 1, head_dim, kv]
+            values = v_cache[i : i + 1, : clen + qlen].permute(0, 2, 1, 3).unsqueeze(2)  # [1, n_kv, 1, kv, head_dim]
+            q_grouped = q_chunk.view(1, qlen, n_kv_heads, rep, head_dim).permute(0, 2, 3, 1, 4)
 
         chunk = max(1, min(qlen, _SCORE_CHUNK_ELEMS // (n_heads * (clen + qlen))))
         for rs in range(0, qlen, chunk):
             re = min(rs + chunk, qlen)
-            # scores [1, n_kv, rep, chunk, kv]
-            scores = torch.matmul(q_grouped[:, :, :, rs:re, :], keys)
+            # scores [..., chunk, kv]: [1, h, chunk, kv] for rep == 1, else
+            # [1, n_kv, rep, chunk, kv]
+            if rep == 1:
+                scores = torch.matmul(q_mat[:, :, rs:re, :], keys)
+            else:
+                scores = torch.matmul(q_grouped[:, :, :, rs:re, :], keys)
 
             # causal mask: -inf where col > cached_len + row
             cols = torch.arange(clen + qlen, device=scores.device).unsqueeze(0)
@@ -201,8 +213,11 @@ def check_attention(
             scores = scores + mask_chunk
 
             probs = torch.softmax(scores, dim=-1)
-            out_c = torch.matmul(probs, values)  # [1, n_kv, rep, chunk, head_dim]
-            out_c = out_c.permute(0, 3, 1, 2, 4).reshape(re - rs, n_heads * head_dim)
+            out_c = torch.matmul(probs, values)
+            if rep == 1:
+                out_c = out_c.transpose(1, 2).reshape(re - rs, n_heads * head_dim)
+            else:
+                out_c = out_c.permute(0, 3, 1, 2, 4).reshape(re - rs, n_heads * head_dim)
             outputs.append(out_c)
 
     output_standard = torch.cat(outputs, dim=0)
