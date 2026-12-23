@@ -131,6 +131,9 @@ def run_coverage(
     *,
     inputs_per_test: int = 2,
     launch_count: int = 3,
+    shard_size: int = 2,
+    emit_test_coverage: bool = False,
+    emit_work_coverage: bool = False,
     duplicate: bool = False,
     pytest_args: list[str] | None = None,
     **overrides: str,
@@ -177,7 +180,9 @@ def run_coverage(
             "--launch-count",
             str(launch_count),
             "--shard-size",
-            "2",
+            str(shard_size),
+            *(["--emit-test-coverage"] if emit_test_coverage else []),
+            *(["--emit-work-coverage"] if emit_work_coverage else []),
             "--msprof",
             str(msprof),
             "--",
@@ -226,6 +231,76 @@ def test_per_file_sharding_cap_split_merge_and_devices() -> None:
         assert report["files"][0]["path"] == "csrc/kernels/kernel_macro.h"
         assert report["files"][0]["lines"] == [{"line": 10, "count": 24}, {"line": 11, "count": 0}]
         assert (run_dir / "report" / "coverage.lcov").is_file()
+
+
+def test_per_test_coverage_attribution() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        result, run_dir = run_coverage(
+            base / "attributed",
+            ADD_NODES[:2],
+            inputs_per_test=1,
+            shard_size=1,
+            emit_test_coverage=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        document = summary(run_dir)
+        assert (
+            document["collection_sha256"] == hashlib.sha256((run_dir / "collected-tests.json").read_bytes()).hexdigest()
+        )
+        assert document["test_coverage_records"] == 2
+        assert document["test_coverage"] == str(run_dir / "test-coverage.jsonl")
+        assert (
+            document["test_coverage_sha256"]
+            == hashlib.sha256((run_dir / "test-coverage.jsonl").read_bytes()).hexdigest()
+        )
+        records = [json.loads(line) for line in (run_dir / "test-coverage.jsonl").read_text().splitlines()]
+        assert [record["nodeid"] for record in records] == ADD_NODES[:2]
+        assert [record["filter_id"] for record in records] == ["f01", "f01"]
+        assert all(record["path"] == ADD_FILE for record in records)
+        assert all(record["pytest_rc"] == 0 for record in records)
+        assert all(record["elapsed_seconds"] >= 0 for record in records)
+        assert all(
+            record["covered_lines"] == [{"path": "csrc/kernels/kernel_macro.h", "lines": [10]}] for record in records
+        )
+        assert all(
+            (run_dir / "attempts" / record["attempt"] / "profile").exists() is False for record in document["attempts"]
+        )
+
+        result, invalid_dir = run_coverage(
+            base / "invalid",
+            ADD_NODES[:1],
+            inputs_per_test=1,
+            shard_size=2,
+            emit_test_coverage=True,
+        )
+        assert result.returncode == 2
+        assert "requires shard_size=1" in result.stderr
+        assert not invalid_dir.exists()
+
+
+def test_work_coverage_group_records() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result, run_dir = run_coverage(
+            Path(tmp),
+            NODEIDS,
+            inputs_per_test=1,
+            shard_size=2,
+            emit_work_coverage=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        document = summary(run_dir)
+        assert document["work_coverage_records"] == 3
+        assert document["test_coverage_records"] == 0
+        work_path = run_dir / "work-coverage.jsonl"
+        assert document["work_coverage_sha256"] == hashlib.sha256(work_path.read_bytes()).hexdigest()
+        records = [json.loads(line) for line in work_path.read_text().splitlines()]
+        assert all(record["pytest_rc"] == 0 for record in records)
+        assert all(len(record["nodeids"]) == 2 for record in records)
+        assert {nodeid for record in records for nodeid in record["nodeids"]} == set(NODEIDS)
+        assert all(
+            record["covered_lines"] == [{"path": "csrc/kernels/kernel_macro.h", "lines": [10]}] for record in records
+        )
 
 
 def test_pytest_failure_with_successful_msprof_returns_one() -> None:
@@ -376,10 +451,17 @@ def test_real_pytest_plugin_collection_and_events() -> None:
         test_file = base / "test_plugin_smoke.py"
         test_file.write_text(
             "import pytest\n"
+            "FakeDType = type('dtype', (), {'__module__': 'torch', '__str__': lambda self: 'torch.float16'})\n"
             "def test_pass():\n"
             "    pass\n"
             "@pytest.mark.parametrize('value', ['a b'])\n"
             "def test_param(value):\n"
+            "    pass\n"
+            "@pytest.mark.parametrize('dtype', [FakeDType()], ids=['fake16'])\n"
+            "def test_dtype(dtype):\n"
+            "    pass\n"
+            "@pytest.mark.smoke\n"
+            "def test_required():\n"
             "    pass\n"
             "def test_fail():\n"
             "    assert False\n",
@@ -410,10 +492,17 @@ def test_real_pytest_plugin_collection_and_events() -> None:
         assert [record["nodeid"] for record in records] == [
             "test_plugin_smoke.py::test_pass",
             "test_plugin_smoke.py::test_param[a b]",
+            "test_plugin_smoke.py::test_dtype[fake16]",
+            "test_plugin_smoke.py::test_required",
             "test_plugin_smoke.py::test_fail",
         ]
         assert all(Path(record["path"]) == test_file.resolve() for record in records)
         assert all(not record["multi_npu"] for record in records)
+        dtype_record = records[2]
+        assert dtype_record["definition"] == "test_plugin_smoke.py::test_dtype"
+        assert dtype_record["dtype_signature"] == [["dtype", ["torch.float16"]]]
+        assert not dtype_record["smoke"]
+        assert records[3]["smoke"]
 
         env.pop("XLITE_COVERAGE_COLLECT_FILE")
         env["XLITE_COVERAGE_EVENT_FILE"] = str(base / "events.jsonl")
@@ -571,6 +660,35 @@ def test_kernel_coverage_report() -> None:
         assert "WARNING: ignored 1 Source-less inputs" in result.stderr
 
 
+def test_execution_count_overflow_marks_line_covered() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        source_root, source = make_source(base)
+        profile = base / "overflow" / "visualize_data.bin"
+        write_api_profile(
+            profile,
+            {
+                "Files": [
+                    {
+                        "Source": str(source),
+                        "Lines": [
+                            {"Line": 1, "Instructions Executed": [-2139290594]},
+                            {"Line": 2, "Instructions Executed": [0]},
+                        ],
+                    }
+                ]
+            },
+        )
+        output = base / "report"
+        result = run_report(profile, source_root, output)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 execution counters overflowed" in result.stderr
+        report = json.loads((output / "coverage.json").read_text())
+        assert report["execution_count_overflow_records"] == 1
+        assert (report["covered_lines"], report["total_lines"]) == (1, 2)
+        assert report["files"][0]["lines"] == [{"line": 1, "count": 1}, {"line": 2, "count": 0}]
+
+
 def test_malformed_api_file_schemas() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -596,7 +714,6 @@ def test_malformed_api_file_schemas() -> None:
             [{"Line": True, "Instructions Executed": [1]}],
             [{"Line": 1, "Instructions Executed": None}],
             [{"Line": 1, "Instructions Executed": [True]}],
-            [{"Line": 1, "Instructions Executed": [-1]}],
         ]
         documents.extend({"Files": [{"Source": str(source), "Lines": lines}]} for lines in invalid_lines)
 

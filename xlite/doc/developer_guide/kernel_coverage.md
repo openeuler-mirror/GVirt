@@ -184,6 +184,9 @@ genhtml /path/to/report/coverage.lcov --output-directory /path/to/report/html
 - This is source-mapped basic-block/instruction **line coverage**, not language
   statement, branch, condition, or MC/DC coverage. Treat counts primarily as
   covered/not covered rather than performance measurements.
+- msprof execution counters can wrap through signed int32 on hot loops. Negative
+  values are retained as overflowed executions with hit count 1 and surfaced in
+  `execution_count_overflow_records`; their exact counts are unrecoverable.
 - The denominator contains source mappings emitted for selected kernels. A
   kernel never selected by msprof contributes no lines, so this is not an
   all-compiled-kernels percentage.

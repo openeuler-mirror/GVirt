@@ -1,0 +1,2456 @@
+{
+  "coverage": {
+    "full_tests": 5309,
+    "selected_tests": 343,
+    "status": "provisional-unverified",
+    "verified_generation": {
+      "absolute_coverage_percent": 95.63872894007251,
+      "covered_lines": 8969,
+      "full_tests": 5302,
+      "positive_line_retention_percent": 100.0,
+      "selected_tests": 343,
+      "source_revision": "ff66255b9f82833b55acd63fb8988ce3618980cb",
+      "total_lines": 9378
+    }
+  },
+  "coverage_equivalent": false,
+  "kind": "xlite-kernel-smoke-selection",
+  "provisional_rebase": "db16f90c6d9459b00964cf07dfe59a1124554976",
+  "schema_version": 1,
+  "selected": [
+    {
+      "covered_line_count": 39,
+      "nodeid": "tests/kernels/test_add.py::test_add[bfloat16-seed0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 39,
+      "nodeid": "tests/kernels/test_add.py::test_add[float16-seed0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 39,
+      "nodeid": "tests/kernels/test_add.py::test_add_repeat_envelope_tail[bfloat16-seed1-3x96]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 39,
+      "nodeid": "tests/kernels/test_add.py::test_add_repeat_envelope_tail[float16-seed3-3x96]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_add.py::test_add_row_width_over_repeat_limit_rejected[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_add.py::test_add_row_width_over_repeat_limit_rejected[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_add.py::test_add_unaligned_rows_rejected[bfloat16-13x999]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_add.py::test_add_unaligned_rows_rejected[float16-13x999]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 139,
+      "nodeid": "tests/kernels/test_add_and_rmsnorm.py::test_add_and_rmsnorm[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 139,
+      "nodeid": "tests/kernels/test_add_and_rmsnorm.py::test_add_and_rmsnorm[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 34,
+      "nodeid": "tests/kernels/test_add_bias.py::test_add_bias[dtype0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 46,
+      "nodeid": "tests/kernels/test_add_bias.py::test_add_bias[dtype1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 46,
+      "nodeid": "tests/kernels/test_add_bias.py::test_add_bias[dtype2]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 343,
+      "nodeid": "tests/kernels/test_attention.py::test_attention[base-w00-b1-q1-k0-eager]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 11,
+      "covered_line_count": 454,
+      "nodeid": "tests/kernels/test_attention.py::test_attention[base128-w04-b1-q24322-k0-eager]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 444,
+      "nodeid": "tests/kernels/test_attention.py::test_attention[base128-w05-b1-q32769-k0-eager]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 142,
+      "covered_line_count": 581,
+      "nodeid": "tests/kernels/test_attention.py::test_attention[base128-w05-b1-q32769-k0-flash]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 402,
+      "nodeid": "tests/kernels/test_attention.py::test_attention[qwen3_32B_TP8-w13-b2-q2-k131071-eager]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 371,
+      "nodeid": "tests/kernels/test_attention_native_tail.py::test_attention_native_tail[bfloat16-l128-129-145-eager]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 371,
+      "nodeid": "tests/kernels/test_attention_native_tail.py::test_attention_native_tail[float16-l128-129-145-eager]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 541,
+      "nodeid": "tests/kernels/test_attention_native_tail.py::test_attention_native_tail[float16-l128-129-145-flash]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay[batch1-seq_len0-torch.bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 69,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay[batch1-seq_len0-torch.float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay[batch8-seq_len12-torch.float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 90,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_native[torch.bfloat16-torch.bfloat16-h192]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 85,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_native[torch.bfloat16-torch.float32-h192]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 90,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_native[torch.float16-torch.float16-h48]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 85,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_native[torch.float16-torch.float32-h48]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 69,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_native[torch.float32-torch.float32-h192]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_vheads_boundary[torch.bfloat16-h96]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_vheads_boundary[torch.float16-h96]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 69,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_vheads_boundary[torch.float32-h96]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_beta_decay.py::test_beta_decay_vheads_envelope_guard",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 29,
+      "nodeid": "tests/kernels/test_cast.py::test_cast_down_tailoverread[len12]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 29,
+      "nodeid": "tests/kernels/test_cast.py::test_cast_up[seed0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_batch[mix_chunk_dec_ratio128-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_batch[mix_chunk_pure_dec_ratio2-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_batch[mix_noape_ratio2-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_decode[decode_basic_ratio128-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_decode[decode_basic_ratio128-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_decode[decode_basic_ratio128-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_compressor.py::test_compressor_ring_state_wrap[ring_wrap_ratio128-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 27,
+      "nodeid": "tests/kernels/test_compressor_slot.py::test_batch_exceeds_grid",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_concat.py::test_concat[bfloat16-n1-seg10000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_concat.py::test_concat[float16-n1-seg10000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 50,
+      "nodeid": "tests/kernels/test_concat.py::test_concat[float32-n3-seg1024]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_concat.py::test_concat[int32-n1-seg10000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 43,
+      "nodeid": "tests/kernels/test_concat.py::test_concat[int8-n1-seg10000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 49,
+      "nodeid": "tests/kernels/test_concat.py::test_concat_large[bfloat16-n1-seg1000000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 49,
+      "nodeid": "tests/kernels/test_concat.py::test_concat_large[float16-n1-seg1000000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 51,
+      "nodeid": "tests/kernels/test_concat_col.py::test_concat_col[bfloat16-2d]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_concat_col.py::test_concat_col[float16-2d]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 2,
+      "covered_line_count": 456,
+      "nodeid": "tests/kernels/test_cxa.py::test_cxa[base-swa-b1-cl131071-ql257]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 6,
+      "covered_line_count": 451,
+      "nodeid": "tests/kernels/test_cxa.py::test_cxa[base-swa-b1-cl8192-ql1024]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 445,
+      "nodeid": "tests/kernels/test_cxa.py::test_cxa[base-swa-b5-cl8-13-65-11-5-ql1-1-1-1-1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 56,
+      "covered_line_count": 971,
+      "nodeid": "tests/kernels/test_cxa.py::test_cxa[c4a-topk-b1-cl32768-ql256]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 6,
+      "covered_line_count": 1011,
+      "nodeid": "tests/kernels/test_cxa.py::test_cxa[c4a-topk-b5-cl8-13-65-11-5-ql1-1-1-1-1]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 86,
+      "covered_line_count": 326,
+      "nodeid": "tests/kernels/test_dequant_swiglu_quant.py::test_matches_serial_chain[1-2048-1-10.0]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 6,
+      "nodeid": "tests/kernels/test_dequant_swiglu_quant.py::test_matches_serial_chain[8-2048-0-10.0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_dequant_swiglu_quant.py::test_rejects_cpu_tensor[in]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_dequant_swiglu_quant.py::test_rejects_nz",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_dsa_cp_reorder_wo[4-7-131136]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 27,
+      "covered_line_count": 33,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_dsa_cp_reorder_wo[8-64-49152]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 20,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_dsa_cp_write_kv_cache_by_slot[False-dtype0-512]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 20,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_dsa_cp_write_kv_cache_by_slot[False-dtype3-1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 20,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_dsa_cp_write_kv_cache_by_slot[True-dtype2-128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 22,
+      "nodeid": "tests/kernels/test_dsa_cp.py::test_metadata[query_lens0-cached_lens0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_einsum_mht_mhd.py::test_einsum_mht_mhd[m257-h64-t128-d128-chunked-float16-nz0-hdt]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_einsum_mht_mhd.py::test_einsum_mht_mhd[m257-h64-t128-d128-chunked-float16-nz1-htd]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_einsum_mht_mhd.py::test_einsum_mht_mhd[m963-h8-t512-d128-bfloat16-nz1-hdt]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 21,
+      "covered_line_count": 32,
+      "nodeid": "tests/kernels/test_embed.py::test_embed_single_npu[b512-dim4096-fp16]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 19,
+      "nodeid": "tests/kernels/test_embed.py::test_embed_single_npu[b64-dim4096-fp16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 19,
+      "nodeid": "tests/kernels/test_embed.py::test_embed_single_npu[b64-dim4112-bf16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_engram_gate.py::test_invalid_inputs[hres-dtype]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_engram_gate.py::test_invalid_inputs[hres-shape]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_engram_gate.py::test_invalid_inputs[ub-budget]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_engram_gate.py::test_rotated[T1-HC4-D128-all]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_carrier_too_small[sigmoid]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 20,
+      "covered_line_count": 153,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_remap[sigmoid-bfloat16]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 17,
+      "covered_line_count": 139,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_remap[softmax-float32]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 221,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_remap[sqrtsoftplus-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 219,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_remap[sqrtsoftplus-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_gate_eplb_width_not_multiple_of_8[softmax]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_record_large_expert_count",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_replica_rotation",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 224,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_sqrtsoftplus_hash_eplb[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 222,
+      "nodeid": "tests/kernels/test_eplb_gate_topk.py::test_sqrtsoftplus_hash_eplb[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_experts_counts_sum.py::test_experts_counts_sum_envelope_reject[256-128]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 55,
+      "nodeid": "tests/kernels/test_experts_counts_sum.py::test_experts_counts_sum_same_block",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_fused_group_matmul_dequant.py::test_fused_group_matmul_dequant_empty_weights",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 448,
+      "nodeid": "tests/kernels/test_fused_group_matmul_dequant.py::test_fused_group_matmul_dequant_long_seq[m2048-n2048-k7168-g16-scale1-nz0-T0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 3,
+      "covered_line_count": 460,
+      "nodeid": "tests/kernels/test_fused_quant_matmul_dequant.py::test_fused_quant_matmul_dequant[m1-n256-k1024-nz0-T0-dyn1]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 429,
+      "nodeid": "tests/kernels/test_fused_quant_matmul_dequant.py::test_fused_quant_matmul_dequant[m17-n768-k1024-nz0-T0-dyn0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 456,
+      "nodeid": "tests/kernels/test_fused_quant_matmul_dequant.py::test_fused_quant_matmul_dequant_long_seq[m2048-n4096-k4096-nz0-T0-dyn0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 2,
+      "covered_line_count": 491,
+      "nodeid": "tests/kernels/test_fused_quant_matmul_dequant.py::test_fused_quant_matmul_dequant_options[m512-n1024-k2048-nz0-T0-dyn1-b1-dq1-num300]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 475,
+      "nodeid": "tests/kernels/test_fused_quant_matmul_dequant.py::test_fused_quant_matmul_dequant_options[m64-n512-k256-nz0-T0-dyn1-b1-dq0-numNone]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 324,
+      "nodeid": "tests/kernels/test_fusion_operator_matmul_dequant_pipeline.py::test_fusion_operator_matmul_dequant_pipeline_long_seq[m98304-n4096-k4096-nz0-T0-s1]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_910b4_boundary_strict_inequality",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_boundary_strict_inequality",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_chunked_flip",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_invalid_head_config_fails_safe",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_part_flip",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_single_step_flip",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaFusedPaysPinning::test_th_scaling",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_decode_entry_excluded",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_mtp_entry_counts_as_large_prefill_today",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_multi_entry_takes_argmax",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_no_large_entry_returns_zero",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_single_entry_pure_prefill",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaLargePrefillWalkMaxPinning::test_threshold_respected",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_block_size_multiple",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_glm_geometry_eligible",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_m0_row_budget",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_rank_relation_and_alignment",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_topk_ceiling_and_alignment",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::TestGatherMlaV2FusedEligiblePinning::test_zero_topk_passes_predicate_throws_in_op",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 943,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::test_gather_mla_v2_c8[128]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::test_gather_mla_v2_dense_ab[glm5-w21-b1-q8192-k8191-topk2048]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 850,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::test_gather_mla_v2_large_prefill_ab[deepseek_v3-b1-q2048-k2047-topk1024]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 587,
+      "nodeid": "tests/kernels/test_gather_mla_v2.py::test_gather_mla_v2_poison_determinism[b1-q8-k72-p205-dense-deepseek_v3]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_conv_metadata_device_rejections[cpu_cached_lens]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_conv[bfloat16-legacy-order0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_conv[float16-legacy-order0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 77,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_conv[float32-align-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 132,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_ssm[bfloat16-bfloat16-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 128,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_ssm[bfloat16-float32-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 132,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_ssm[float16-float16-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 128,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_ssm[float16-float32-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 102,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_native_padded_ssm[float32-float32-order0-order1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gdn_native_pages.py::test_widened_mtp_cached_lens_rejections[conv]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_descriptor_rejections[conv-initial-float]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 245,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_non_spec_widened_ssm[bfloat16-C7-span4]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 128,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_non_spec_widened_ssm[float16-C6-span1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 195,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_non_spec_widened_ssm[float32-C7-span2]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 413,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k128v128-bfloat16-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 403,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k128v128-bfloat16-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 413,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k128v128-float16-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 403,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k128v128-float16-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 337,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k128v128-float32-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 7,
+      "covered_line_count": 415,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill[k16v64-float16-float16]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 398,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill_fp32_gates",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 161,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill_layout2[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 161,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill_layout2[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 134,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_prefill_layout2[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 109,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_verify_layout2[bfloat16-span3]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 109,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_verify_layout2[float16-span3]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 88,
+      "nodeid": "tests/kernels/test_gdn_prefill_paged.py::test_verify_layout2[float32-span3]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_group_matmul.py::test_group_matmul[bfloat16-T0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_group_matmul.py::test_group_matmul[float16-T0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_group_matmul.py::test_group_matmul[float32-T0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 129,
+      "nodeid": "tests/kernels/test_group_matmul_int4.py::test_group_matmul_int4[nz1-T0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 44,
+      "nodeid": "tests/kernels/test_hc_mean_collapse.py::test_hc_mean_collapse[bfloat16-m4-hc4-hidden4096]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 44,
+      "nodeid": "tests/kernels/test_hc_mean_collapse.py::test_hc_mean_collapse[float16-m1-hc4-hidden4096]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_hc_mean_collapse.py::test_hc_mean_collapse_rejects_invalid_geometry[hidden-not-multiple-of-64]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_hc_post.py::test_hc_post[b1-s1-h4096]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_hc_post.py::test_hc_post_reject[b2-s2-h104]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 781,
+      "nodeid": "tests/kernels/test_hc_pre_fused.py::test_hc_pre_fused_ext_merge[b1-s33-h256]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_hc_pre_fused.py::test_hc_pre_fused_rejects_invalid",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 740,
+      "nodeid": "tests/kernels/test_hc_pre_fused.py::test_hc_pre_fused_v4[b1-s1-h4096]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 6,
+      "covered_line_count": 427,
+      "nodeid": "tests/kernels/test_indexer_c8.py::test_prepare[h32-random-tokens128]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_indexer_c8.py::test_topk[h32-compressed-case0-bs16-k32-ratio4]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 98,
+      "covered_line_count": 494,
+      "nodeid": "tests/kernels/test_indexer_c8.py::test_topk[h32-float-case2-bs128-k512]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_indexer_k_cache_c8.py::test_random_freq_tables[tokens0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 134,
+      "nodeid": "tests/kernels/test_indexer_prepare.py::test_indexer_prepare[indexer_128_32-b2c8123q8231-tp2048]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 9,
+      "nodeid": "tests/kernels/test_indexer_prepare.py::test_indexer_prepare[indexer_128_32_fp16-b1c0q1-tp512]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_indexer_prepare.py::test_indexer_prepare_unaligned_rows_rejected[bfloat16-h120n32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_indexer_prepare.py::test_indexer_prepare_unaligned_rows_rejected[float16-h120n32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 143,
+      "nodeid": "tests/kernels/test_indexer_scores.py::test_indexer_scores[indexer_64-w4-b1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 173,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_a[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 173,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_a[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 407,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_b[bfloat16-tail0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 407,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_b[float16-tail0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 452,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_c[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 452,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_c[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 6,
+      "covered_line_count": 437,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_d[S4c-topk100]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 173,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_e[bfloat16-len4]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 173,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_e[float16-len4]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 443,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_f[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 443,
+      "nodeid": "tests/kernels/test_indexer_topk_pack_tail.py::test_scenario_f[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_head_dim_256[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_head_dim_256[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 121,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_head_dim_256[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_head_dim_reject",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_a[contiguous-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_a[contiguous-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 121,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_a[contiguous-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 133,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_b[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 133,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_b[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 130,
+      "nodeid": "tests/kernels/test_kpool_tail_compress_chain.py::test_scenario_b[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 95,
+      "nodeid": "tests/kernels/test_l2norm.py::test_l2norm[bfloat16-batch_size64-dim128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 95,
+      "nodeid": "tests/kernels/test_l2norm.py::test_l2norm[float16-batch_size64-dim128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 120,
+      "nodeid": "tests/kernels/test_layernorm.py::test_layernorm[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 120,
+      "nodeid": "tests/kernels/test_layernorm.py::test_layernorm[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 276,
+      "nodeid": "tests/kernels/test_linear_att_proj.py::test_linear_att_proj[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 276,
+      "nodeid": "tests/kernels/test_linear_att_proj.py::test_linear_att_proj[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 170,
+      "nodeid": "tests/kernels/test_matmul.py::test_matmul[nz0-T0-bfloat16-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 170,
+      "nodeid": "tests/kernels/test_matmul.py::test_matmul[nz0-T0-float16-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 174,
+      "nodeid": "tests/kernels/test_matmul.py::test_matmul[nz0-T0-float32-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 5,
+      "covered_line_count": 178,
+      "nodeid": "tests/kernels/test_matmul.py::test_matmul[nz1-T1-bfloat16-m8-n16128-k7184]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 177,
+      "nodeid": "tests/kernels/test_matmul.py::test_matmul_large[n98304]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 207,
+      "nodeid": "tests/kernels/test_matmul_int4.py::test_matmul_int4[case10-m512-n768-k2048-T1-nz0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 188,
+      "nodeid": "tests/kernels/test_matmul_with_bias.py::test_matmul_with_bias[nz0-bfloat16-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 188,
+      "nodeid": "tests/kernels/test_matmul_with_bias.py::test_matmul_with_bias[nz0-float16-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 193,
+      "nodeid": "tests/kernels/test_matmul_with_bias.py::test_matmul_with_bias[nz0-float32-m1-n16128-k128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 19,
+      "covered_line_count": 575,
+      "nodeid": "tests/kernels/test_mla.py::test_dsa_cp_gather_mla[h64-boundaries-k128]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 573,
+      "nodeid": "tests/kernels/test_mla.py::test_mla[base-w04-b1-q256-k0-topk256]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 956,
+      "nodeid": "tests/kernels/test_mla_c8.py::test_attention_late_indices[h1]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 354,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_dim_variants[latent512-rope128]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 269,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_prepare_no_bias",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 295,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_prepare_rope144",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_prepare_ub_rejected[latent-over]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_write_random[random-0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_write_rejects_unpacked_width",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_mla_cache_c8.py::test_write_ub_rejected[latent-over]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 6,
+      "covered_line_count": 717,
+      "nodeid": "tests/kernels/test_mla_flash_topk_align.py::test_mla_flash_topk_align[decode-b20-21k-idxtail-topk2051-stride2176]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 713,
+      "nodeid": "tests/kernels/test_mla_flash_topk_align.py::test_mla_flash_topk_align[prefill-100q-straddle-topk2051-stride2176]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_mla_prepare.py::test_mla_prepare[decode-b4-c21k-bfloat16-q2048-kv512-rope64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_mla_prepare.py::test_mla_prepare[decode-b4-c21k-float16-q2048-kv512-rope64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 75,
+      "nodeid": "tests/kernels/test_msd_dequant.py::test_msd_merge_dequant[m8-n96]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_muls.py::test_muls[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_muls.py::test_muls[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_muls.py::test_muls_multi_iteration[seed1-n5120-d128-cn64-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 45,
+      "nodeid": "tests/kernels/test_muls.py::test_muls_multi_iteration[seed1-n5120-d128-cn64-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 168,
+      "nodeid": "tests/kernels/test_permutation.py::test_permutation[e256-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 111,
+      "nodeid": "tests/kernels/test_permutation.py::test_permutation[e384-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 118,
+      "nodeid": "tests/kernels/test_permutation.py::test_permutation_int8[e160]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 62,
+      "nodeid": "tests/kernels/test_quant.py::test_quant[bfloat16-m1-n8192]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_quant_cache_c8.py::test_quant_cache_c8[dim64-tokens0]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 99,
+      "nodeid": "tests/kernels/test_quant_cache_c8.py::test_quant_cache_c8_slot_out_of_range",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 105,
+      "nodeid": "tests/kernels/test_quant_dyn.py::test_quant_dynamic[bfloat16-m8-n12480]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 133,
+      "nodeid": "tests/kernels/test_quant_dyn.py::test_quant_dynamic_zero_input[bfloat16-zero-100x12288-chunked-engine]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_quant_q_c8.py::test_quant_q_c8[dim128-rows0-no-rotate]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 95,
+      "nodeid": "tests/kernels/test_quant_q_c8.py::test_quant_q_c8_edge_rows[no-rotate]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_gate_dtype_reject[decode]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 184,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_paged[b3-h2/2-k112v64-float16-float16-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 180,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_paged[b3-h2/2-k112v64-float16-float32-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 173,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_paged[b4-h16/16-k128v128-bfloat16-bfloat16-lb-5-scale1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 169,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_paged[b4-h16/16-k128v128-bfloat16-float32-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 161,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_paged[b4-h16/16-k128v128-float32-float32-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 175,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill[bfloat16-bfloat16-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 172,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill[bfloat16-float32-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 175,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill[float16-float16-lb0.5-scale-inv-sqrt128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 172,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill[float16-float32-lb-5-scale-inv-sqrt64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 165,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill[float32-float32-lb-5-scale-inv-sqrt64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 175,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill_null_page[scale-inv-sqrt64]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 211,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_prefill_widened[span2-scale-inv-sqrt64]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py::test_kda_widened_cached_lens_reject",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_descriptor_rejections[indices-long]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_raw_metadata_device_rejections[cpu_cached_lens]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 128,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b1-h16/48-k128v128-bfloat16-bfloat16-align]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b1-h16/48-k128v128-bfloat16-float32-align]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 128,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b1-h16/48-k128v128-float16-float16-align]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b1-h16/48-k128v128-float16-float32-align]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 99,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b1-h16/48-k128v128-float32-float32-align]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 18,
+      "covered_line_count": 149,
+      "nodeid": "tests/kernels/test_recurrent_gated_delta_rule_paged.py::test_recurrent_gated_delta_rule_paged[b3-h2/6-k112v64-float16-float32-none]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 70,
+      "nodeid": "tests/kernels/test_reorder_moe.py::test_reorder_moe[dense-pair-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 70,
+      "nodeid": "tests/kernels/test_reorder_moe.py::test_reorder_moe[large-ep8-e160-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 65,
+      "nodeid": "tests/kernels/test_reorder_moe.py::test_reorder_moe[small-ep16-e160-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_rms_norm_sigmoid_gate.py::test_inplace_and_extreme_gate[False-dtype0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_rms_norm_sigmoid_gate.py::test_inplace_and_extreme_gate[False-dtype1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_rms_norm_sigmoid_gate.py::test_invalid_arguments[cpu]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_rms_norm_sigmoid_gate.py::test_rms_norm_sigmoid_gate[0-8-256-dtype0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_rms_norm_sigmoid_gate.py::test_rms_norm_sigmoid_gate[0-8-64-dtype1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_rmsnorm.py::test_rmsnorm[bfloat16-bias]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 124,
+      "nodeid": "tests/kernels/test_rmsnorm.py::test_rmsnorm[float16-bias]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 110,
+      "nodeid": "tests/kernels/test_rmsnorm.py::test_rmsnorm_strided[bfloat16-bias-cnt1-at1024]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 1,
+      "covered_line_count": 117,
+      "nodeid": "tests/kernels/test_rmsnorm.py::test_rmsnorm_strided[bfloat16-bias-cnt8-at0]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 110,
+      "nodeid": "tests/kernels/test_rmsnorm.py::test_rmsnorm_strided[float16-bias-cnt1-at1024]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 230,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_large[legacy-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 159,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_large[legacy-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 181,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_positions[bfloat16-padded]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 181,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_positions[float16-pitched]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 181,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_sectioned[fp32-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 181,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_mrope_sectioned[fp32-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 135,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_pitched_caches[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 135,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_pitched_caches[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 156,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_rope_and_cache[bfloat16-h64-r64-legacy]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 114,
+      "nodeid": "tests/kernels/test_rope_and_cache.py::test_rope_and_cache[float16-h128-r64-legacy]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 145,
+      "nodeid": "tests/kernels/test_rope_complex.py::test_rope_complex[bfloat16-r64-q192-forward-interleaved]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 3,
+      "covered_line_count": 127,
+      "nodeid": "tests/kernels/test_rope_complex.py::test_rope_complex[bfloat16-r64-q192-inverse-deinterleaved]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 127,
+      "nodeid": "tests/kernels/test_rope_complex.py::test_rope_complex[float16-r64-q128-forward-deinterleaved]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 171,
+      "nodeid": "tests/kernels/test_rope_complex.py::test_rope_complex_combined[bfloat16-r64-q128-forward-deinterleaved]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 189,
+      "nodeid": "tests/kernels/test_rope_complex.py::test_rope_complex_combined[float16-r64-q128-forward-interleaved]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 149,
+      "nodeid": "tests/kernels/test_rope_complex_and_cache.py::test_rope_complex_and_cache[cxa-bf16-h128-deinterleaved-rotate]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 2,
+      "covered_line_count": 164,
+      "nodeid": "tests/kernels/test_rope_complex_and_cache.py::test_rope_complex_and_cache[cxa-fp16-h128-interleaved-rotate]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 139,
+      "nodeid": "tests/kernels/test_rope_complex_and_cache.py::test_rope_complex_and_cache[mla-fp16-h64-deinterleaved-no-rotate]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_sigmoid_gate_mul.py::test_sigmoid_gate_mul[bfloat16-(3, 1992)-noinplace-broadcast-nofused_add]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_sigmoid_gate_mul.py::test_sigmoid_gate_mul[float16-(1, 128)-inplace-nobroadcast-nofused_add]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 140,
+      "nodeid": "tests/kernels/test_sigmoid_topk.py::test_sigmoid_topk[e160-g1-tg1-k8-bias-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 132,
+      "nodeid": "tests/kernels/test_sigmoid_topk.py::test_sigmoid_topk[e160-g1-tg1-k8-bias-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 33,
+      "covered_line_count": 162,
+      "nodeid": "tests/kernels/test_sigmoid_topk.py::test_sigmoid_topk[e256-g8-tg4-k8-bias-bfloat16]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "coverage_gain": 2,
+      "covered_line_count": 144,
+      "nodeid": "tests/kernels/test_sigmoid_topk.py::test_sigmoid_topk[e64-g1-tg1-k4-nobias-bfloat16]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_sigmoid_topk.py::test_sigmoid_topk_rejects_topk_above_8[k16]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_bf16_misaligned_edges_rejected[m4]",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 54,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_hidden_budget[bf16-19520-split]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_hidden_budget[fp16-19456]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_hidden_budget[fp32-9728]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 54,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul[bfloat16-2304]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul[float16-2304]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul[float32-2304]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_aligned_multitile_inprocess[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_aligned_multitile_inprocess[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_aligned_single_token[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_aligned_single_token[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_launch_chain[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_launch_chain[float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_misaligned_edges_rejected[single-token-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_misaligned_edges_rejected[single-token-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_misaligned_rows_rejected[odd-2306-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_misaligned_rows_rejected[odd-2306-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 59,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_swiglu_limit[bfloat16-2304-10.0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_swiglu_limit[float16-2304-10.0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_and_mul.py::test_silu_and_mul_swiglu_limit[float32-2304-10.0]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 109,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_gdn_norm_gate[bfloat16-scale0.001]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 109,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_gdn_norm_gate[float16-scale0.001]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_sigmoid_gate_mul[bfloat16-129x64-first_col]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_sigmoid_gate_mul[float16-129x64-first_col]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_silu_gate_mul[bfloat16-129x64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 1,
+      "nodeid": "tests/kernels/test_silu_gate_mul.py::test_silu_gate_mul[float16-129x64]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 98,
+      "nodeid": "tests/kernels/test_softmax.py::test_softmax[bfloat16-size78]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 96,
+      "nodeid": "tests/kernels/test_softmax.py::test_softmax[float16-size13952]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 120,
+      "nodeid": "tests/kernels/test_softmax.py::test_softmax_long[bfloat16-size78]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 162,
+      "nodeid": "tests/kernels/test_softmax.py::test_softmax_long[float16-size1056640]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "coverage_gain": 34,
+      "covered_line_count": 158,
+      "nodeid": "tests/kernels/test_softmax.py::test_softmax_long[float16-size2064512]",
+      "reasons": [
+        "unique-coverage"
+      ]
+    },
+    {
+      "covered_line_count": 134,
+      "nodeid": "tests/kernels/test_softmax_topk.py::test_softmax_topk[experts128-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 127,
+      "nodeid": "tests/kernels/test_softmax_topk.py::test_softmax_topk[experts128-float32]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_split.py::test_split_guard_too_small_output",
+      "reasons": [
+        "function-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 58,
+      "nodeid": "tests/kernels/test_split.py::test_split_large[bfloat16-n1-seg1000000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 58,
+      "nodeid": "tests/kernels/test_split.py::test_split_large[float16-n1-seg1000000]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 58,
+      "nodeid": "tests/kernels/test_split.py::test_split_minimax_m2[n1-bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 0,
+      "nodeid": "tests/kernels/test_split.py::test_split_minimax_m2[n2-float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 47,
+      "nodeid": "tests/kernels/test_split.py::test_split_small[bfloat16-n1-100]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 47,
+      "nodeid": "tests/kernels/test_split.py::test_split_small[float16-n1-100]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 47,
+      "nodeid": "tests/kernels/test_split.py::test_split_small[float32-n1-100]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 47,
+      "nodeid": "tests/kernels/test_split.py::test_split_small[int32-n1-100]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 47,
+      "nodeid": "tests/kernels/test_split.py::test_split_small[int8-n1-100]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 58,
+      "nodeid": "tests/kernels/test_split_col.py::test_split_col[bfloat16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 58,
+      "nodeid": "tests/kernels/test_split_col.py::test_split_col[float16]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 113,
+      "nodeid": "tests/kernels/test_topk.py::test_topk[bfloat16-b5_12_c8_q1]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 106,
+      "nodeid": "tests/kernels/test_topk.py::test_topk[float32-b1_3_c0_q128]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 54,
+      "nodeid": "tests/kernels/test_transpose_1_2.py::test_transpose_1_2[bfloat16-b8-seq1024]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 54,
+      "nodeid": "tests/kernels/test_transpose_1_2.py::test_transpose_1_2[float16-b1-seq8]",
+      "reasons": [
+        "dtype-baseline"
+      ]
+    },
+    {
+      "covered_line_count": 65,
+      "nodeid": "tests/kernels/test_unpack_activation.py::test_unpack_activation[m20000-n2048]",
+      "reasons": [
+        "function-baseline"
+      ]
+    }
+  ],
+  "source_revision": "ff66255b9f82833b55acd63fb8988ce3618980cb"
+}

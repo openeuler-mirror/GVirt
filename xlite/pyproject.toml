@@ -69,6 +69,7 @@ markers = [
     "broken: currently failing, tracked in an issue; excluded from the default run",
     "multi_npu: needs multiple NPUs; excluded from the default run",
     "slow: long-running coverage; excluded from the default run, opt in with -m slow",
+    "smoke: required semantic case in the reduced kernel-test job",
 ]
 
 [project.urls]
