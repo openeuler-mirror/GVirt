@@ -102,7 +102,9 @@ AIC 从 FIX pipe raise → 全 AIC 屏障 → wake 配对 AIV):
    idx += block_num` 驱动全部 tile(`nLoop == 1` 由 host 保证:n0 ≥ mix_hc,
    单 tile 覆盖整行 mixes);`WaitFlags` 排空 FIX 后进 SyncAll #2;
 4. **AIV phase 2(act)**:行同 norm 一样摊满全部 AIV,逐行跑 hc_act 行体
-   (门控 + Sinkhorn + merge),mixes(或 split-K partials)已在 #2 后落地。
+   (门控 + merge;Sinkhorn 按 `hc_act.h` 的 D1 组批——每 AIV 连续 8 个 token
+   一组,Gathers 落入 `combBatch` 后整组批化迭代,head/组尾保留逐行),
+   mixes(或 split-K partials)已在 #2 后落地。
 
 同步不采用 per-tile 握手而行全栅格摊行 + 一对 SyncAll:GEMM 由 k 流水延迟主导
 (~60us,与 tile 数无关),norm/act 由 AIV 并行度主导——行按核阵列摊满,相位
@@ -130,11 +132,14 @@ AIV 两阶段在各自相位独占 UB,相位之间以跨核等待 + 尾部 `PIPE
   `rmsnorm_noaffine_tiled` 的两遍扫描(8192 元素 tile、bf16 in×2 + fp32 calc +
   fp32 out×2 + 32B 标量,共 ~128KB);`hcDim <= 6144` 走 `norm()` 的单遍序列
   (bf16 in×2 + fp32 out×2 + calc0/calc1,≤ ~98KB)。
-- act 阶段:`hc_act.h` 的布局原样 + split reduce 的
-  `(splitK-1) × ROUND_UP(mix_hc*4, 128)` partial 槽(每片独立,无复用),
+- act 阶段:`hc_act.h` 的布局(D1 组批后含 `combBatch` 1024 B 与批化
+  `brcbBuf`)+ split reduce 的
+  `(splitK-1) × ROUND_UP(mix_hc*4, 256)` partial 槽(每片独立,无复用),
   (merged IO ping-pong + 门控小段),
-  hidden=4096/hcMult=4 时约 168KB ≤ 192KB;`mergeMode` 分支按需绑定
-  inDtype/outDtype/xFp32/yCalc(merge)与 preOut×2、preGather、preMixRow(mergeMode 0/2),
+  hidden=4096/hcMult=4 时 merge 模式约 118~119KB ≤ 192KB;`mergeMode` 分支按需绑定
+  inDtype/outDtype/xFp32/yCalc(merge)与 preOut×2(mergeMode 0/2)、
+  preGather、preMixRow 双槽(mergeMode 2;extPre 的 merge 系数行为
+  `curr` 双槽,与 `mixesUb` 同形态),
   其余段与 `hc_act` 完全一致。
 
 ### 精度对齐(与组合链逐位一致)
@@ -146,8 +151,10 @@ y 为 bf16 量化主导取 2e-2)。逐位成立的机制:
 - **GEMM**:AIC 侧用与 `XliteOpMatmul` 相同的 `Matmul<float,float,float>` 类 +
   相同 `PickMatmulTiling` 结果(同 k0 → 同 L0C 累加顺序;swizzle 只重排 tile 归属,
   不改单 tile 数学),mixes 逐位一致;
-- **act 行**:逐字复刻 `hc_act.h` 的指令序列,Sinkhorn 三个子例程
-  (`hc_col_normalize` / `hc_row_normalize` / `hc_softmax_rows`)直接 include 复用;
+- **act 行**:复刻 `hc_act.h` 的指令序列——组路径与 `hc_act.h` 的 D1 组循环同构
+  (Sinkhorn 组调用以 `tokens=HC_BATCH_GROUP` 复用其 `hc_softmax_rows` /
+  `hc_row_normalize` / `hc_col_normalize`),head/组尾保留逐行序列,per-token Sinkhorn
+  子例程直接 include 复用;
   行序不同(按 tile 半区)但行间无依赖,逐行逐位一致;
 - **norm 行**:复刻 `norm.h` 的 dispatch——`hcDim > 6144` 逐字复用
   `rmsnorm_noaffine_tiled` 的两遍扫描体(含标量 rsqrt 的 Sqrt + S-pipe 读回技巧);
@@ -165,7 +172,10 @@ preMix 是否为空决定 1/2)。`norm_bfloat16_t` / `matmul_float` / `hc_act_fl
 
 `tests/kernels/test_hc_pre_fused.py`:四种模式 × 多 shape(含 m=1 解码角、n=32/33
 split-K 边界、m=1024 多 tile 多组、hidden=256/512 单遍 norm 路径、hidden=5120 即
-hc_dim=20480 的 act-UB 上限档、hc_mult ∈ {1,2,7} 扫描(mix_hc=63 贴 n0 下限)、
+hc_dim=20480 的 act-UB 上限档、hc_mult ∈ {1,2,7} 扫描(mix_hc=63 贴 n0 下限;
+n=520:本机 24-cube/48-AIV 网格实测 47/48 个 AIV 各得
+1 个完整组 + 3 个组尾 token,末位 AIV 仅 3 个尾 token——组路径与逐行路径均被
+覆盖)、
 head 模式、mergeMode 2 省略 pre 的池化 scratch 路径),对拍组合链;另有一条校验
 路径用例(hc_mult=8 / 坏 merge_mode / 非 bf16 / hc_dim 不整除 / mode 0 缺 pre 均须
 抛错)。对照链与 `tests/kernels/test_hc_pre.py` 同序(rmsnorm → matmul → hc_act /
