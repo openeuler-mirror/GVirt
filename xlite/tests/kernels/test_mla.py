@@ -111,9 +111,22 @@ def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE
     return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
 
 
+_RMS_CHUNK_ROWS = 2048
+# ~64MB of bf16 score rows per chunk: bounds the [chunk, h, clen+qlen]
+# temporaries that dominate the reference-side peak on long-KV cases
+_SCORE_CHUNK_ELEMS = 32 * 1024 * 1024
+
+
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
-    return x / rms
+    # In-place, row-chunked: per-row math is identical to the one-shot
+    # ``x / rms`` (mean/sqrt/div are row-local), but the pow(2) temporary is
+    # bounded to _RMS_CHUNK_ROWS rows instead of a full cache-sized fp/bf
+    # copy, which otherwise dominates the case's peak allocation.
+    rows = x.reshape(-1, x.shape[-1])
+    for s in range(0, rows.shape[0], _RMS_CHUNK_ROWS):
+        c = rows[s : s + _RMS_CHUNK_ROWS]
+        c.div_(c.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt())
+    return x
 
 
 # (heads, cached_lens, query_lens, top_k, [pitched_blocks])
@@ -276,26 +289,25 @@ def check_mla(
     wkvb = torch.cat([wuk, wuv], dim=1).reshape(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank)
     wkvb = wkvb.view(n_heads, nope_head_dim + v_head_dim, kv_lora_rank)
 
-    masks = []
-    for i in range(batch):
-        query_len = query_len_list[i]
-        cached_len = cached_lens_list[i]
-        # causal mask: -inf where col > cached_len + row, else 0
-        cols = torch.arange(query_len + cached_len).unsqueeze(0)
-        rows = torch.arange(query_len).unsqueeze(1)
-        mask = torch.where(cols > cached_len + rows, float("-inf"), 0.0).to(test_dtype)
-        masks.append(mask)
+    # causal masks are built per score chunk inside the reference loops below
+    # (the pre-built per-sample list alone held ~batch * qlen * (clen+qlen)
+    # live bytes at the case peak)
 
     # xlite
-    qWithQr_xlite = qWithQr_standard.clone()
+    # the op only reads q from this tensor; sharing the standard storage
+    # avoids a full-size clone (the reference never mutates q)
+    qWithQr_xlite = qWithQr_standard
 
     kvcache_block_num = max_num_blocks * batch
     if pitched:
         k_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)[::2]
         pe_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)[::2]
     else:
-        k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
-        pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+        # identity block tables: the paged layout is a pure reshape of the
+        # standard cache, so share its storage instead of a second copy (the
+        # fill loop below is a no-op for the non-pitched branch)
+        k_cache_xlite = k_cache.view(kvcache_block_num, BLOCK_SIZE, kv_lora_rank)
+        pe_cache_xlite = pe_cache.view(kvcache_block_num, BLOCK_SIZE, rope_head_dim)
 
     query_lens = torch.tensor(query_len_list, dtype=torch.int32).flatten()
     cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
@@ -326,10 +338,13 @@ def check_mla(
     output_xlite_v2 = torch.zeros(total_query_len, n_heads, v_head_dim, dtype=test_dtype)
 
     # standard MLA forward; q_absorb_list is reused as mla_v2 kernel input (no recomputed einsum).
+    # Score einsums run in row chunks: every op involved (einsum contraction over
+    # c/t, softmax over the last dim) is row-local, so chunking is bit-identical
+    # while bounding the [chunk, h, clen+qlen] score temporaries that otherwise
+    # dominate the case peak. The topk loop below recomputes qkc/qkr per chunk
+    # instead of caching full-size per-sample score tensors.
     outputs = []
     q_absorb_list = []
-    qkc_list = []
-    qkr_list = []
     offset = 0
     for i in range(batch):
         qlen = query_len_list[i]
@@ -343,24 +358,30 @@ def check_mla(
         q_absorb = torch.einsum("bshd,hdc->bshc", q_nope, wkvb[:, :nope_head_dim])
         q_absorb_list.append(q_absorb.squeeze(0))
 
-        qkc = torch.einsum("bshc,btc->bsht", q_absorb, k_cache[i : i + 1, : clen + qlen])
-        qkc_list.append(qkc)
+        keys_slice = k_cache[i : i + 1, : clen + qlen]
+        pe_slice = pe_cache[i : i + 1, : clen + qlen]
+        chunk = max(1, min(qlen, _SCORE_CHUNK_ELEMS // (n_heads * (clen + qlen))))
+        for rs in range(0, qlen, chunk):
+            re = min(rs + chunk, qlen)
+            qkc = torch.einsum("bshc,btc->bsht", q_absorb[:, rs:re], keys_slice)
+            # KR is pe_cache (the RoPE'd key slice); rope_head_dim == 0 yields
+            # an all-zero bsht tensor from the empty contraction (unchanged)
+            qkr = torch.einsum("bshr,btr->bsht", q_rope[:, rs:re], pe_slice)
 
-        # KR is pe_cache (the RoPE'd key slice)
-        qkr = torch.einsum("bshr,btr->bsht", q_rope, pe_cache[i : i + 1, : clen + qlen])
-        qkr_list.append(qkr)
+            scores = qkc + qkr
+            scores = scores * scale
 
-        scores = qkc + qkr
-        scores = scores * scale
+            # causal mask rows for this chunk: -inf where col > clen + row
+            cols = torch.arange(clen + qlen, device=scores.device).unsqueeze(0)
+            rows = torch.arange(rs, re, device=scores.device).unsqueeze(1)
+            mask_chunk = torch.where(cols > clen + rows, float("-inf"), 0.0).to(test_dtype)
+            scores = scores + mask_chunk.unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
 
-        if masks is not None:
-            scores = scores + masks[i].unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
+            scores = torch.softmax(scores, dim=-1)
 
-        scores = torch.softmax(scores, dim=-1)
-
-        o_absorb = torch.einsum("bsht,btc->bshc", scores, k_cache[i : i + 1, : clen + qlen])
-        x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
-        outputs.append(x.squeeze(0))
+            o_absorb = torch.einsum("bsht,btc->bshc", scores, keys_slice)
+            x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
+            outputs.append(x.squeeze(0))
 
     output_standard = torch.cat(outputs, dim=0)
 
@@ -374,31 +395,25 @@ def check_mla(
         q_absorb_xlite[offset - qlen : offset] = q_absorb_list[i]
         qr_xlite[offset - qlen : offset] = q_rope.squeeze(0)
 
-    # xlite: write per-sample KV into block cache
-    for i in range(batch):
-        qlen = query_len_list[i]
-        clen = cached_lens_list[i]
+    # xlite: write per-sample KV into block cache. The non-pitched caches share
+    # storage with the standard cache (identity block tables), so their content
+    # is already in place; only the pitched layout needs the block-wise copy.
+    if pitched:
+        for i in range(batch):
+            qlen = query_len_list[i]
+            clen = cached_lens_list[i]
 
-        current_k = k_cache[i : i + 1, : qlen + clen]
-        current_pe = pe_cache[i : i + 1, : qlen + clen]
+            current_k = k_cache[i : i + 1, : qlen + clen]
+            current_pe = pe_cache[i : i + 1, : qlen + clen]
 
-        total_len = clen + qlen
-        num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-        sample_cache_start = i * max_num_blocks
-        if pitched:
+            total_len = clen + qlen
+            num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+            sample_cache_start = i * max_num_blocks
             for block_idx in range(num_blocks_needed):
                 seq_start = block_idx * BLOCK_SIZE
                 seq_end = min((block_idx + 1) * BLOCK_SIZE, total_len)
                 k_cache_xlite[sample_cache_start + block_idx, : seq_end - seq_start] = current_k[:, seq_start:seq_end]
                 pe_cache_xlite[sample_cache_start + block_idx, : seq_end - seq_start] = current_pe[:, seq_start:seq_end]
-        else:
-            dst_k = k_cache_xlite[sample_cache_start : sample_cache_start + num_blocks_needed].view(-1, kv_lora_rank)
-            dst_k[:total_len] = current_k.flatten(0, 1)
-            if rope_head_dim > 0:
-                dst_pe = pe_cache_xlite[sample_cache_start : sample_cache_start + num_blocks_needed].view(
-                    -1, rope_head_dim
-                )
-                dst_pe[:total_len] = current_pe.flatten(0, 1)
 
     # ----- mla_v2 kernel (wuk einsum + mla_v2 + wuv einsum) -----
     torch.npu.synchronize()
@@ -464,35 +479,54 @@ def check_mla(
 
     outputs_with_topk = []
     indices_offset = 0
+    global_offset = 0
     for i in range(batch):
         qlen = query_len_list[i]
         clen = cached_lens_list[i]
 
-        # reuse qkc/qkr computed in the first loop (indexed by batch)
-        qkc = qkc_list[i]
-        qkr = qkr_list[i]
-        scores = qkc + qkr
-        scores = scores * scale
+        # recompute qkc/qkr per chunk instead of caching full-size per-sample
+        # score tensors between the two loops (same row-local math, bit-identical)
+        keys_slice = k_cache[i : i + 1, : clen + qlen]
+        pe_slice = pe_cache[i : i + 1, : clen + qlen]
 
         total_len = clen + qlen
         sample_indices = torch.stack(topk_indices_list[indices_offset : indices_offset + qlen])  # (qlen, topk)
         indices_offset += qlen
 
-        index_mask = torch.full((1, qlen, total_len), float("-inf"), dtype=test_dtype)
-        # unmask only real positions: -1 pads stay masked (kernel contract; indexing rejects negatives)
-        keep = sample_indices >= 0
-        q_rows = torch.arange(qlen).unsqueeze(1).expand_as(sample_indices)
-        index_mask[0, q_rows[keep], sample_indices[keep]] = 0
+        chunk = max(1, min(qlen, _SCORE_CHUNK_ELEMS // (n_heads * total_len)))
+        for rs in range(0, qlen, chunk):
+            re = min(rs + chunk, qlen)
+            q_absorb_c = q_absorb_list[i][rs:re].unsqueeze(0)
+            q_rope_c = (
+                qWithQr_standard[global_offset + rs : global_offset + re]
+                .unsqueeze(0)
+                .split([nope_head_dim, rope_head_dim], dim=-1)[1]
+            )
+            qkc = torch.einsum("bshc,btc->bsht", q_absorb_c, keys_slice)
+            qkr = torch.einsum("bshr,btr->bsht", q_rope_c, pe_slice)
+            scores = qkc + qkr
+            scores = scores * scale
 
-        if masks is not None:
-            scores = scores + masks[i].unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
+            # unmask only real positions: -1 pads stay masked (kernel contract;
+            # indexing rejects negatives); index_mask built per chunk
+            index_mask = torch.full((re - rs, total_len), float("-inf"), dtype=test_dtype)
+            keep = sample_indices[rs:re] >= 0
+            q_rows = torch.arange(re - rs).unsqueeze(1).expand_as(sample_indices[rs:re])
+            index_mask[q_rows[keep], sample_indices[rs:re][keep]] = 0
 
-        scores = scores + index_mask.unsqueeze(2)
+            # causal mask rows for this chunk: -inf where col > clen + row
+            cols = torch.arange(total_len, device=scores.device).unsqueeze(0)
+            rows = torch.arange(rs, re, device=scores.device).unsqueeze(1)
+            mask_chunk = torch.where(cols > clen + rows, float("-inf"), 0.0).to(test_dtype)
 
-        scores = torch.softmax(scores, dim=-1)
-        o_absorb = torch.einsum("bsht,btc->bshc", scores, k_cache[i : i + 1, : clen + qlen])
-        x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
-        outputs_with_topk.append(x.squeeze(0))
+            scores = scores + mask_chunk.unsqueeze(0).unsqueeze(1).permute(0, 2, 1, 3)
+            scores = scores + index_mask.unsqueeze(0).unsqueeze(2)
+
+            scores = torch.softmax(scores, dim=-1)
+            o_absorb = torch.einsum("bsht,btc->bshc", scores, keys_slice)
+            x = torch.einsum("bshc,hdc->bshd", o_absorb, wkvb[:, -v_head_dim:])
+            outputs_with_topk.append(x.squeeze(0))
+        global_offset += qlen
 
     output_standard_with_topk = torch.cat(outputs_with_topk, dim=0)
 

@@ -64,7 +64,11 @@ def check_group_matmul(runtime, dtype, transpose):
     for _ in range(GROUP_NUM):
         if transpose:
             weight = torch.randn(IN_DIM, OUT_DIM, dtype=dtype)
-            weight_standard = weight.transpose(0, 1).contiguous().reshape(OUT_DIM, IN_DIM)
+            # transposed view, not a contiguous copy: F.linear receives the
+            # [OUT_DIM, IN_DIM] view whose .t() recovers the original contiguous
+            # layout, so the matmul math and the kernel-facing weights are
+            # unchanged while the GROUP_NUM-fold duplicate disappears
+            weight_standard = weight.transpose(0, 1)
         else:
             weight = torch.randn(OUT_DIM, IN_DIM, dtype=dtype)
             weight_standard = weight

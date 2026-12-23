@@ -15,6 +15,9 @@ tilelang compilation. Correctness is preserved; performance is not optimized.
 import torch
 import torch.nn.functional as F
 
+# ~64MB fp32 gather rows per chunk inside sparse_attn (see the comment there)
+_SPARSE_ATTN_GATHER_ELEMS = 16 * 1024 * 1024
+
 
 def sparse_attn(
     q: torch.Tensor,
@@ -44,29 +47,45 @@ def sparse_attn(
     invalid = (topk_idxs < 0).to(q.device)  # [b, s, topk]
     idxs = topk_idxs.clamp(min=0).long().to(q.device)  # [b, s, topk]
 
-    # Gather kv [b, s, topk, d] per batch: expanding to [b, s, n, d] would blow
-    # memory; kv_gather[bi] = kv[bi][idxs[bi]].
-    kv_gather = torch.empty(b, s, topk, d, dtype=kv.dtype, device=kv.device)
+    # Gather + softmax in query-row chunks: every op below is row-local (the
+    # einsum contractions run over d / topk, softmax over topk), so chunking
+    # is bit-identical to the one-shot form while bounding the fp32 gather
+    # [chunk, topk, d] that otherwise reaches tens of GB on long-cache cases
+    # (and doubles transiently when the gather was staged through a
+    # preallocated buffer).
+    chunk = max(1, _SPARSE_ATTN_GATHER_ELEMS // (topk * d))
+    o_parts = []
     for bi in range(b):
-        kv_gather[bi] = kv[bi][idxs[bi]]  # [s, topk, d]
-    # Mask out invalid positions: set their contribution to zero (via -inf scores).
-    scores = torch.einsum("bshd,bstd->bsht", q, kv_gather) * softmax_scale  # [b, s, h, topk]
-    scores = scores.masked_fill(invalid.unsqueeze(2), float("-inf"))
+        kv_bi = kv[bi]  # [n, d]
+        idxs_bi = idxs[bi]  # [s, topk]
+        invalid_bi = invalid[bi]  # [s, topk]
+        q_bi = q[bi]  # [s, h, d]
+        out_rows = []
+        for rs in range(0, s, chunk):
+            re = min(rs + chunk, s)
+            kv_gather = kv_bi[idxs_bi[rs:re]]  # [chunk, topk, d]
+            # Mask out invalid positions: set their contribution to zero (via -inf scores).
+            scores = torch.einsum("shd,std->sht", q_bi[rs:re], kv_gather) * softmax_scale  # [chunk, h, topk]
+            scores = scores.masked_fill(invalid_bi[rs:re].unsqueeze(1), float("-inf"))
 
-    # Numerically stable softmax with attn_sink folded into denominator.
-    scores_max = scores.amax(dim=-1, keepdim=True)  # [b, s, h, 1]
-    exp_scores = torch.exp(scores - scores_max)  # [b, s, h, topk]
-    exp_scores = exp_scores.masked_fill(invalid.unsqueeze(2), 0.0)
-    sum_exp = exp_scores.sum(dim=-1, keepdim=True)  # [b, s, h, 1]
+            # Numerically stable softmax with attn_sink folded into denominator.
+            scores_max = scores.amax(dim=-1, keepdim=True)  # [chunk, h, 1]
+            exp_scores = torch.exp(scores - scores_max)  # [chunk, h, topk]
+            exp_scores = exp_scores.masked_fill(invalid_bi[rs:re].unsqueeze(1), 0.0)
+            sum_exp = exp_scores.sum(dim=-1, keepdim=True)  # [chunk, h, 1]
 
-    # attn_sink: [h] -> add exp(attn_sink - scores_max) to denominator (sink logit is learnable per-head).
-    sink_term = torch.exp(attn_sink.view(1, 1, -1) - scores_max.squeeze(-1))  # [b, s, h]
-    sum_exp = sum_exp.squeeze(-1) + sink_term  # [b, s, h]
-    sum_exp = sum_exp.unsqueeze(-1)  # [b, s, h, 1]
+            # attn_sink: [h] -> add exp(attn_sink - scores_max) to denominator
+            # (sink logit is learnable per-head).
+            sink_term = torch.exp(attn_sink.view(1, -1) - scores_max.squeeze(-1))  # [chunk, h]
+            sum_exp = sum_exp.squeeze(-1) + sink_term  # [chunk, h]
+            sum_exp = sum_exp.unsqueeze(-1)  # [chunk, h, 1]
 
-    # Weighted sum: o = sum_t(exp_scores * kv_gather) / sum_exp
-    o = torch.einsum("bsht,bstd->bshd", exp_scores, kv_gather)  # [b, s, h, d]
-    o = o / sum_exp  # broadcast over d
+            # Weighted sum: o = sum_t(exp_scores * kv_gather) / sum_exp
+            o_c = torch.einsum("sht,std->shd", exp_scores, kv_gather)  # [chunk, h, d]
+            o_c = o_c / sum_exp  # broadcast over d
+            out_rows.append(o_c)
+        o_parts.append(torch.cat(out_rows, dim=0))
+    o = torch.stack(o_parts, dim=0)  # [b, s, h, d]
     return o.to(q.dtype)
 
 
