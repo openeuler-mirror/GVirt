@@ -54,9 +54,12 @@ _DQ_CHUNK_ROWS = 8192
 def dequantize(cache):
     # row-chunked: the one-shot form materializes three full-size fp32
     # temporaries (upcast, scale repeat, product) at once; every op is
-    # elementwise per row, so chunking is bit-identical
+    # elementwise per row, so chunking is bit-identical. q/scale may be 4D
+    # ([blocks, block_size, 1, dim] views of the 2D quantize output) — build
+    # k with q's own shape and slice dim-0 rows only, so the 4D layout and
+    # the last-dim repeat semantics are preserved for either rank.
     q, pe, scale = cache
-    k = torch.empty(q.shape[0], q.shape[1], dtype=torch.bfloat16)
+    k = torch.empty_like(q, dtype=torch.bfloat16)
     for rs in range(0, q.shape[0], _DQ_CHUNK_ROWS):
         re_ = min(rs + _DQ_CHUNK_ROWS, q.shape[0])
         k[rs:re_] = (q[rs:re_].float() * scale[rs:re_].repeat_interleave(128, -1)).bfloat16()
