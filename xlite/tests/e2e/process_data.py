@@ -56,6 +56,12 @@ def calculate_diff(new_val, base_val):
     return f"{diff:.2f}%"
 
 
+def format_metric(metrics, key):
+    """Format a metric cell, using N/A when the log line is absent."""
+    value = metrics.get(key)
+    return f"{value:.2f}" if value is not None else "N/A"
+
+
 def validate_folder_path(path):
     """Validate that a folder path exists."""
     if not os.path.isdir(path):
@@ -128,23 +134,26 @@ def main():
 
         table_lines.append(
             f"| {concurrency} | baseline-aclgraph | "
-            f"{base_metrics.get('ttft_avg', 'N/A'):.2f} | {base_metrics.get('ttft_p99', 'N/A'):.2f} | "
-            f"{base_metrics.get('tpot_avg', 'N/A'):.2f} | {base_metrics.get('tpot_p99', 'N/A'):.2f} | "
-            f"{base_metrics.get('qps', 'N/A'):.2f} | {base_metrics.get('output_speed', 'N/A'):.2f} |"
+            f"{format_metric(base_metrics, 'ttft_avg')} | {format_metric(base_metrics, 'ttft_p99')} | "
+            f"{format_metric(base_metrics, 'tpot_avg')} | {format_metric(base_metrics, 'tpot_p99')} | "
+            f"{format_metric(base_metrics, 'qps')} | {format_metric(base_metrics, 'output_speed')} |"
         )
 
         table_lines.append(
             f"| {concurrency} | xlite-full | "
-            f"{full_metrics.get('ttft_avg', 'N/A'):.2f} | {full_metrics.get('ttft_p99', 'N/A'):.2f} | "
-            f"{full_metrics.get('tpot_avg', 'N/A'):.2f} | {full_metrics.get('tpot_p99', 'N/A'):.2f} | "
-            f"{full_metrics.get('qps', 'N/A'):.2f} | {full_metrics.get('output_speed', 'N/A'):.2f} |"
+            f"{format_metric(full_metrics, 'ttft_avg')} | {format_metric(full_metrics, 'ttft_p99')} | "
+            f"{format_metric(full_metrics, 'tpot_avg')} | {format_metric(full_metrics, 'tpot_p99')} | "
+            f"{format_metric(full_metrics, 'qps')} | {format_metric(full_metrics, 'output_speed')} |"
         )
 
         table_lines.append(
             f"| {concurrency} | xlite-decode-only | "
-            f"{decode_only_metrics.get('ttft_avg', 'N/A'):.2f} | {decode_only_metrics.get('ttft_p99', 'N/A'):.2f} | "
-            f"{decode_only_metrics.get('tpot_avg', 'N/A'):.2f} | {decode_only_metrics.get('tpot_p99', 'N/A'):.2f} | "
-            f"{decode_only_metrics.get('qps', 'N/A'):.2f} | {decode_only_metrics.get('output_speed', 'N/A'):.2f} |"
+            f"{format_metric(decode_only_metrics, 'ttft_avg')} | "
+            f"{format_metric(decode_only_metrics, 'ttft_p99')} | "
+            f"{format_metric(decode_only_metrics, 'tpot_avg')} | "
+            f"{format_metric(decode_only_metrics, 'tpot_p99')} | "
+            f"{format_metric(decode_only_metrics, 'qps')} | "
+            f"{format_metric(decode_only_metrics, 'output_speed')} |"
         )
 
         diff1_ttft_avg = calculate_diff(full_metrics.get("ttft_avg"), base_metrics.get("ttft_avg"))
