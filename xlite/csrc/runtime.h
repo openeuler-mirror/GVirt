@@ -441,6 +441,7 @@ protected:
     int InitHcclComm(void);
     int InitXcclComm(void);
     void FiniXcclComm(void);
+    std::string MyNodeIp(void) const;
     void ParseRuntimeEnv(void);
     void PrepareHybridMetadata(const std::vector<uint32_t> &layerTypes,
                                const XModelAttnMeta &attnMeta);

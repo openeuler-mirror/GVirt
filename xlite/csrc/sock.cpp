@@ -260,6 +260,11 @@ int XSock::AllGather(void *buf, uint32_t size, void *allBuf)
             return ret;
         }
     } else {
+        // rank 0 must contribute its own value — callers may pass a recv buffer
+        // that is not pre-seeded with their slot (guard the self-alias case).
+        if (buf != allBuf) {
+            memcpy(allBuf, buf, size);
+        }
         for (uint32_t rank = 1; rank < _rankSize; rank++) {
             uint64_t offset = static_cast<uint64_t>(size) * rank;
             int ret =

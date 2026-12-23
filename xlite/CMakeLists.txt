@@ -70,6 +70,7 @@ file(GLOB KERNEL_FILES_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/unpermutation_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/all_reduce.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/reduce_scatter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rdma_ccl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/all_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_int8_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/indexer_topk_int8_t.cpp
@@ -353,6 +354,7 @@ add_library(xlite SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/core_assigner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/ccl.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/rdma_transport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/auto_tuner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/trace/csv_sink.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/trace/matmul_tracer.cpp
@@ -566,3 +568,4 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion)
 install(FILES ${CMAKE_BINARY_DIR}/xliteConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_PATH}/xlite/lib/cmake/xlite)
+
