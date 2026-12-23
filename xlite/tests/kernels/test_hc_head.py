@@ -8,7 +8,7 @@
 # ===============================================================================
 """End-to-end test for ForwardHcPre in head mode (DeepSeek-V4 hc_head).
 
-hc_head is the final Hyper-Connection head (deepseek_v4.py:725-732). Unlike the attn/ffn
+hc_head is the final Hyper-Connection head in deepseek_v4.py. Unlike the attn/ffn
 hc_pre, it has no post/comb and no Sinkhorn — only a single pre gate:
 
     mixes = F.linear(x, hc_fn) * rsqrt              # [b, s, hc_mult]
@@ -82,7 +82,7 @@ def run_case(runtime, b, s, hidden):
     torch.npu.synchronize()
 
     # ---- chunked fp32 reference + compare ----
-    # The reference is verbatim deepseek_v4.hc_head (deepseek_v4.py:725-732):
+    # The reference is verbatim deepseek_v4.hc_head:
     #   x = x_3d.flatten(2).float(); rsqrt = rsqrt(mean(x^2) + eps)
     #   mixes = F.linear(x, hc_fn) * rsqrt; pre = sigmoid(mixes*scale0 + base) + eps
     #   y = sum(pre.unsqueeze(-1) * x.view(shape), dim=2); x_norm = (x * rsqrt)
