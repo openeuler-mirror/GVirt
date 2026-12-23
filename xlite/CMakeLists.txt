@@ -569,3 +569,12 @@ write_basic_package_version_file(
 install(FILES ${CMAKE_BINARY_DIR}/xliteConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_PATH}/xlite/lib/cmake/xlite)
 
+
+# Host-only unit tests for pure RDMA transport parsers (no NPU needed).
+# Build & run: cmake --build build --target run_rdma_env_parse_test
+add_executable(rdma_env_parse_test tests/hosts/test_rdma_env_parse.cpp)
+target_include_directories(rdma_env_parse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+add_custom_target(run_rdma_env_parse_test
+    COMMAND $<TARGET_FILE:rdma_env_parse_test>
+    DEPENDS rdma_env_parse_test
+    COMMENT "Running rdma_env_parse_test (host-only, NPU-free)")
