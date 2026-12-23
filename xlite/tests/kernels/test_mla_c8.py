@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import mla_v2
 
 XLITE_COVERAGE_KERNEL_PREFIXES = (
@@ -30,7 +31,9 @@ XLITE_COVERAGE_KERNEL_PREFIXES = (
 
 tile_size = 8192
 
-MAX_SOFTMAX_PINGPONG_LEN = 10496
+# kernel_param.h MAX_SOFTMAX_PINGPONG_LEN: RunAivSoftmaxPingPong's row bound —
+# 10496 on the 192KB C220 UB / 14592 on the 248KB C310 one (issue #47).
+MAX_SOFTMAX_PINGPONG_LEN = 14592 if (npu_soc_name() or "").startswith("Ascend950") else 10496
 MAX_DENSE_QUERY_LEN = 6
 # The dense reference re-gathers the dequantized BF16 cache through the non-C8
 # gather kernel, whose chunk width is 32 (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP) —

@@ -34,23 +34,27 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import msd_merge_dequant
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("msd_merge_dequant_",)
 
-# (m, n) test cases — m output rows, n columns. Small N (n <= 8064,
-# MSD_MERGE_DEQUANT_MAX_N) to stay within the kernel's single-row UB layout
-# (24B/elem on n_pad + 32B counts slice, no N-tiling; larger n is host-rejected).
-# [8, 8064] pins that bound: a lowered MSD_MERGE_DEQUANT_MAX_N or a regressed UB
-# layout fails this case.
+# (m, n) test cases — m output rows, n columns. Small N (n <= the arch cap) stays within
+# the kernel's single-row UB layout; [8, cap] pins it. Cap re-derives per arch (issue #47).
+_MSD_3510 = (npu_soc_name() or "").startswith("Ascend950")
+MSD_MERGE_DEQUANT_MAX_N = 10496 if _MSD_3510 else 8064
 CASES = [
     pytest.param(8, 96, id="m8-n96"),
     pytest.param(40, 512, id="m40-n512"),
     pytest.param(200, 2048, id="m200-n2048"),
     pytest.param(1, 2048, id="m1-n2048"),
     pytest.param(8192, 6144, id="m8192-n6144"),
-    pytest.param(8, 8064, id="m8-n8064"),
+    pytest.param(8, MSD_MERGE_DEQUANT_MAX_N, id="m8-n-max-ub"),
 ]
+# A5 only: n 8192 is the first 128-multiple past the two-row Cast uint8 wrap (the wrapped
+# cast skipped the fp16->fp32 conversion entirely). Pins the per-row split cast.
+if _MSD_3510:
+    CASES.append(pytest.param(8, 8192, id="m8-n8192-castwrap"))
 
 # Multi-expert cases: per-expert scale_bias must be selected by the row's expert
 # id (counts prefix sums), including skewed splits that force frequent expert

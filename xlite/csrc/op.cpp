@@ -734,16 +734,13 @@ void XliteOpEmbed(XRuntime &rt, XTensor &in, XTensor &embed, uint32_t start, uin
         throw std::runtime_error(DBG_PREFIX + XT_STR(in) + " embed ids must be INT32 (got dtype " +
                                  std::to_string(static_cast<int>(in.dtype)) + ")");
     }
-    // Kernel UB layout is [zero template | ping | pong], dim elements each, with per-row bursts
-    // of dim/16 32B blocks: dim % 16 == 0 and 3 rows <= EMBED_UB_BUDGET (kernel_param.h). The
-    // in-kernel assert compiles out under NDEBUG, so this host check is the only real guard.
+    // Kernel UB layout is [zero template | ping | pong], dim elements each; the in-kernel
+    // assert compiles out under NDEBUG, so this host check is the only real guard.
     const uint32_t dim = embed.shape[1];
-    // 64-bit arithmetic: a huge dim would wrap a 32-bit dim * 6 and slip past
-    // the check.
-    if (dim % 16 != 0 || static_cast<uint64_t>(dim) * 3 * 2 > EMBED_UB_BUDGET) {
+    if (dim % 16 != 0 || static_cast<uint64_t>(dim) * 3 * 2 > rt.hw.ubSize) {
         throw std::runtime_error(DBG_PREFIX + XT_STR(in) + XT_STR(embed) + " embed dim " +
                                  std::to_string(dim) + " must be a multiple of 16 and at most " +
-                                 std::to_string(EMBED_UB_BUDGET / 6) + " rows-worth of UB");
+                                 std::to_string(rt.hw.ubSize / 6) + " rows-worth of UB");
     }
     KERNEL_PTR_TYPE(embed_kernel) * launchKernel;
     if (EachXDtype(FP16, embed, out)) {
@@ -1017,16 +1014,16 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
     }
     // The templated fp16/fp32 kernels stage a whole hidden slice (dim * sizeof(CalType) bytes)
     // in one UB piece; a wider slice zeroes tokens_per_tile and hangs the tile loop (issue #40).
-    // The bf16 variant splits wide rows and is exempt.
+    const uint32_t siluHiddenBytes = SiluAndMulMaxHiddenBytes(rt.hw.ubSize);
     if ((in.dtype == FP16 || in.dtype == FP32) &&
-        out.shape[1] * (XDtypeBit(in.dtype) / 8) > SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) {
+        out.shape[1] * (XDtypeBit(in.dtype) / 8) > siluHiddenBytes) {
         throw std::runtime_error(
             std::string(__func__) + ": hidden size (out.shape[1]=" + std::to_string(out.shape[1]) +
             ") * sizeof(" + XDtypeStr(in.dtype) +
-            ") must be <= " + std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) +
+            ") must be <= " + std::to_string(siluHiddenBytes) +
             " bytes for the fp16/fp32 silu_and_mul "
             "kernel (dim <= " +
-            std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / (XDtypeBit(in.dtype) / 8)) +
+            std::to_string(siluHiddenBytes / (XDtypeBit(in.dtype) / 8)) +
             "); a wider hidden slice hangs the tile loop (tokens_per_tile == 0, issue #40)");
     }
     // fp16/fp32 rows must be 32B multiples, else the multi-burst MTE block
@@ -1423,14 +1420,14 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         }
     }
     // RunAivSoftmaxLong capacity, sink path (issue #36): topK==0 rows run the long softmax
-    // path, whose sink slot leaves no UB room at 127 sub-blocks (SOFTMAX_LONG_SINK_MAX_N).
-    // Per-tile outN is lens-dependent but never exceeds the scores row width, so guard on that.
+    // path, whose sink slot leaves no UB room at 127 sub-blocks (SoftmaxLongSinkMaxN).
+    const uint64_t sinkMaxN = SoftmaxLongSinkMaxN(rt.hw.ubSize);
     if (sink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
-        swaSegWidth + kvSize > SOFTMAX_LONG_SINK_MAX_N) {
+        swaSegWidth + kvSize > sinkMaxN) {
         throw std::runtime_error(
             std::string(__func__) + ": attnSink long-softmax row width (swaSegWidth + kvSize = " +
-            std::to_string(swaSegWidth + kvSize) + ") > SOFTMAX_LONG_SINK_MAX_N (" +
-            std::to_string(SOFTMAX_LONG_SINK_MAX_N) +
+            std::to_string(swaSegWidth + kvSize) + ") > SoftmaxLongSinkMaxN (" +
+            std::to_string(sinkMaxN) +
             "): the sink slot leaves no UB room at 127 sub-blocks; shrink the row or drop "
             "attnSink");
     }
@@ -1474,10 +1471,11 @@ void XliteOpMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, 
     }
     uint32_t topkStride = topK == 0 ? 0 : ROUND_UP(topK, TOPK_RUN_ALIGN);
     if (!dense || (topK != 0 && topkIndices.ptr != nullptr)) {
-        if (topK != 0 && maxSeqLen > MAX_SOFTMAX_PINGPONG_LEN) {
-            throw std::runtime_error(
-                std::string(__func__) + ": topK > 0 is not supported when maxSeqLen (" +
-                std::to_string(maxSeqLen) + ") > " + std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+        if (topK != 0 && maxSeqLen > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
+            throw std::runtime_error(std::string(__func__) +
+                                     ": topK > 0 is not supported when maxSeqLen (" +
+                                     std::to_string(maxSeqLen) + ") > " +
+                                     std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
         }
         // The GLM5 kpool path widens the row past MAX_TOPK_NUM (PKI causal tail
         // + 128-slot padding); the kernel derives the same stride from topK.
@@ -1493,7 +1491,8 @@ void XliteOpMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, 
         }
     }
     // topK-gated: topK == 0 runs RunAivSoftmax without the pingpong carve.
-    if (topK != 0 && SoftmaxPingPongUbNeed(std::max(maxSeqLen, topkStride), topkStride) > UB_SIZE) {
+    if (topK != 0 &&
+        SoftmaxPingPongUbNeed(std::max(maxSeqLen, topkStride), topkStride) > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": softmax pingpong UB budget exceeded");
     }
     // The cube tiles the query dimension as mSize = queryTaskLen * nHeads rows into an
@@ -1532,10 +1531,10 @@ void XliteOpFlashMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCa
     if (IsDummyRuntime(rt)) {
         return;
     }
-    if (tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+    if (tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
         throw std::runtime_error(std::string(__func__) + ": tile size of kv " +
                                  std::to_string(tileSizeOfCachedKV) + " > " +
-                                 std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+                                 std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
     }
     uint32_t topkStride = topK == 0 ? 0 : ROUND_UP(topK, TOPK_RUN_ALIGN);
     if (topkStride > MAX_TOPK_RUN_NUM) {
@@ -1549,7 +1548,8 @@ void XliteOpFlashMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCa
                                  std::to_string(topkStride) + "] when topK > 0");
     }
     // RunAivSoftmaxPingPong carve mirror fail-closed.
-    if (SoftmaxPingPongUbNeed(std::max(tileSizeOfCachedKV, topkStride), topkStride) > UB_SIZE) {
+    if (SoftmaxPingPongUbNeed(std::max(tileSizeOfCachedKV, topkStride), topkStride) >
+        rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": softmax pingpong UB budget exceeded");
     }
     // See XliteOpMLAV2: one query token's heads must fit a single XLITE_MAX_M0-row tile.
@@ -1598,10 +1598,10 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
     }
     // Sink numel contract (issue #52): normalize before the launch below.
     XTensor sink = NormalizeAttnSink(attnSink, nHeads, __func__);
-    if (tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+    if (tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
         throw std::runtime_error(std::string(__func__) + ": tile size of kv " +
                                  std::to_string(tileSizeOfCachedKV) + " > " +
-                                 std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+                                 std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
     }
     if (windowSize != 0) {
         // Tile 0 runs RunAivSoftmaxPingPong over the full [SWA | compress] row (outN =
@@ -1614,10 +1614,10 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
                                      std::to_string(swaSegWidth) + ") > MAX_SWA_SEG_WIDTH (" +
                                      std::to_string(MAX_SWA_SEG_WIDTH) + ")");
         }
-        if (swaSegWidth + tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+        if (swaSegWidth + tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
             throw std::runtime_error(std::string(__func__) + ": qk row width (swaSegWidth + tile " +
                                      std::to_string(swaSegWidth + tileSizeOfCachedKV) + ") > " +
-                                     std::to_string(MAX_SOFTMAX_PINGPONG_LEN) +
+                                     std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)) +
                                      ": shrink tile_size_of_cached_kv");
         }
     }
@@ -2203,11 +2203,11 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
         // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
         // shape is pinned in kernel_param.h and rejected here before the launch.
-        if (kvLoraRank > MLA_PREPARE_C8_MAX_LATENT_DIM || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
+        if (kvLoraRank > MlaPrepareC8MaxLatent(rt.hw.ubSize) || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
             throw std::runtime_error(
                 "mla_prepare_c8: latentDim (" + std::to_string(kvLoraRank) + ") / ropeDim (" +
                 std::to_string(ropeHeadDim) + ") exceeds the supported envelope (latentDim <= " +
-                std::to_string(MLA_PREPARE_C8_MAX_LATENT_DIM) +
+                std::to_string(MlaPrepareC8MaxLatent(rt.hw.ubSize)) +
                 ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
         }
         aclrtlaunch_mla_prepare_c8_bfloat16_t(
@@ -2256,11 +2256,11 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
     // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
     // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
     // shape is pinned in kernel_param.h and rejected here before the launch.
-    if (latentDim > MLA_CACHE_C8_MAX_LATENT_DIM || ropeDim > MLA_C8_MAX_ROPE_DIM) {
+    if (latentDim > MlaCacheC8MaxLatent(rt.hw.ubSize) || ropeDim > MLA_C8_MAX_ROPE_DIM) {
         throw std::runtime_error(
             "mla_cache_c8: latentDim (" + std::to_string(latentDim) + ") / ropeDim (" +
             std::to_string(ropeDim) + ") exceeds the supported envelope (latentDim <= " +
-            std::to_string(MLA_CACHE_C8_MAX_LATENT_DIM) +
+            std::to_string(MlaCacheC8MaxLatent(rt.hw.ubSize)) +
             ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
     }
     aclrtlaunch_mla_cache_c8_bfloat16_t(PickMinBlockNum(rt.aivNum, latent.shape[0]), rt.stream,
@@ -2895,12 +2895,11 @@ void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPt
         }
         uint32_t m = yMerged.shape[0] / 2;
         uint32_t n = yMerged.shape[1];
-        if (n > MSD_MERGE_DEQUANT_MAX_N) {
-            // Single-row UB layout is 24B/elem on n_pad + a 32B counts slice;
-            // beyond this the kernel would write past UB.
+        if (n > MSD_MERGE_DEQUANT_MAX_N(rt.hw.ubSize)) {
+            // Single-row UB layout is 24B/elem on n_pad + a 32B counts slice.
             throw std::runtime_error(err_str + " n (=shape[1]) " + std::to_string(n) +
                                      " exceeds the single-row UB budget " +
-                                     std::to_string(MSD_MERGE_DEQUANT_MAX_N));
+                                     std::to_string(MSD_MERGE_DEQUANT_MAX_N(rt.hw.ubSize)));
         }
         aclrtlaunch_msd_merge_dequant_int8_t(
             PickMinBlockNum(rt.aivNum, yMerged.shape[0] / 2), rt.stream, yMerged.ptr,
@@ -5008,7 +5007,7 @@ void XliteOpHcMeanCollapse(XRuntime &rt, XTensor &input, XTensor &output, uint32
     }
     // Host mirror of the kernel's InitUB budget.
     const uint64_t dSize = input.dtype == FP32 ? 4 : 2;
-    if (HcMeanUbNeed(hcMult, hidden, dSize) + 512 > UB_SIZE) {
+    if (HcMeanUbNeed(hcMult, hidden, dSize) + 512 > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": exceeds kernel UB budget");
     }
     if (input.shape.size() < 2 || input.shape[0] != m || input.shape[1] != hcMult * hidden ||
@@ -5181,7 +5180,7 @@ void XliteOpEngramGate(XRuntime &rt, XTensor &hidden, XTensor &hiddenResidual, X
         throw std::runtime_error(std::string(__func__) + ": dim must be a multiple of 64, got " +
                                  std::to_string(dim));
     }
-    if (EngramGateUbNeed(dim, 2) + 512 > UB_SIZE) {
+    if (EngramGateUbNeed(dim, 2) + 512 > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": exceeds kernel UB budget");
     }
     if (!EachXDtype(BF16, hidden, kv, qWeight, kWeight, out)) {

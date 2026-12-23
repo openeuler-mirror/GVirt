@@ -2419,9 +2419,12 @@ def silu_and_mul(
             block copies quantize the row pitch up to 32B and drift across
             row boundaries, so the host rejects misaligned rows before any
             launch (issue #38). Also fp16/fp32 ``n`` beyond the kernel's
-            hidden-size byte budget (``n * dtype_size > 38912`` bytes, i.e.
-            ``n > 19456`` fp16 / ``n > 9728`` fp32): a wider hidden slice
-            would hang the kernel (issue #40), so the host rejects it. bf16
+            hidden-size byte budget (``n * dtype_size >``
+            ``SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`` — 38912 bytes on the 192KB
+            C220 UB, i.e. ``n > 19456`` fp16 / ``n > 9728`` fp32; 50176 bytes
+            on the 248KB C310 one, i.e. ``n > 25088`` fp16 / ``n > 12544``
+            fp32): a wider hidden slice would hang the kernel (issue #40), so
+            the host rejects it. bf16
             has no ``n`` width bound (wide rows split into UB-sized segments,
             issue #39), but ``n % 16 != 0`` is rejected: the tail segment's
             block-rounded copies would drift across row boundaries and past
@@ -3720,8 +3723,9 @@ def msd_merge_dequant(
         RuntimeError: If dtypes/shapes are unsupported
             (requires ``y_merged`` float16, ``scale_biases``/``per_token_scale``
             float32, ``out`` bfloat16, and ``y_merged.shape[0]`` even), or if
-            ``n`` (``y_merged.shape[1]``) exceeds 8064
-            (``MSD_MERGE_DEQUANT_MAX_N``): the kernel processes a whole row in
+            ``n`` (``y_merged.shape[1]``) exceeds
+            ``MSD_MERGE_DEQUANT_MAX_N`` (8064 on the 192KB C220 UB / 10496 on
+            the 248KB C310 one): the kernel processes a whole row in
             UB at 24 bytes/element with no N-tiling, so wider rows are
             rejected by the host (``XliteOpMSDMergeDequant`` in
             ``csrc/op.cpp``).
@@ -3984,14 +3988,16 @@ def mla_v2(
             attention in paged mode. In dense mode this is the dense cache
             length (``index_topk``) and must be > 0. In paged mode with
             ``top_k > 0``, ``max_seq_len`` (block-table width narrowed by the
-            lens) must not exceed 10496 (``MAX_SOFTMAX_PINGPONG_LEN``), and the
-            derived row width ``ceil(top_k / 128) * 128`` must be <= 2176
+            lens) must not exceed MAX_SOFTMAX_PINGPONG_LEN (10496 on the
+            192KB C220 UB / 14592 on the 248KB C310 one), and the derived row
+            width ``ceil(top_k / 128) * 128`` must be <= 2176
             (``MAX_TOPK_RUN_NUM``).
         nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
         enable_flash_attention (bool): Whether to use the flash MLA v2 kernel
             (ignored when ``dense=True``).
         tile_size_of_cached_kv (int): Tile size for cached KV in flash MLA v2;
-            must not exceed 10496 (``MAX_SOFTMAX_PINGPONG_LEN``).
+            must not exceed MAX_SOFTMAX_PINGPONG_LEN (10496 on the 192KB C220 UB /
+            14592 on the 248KB C310 one).
         dense (bool): Whether to gather a contiguous dense KV cache (via
             ``topk_indices``) instead of walking the paged block-table layout.
 
