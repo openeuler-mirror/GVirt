@@ -2,6 +2,7 @@
  * Copyright (C) 2025 - 2026. Huawei Technologies Co., Ltd. All rights reserved.
  */
 #include "base.h"
+#include "debug.h"
 #include "ascend.h"
 #include "runtime.h"
 #include "ccl.h"
@@ -17,6 +18,8 @@
 #include "trace/msprof_shape.h"
 
 #include <set>
+#include <mutex>
+#include <sstream>
 #include <fstream>
 #include <cstdio>
 #include <cstring>
@@ -309,6 +312,274 @@ static bool EachXDtype(enum XDtype dtype, Args &&...args)
     return (... && (std::forward<Args>(args).dtype == dtype));
 }
 
+// HCCP RoCE path for the standalone ccl kernels (env XLITE_RDMA_CCL=1,
+// transport built at comm init). Launches rdma_<op> when the shape fits the
+// static scratch contract: bytes % rankSize == 0, 32B-aligned chunk, chunk within
+// the per-rank scratch capacity; RS/AR additionally need a reduce-capable dtype.
+// Returns false → caller falls through to the existing IPC/HCCL paths unchanged.
+enum RdmaCclOp {
+    RDMA_CCL_AG = 0,
+    RDMA_CCL_RS = 1,
+    RDMA_CCL_AR = 2,
+};
+
+// One-shot fallback reporting: a collective that declines the RDMA path logs its
+// reason once per process per (op, reason) — the model fires these hundreds of
+// times per step, so anything more would drown the log. A hit at >=1MB reports
+// once per (op, MB bucket). Silent where XDebugStream output is disabled.
+static void RdmaSkipLog(uint32_t rank, const char *opName, const char *reason, uint64_t bytes,
+                        uint64_t cap = 0)
+{
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!seen.insert(std::string(opName) + "|" + reason).second) {
+            return;
+        }
+    }
+    XDebugStream s(rank, "rdma:skip");
+    s << opName << " -> HCCL/xccl: " << reason << " bytes=" << bytes;
+    if (cap != 0) {
+        s << " cap=" << cap;
+    }
+    s << '\n';
+}
+
+static void RdmaHitLog(uint32_t rank, const char *opName, uint64_t bytes)
+{
+    if (bytes < (1ULL << 20)) {
+        return;  // sub-MB hits are the common case; no log
+    }
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    std::string key = std::string(opName) + "|hit|" + std::to_string(bytes >> 20);
+    if (!seen.insert(key).second) {
+        return;
+    }
+    XDebugStream s(rank, "rdma:hit");
+    s << opName << " rdma bytes=" << bytes << '\n';
+}
+
+// Post-launch fail check (unconditional): async D2H copy of the scratch head,
+// consumed by the NEXT call — the kernel fail flag is monotone, so any nonzero
+// read is a true failure, detected at most one accepted call late (no blocking
+// sync: forbidden on the forward thread). TryRdmaCcl commits true before the
+// kernel runs, so a timed-out collective's partial output must not be consumed
+// silently: detection LATCHES the transport (later calls skip RDMA to HCCL;
+// peers converge the same way) and throws, so the request carrying the partial
+// output fails visibly. The pinned buffer is per-transport — a process holds
+// several RDMA comms and a shared buffer would let one group's flag latch
+// another.
+static void RdmaPostLaunchCheck(XcclComm *xcclComm, const char *opName, uint32_t rank,
+                                aclrtStream stream)
+{
+    if (xcclComm->_rdma->failLatched) {
+        return;
+    }
+    // Per-transport pinned buffer (a process may hold several RDMA comms; a
+    // function static would cross-contaminate their fail flags).
+    if (xcclComm->_rdma->postLaunchHead == nullptr) {
+        void *p = nullptr;
+        if (aclrtMallocHost(&p, 64) == 0 && p != nullptr) {
+            xcclComm->_rdma->postLaunchHead = static_cast<uint32_t *>(p);
+            memset(p, 0, 64);
+        }
+    }
+    uint32_t *head = xcclComm->_rdma->postLaunchHead;
+    if (head == nullptr) {
+        return;
+    }
+    const uint64_t base = xcclComm->_rdma->ScratchBase();  // host copy — never deref device GM here
+    if (aclrtMemcpyAsync(head, 64, reinterpret_cast<void *>(static_cast<uintptr_t>(base)), 64,
+                         ACL_MEMCPY_DEVICE_TO_HOST, stream) != 0) {
+        return;
+    }
+    if (head[21] != 0) {  // fail flag @ scratch byte 84 (a prior call's kernel)
+        xcclComm->_rdma->failLatched = true;
+        XDebugStream s(rank, "rdma:FAIL");
+        s << opName << " kernel failed (async scratch-head read): mark=0x" << std::hex << head[12]
+          << " diag=[0x" << head[8] << ",0x" << head[9] << ",0x" << head[10] << ",0x" << head[11]
+          << "] stamps[0..1]=[0x" << head[0] << ",0x" << head[1] << "]" << '\n';
+        throw std::runtime_error("xlite rdma ccl: kernel fail flag latched on " +
+                                 std::string(opName) +
+                                 " (prior collective timed out; output of the accepted call(s) in "
+                                 "flight may be partial);"
+                                 " this and further RDMA calls on this group fall back to HCCL");
+    }
+}
+
+static bool TryRdmaCcl(XcclComm *xcclComm, XRuntime &rt, void *inPtr, void *outPtr, uint64_t bytes,
+                       uint32_t localRank, enum RdmaCclOp op, enum XDtype dtype, DebugSrcLoc loc)
+{
+    // Policy: a fully intra-node group keeps the ORIGINAL xccl self-kernel path
+    // (IpcReady); only cross-node groups route collectives through the RDMA
+    // transport. Per-call misfits (alignment/capacity/dtype) fall to HCCL.
+    // XLITE_RDMA_FORCE_INTRA=1 overrides the topology policy so intra-node
+    // groups also exercise the RDMA path (model-level validation on one host).
+    static const bool forceIntra = [] {
+        const char *e = std::getenv("XLITE_RDMA_FORCE_INTRA");
+        return e != nullptr && e[0] == '1';
+    }();
+    const uint32_t rsize = xcclComm != nullptr ? xcclComm->RankSize() : 0;
+    const char *opName = op == RDMA_CCL_AG ? "ag" : (op == RDMA_CCL_RS ? "rs" : "ar");
+    if (xcclComm == nullptr || xcclComm->_rdma == nullptr) {
+        RdmaSkipLog(rt.rankId(), opName, "no xccl comm / rdma transport mounted", bytes);
+        return false;
+    }
+    if (xcclComm->_rdma->failLatched) {
+        // A prior collective timed out (post-launch check latched the poison):
+        // skip RDMA permanently on this group, HCCL serves (converged
+        // degradation — peers latch on their own next check).
+        RdmaSkipLog(rt.rankId(), opName, "fail latched (prior collective timed out)", bytes);
+        return false;
+    }
+    if (xcclComm->generation >= (1ULL << 30)) {
+        // Generation budget: stamp = 2*gen+phase lives in a uint32 slot, so at
+        // gen >= 2^31 the value wraps and the >= poll would false-pass on
+        // residual stamps (the wrapped rank silently reads stale slots while
+        // its peers 60s-fail). 2^30 accepted calls (~12+ days at 1k calls/s)
+        // is far past any continuous-serving horizon — degrade to HCCL first.
+        RdmaSkipLog(rt.rankId(), opName, "generation budget exhausted (2^30 calls)", bytes);
+        return false;
+    }
+    if (xcclComm->IpcReady() && !forceIntra) {
+        RdmaSkipLog(rt.rankId(), opName,
+                    "intra-node group -> xccl kernels (policy; XLITE_RDMA_FORCE_INTRA=1 overrides)",
+                    bytes);
+        return false;
+    }
+    if (rsize > XLITE_RDMA_MAX_RANKS) {
+        // The scratch forensics page (DIAG/MARK/FAIL/stage, bytes 64..159) is
+        // laid out for at most XLITE_RDMA_MAX_RANKS stamp slots (slot[r] @ r*4);
+        // rankSize above that collides peer stamps with the forensics words.
+        RdmaSkipLog(rt.rankId(), opName,
+                    "rankSize > XLITE_RDMA_MAX_RANKS (stamp/forensics page contract)", bytes);
+        return false;
+    }
+    if (bytes == 0) {
+        RdmaSkipLog(rt.rankId(), opName, "empty call", bytes);
+        return false;
+    }
+    // AG: bytes IS the chunk (must fit one peer slot, byte granularity fine —
+    // the kernel copies bytes via DataCopyPad). RS/AR: bytes is the full buffer;
+    // the chunk must be 32B-aligned for the atomic-add reduce.
+    const uint64_t chunkBytes = (op == RDMA_CCL_AG) ? bytes : bytes / rsize;
+    if (op == RDMA_CCL_AG) {
+        if (bytes > xcclComm->RdmaChunkCap()) {
+            RdmaSkipLog(rt.rankId(), opName, "AG chunk > chunkCap", bytes,
+                        xcclComm->RdmaChunkCap());
+            return false;
+        }
+        if (bytes > XLITE_RDMA_WQE_MAX_BYTES) {
+            // Single-piece policy: a single WQE above ~8MB wedged the NIC once
+            // (32MB incident). Multi-piece was validated experimentally after
+            // the accounting fixes (9MB/70MB mixed, 8/8) but decode/prefill
+            // working sizes stay far below the fence, so production keeps the
+            // conservative single-piece rule; capacity (chunkCap) remains the
+            // real gate and larger collectives fall to HCCL.
+            RdmaSkipLog(rt.rankId(), opName, "chunk > WQE max (single-piece fence)", bytes,
+                        XLITE_RDMA_WQE_MAX_BYTES);
+            return false;
+        }
+    } else {
+        if (bytes % rsize != 0) {
+            RdmaSkipLog(rt.rankId(), opName, "full bytes % rankSize != 0", bytes);
+            return false;
+        }
+        if (chunkBytes % 32 != 0) {
+            RdmaSkipLog(rt.rankId(), opName, "chunk not 32B aligned", bytes);
+            return false;
+        }
+        if (chunkBytes > xcclComm->RdmaChunkCap()) {
+            RdmaSkipLog(rt.rankId(), opName, "chunk > chunkCap", bytes, xcclComm->RdmaChunkCap());
+            return false;
+        }
+        if (chunkBytes > XLITE_RDMA_WQE_MAX_BYTES) {
+            // Single-piece policy — see the AG fence note above.
+            RdmaSkipLog(rt.rankId(), opName, "chunk > WQE max (single-piece fence)", bytes,
+                        XLITE_RDMA_WQE_MAX_BYTES);
+            return false;
+        }
+    }
+    if (op != RDMA_CCL_AG && dtype != FP16 && dtype != BF16 && dtype != FP32 && dtype != INT32) {
+        RdmaSkipLog(rt.rankId(), opName, "dtype not reduce-capable", bytes);
+        return false;  // reduce-capable dtypes only; others fall back to HCCL
+    }
+
+    RdmaHitLog(rt.rankId(), opName, bytes);
+
+    const uint64_t gen = xcclComm->generation++;
+    // RS/AR: the kernel atomically adds contributions into the output chunk —
+    // No host pre-zeroing: the kernels are self-priming (first reduce
+    // contribution is a plain copy covering the chunk, the rest atomic-add).
+
+    struct RdmaParam *p = xcclComm->_rdma->dParam;
+    // Multicore partitioning policy: parallel copies only pay off once the
+    // message is large enough to amortize the cross-core barrier overhead;
+    // below that threshold a single block is faster.
+    const uint32_t blocks = bytes >= 1048576 ? 8U : 1U;
+    if (op == RDMA_CCL_AG) {
+        (void)aclrtlaunch_rdma_allgather(blocks, rt.stream, p, inPtr, outPtr, bytes, localRank,
+                                         rsize, gen);
+        RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+        return true;
+    }
+    if (op == RDMA_CCL_RS) {
+        switch (dtype) {
+            case FP16:
+                (void)aclrtlaunch_rdma_reduce_scatter_float16_t(blocks, rt.stream, p, inPtr, outPtr,
+                                                                bytes, localRank, rsize, gen);
+                RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+                return true;
+            case BF16:
+                (void)aclrtlaunch_rdma_reduce_scatter_bfloat16_t(
+                    blocks, rt.stream, p, inPtr, outPtr, bytes, localRank, rsize, gen);
+                RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+                return true;
+            case FP32:
+                (void)aclrtlaunch_rdma_reduce_scatter_float(blocks, rt.stream, p, inPtr, outPtr,
+                                                            bytes, localRank, rsize, gen);
+                RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+                return true;
+            case INT32:
+                (void)aclrtlaunch_rdma_reduce_scatter_int32_t(blocks, rt.stream, p, inPtr, outPtr,
+                                                              bytes, localRank, rsize, gen);
+                RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+                return true;
+            default:
+                RdmaSkipLog(rt.rankId(), opName, "dtype unhandled in RS launch switch", bytes);
+                return false;
+        }
+    }
+    switch (dtype) {
+        case FP16:
+            (void)aclrtlaunch_rdma_allreduce_float16_t(blocks, rt.stream, p, inPtr, outPtr, bytes,
+                                                       localRank, rsize, gen);
+            RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+            return true;
+        case BF16:
+            (void)aclrtlaunch_rdma_allreduce_bfloat16_t(blocks, rt.stream, p, inPtr, outPtr, bytes,
+                                                        localRank, rsize, gen);
+            RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+            return true;
+        case FP32:
+            (void)aclrtlaunch_rdma_allreduce_float(blocks, rt.stream, p, inPtr, outPtr, bytes,
+                                                   localRank, rsize, gen);
+            RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+            return true;
+        case INT32:
+            (void)aclrtlaunch_rdma_allreduce_int32_t(blocks, rt.stream, p, inPtr, outPtr, bytes,
+                                                     localRank, rsize, gen);
+            RdmaPostLaunchCheck(xcclComm, opName, rt.rankId(), rt.stream);
+            return true;
+        default:
+            RdmaSkipLog(rt.rankId(), opName, "dtype unhandled in AR launch switch", bytes);
+            return false;
+    }
+}
+
 void XliteOpAllGather(XRuntime &rt, XTensor &in, XTensor &out, enum commType type, bool fetchOffset,
                       DebugSrcLoc loc, uint32_t copySize)
 {
@@ -353,16 +624,17 @@ void XliteOpAllGather(XRuntime &rt, XTensor &in, XTensor &out, enum commType typ
         localRank = rt.rankId() / rt.moeTpSize();
     }
 
+    // Dummy comm objects never run XcclComm::Init, so IpcReady() is constant
+    // false here — the real-xccl gates below cannot fire; the pool tmp-swap
+    // below is the pre-RDMA dummy behavior and runs unconditionally.
     if (IsDummyRuntime(rt)) {
-        if (xcclComm && in.dtype != INT64 && rankSize > 1) {
-            bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
-            if (needCopy) {
-                XTensor &tmpIn =
-                    rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
-                XTensor &tmpOut = rt.GetTensor(out.shape, out.dtype, DBG_LOC);
-                rt.PutTensor(tmpIn);
-                rt.PutTensor(tmpOut);
-            }
+        bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
+        if (needCopy) {
+            XTensor &tmpIn =
+                rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
+            XTensor &tmpOut = rt.GetTensor(out.shape, out.dtype, DBG_LOC);
+            rt.PutTensor(tmpIn);
+            rt.PutTensor(tmpOut);
         }
         return;
     }
@@ -376,7 +648,12 @@ void XliteOpAllGather(XRuntime &rt, XTensor &in, XTensor &out, enum commType typ
         return;
     }
 
-    if (xcclComm && in.dtype != INT64) {
+    if (TryRdmaCcl(xcclComm, rt, in.ptr, out.ptr, in.bytes, localRank, RDMA_CCL_AG, in.dtype,
+                   loc)) {
+        return;
+    }
+
+    if (xcclComm && xcclComm->IpcReady() && in.dtype != INT64) {
         bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
         void *inPtr = in.ptr;
         void *outPtr = out.ptr;
@@ -483,16 +760,17 @@ void XliteOpReduceScatter(XRuntime &rt, XTensor &in, XTensor &out, enum commType
     uint32_t rank = (type == TP) ? rt.tpSize() : rt.dpSize();
     uint32_t localRank = (type == TP) ? (rt.rankId() % rt.tpSize()) : (rt.rankId() / rt.tpSize());
 
+    // Dummy comm objects never run XcclComm::Init, so IpcReady() is constant
+    // false here — the real-xccl gates below cannot fire; the pool tmp-swap
+    // below is the pre-RDMA dummy behavior and runs unconditionally.
     if (IsDummyRuntime(rt)) {
-        if (xcclComm && in.dtype != INT64 && rankSize > 1) {
-            bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
-            if (needCopy) {
-                XTensor &tmpIn =
-                    rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
-                XTensor &tmpOut = rt.GetTensor(out.shape, out.dtype, DBG_LOC);
-                rt.PutTensor(tmpIn);
-                rt.PutTensor(tmpOut);
-            }
+        bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
+        if (needCopy) {
+            XTensor &tmpIn =
+                rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
+            XTensor &tmpOut = rt.GetTensor(out.shape, out.dtype, DBG_LOC);
+            rt.PutTensor(tmpIn);
+            rt.PutTensor(tmpOut);
         }
         return;
     }
@@ -506,7 +784,12 @@ void XliteOpReduceScatter(XRuntime &rt, XTensor &in, XTensor &out, enum commType
         return;
     }
 
-    if (xcclComm && in.dtype != INT64) {
+    if (TryRdmaCcl(xcclComm, rt, in.ptr, out.ptr, in.bytes, localRank, RDMA_CCL_RS, in.dtype,
+                   loc)) {
+        return;
+    }
+
+    if (xcclComm && xcclComm->IpcReady() && in.dtype != INT64) {
         bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
         void *inPtr = in.ptr;
         void *outPtr = out.ptr;
@@ -600,14 +883,15 @@ void XliteOpAllReduceSum(XRuntime &rt, XTensor &in, XTensor &out, enum commType 
     uint32_t rank = (type == TP) ? rt.tpSize() : rt.dpSize();
     uint32_t localRank = (type == TP) ? (rt.rankId() % rt.tpSize()) : (rt.rankId() / rt.tpSize());
 
+    // Same constant-false IpcReady rationale as the AG/RS dummy branches
+    // above — the pool tmp-swap is the pre-RDMA dummy behavior and runs
+    // unconditionally.
     if (IsDummyRuntime(rt)) {
-        if (xcclComm && in.dtype != INT64 && rank > 1) {
-            bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
-            if (needCopy) {
-                XTensor &tmpBuff =
-                    rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
-                rt.PutTensor(tmpBuff);
-            }
+        bool needCopy = (!rt.TensorInPool(in) || !rt.TensorInPool(out));
+        if (needCopy) {
+            XTensor &tmpBuff =
+                rt.GetTensor(in.shape, in.dtype, DBG_LOC);  // tmp to ensure not from pool
+            rt.PutTensor(tmpBuff);
         }
         return;
     }
@@ -618,6 +902,11 @@ void XliteOpAllReduceSum(XRuntime &rt, XTensor &in, XTensor &out, enum commType 
                                             ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream),
                            loc);
         }
+        return;
+    }
+
+    if (TryRdmaCcl(xcclComm, rt, in.ptr, out.ptr, in.bytes, localRank, RDMA_CCL_AR, in.dtype,
+                   loc)) {
         return;
     }
 
