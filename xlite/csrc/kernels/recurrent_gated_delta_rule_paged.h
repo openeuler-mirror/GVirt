@@ -421,6 +421,32 @@ public:
     __aicore__ inline void MatVec(const LocalTensor<float> &state, const LocalTensor<float> &vec,
                                   const LocalTensor<float> &dst)
     {
+#if __NPU_ARCH__ == 3510
+        // Register-resident broadcast-multiply + row reduction; see
+        // MatVecRowReduceVF. The kDim dispatch selects the template form whose
+        // fold/reduce structure mirrors the Level-0 branch below. The VF
+        // carries its own count-parameterized MaskReg, so no ambient entry pin
+        // is needed; the exit restore below still returns the full window the
+        // post-MatVec Level-0 readers and the cast adapters require.
+        __ubuf__ float *stateAddr = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+        __ubuf__ float *vecAddr = reinterpret_cast<__ubuf__ float *>(vec.GetPhyAddr());
+        __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr());
+        if (kDim == 128) {
+            asc_vf_call<MatVecRowReduceVF<float, true, false>>(stateAddr, vecAddr, dstAddr, 64, 64,
+                                                               kDim, 64);
+        } else if (kDim > 64) {
+            asc_vf_call<MatVecRowReduceVF<float, false, true>>(stateAddr, vecAddr, dstAddr, 64,
+                                                               kDim - 64, kDim, 64);
+        } else {
+            asc_vf_call<MatVecRowReduceVF<float, false, false>>(stateAddr, vecAddr, dstAddr, kDim,
+                                                                0, kDim, 64);
+        }
+        // End-of-call contract: leave the full window (the VF leaves the last
+        // row count), and drain the VF scalar stores before the next V-pipe
+        // reader of dst.
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+        PipeBarrier<PIPE_V>();
+#else
         uint32_t rowStride = kDim / 8;
         LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
         LocalTensor<float> reduceTailUb = UbView(reduceTail, ROW_ELEMS);
@@ -484,6 +510,7 @@ public:
         // casts whose dst spans 128 mask lanes.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         PipeBarrier<PIPE_V>();
+#endif
     }
 
     __aicore__ inline void ProcessHead(uint32_t b, uint32_t h)
