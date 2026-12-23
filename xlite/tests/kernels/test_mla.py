@@ -111,24 +111,14 @@ def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE
     return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
 
 
-_RMS_CHUNK_ROWS = 2048
 # ~64MB of bf16 score rows per chunk: bounds the [chunk, h, clen+qlen]
 # temporaries that dominate the reference-side peak on long-KV cases
 _SCORE_CHUNK_ELEMS = 32 * 1024 * 1024
 
 
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    # In-place, row-chunked: per-row math is identical to the one-shot
-    # ``x / rms`` (mean/sqrt/div are row-local), but the pow(2) temporary is
-    # bounded to _RMS_CHUNK_ROWS rows instead of a full cache-sized fp/bf
-    # copy, which otherwise dominates the case's peak allocation.
-    if x.numel() == 0:
-        return x  # e.g. pe_cache with rope_head_dim == 0: reshape(-1, 0) is ambiguous
-    rows = x.reshape(-1, x.shape[-1])
-    for s in range(0, rows.shape[0], _RMS_CHUNK_ROWS):
-        c = rows[s : s + _RMS_CHUNK_ROWS]
-        c.div_(c.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt())
-    return x
+    rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
+    return x / rms
 
 
 # (heads, cached_lens, query_lens, top_k, [pitched_blocks])
