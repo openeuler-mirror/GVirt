@@ -60,6 +60,11 @@ def sparse_attn(
         idxs_bi = idxs[bi]  # [s, topk]
         invalid_bi = invalid[bi]  # [s, topk]
         q_bi = q[bi]  # [s, h, d]
+        if s == 0:
+            # parity with the one-shot form: an empty query yields an empty
+            # [0, h, d] slice instead of torch.cat([]) raising
+            o_parts.append(kv[bi].new_empty(0, h, d))
+            continue
         out_rows = []
         for rs in range(0, s, chunk):
             re = min(rs + chunk, s)

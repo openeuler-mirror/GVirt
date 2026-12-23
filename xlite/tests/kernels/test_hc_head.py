@@ -101,25 +101,25 @@ def run_case(runtime, b, s, hidden):
     tol = {"x_norm": (1e-5, 1e-3), "mixes": (5e-3, 1e-3), "y": (1e-2, 1e-2)}
     rows = x_3d.reshape(n, HC_MULT, hidden)
     for rs in range(0, n, _REF_CHUNK_ROWS):
-        re_ = min(rs + _REF_CHUNK_ROWS, n)
+        re = min(rs + _REF_CHUNK_ROWS, n)
         # x_flat_c mirrors the reference's flatten(2): the rms is computed over
         # the whole flattened hc_dim (= HC_MULT * hidden), not per hidden copy
-        x_flat_c = rows[rs:re_].reshape(re_ - rs, hc_dim).float()  # [c, hc_dim] fp32
+        x_flat_c = rows[rs:re].reshape(re - rs, hc_dim).float()  # [c, hc_dim] fp32
         rsqrt_c = torch.rsqrt(x_flat_c.square().mean(-1, keepdim=True) + NORM_EPS)
         x_norm_ref_c = x_flat_c * rsqrt_c
         mixes_c = F.linear(x_flat_c, hc_fn) * rsqrt_c
         pre_c = torch.sigmoid(mixes_c * hc_scale[0] + hc_base) + HC_EPS
-        x_c = x_flat_c.view(re_ - rs, HC_MULT, hidden)
+        x_c = x_flat_c.view(re - rs, HC_MULT, hidden)
         y_ref_c = torch.sum(pre_c.unsqueeze(-1) * x_c, dim=1).to(torch.bfloat16).float()
         got_pairs = [
-            ("x_norm", x_norm[rs:re_].float(), x_norm_ref_c),
-            ("mixes", mixes[rs:re_], mixes_c.reshape(re_ - rs, HC_MULT)),
-            ("y", y_merge[rs:re_].float(), y_ref_c),
+            ("x_norm", x_norm[rs:re].float(), x_norm_ref_c),
+            ("mixes", mixes[rs:re], mixes_c.reshape(re - rs, HC_MULT)),
+            ("y", y_merge[rs:re].float(), y_ref_c),
         ]
         for name, got, want in got_pairs:
             atol, rtol = tol.get(name, (1e-5, 1e-3))
             torch.testing.assert_close(
-                want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_head {tag} {name} rows[{rs}:{re_}]"
+                want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_head {tag} {name} rows[{rs}:{re}]"
             )
 
 
