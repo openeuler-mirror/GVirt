@@ -478,10 +478,8 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
 }
 
 #if __NPU_ARCH__ == 3510
-// Rank-1 state update state[r][c] += delta[r] * k[c] over one 64-row x one
-// 64-column chunk, register-resident: separate Mul/Add matches the Level-0
-// op order bit-for-bit; plain pointers (no CreateAddrReg -- the vag drops
-// the loop index on 3510) and a per-row fresh count for UpdateMask.
+// Rank-1 state update state[r][c] += delta[r] * k[c], register-resident:
+// separate Mul/Add matches the Level-0 op order bit-for-bit.
 template <typename T>
 __simd_vf__ inline void OuterProductAccVF(__ubuf__ T *stateAddr, __ubuf__ T *deltaAddr,
                                           __ubuf__ T *kAddr, uint32_t count, uint32_t rowElems,
