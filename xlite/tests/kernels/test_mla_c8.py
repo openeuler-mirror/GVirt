@@ -48,9 +48,19 @@ def quantize(latent, pe):
     return q.reshape(-1, latent_dim), pe, scale.reshape(-1, latent_dim // 128)
 
 
+_DQ_CHUNK_ROWS = 8192
+
+
 def dequantize(cache):
+    # row-chunked: the one-shot form materializes three full-size fp32
+    # temporaries (upcast, scale repeat, product) at once; every op is
+    # elementwise per row, so chunking is bit-identical
     q, pe, scale = cache
-    return (q.float() * scale.repeat_interleave(128, -1)).bfloat16(), pe
+    k = torch.empty(q.shape[0], q.shape[1], dtype=torch.bfloat16)
+    for rs in range(0, q.shape[0], _DQ_CHUNK_ROWS):
+        re_ = min(rs + _DQ_CHUNK_ROWS, q.shape[0])
+        k[rs:re_] = (q[rs:re_].float() * scale[rs:re_].repeat_interleave(128, -1)).bfloat16()
+    return k, pe
 
 
 def _case_id(query_lens, cached_lens, heads, block_size, topk):

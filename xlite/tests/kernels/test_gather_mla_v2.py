@@ -172,8 +172,10 @@ def build_ab_inputs(model_cfg, work_cfg, topk, block_size=BLOCK_SIZE):
         k_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, kv_lora_rank, dtype=test_dtype)[::2]
         pe_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, rope_head_dim, dtype=test_dtype)[::2]
     else:
-        k_cache_xlite = torch.randn(kvcache_block_num, block_size, kv_lora_rank, dtype=test_dtype)
-        pe_cache_xlite = torch.randn(kvcache_block_num, block_size, rope_head_dim, dtype=test_dtype)
+        # identity block tables: the paged layout is a pure reshape of the
+        # standard cache, so share its storage instead of a second copy
+        k_cache_xlite = k_cache.view(kvcache_block_num, block_size, kv_lora_rank)
+        pe_cache_xlite = pe_cache.view(kvcache_block_num, block_size, rope_head_dim)
 
     wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
     wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
@@ -186,20 +188,24 @@ def build_ab_inputs(model_cfg, work_cfg, topk, block_size=BLOCK_SIZE):
     # qr split shared by both arms (the bindings do the absorb einsum internally)
     qr_xlite = q_with_qr[..., nope_head_dim:].contiguous()
 
-    for i in range(batch):
-        qlen = int(query_lens[i].item())
-        clen = int(cached_lens[i].item())
-        current_k = k_cache[i : i + 1, : qlen + clen]
-        current_pe = pe_cache[i : i + 1, : qlen + clen]
-        sample_cache_start = i * max_num_blocks
-        total_len = clen + qlen
-        num_blocks_needed = (total_len + block_size - 1) // block_size
-        for block_idx in range(num_blocks_needed):
-            seq_start = block_idx * block_size
-            seq_end = min((block_idx + 1) * block_size, total_len)
-            current_seq_len = seq_end - seq_start
-            k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
-            pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
+    # pitched caches need the block-wise copy; non-pitched caches share storage
+    # with the standard cache under the identity block tables (pure self-copy,
+    # skipped)
+    if pitched:
+        for i in range(batch):
+            qlen = int(query_lens[i].item())
+            clen = int(cached_lens[i].item())
+            current_k = k_cache[i : i + 1, : qlen + clen]
+            current_pe = pe_cache[i : i + 1, : qlen + clen]
+            sample_cache_start = i * max_num_blocks
+            total_len = clen + qlen
+            num_blocks_needed = (total_len + block_size - 1) // block_size
+            for block_idx in range(num_blocks_needed):
+                seq_start = block_idx * block_size
+                seq_end = min((block_idx + 1) * block_size, total_len)
+                current_seq_len = seq_end - seq_start
+                k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
+                pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
 
     # generate topk_indices per query position (causal: valid_len = clen + q_idx + 1)
     topk_rows = []

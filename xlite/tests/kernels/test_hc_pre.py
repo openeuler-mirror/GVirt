@@ -63,6 +63,7 @@ def hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, ep
 
 
 HC_MULT = 4
+_REF_CHUNK_ROWS = 4096
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
 NORM_EPS = 1e-6
 HC_EPS = 1e-6
@@ -86,24 +87,6 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
     hc_scale = torch.randn(3, dtype=torch.float32)
     hc_base = torch.randn(MIX_HC, dtype=torch.float32)
 
-    # ---- PyTorch reference — verbatim deepseek_v4.hc_pre ----
-    shape = x_3d.size()
-    x_ref = x_3d.flatten(2).float()
-    rsqrt = torch.rsqrt(x_ref.square().mean(-1, keepdim=True) + NORM_EPS)
-    mixes_ref = F.linear(x_ref, hc_fn) * rsqrt
-    pre_ref, post_ref, comb_ref = hc_split_sinkhorn(
-        mixes_ref, hc_scale, hc_base, hc_mult=HC_MULT, sinkhorn_iters=sinkhorn_iters, eps=HC_EPS
-    )
-    y_ref = torch.sum(pre_ref.unsqueeze(-1) * x_ref.view(shape), dim=2)
-
-    # Flatten the 3D model-shape refs to 2D to match the xlite op outputs.
-    x_norm_ref = (x_ref * rsqrt).reshape(n, hc_dim)
-    pre_ref = pre_ref.reshape(n, HC_MULT)
-    post_ref = post_ref.reshape(n, HC_MULT)
-    comb_ref = comb_ref.reshape(n, HC_MULT * HC_MULT)
-    mixes_ref = mixes_ref.reshape(n, MIX_HC)
-    y_ref = y_ref.reshape(n, hidden).to(torch.bfloat16)
-
     # ---- xlite host-op chain (same order as ForwardHcPre) ----
     x_flat = x_3d.reshape(n, hc_dim).contiguous()  # bf16
     x_norm = torch.empty(n, hc_dim, dtype=torch.float32)  # fp32 (rmsnorm bf16-in -> fp32-out)
@@ -119,6 +102,39 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
     matmul(runtime, x_norm, hc_fn, mixes, weight_nz=False, transpose=False)
     hc_act(runtime, mixes, hc_scale, hc_base, post, comb, HC_MULT, HC_EPS, sinkhorn_iters, x_resid=x_residual, output=y)
     torch.npu.synchronize()
+
+    # ---- chunked fp32 reference + compare ----
+    # verbatim deepseek_v4.hc_pre: x_ref = flatten(2).float(); rsqrt over the
+    # flattened hc_dim; mixes = F.linear(x_ref, hc_fn) * rsqrt; Sinkhorn per
+    # token row; y = sum(pre.unsqueeze(-1) * x.view(shape), dim=2). Every step
+    # is row-local, so chunking is bit-identical to the one-shot form while
+    # bounding the full-size fp32 upcasts/products that dominated the peak.
+    x_norm_ref = torch.empty(n, hc_dim, dtype=torch.float32)
+    mixes_ref = torch.empty(n, MIX_HC, dtype=torch.float32)
+    post_ref = torch.empty(n, HC_MULT, dtype=torch.float32)
+    comb_ref = torch.empty(n, HC_MULT * HC_MULT, dtype=torch.float32)
+    y_ref = torch.empty(n, hidden, dtype=torch.bfloat16)
+    rows = x_3d.reshape(n, HC_MULT, hidden)
+    for rs in range(0, n, _REF_CHUNK_ROWS):
+        re_ = min(rs + _REF_CHUNK_ROWS, n)
+        x_flat_c = rows[rs:re_].reshape(re_ - rs, hc_dim).float()
+        rsqrt_c = torch.rsqrt(x_flat_c.square().mean(-1, keepdim=True) + NORM_EPS)
+        x_norm_ref[rs:re_] = x_flat_c * rsqrt_c
+        mixes_c = F.linear(x_flat_c, hc_fn) * rsqrt_c
+        mixes_ref[rs:re_] = mixes_c
+        pre_c, post_c, comb_c = hc_split_sinkhorn(
+            mixes_c.view(re_ - rs, 1, MIX_HC),
+            hc_scale,
+            hc_base,
+            hc_mult=HC_MULT,
+            sinkhorn_iters=sinkhorn_iters,
+            eps=HC_EPS,
+        )
+        post_ref[rs:re_] = post_c.reshape(re_ - rs, HC_MULT)
+        comb_ref[rs:re_] = comb_c.reshape(re_ - rs, HC_MULT * HC_MULT)
+        pre_c = pre_c.reshape(re_ - rs, HC_MULT)
+        x_c = x_flat_c.view(re_ - rs, HC_MULT, hidden)
+        y_ref[rs:re_] = torch.sum(pre_c.unsqueeze(-1) * x_c, dim=1).to(torch.bfloat16)
 
     # ---- compare ----
     tag = f"b={b} s={s} hidden={hidden} iters={sinkhorn_iters}"
