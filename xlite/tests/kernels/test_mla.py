@@ -122,6 +122,8 @@ def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     # ``x / rms`` (mean/sqrt/div are row-local), but the pow(2) temporary is
     # bounded to _RMS_CHUNK_ROWS rows instead of a full cache-sized fp/bf
     # copy, which otherwise dominates the case's peak allocation.
+    if x.numel() == 0:
+        return x  # e.g. pe_cache with rope_head_dim == 0: reshape(-1, 0) is ambiguous
     rows = x.reshape(-1, x.shape[-1])
     for s in range(0, rows.shape[0], _RMS_CHUNK_ROWS):
         c = rows[s : s + _RMS_CHUNK_ROWS]

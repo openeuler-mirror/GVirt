@@ -94,6 +94,8 @@ def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     # In-place, row-chunked: per-row math is identical to the one-shot
     # ``x / rms`` (mean/sqrt/div are row-local), but the pow(2) temporary is
     # bounded to _RMS_CHUNK_ROWS rows instead of a full cache-sized copy.
+    if x.numel() == 0:
+        return x  # e.g. pe_cache with rope_head_dim == 0: reshape(-1, 0) is ambiguous
     rows = x.reshape(-1, x.shape[-1])
     for s in range(0, rows.shape[0], _RMS_CHUNK_ROWS):
         c = rows[s : s + _RMS_CHUNK_ROWS]
@@ -200,7 +202,7 @@ def check_attention(
 
             probs = torch.softmax(scores, dim=-1)
             out_c = torch.matmul(probs, values)  # [1, n_kv, rep, chunk, head_dim]
-            out_c = out_c.permute(0, 3, 1, 2, 4).reshape(chunk, n_heads * head_dim)
+            out_c = out_c.permute(0, 3, 1, 2, 4).reshape(re - rs, n_heads * head_dim)
             outputs.append(out_c)
 
     output_standard = torch.cat(outputs, dim=0)
