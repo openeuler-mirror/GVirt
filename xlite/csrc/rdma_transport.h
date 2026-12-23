@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <arpa/inet.h>
+#include "acl/acl.h"
 #include "kernels/kernel_param.h"
 
 class XSock;
@@ -151,7 +152,8 @@ struct HccpQosAttr {
 //                                     and the table is built over the rendezvous
 //                                     (cross-machine safe, zero config).
 //   XLITE_RDMA_PORT_BASE=31000        HCCP socket edge ports (base + min*N + max)
-//   XLITE_RDMA_SCRATCH_MB=96          per-rank scratch MB (capacity = MB/3 per call)
+//   XLITE_RDMA_SCRATCH_MB=96          per-rank scratch MB (send capacity = (MB-256B)/5
+//                                     per call, before the 32B chunk alignment)
 class XcclRdmaTransport
 {
 public:
@@ -163,7 +165,7 @@ public:
     void Fini(void);
 
     static bool Enabled(void);
-    uint64_t Capacity(void) const
+    [[nodiscard]] uint64_t Capacity(void) const
     {
         return _capBytes;
     }
@@ -175,14 +177,19 @@ public:
         return _scratchBase;
     }
     // Monotone poison set by the post-launch check when the kernel fail flag is
-    // observed: every later RDMA call on this group skips to HCCL (converged
-    // degradation after a timed-out collective — see RdmaPostLaunchCheck).
+    // observed: the RDMA path on this group is finished — further calls fail
+    // fast (see RdmaPostLaunchCheck; no latch-to-HCCL conversion, which would
+    // let ranks split between backends and hang the collective).
     bool failLatched = false;
-    // Per-transport pinned scratch-head buffer for the async post-launch check.
+    // Per-transport double-buffered pinned scratch-head snapshots for the
+    // async post-launch check, each gated by its own completion event (the
+    // host only reads a snapshot whose D2H has landed — no torn reads).
     // MUST be per-transport, not a function static: a process can hold several
-    // RDMA comms (TP + DP + ...), and a shared buffer would let one group's
+    // RDMA comms (TP + DP + ...), and shared buffers would let one group's
     // fail flag latch another group (false poison).
-    uint32_t *postLaunchHead = nullptr;
+    uint32_t *postLaunchHead[2] = {nullptr, nullptr};
+    aclrtEvent postLaunchEvent[2] = {nullptr, nullptr};
+    uint32_t postLaunchSlot = 0;
     struct RdmaParam *dParam = nullptr;
 
 private:

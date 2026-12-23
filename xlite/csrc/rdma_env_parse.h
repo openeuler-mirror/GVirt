@@ -96,8 +96,11 @@ inline std::string ParseFirstIpv4(const char *buf, size_t n)
             }
             if (ok != 0 && (*q == '\0' || *q == ' ' || *q == '\n' || *q == '\r' || *q == ',')) {
                 char ip[16];
-                snprintf(ip, sizeof(ip), "%u.%u.%u.%u", v[0], v[1], v[2], v[3]);
-                return std::string(ip);
+                int sn = snprintf(ip, sizeof(ip), "%u.%u.%u.%u", v[0], v[1], v[2], v[3]);
+                if (sn < 0 || sn >= static_cast<int>(sizeof(ip))) {
+                    return "";
+                }
+                return {ip};
             }
         }
         p++;

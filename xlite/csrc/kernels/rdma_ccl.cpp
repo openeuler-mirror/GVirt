@@ -11,7 +11,7 @@
  *   localMr       my scratch MR base; remoteMr[p] = peer p's scratch MR
  *   capBytes      send-area capacity; chunkCap = capBytes / rankSize
  *
- * Scratch layout (kernel_param.h): slots[128B] | sendArea | rsRecv | agRecv.
+ * Scratch layout (kernel_param.h): slots/forensics[256B] | sendArea | rsRecv | agRecv.
  * Stamp = 2*generation+phase SGE'd to peer's slot[me] AFTER the data WQE on the
  * SAME QP (per-QP ordering makes the stamp imply data arrival); receivers MTE2-
  * poll slot[p] >= expected stamp. Copy-in first makes in==out aliasing safe.
@@ -38,10 +38,9 @@ constexpr uint32_t RDMA_WQE_STAGE_SLOTS = 16;   // UB descriptor stage: 16 x 64B
 // Completion-wait deadlines are CYCLE-BUDGETED, not spin-counted: each poll
 // iteration's cost varies with pipeline state, and a lagging partner rank's
 // stamps legitimately arrive seconds late in loosely synchronized sequences
-// (observed on-box: a healthy gate run failed when a rank skewed past the old
-// 5M-spin ≈ 650ms bound — its stamps showed up right afterwards). shmem, the
-// production reference for this WQE engine, budgets 60s per poll on all
-// backends; mirror that.
+// (a fixed spin bound misjudges exactly these waits). shmem, the production
+// reference for this WQE engine, budgets 60s per poll on all backends; mirror
+// that.
 constexpr uint64_t RDMA_CYCLES_PER_US = 50ULL;  // on-box cycle clock
 constexpr uint64_t RDMA_WAIT_TIMEOUT_US = 60ULL * 1000 * 1000;
 constexpr uint64_t RDMA_WAIT_TIMEOUT_CYCLES = RDMA_WAIT_TIMEOUT_US * RDMA_CYCLES_PER_US;
@@ -73,7 +72,7 @@ public:
         this->generation = (uint32_t)generation;
         this->coreIdx = block_idx;
         this->cores = GetBlockNum();
-        this->chunkBytes = bytes / rankSize;  // host guarantees bytes % rankSize == 0
+        this->chunkBytes = bytes / rankSize;  // RS/AR only; the host gates divisibility there
         this->chunkElems = chunkBytes / sizeof(T);
         uint64_t off = 0;
         ub64.address_.logicPos = static_cast<uint8_t>(TPosition::VECIN);
@@ -111,15 +110,15 @@ public:
         __asm__ __volatile__("");
     }
 
-    // Flush/invalidate a byte range line by line. Hardware model (adjudicated
-    // on the sum of evidence): the in-die RoCE NIC does NOT snoop the vector
-    // cores' dirty L2 lines on its DMA READS — MTE3-written send data must be
-    // CLEANed before a WQE posts (the tearing case: 512B payloads tore without
-    // it) — while its DMA WRITES are always visible to subsequent core reads
-    // (WaitStamp polls NIC-written stamp slots bare across 11k+ iterations; the
-    // AG strided copy-out ran green with core0-only invalidates). Read-side
-    // invalidates are therefore defensive belt-and-suspenders, not load-bearing
-    // — keep them on the big receive regions until the matrix proves removal.
+    // Flush/invalidate a byte range line by line. Hardware model: the in-die
+    // RoCE NIC does NOT snoop the vector cores' dirty L2 lines on its DMA
+    // READS — MTE3-written send data must be CLEANed before a WQE posts
+    // (512B payloads tore without the clean) — while its DMA WRITES are
+    // always visible to subsequent core reads (NIC-written stamp slots poll
+    // bare; the AG strided copy-out ran green with core0-only invalidates).
+    // Read-side invalidates are defensive belt-and-suspenders, not
+    // load-bearing — keep them on the big receive regions until the matrix
+    // proves removal.
     __aicore__ inline void DcciRange(__gm__ void *base, uint64_t bytes)
     {
         const uint64_t lines = (bytes + 63) / 64;
@@ -139,8 +138,17 @@ public:
     // Publish a 4B scalar to GM with NIC visibility (UB -> MTE3 -> Dcci): a
     // direct store + Dcci RACES — the Dcci can write the OLD value back to HBM
     // before the store lands, and the NIC (no L2 snooping) fetches it stale.
-    // Same race class the UB-bulk commit closed; health384 caught it on the
-    // stamp word (a peer's stamp lagged a phase forever).
+    // A peer's stamp published without this ordering lags a phase forever
+    // (the receiving side never sees the value advance).
+    // No settle window after the Dcci (unlike DcciRange): the NIC reads this
+    // word only AFTER fetching the WQE descriptor from HBM — the descriptor
+    // writeback races the same window and has never torn in ~100k collected
+    // iterations, so the strictly-later SGE read is a fortiori safe; WQE
+    // assembly (UB writes, per-line Dccis, pipe flags) sits between this Dcci
+    // and the first doorbell; and a residual miss self-heals via the WaitStamp
+    // recovery re-post (which re-reads the same HBM word after milestone
+    // spins). A DcciRange-style settle here would add ~30us to every stamp on
+    // the hot path for a race that never fired.
     __aicore__ inline void StoreWordGmNicVisible(__gm__ void *gm, uint32_t val)
     {
         ub32.SetValue(0, val);
@@ -241,19 +249,20 @@ public:
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
     }
 
-    // Batched post for one edge: the peer's data WQEs (msgLen split across the
-    // edge's QpUseCount(peer,msgLen) QPs — parallel NIC streams for large messages) +
-    // the stamp WQE on QP 0, with one head read + one doorbell per QP. In-order
-    // SQ execution preserves stamp-implies-data (QP 0: data slice then stamp).
+    // Batched post for one edge: the peer's data WQEs + the stamp WQE on the
+    // edge's QP, with one head read + one doorbell per QP. In-order SQ
+    // execution preserves stamp-implies-data (data slice then stamp).
     __aicore__ inline void PostDataSplitsAndStamp(uint32_t peer, uint64_t srcAddr, uint64_t dstAddr,
-                                                  uint32_t msgLen, uint32_t stamp)
+                                                  uint32_t msgLen)
     {
-        const uint32_t qUse = QpUseCount(peer, msgLen);
+        const uint32_t qUse = QpUseCount();
         const uint32_t slice = msgLen / qUse;
+        // The stamp VALUE lives in my own slot (written by StoreMyStamp); this
+        // helper only SGEs that slot's address to the peer — it never takes
+        // the value itself.
         const uint64_t stampSrc = (uint64_t)param->localMr.addr + (uint64_t)myRankId * 4;
         const uint64_t stampDst =
             param->remoteMrQp[peer * XLITE_RDMA_QPS_MAX].addr + (uint64_t)myRankId * 4;
-        (void)stamp;  // stamp VALUE lives in my slot (written by the caller)
         for (uint32_t q = 0; q < qUse; q++) {
             const uint32_t qpIdx = peer * XLITE_RDMA_QPS_MAX + q;
             const uint32_t len = (q + 1U == qUse) ? (msgLen - slice * q) : slice;
@@ -354,7 +363,6 @@ public:
         const uint32_t shift = 7;
         const uint64_t t0 = AscendC::GetSystemCycle();
         uint32_t consumed = 0;
-        uint32_t spins = 0;
         // `consumed` counts CQEs ACTUALLY consumed (incremented on the ready
         // path only). Counting loop iterations here instead let three empty
         // polls satisfy minCount=2 and declare quiet with zero completions —
@@ -374,10 +382,9 @@ public:
                     }
                     break;  // extras drained; CQ momentarily empty
                 }
-                spins++;  // keep waiting for the posted WQEs to complete
+                // keep waiting for the posted WQEs to complete
                 continue;
             }
-            spins = 0;
             uint32_t status = (cqe0 >> 8) & 0xFF;
             if (status != 0) {
                 Mark(0xC0DE2U, cqe0, cqTail, consumed);
@@ -454,7 +461,7 @@ public:
                     chunkIndexedSrc ? SendBase() + (uint64_t)peer * chunkBytes : SendBase();
                 PostDataSplitsAndStamp(
                     peer, src, param->remoteMrQp[peer * XLITE_RDMA_QPS_MAX].addr + recoverDstOff,
-                    recoverLen, expect);
+                    recoverLen);
             }
         } while (v < expect && AscendC::GetSystemCycle() - t0 < RDMA_WAIT_TIMEOUT_CYCLES);
         Mark(0xC0DE3U, v, expect, spins);
@@ -516,6 +523,14 @@ public:
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             off += tile;
         }
+        // MTE3→scalar sync before returning: the MTE3_MTE2 flag above only
+        // orders the MTE2 pipe, so a scalar op issued right after (the
+        // caller's DcciRange) could clean lines BEFORE the last MTE3 tile
+        // lands in L2 — the write would then re-dirty them and NIC DMA reads
+        // (no L2 snooping) would fetch stale HBM. The multicore path gets the
+        // same guarantee from CrossCoreSetFlag<PIPE_MTE3> in CoreBarrier.
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
     }
 
     // ── Region bases (absolute, within MY scratch MR) ───────────────────────
@@ -532,25 +547,13 @@ public:
         return generation & 1ULL;
     }
 
-    // QPs per edge actually used for a message of `lenBytes`: multi-QP only
-    // pays off when the per-slice transfer amortizes the extra doorbells.
-    __aicore__ inline uint32_t QpUseCount(uint32_t peer, uint64_t lenBytes)
+    // QPs per edge actually used. Pinned to one: slices posted on QP q>0
+    // would carry no completion signal (stamps ride QP 0 only), breaking
+    // stamp-implies-data; re-enable multi-QP only with a per-slice arrival
+    // signal.
+    __aicore__ inline uint32_t QpUseCount()
     {
-        // Pinned to one QP per edge: data slices posted on QP q>0 carry no
-        // completion signal (stamps ride QP 0 only), so stamp-implies-data
-        // breaks for q>0 slices. Multi-QP is also the documented negative
-        // perf result; re-enable only with a per-slice arrival signal.
-        (void)peer;
-        (void)lenBytes;
         return 1U;
-        uint32_t q = param->qps;
-        if (q > XLITE_RDMA_QPS_MAX) {
-            q = XLITE_RDMA_QPS_MAX;
-        }
-        while (q > 1 && lenBytes / q < 262144U) {  // keep slices >= 256KB
-            q--;
-        }
-        return q;
     }
     __aicore__ inline uint64_t RsBase(uint32_t slotIdx)
     {
@@ -591,6 +594,7 @@ public:
     {
         StoreWordGmNicVisible(
             (__gm__ void *)((__gm__ uint8_t *)param->localMr.addr + RDMA_FAIL_OFF), 1U);
+        StoreWordGmNicVisible((__gm__ void *)&param->hostFail, 1U);
     }
     __aicore__ inline bool FailFlagged(void)
     {
@@ -684,13 +688,12 @@ public:
                 }
                 PostDataSplitsAndStamp(p, SendBase(),
                                        param->remoteMrQp[p * XLITE_RDMA_QPS_MAX].addr + agDstOff,
-                                       (uint32_t)bytes, stamp);
+                                       (uint32_t)bytes);
             }
             Stage(2);
             // Stage(3) anchors the wait-start boundary for the stage-timing
-            // dump (s4 = pure wait duration). It brackets an empty gap since
-            // the wait-then-drain reorder moved the CQ drain past the wait —
-            // the always-0.0 s3 delta is that optimization's fingerprint.
+            // dump (s4 = pure wait duration): the CQ drain runs after the
+            // wait, so the s3->s4 window is the wait itself.
             Stage(3);
             ok = WaitThenDrain(stamp, false, agDstOff, (uint32_t)bytes);
             Stage(4);
@@ -734,8 +737,7 @@ public:
         // recovery re-posts) to complete before the caller reuses the source
         // buffer or returns — "drain until empty" alone cannot prove that.
         for (uint32_t p = 0; p < rankSize; p++) {
-            if (p != myRankId &&
-                !DrainPeer(p, QpUseCount(p, recoverLen), recoverLen, repostCnt[p])) {
+            if (p != myRankId && !DrainPeer(p, QpUseCount(), recoverLen, repostCnt[p])) {
                 return false;
             }
         }
@@ -765,7 +767,7 @@ public:
                 }
                 PostDataSplitsAndStamp(r, SendBase() + (uint64_t)r * chunkBytes,
                                        param->remoteMrQp[r * XLITE_RDMA_QPS_MAX].addr + rsDstOff,
-                                       (uint32_t)chunkBytes, stamp);
+                                       (uint32_t)chunkBytes);
             }
             Stage(2);
             // Wait-start boundary anchor — see the RunAllGather note above.
@@ -820,7 +822,7 @@ public:
                 }
                 PostDataSplitsAndStamp(p, SendBase(),
                                        param->remoteMrQp[p * XLITE_RDMA_QPS_MAX].addr + ag2DstOff,
-                                       (uint32_t)chunkBytes, stamp);
+                                       (uint32_t)chunkBytes);
             }
             Stage(8);
             // Wait-start boundary anchor — see the RunAllGather note above.
@@ -897,6 +899,14 @@ __aicore__ inline void RdmaEntryReject(__gm__ struct RdmaParam *param)
     AscendC::DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE,
                                       DcciDst::CACHELINE_OUT>(gmView[0]);
     __asm__ __volatile__("");
+    __gm__ uint32_t *hf = &param->hostFail;
+    *hf = 1U;
+    __asm__ __volatile__("");
+    AscendC::GlobalTensor<uint8_t> hfView;
+    hfView.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(hf));
+    AscendC::DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE,
+                                      DcciDst::CACHELINE_OUT>(hfView[0]);
+    __asm__ __volatile__("");
 }
 
 #define RDMA_CCL_CHECK(x)                                  \
@@ -905,16 +915,18 @@ __aicore__ inline void RdmaEntryReject(__gm__ struct RdmaParam *param)
         return;                                            \
     }
 
-extern "C" __global__ __aicore__ void rdma_allgather(GM_ADDR param, GM_ADDR inPtr, GM_ADDR outPtr,
-                                                     uint64_t bytes, uint32_t myRankId,
+extern "C" __global__ __aicore__ void rdma_allgather(GM_ADDR param, GM_ADDR input, GM_ADDR output,
+                                                     uint64_t bytes, uint32_t rankId,
                                                      uint32_t rankSize, uint64_t generation)
 {
     // bytes (the AG chunk) must fit the peer's agRecv slot — oversize would
-    // write past the peer's MR and wedge the NIC (fail safe, no WQEs posted)
-    RDMA_CCL_CHECK(rankSize > 1 && bytes > 0 && bytes % rankSize == 0 &&
+    // write past the peer's MR and wedge the NIC (fail safe, no WQEs posted).
+    // Byte granularity is fine: AG addressing uses bytes and the chunkCap slot
+    // math only; chunkBytes (bytes/rankSize) is an RS/AR quantity.
+    RDMA_CCL_CHECK(rankSize > 1 && bytes > 0 &&
                    bytes <= ((__gm__ struct RdmaParam *)param)->capBytes / rankSize);
     RdmaCclT<uint8_t> op;
-    op.Init(param, inPtr, outPtr, bytes, myRankId, rankSize, generation);
+    op.Init(param, input, output, bytes, rankId, rankSize, generation);
     if (op.RunAllGather()) {
         op.Finish();
     }
@@ -924,27 +936,27 @@ extern "C" __global__ __aicore__ void rdma_allgather(GM_ADDR param, GM_ADDR inPt
 // (host rejects unaligned sizes and falls back to HCCL).
 #define RDMA_RS_AR_FUNC_DEFINE(suffix, cpptype)                                                 \
     extern "C" __global__ __aicore__ void rdma_reduce_scatter_##suffix(                         \
-        GM_ADDR param, GM_ADDR inPtr, GM_ADDR outPtr, uint64_t bytes, uint32_t myRankId,        \
+        GM_ADDR param, GM_ADDR input, GM_ADDR output, uint64_t bytes, uint32_t rankId,          \
         uint32_t rankSize, uint64_t generation)                                                 \
     {                                                                                           \
         RDMA_CCL_CHECK(rankSize > 1 && bytes > 0 && bytes % rankSize == 0 &&                    \
                        bytes / rankSize % 32 == 0 && bytes / rankSize % sizeof(cpptype) == 0 && \
                        bytes <= ((__gm__ struct RdmaParam *)param)->capBytes);                  \
         RdmaCclT<cpptype> op;                                                                   \
-        op.Init(param, inPtr, outPtr, bytes, myRankId, rankSize, generation);                   \
+        op.Init(param, input, output, bytes, rankId, rankSize, generation);                     \
         if (op.RunReduceScatter(0)) {                                                           \
             op.Finish();                                                                        \
         }                                                                                       \
     }                                                                                           \
     extern "C" __global__ __aicore__ void rdma_allreduce_##suffix(                              \
-        GM_ADDR param, GM_ADDR inPtr, GM_ADDR outPtr, uint64_t bytes, uint32_t myRankId,        \
+        GM_ADDR param, GM_ADDR input, GM_ADDR output, uint64_t bytes, uint32_t rankId,          \
         uint32_t rankSize, uint64_t generation)                                                 \
     {                                                                                           \
         RDMA_CCL_CHECK(rankSize > 1 && bytes > 0 && bytes % rankSize == 0 &&                    \
                        bytes / rankSize % 32 == 0 && bytes / rankSize % sizeof(cpptype) == 0 && \
                        bytes <= ((__gm__ struct RdmaParam *)param)->capBytes);                  \
         RdmaCclT<cpptype> op;                                                                   \
-        op.Init(param, inPtr, outPtr, bytes, myRankId, rankSize, generation);                   \
+        op.Init(param, input, output, bytes, rankId, rankSize, generation);                     \
         if (op.RunAllReduce()) {                                                                \
             op.Finish();                                                                        \
         }                                                                                       \

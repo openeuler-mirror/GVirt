@@ -488,6 +488,8 @@ int XRuntime::InitXcclComm(void)
         port = _port + XLITE_CCL_PORT_OFFSET + _rankId / _tpSize + portOffset;
         _tpXcclComm = new XcclComm(_rankId % _tpSize, _tpSize);
         if (_tpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp())) {
+            delete _tpXcclComm;
+            _tpXcclComm = nullptr;
             return -EFAULT;
         }
     }
@@ -498,6 +500,8 @@ int XRuntime::InitXcclComm(void)
             _port + XLITE_CCL_PORT_OFFSET + XLITE_DP_PORT_OFFSET + _rankId % _tpSize + portOffset;
         _dpXcclComm = new XcclComm(_rankId / _tpSize, _dpSize);
         if (_dpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp())) {
+            delete _dpXcclComm;
+            _dpXcclComm = nullptr;
             return -EFAULT;
         }
     }

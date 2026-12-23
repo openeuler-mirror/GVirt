@@ -53,11 +53,24 @@ int XcclComm::Init(const std::string &ip, uint32_t port, void *myXTensorPtr, cha
     {
         uint32_t nodeIps[XLITE_CCL_MAX_RANK_SIZE] = {0};
         uint32_t myIp = 0;
-        inet_pton(AF_INET, myNodeIp.c_str(), &myIp);
+        // inet_pton failing (empty or malformed node ip) silently degrades the
+        // topology comparison to 0.0.0.0 — visible here so a misroute is
+        // diagnosable instead of surfacing as mystery HCCL fallbacks. The
+        // rendezvous must still run (peers block in AllGather), so the failure
+        // is logged, not returned.
+        if (inet_pton(AF_INET, myNodeIp.c_str(), &myIp) != 1) {
+            XDebugStream s(_rankId, "ccl:Init");
+            s << "node ip '" << myNodeIp << "' is not a valid IPv4 address — topology "
+              << "comparison uses 0.0.0.0 and cross-node detection may misroute"
+              << " (check XLITE_NODE_IPS / device inventory)" << std::endl;
+        }
         sock->AllGather(&myIp, sizeof(myIp), nodeIps);
         char myStr[16];
-        snprintf(myStr, sizeof(myStr), "%u.%u.%u.%u", myIp & 0xFF, (myIp >> 8) & 0xFF,
-                 (myIp >> 16) & 0xFF, (myIp >> 24) & 0xFF);
+        int sn = snprintf(myStr, sizeof(myStr), "%u.%u.%u.%u", myIp & 0xFF, (myIp >> 8) & 0xFF,
+                          (myIp >> 16) & 0xFF, (myIp >> 24) & 0xFF);
+        if (sn < 0 || sn >= static_cast<int>(sizeof(myStr))) {
+            myStr[0] = '\0';
+        }
         for (uint32_t rank = 0; rank < _rankSize; rank++) {
             if (nodeIps[rank] != myIp) {
                 _crossNode = true;
@@ -137,30 +150,61 @@ int XcclComm::Init(const std::string &ip, uint32_t port, void *myXTensorPtr, cha
                           ACL_MEMCPY_HOST_TO_DEVICE));
 
     // Optional HCCP RoCE transport (env XLITE_RDMA_CCL=1). Uses the same
-    // rendezvous socket while it is still alive; failure degrades to IPC-only.
-    // Mount only for groups that can actually route RDMA: cross-node groups, or
-    // XLITE_RDMA_FORCE_INTRA=1 validation runs. An intra-node group without the
-    // override always policy-skips at dispatch (IpcReady), so mounting it would
-    // strand 96MB of registered scratch + QP resources per rank per group.
+    // rendezvous socket while it is still alive. Mount only for groups that
+    // can actually route RDMA: cross-node groups, or
+    // XLITE_RDMA_FORCE_INTRA=1 validation runs. Mount failure degrades an
+    // intra-node group to the IPC/HCCL paths (dispatch skips RDMA); a
+    // cross-node group fails loud (-EFAULT) — a half-mounted cross-node group
+    // would split the backends across ranks and never converge. An
+    // intra-node group without the override always policy-skips at dispatch
+    // (IpcReady), so mounting it would strand 96MB of registered scratch + QP
+    // resources per rank per group.
     static const bool forceIntra = [] {
         const char *e = std::getenv("XLITE_RDMA_FORCE_INTRA");
         return e != nullptr && e[0] == '1';
     }();
     if (XcclRdmaTransport::Enabled() && (_crossNode || forceIntra)) {
-        _rdma = new XcclRdmaTransport(_rankId, _rankSize);
-        if (_rdma->Init(sock.get())) {
+        if (_rankSize > XLITE_RDMA_MAX_RANKS) {
+            // The stamp/forensics page carries at most XLITE_RDMA_MAX_RANKS
+            // slots; dispatch would refuse every call — do not build the full
+            // QP mesh + scratch for a group that can never use it.
             XDebugStream s(_rankId, "ccl:Init");
-            s << "rdma transport init failed" << std::endl;
-            delete _rdma;
-            _rdma = nullptr;
-            if (_crossNode) {
-                // A cross-node group with a half-mounted transport wedges on the
-                // first collective: this side dispatches HCCL while peers
-                // dispatch RDMA (stamps never arrive on either side). Fail loud
-                // instead of silently degrading.
-                throw std::runtime_error(
-                    "rdma transport init failed on a cross-node group (env must be "
-                    "consistent across all hosts)");
+            s << "rankSize " << _rankSize << " > XLITE_RDMA_MAX_RANKS — RDMA transport not "
+              << "mounted (calls fall back to HCCL)" << std::endl;
+        } else {
+            _rdma = new XcclRdmaTransport(_rankId, _rankSize);
+            if (_rdma->Init(sock.get())) {
+                XDebugStream s(_rankId, "ccl:Init");
+                s << "rdma transport init failed"
+                  << (_crossNode
+                          ? " on a cross-node group (env must be consistent across all hosts)"
+                          : " — collectives degrade to HCCL (dispatch skips RDMA)")
+                  << std::endl;
+                delete _rdma;
+                _rdma = nullptr;
+                if (!_crossNode) {
+                    // An intra-node group forced onto RDMA (validation runs)
+                    // degrades: the IPC/HCCL serving paths below stay intact,
+                    // only the transport is dropped. A CROSS-NODE group cannot
+                    // degrade — peers would dispatch RDMA against a HCCL-only
+                    // side and never converge — so it fails loud.
+                    return 0;
+                }
+                // Unwind what this Init allocated before the transport mount (the
+                // fields the destructor would free): an int-returning API must not
+                // throw through the caller's error-code contract — runtime.cpp
+                // handles the -EFAULT and tears the comm down.
+                for (uint32_t rank = 0; rank < _rankSize; rank++) {
+                    if (rank == _rankId || _ipcMems[rank] == nullptr) {
+                        continue;
+                    }
+                    (void)aclrtIpcMemClose(_ipcKeys[rank]);
+                }
+                (void)aclrtFree(_ipcMems[_rankId]);
+                _ipcMems[_rankId] = nullptr;
+                (void)aclrtFree(dParam);
+                dParam = nullptr;
+                return -EFAULT;
             }
         }
     }

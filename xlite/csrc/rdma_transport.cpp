@@ -67,16 +67,17 @@ struct RaApi {
 
 static RaApi g_ra = {};
 static bool g_raLoaded = false;
+static uint32_t g_raUsers = 0;  // live transports sharing libra's process-global device state
 static std::mutex g_raMutex;
 
-#define LOAD_SYM(field, sym)                                               \
-    do {                                                                   \
-        g_ra.field = (decltype(g_ra.field))dlsym(g_ra.ra, sym);            \
-        if (g_ra.field == nullptr) {                                       \
-            XDebugStream s(_rankId, std::string("rdma:") + __func__);      \
-            s << "dlsym " << sym << " failed: " << dlerror() << std::endl; \
-            return -EFAULT;                                                \
-        }                                                                  \
+#define LOAD_SYM(field, sym)                                                      \
+    do {                                                                          \
+        g_ra.field = reinterpret_cast<decltype(g_ra.field)>(dlsym(g_ra.ra, sym)); \
+        if (g_ra.field == nullptr) {                                              \
+            XDebugStream s(_rankId, std::string("rdma:") + __func__);             \
+            s << "dlsym " << (sym) << " failed: " << dlerror() << std::endl;      \
+            return -EFAULT;                                                       \
+        }                                                                         \
     } while (0)
 
 bool XcclRdmaTransport::Enabled(void)
@@ -87,38 +88,50 @@ bool XcclRdmaTransport::Enabled(void)
 
 int XcclRdmaTransport::LoadLibra(void)
 {
-    std::lock_guard<std::mutex> lock(g_raMutex);
+    std::scoped_lock<std::mutex> lock(g_raMutex);
     if (g_raLoaded) {
         return 0;
     }
-    g_ra.ra = dlopen("libra.so", RTLD_NOW);
-    if (g_ra.ra == nullptr) {
-        XDebugStream s(_rankId, std::string("rdma:") + __func__);
-        s << "dlopen libra.so failed: " << dlerror() << std::endl;
-        return -EFAULT;
+    // dlopen's static initializers reset the calling thread's current device
+    // (see the SetupScratchAndParam note) — save it here and restore on EVERY
+    // exit, including symbol-resolution failure, or the caller's torch/CANN
+    // streams lose their context ("stream is not in current context").
+    int32_t savedDev = -1;
+    (void)aclrtGetDevice(&savedDev);
+    const int rc = [this]() {
+        g_ra.ra = dlopen("libra.so", RTLD_NOW);
+        if (g_ra.ra == nullptr) {
+            XDebugStream s(_rankId, std::string("rdma:") + __func__);
+            s << "dlopen libra.so failed: " << dlerror() << std::endl;
+            return -EFAULT;
+        }
+        g_ra.tsd = dlopen("libtsdclient.so", RTLD_NOW);
+        LOAD_SYM(RaInit, "RaInit");
+        LOAD_SYM(RaDeinit, "RaDeinit");
+        LOAD_SYM(RaRdevInitV2, "RaRdevInitV2");
+        LOAD_SYM(RaSocketInit, "RaSocketInit");
+        LOAD_SYM(RaSocketDeinit, "RaSocketDeinit");
+        LOAD_SYM(RaSocketListenStart, "RaSocketListenStart");
+        LOAD_SYM(RaSocketListenStop, "RaSocketListenStop");
+        LOAD_SYM(RaSocketBatchConnect, "RaSocketBatchConnect");
+        LOAD_SYM(RaGetSockets, "RaGetSockets");
+        LOAD_SYM(RaQpAiCreate, "RaAiQpCreate");
+        LOAD_SYM(RaQpDestroy, "RaQpDestroy");
+        LOAD_SYM(RaGetQpStatus, "RaGetQpStatus");
+        LOAD_SYM(RaQpConnectAsync, "RaQpConnectAsync");
+        LOAD_SYM(RaMrReg, "RaMrReg");
+        LOAD_SYM(RaSetQpAttrQos, "RaSetQpAttrQos");
+        LOAD_SYM(RaSocketWhiteListAdd, "RaSocketWhiteListAdd");
+        if (g_ra.tsd != nullptr) {
+            g_ra.TsdOpen = reinterpret_cast<tsdOpenFunc>(dlsym(g_ra.tsd, "TsdOpen"));
+        }
+        g_raLoaded = true;
+        return 0;
+    }();
+    if (savedDev >= 0) {
+        (void)aclrtSetDevice(savedDev);
     }
-    g_ra.tsd = dlopen("libtsdclient.so", RTLD_NOW);
-    LOAD_SYM(RaInit, "RaInit");
-    LOAD_SYM(RaDeinit, "RaDeinit");
-    LOAD_SYM(RaRdevInitV2, "RaRdevInitV2");
-    LOAD_SYM(RaSocketInit, "RaSocketInit");
-    LOAD_SYM(RaSocketDeinit, "RaSocketDeinit");
-    LOAD_SYM(RaSocketListenStart, "RaSocketListenStart");
-    LOAD_SYM(RaSocketListenStop, "RaSocketListenStop");
-    LOAD_SYM(RaSocketBatchConnect, "RaSocketBatchConnect");
-    LOAD_SYM(RaGetSockets, "RaGetSockets");
-    LOAD_SYM(RaQpAiCreate, "RaAiQpCreate");
-    LOAD_SYM(RaQpDestroy, "RaQpDestroy");
-    LOAD_SYM(RaGetQpStatus, "RaGetQpStatus");
-    LOAD_SYM(RaQpConnectAsync, "RaQpConnectAsync");
-    LOAD_SYM(RaMrReg, "RaMrReg");
-    LOAD_SYM(RaSetQpAttrQos, "RaSetQpAttrQos");
-    LOAD_SYM(RaSocketWhiteListAdd, "RaSocketWhiteListAdd");
-    if (g_ra.tsd != nullptr) {
-        g_ra.TsdOpen = (tsdOpenFunc)dlsym(g_ra.tsd, "TsdOpen");
-    }
-    g_raLoaded = true;
-    return 0;
+    return rc;
 }
 
 // Discover the local die's RoCE IP via hccn_tool (canonical on-box interface).
@@ -126,7 +139,13 @@ int XcclRdmaTransport::LoadLibra(void)
 static std::string DiscoverDieIp(uint32_t die)
 {
     char cmd[128];
-    snprintf(cmd, sizeof(cmd), "timeout 15 hccn_tool -i %u -ip -g 2>/dev/null", die);
+    int sn = snprintf(cmd, sizeof(cmd), "timeout 15 hccn_tool -i %u -ip -g 2>/dev/null", die);
+    if (sn < 0 || sn >= static_cast<int>(sizeof(cmd))) {
+        return "";
+    }
+    // hccn_tool is the canonical on-box RoCE query interface; no library
+    // alternative exists.
+    // NOLINTNEXTLINE(cert-env33-c,bugprone-command-processor)
     FILE *f = popen(cmd, "r");
     if (f == nullptr) {
         return "";
@@ -151,11 +170,12 @@ int XcclRdmaTransport::Init(XSock *sock)
         devIp.clear();
     }
     // Query the device BEFORE dlopen(libra): its static initializers reset the
-    // calling thread's current device to 0 (observed on-box).
+    // calling thread's current device to 0 (LoadLibra restores it on every
+    // exit; this query also pins _myDevId for the phyId calls).
     std::sort(devIp.begin(), devIp.end());
     int32_t myDev = 0;
     CHECK_ACL(aclrtGetDevice(&myDev));
-    _myDevId = (uint32_t)myDev;
+    _myDevId = static_cast<uint32_t>(myDev);
     // Keys are RANK ids (0..rankSize-1) — cross-machine safe: die indices
     // collide across hosts, ranks don't. My own IP is entry _rankId; the local
     // die id is only fed to libra's phyId calls.
@@ -295,6 +315,7 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
             s << "RaRdevInitV2 failed" << std::endl;
             return -EFAULT;
         }
+        g_raUsers++;
     }
     for (uint32_t p = 0; p < _rankSize; p++) {
         if (p == _rankId) {
@@ -314,10 +335,12 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
         }
     }
 
-    // Round 1: rank→IP table build/verification — also the barrier before
-    // listening. Auto mode: each rank discovers its own die's IP via hccn_tool
-    // and the gathered values ARE the table (cross-machine safe, no config).
-    // Static mode: the gathered reality is verified against the env map.
+    // Round 1: rank→IP table build + normalization check — also the barrier
+    // before listening. Auto mode: each rank discovers its own die's IP via
+    // hccn_tool and the gathered values ARE the table (cross-machine safe, no
+    // config). Static mode can only catch normalization mismatches (e.g.
+    // hostnames or misordered octets) — the table's semantic correctness is
+    // the operator's responsibility.
     {
         uint32_t ips[XLITE_CCL_MAX_RANK_SIZE] = {0};
         uint32_t myIp = 0;
@@ -327,8 +350,11 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
         }
         for (uint32_t p = 0; p < _rankSize; p++) {
             char got[16];
-            snprintf(got, sizeof(got), "%u.%u.%u.%u", ips[p] & 0xFF, (ips[p] >> 8) & 0xFF,
-                     (ips[p] >> 16) & 0xFF, (ips[p] >> 24) & 0xFF);
+            int sn = snprintf(got, sizeof(got), "%u.%u.%u.%u", ips[p] & 0xFF, (ips[p] >> 8) & 0xFF,
+                              (ips[p] >> 16) & 0xFF, (ips[p] >> 24) & 0xFF);
+            if (sn < 0 || sn >= static_cast<int>(sizeof(got))) {
+                continue;
+            }
             if (_autoIps) {
                 _rankIps[p] = got;
             } else if (_rankIps[p] != got) {
@@ -342,11 +368,19 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
 
     // servers listen + whitelist (I am the server of edges where I'm the lower
     // rank); ONE SOCKET PER EDGE-QP (libra rejects >2 QPs sharing one CM fd)
-    const uint32_t portBase =
-        std::getenv("XLITE_RDMA_PORT_BASE") != nullptr
-            ? (uint32_t)strtoul(std::getenv("XLITE_RDMA_PORT_BASE"), nullptr, 10)
-            : 31000U;
-    if (portBase + 4096U > 65535U) {
+    const char *portEnv = std::getenv("XLITE_RDMA_PORT_BASE");
+    uint64_t portBase = 31000U;
+    if (portEnv != nullptr && portEnv[0] != '\0') {
+        char *end = nullptr;
+        const unsigned long long v = strtoul(portEnv, &end, 10);
+        if (end == portEnv || *end != '\0') {
+            XDebugStream s(_rankId, std::string("rdma:") + __func__);
+            s << "XLITE_RDMA_PORT_BASE '" << portEnv << "' is not a number" << std::endl;
+            return -EFAULT;
+        }
+        portBase = v;
+    }
+    if (portBase + 4096ULL > 65535ULL) {
         XDebugStream s(_rankId, std::string("rdma:") + __func__);
         s << "XLITE_RDMA_PORT_BASE too high: base+4096 must stay under 65536" << std::endl;
         return -EFAULT;
@@ -409,13 +443,14 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
             continue;
         }
         const bool serverRole = _rankId < p;
-        HccpQpExtAttrs attr = {};
+        HccpQpExtAttrs attr;
+        memset(&attr, 0, sizeof(attr));  // HccpIbvQpType has no zero enumerator — no {} init
         attr.qpMode = NETWORK_OFFLINE;
         attr.version = 1;
-        // Depth 8192 for SQ/CQ is a load-bearing number: the 32MB single-WQE
-        // wedge incident (single descriptor > NIC fetch budget) forced the
-        // <=8MB multi-piece split, and drain accounting assumes the CQ never
-        // overruns these depths (consumed-count semantics in QuietOne).
+        // Depth 8192 for SQ/CQ is load-bearing: a single descriptor above the
+        // NIC fetch budget wedges the queue (hence the <=8MB per-WQE split),
+        // and drain accounting assumes the CQ never overruns these depths
+        // (consumed-count semantics in QuietOne).
         attr.cqAttr.sendCqDepth = 8192;
         attr.cqAttr.recvDqDepth = 128;
         attr.qp_attr.cap.max_send_wr = 8192;
@@ -440,10 +475,13 @@ int XcclRdmaTransport::SetupLinks(XSock *sock)
             _qpEdge[idx] = qp;
             _aiEdge[idx] = ai;
             HccpQosAttr qos = {};
-            qos.tc = 132;  // SL/TC knobs deleted: measured all-noise on-box, fixed at defaults
+            // Pinned constants: the SL/TC env knobs measured as all-noise and
+            // were removed; these values are what the QP mesh was validated
+            // with. Captured once — qos.sl is loop-invariant.
+            qos.tc = 132;
             qos.sl = 4;
-            (void)g_ra.RaSetQpAttrQos(qp, &qos);
             _qosSl = qos.sl;
+            (void)g_ra.RaSetQpAttrQos(qp, &qos);
             if (g_ra.RaQpConnectAsync(qp, fd) != 0) {
                 XDebugStream s(_rankId, std::string("rdma:") + __func__);
                 s << "RaQpConnectAsync for peer " << p << " qp " << q << " failed" << std::endl;
@@ -503,7 +541,7 @@ int XcclRdmaTransport::SetupScratchAndParam(XSock *sock)
     MrExchange mine[XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX] = {};
     for (uint32_t dest = 0; dest < _rankSize; dest++) {
         for (uint32_t q = 0; q < _qps; q++) {
-            mine[dest * XLITE_RDMA_QPS_MAX + q].addr = (uint64_t)_scratch;
+            mine[dest * XLITE_RDMA_QPS_MAX + q].addr = reinterpret_cast<uint64_t>(_scratch);
             mine[dest * XLITE_RDMA_QPS_MAX + q].rkey = _myRkeyQp[dest * XLITE_RDMA_QPS_MAX + q];
             mine[dest * XLITE_RDMA_QPS_MAX + q].pad = 0;
         }
@@ -517,7 +555,7 @@ int XcclRdmaTransport::SetupScratchAndParam(XSock *sock)
             continue;
         }
         const MrExchange *peerBlock =
-            all + (uint64_t)p * XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX;
+            all + static_cast<uint64_t>(p) * XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX;
         _peerAddrQp[p * XLITE_RDMA_QPS_MAX] = peerBlock[0].addr;
         for (uint32_t q = 0; q < _qps; q++) {
             _peerRkeyQp[p * XLITE_RDMA_QPS_MAX + q] =
@@ -531,7 +569,7 @@ int XcclRdmaTransport::SetupScratchAndParam(XSock *sock)
     hParam.rankSize = _rankSize;
     hParam.capBytes = _capBytes;
     hParam.qps = _qps;
-    hParam.localMr.addr = (uint64_t)_scratch;
+    hParam.localMr.addr = reinterpret_cast<uint64_t>(_scratch);
     _scratchBase = hParam.localMr.addr;  // host-visible copy for the post-launch check
     hParam.localMr.size = _scratchBytes;
     hParam.localMr.lkey = myMr.lkey;
@@ -543,7 +581,8 @@ int XcclRdmaTransport::SetupScratchAndParam(XSock *sock)
         if (p == _rankId) {
             continue;
         }
-        hParam.remoteMr[p].addr = (uint64_t)_scratch;  // placeholder (kernel uses remoteMrQp)
+        hParam.remoteMr[p].addr =
+            reinterpret_cast<uint64_t>(_scratch);  // placeholder (kernel uses remoteMrQp)
         hParam.remoteMr[p].rkey = 0;
         for (uint32_t q = 0; q < _qps; q++) {
             const uint32_t idx = p * XLITE_RDMA_QPS_MAX + q;
@@ -597,9 +636,40 @@ XcclRdmaTransport::~XcclRdmaTransport(void)
 
 void XcclRdmaTransport::Fini(void)
 {
-    if (postLaunchHead != nullptr) {
-        (void)aclrtFreeHost(postLaunchHead);
-        postLaunchHead = nullptr;
+    // Teardown order: QPs first (their WQE rings reference the scratch MR),
+    // then libra, then the registered memory, then the host-side state.
+    for (uint32_t p = 0; p < _rankSize; p++) {
+        if (p == _rankId) {
+            continue;
+        }
+        DestroyLink(p);
+    }
+    if (_rdmaHandle != nullptr && g_raLoaded) {
+        _rdmaHandle = nullptr;
+        // libra's device state is process-global: RaDeinit pairs with the
+        // LAST transport's teardown — an earlier comm's cleanup must not pull
+        // the NIC out from under a sibling transport (TP + DP hold separate
+        // instances).
+        if (g_raUsers > 0) {
+            g_raUsers--;
+        }
+        if (g_raUsers == 0) {
+            HccpRaInitConfig dc = {};
+            dc.phyId = _myDevId;
+            dc.nicPosition = NETWORK_OFFLINE;
+            dc.hdcType = 6;
+            (void)g_ra.RaDeinit(&dc);
+        }
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        if (postLaunchEvent[i] != nullptr) {
+            (void)aclrtDestroyEvent(postLaunchEvent[i]);
+            postLaunchEvent[i] = nullptr;
+        }
+        if (postLaunchHead[i] != nullptr) {
+            (void)aclrtFreeHost(postLaunchHead[i]);
+            postLaunchHead[i] = nullptr;
+        }
     }
     if (dParam != nullptr) {
         (void)aclrtFree(dParam);
@@ -608,19 +678,5 @@ void XcclRdmaTransport::Fini(void)
     if (_scratch != nullptr) {
         (void)aclrtFree(_scratch);
         _scratch = nullptr;
-    }
-    for (uint32_t p = 0; p < _rankSize; p++) {
-        if (p == _rankId) {
-            continue;
-        }
-        DestroyLink(p);
-    }
-    if (_rdmaHandle != nullptr && g_raLoaded) {
-        HccpRaInitConfig dc = {};
-        dc.phyId = _myDevId;
-        dc.nicPosition = NETWORK_OFFLINE;
-        dc.hdcType = 6;
-        (void)g_ra.RaDeinit(&dc);
-        _rdmaHandle = nullptr;
     }
 }

@@ -28,24 +28,24 @@ public:
     uint64_t generation = 1;
     // HCCP RoCE transport (env XLITE_RDMA_CCL=1); null when disabled.
     XcclRdmaTransport *_rdma = nullptr;
-    uint32_t RankSize(void) const
+    [[nodiscard]] uint32_t RankSize(void) const
     {
         return _rankSize;
     }
     // True when every peer's IPC memory imported successfully (intra-node
     // groups). The xccl self-kernel path requires it; cross-node peers cannot
     // IPC-import, and per-call dispatch must fall through to HCCL for them.
-    bool IpcReady(void) const
+    [[nodiscard]] bool IpcReady(void) const
     {
         return _ipcReady;
     }
     // True when the group spans hosts (some peer reported a different node IP).
-    bool CrossNode(void) const
+    [[nodiscard]] bool CrossNode(void) const
     {
         return _crossNode;
     }
     // CCL capacity in bytes per chunk (bytes/rankSize) for the rdma path; 0 = off.
-    uint64_t RdmaChunkCap(void) const
+    [[nodiscard]] uint64_t RdmaChunkCap(void) const
     {
         return _rdma != nullptr ? _rdma->Capacity() / _rankSize : 0;
     }

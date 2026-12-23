@@ -42,8 +42,8 @@ struct XcclParam {
 // AiQpRMACQ) so the kernel can drive WQE/doorbell/CQE without per-call host work.
 // One RDMA-WRITE WQE carries at most this many payload bytes (larger messages
 // split into pieces). The collective gate also caps the CHUNK at this bound, so
-// every post is single-piece: multi-piece sequences proved unstable on the NIC
-// under mixed-size back-to-back load (isolated single-size runs pass), and the
+// every post is single-piece: mixed-size back-to-back multi-piece sequences
+// lose WQEs on the NIC even though isolated single-size runs pass, and the
 // extra chunk headroom is not worth an unreachable-by-contract risk — chunks
 // wider than this fall back to HCCL.
 #define XLITE_RDMA_WQE_MAX_BYTES (8U * 1024U * 1024U)
@@ -90,6 +90,10 @@ struct RdmaParam {
     uint32_t myRankId;
     uint32_t rankSize;
     uint32_t qps;  // QPs created per edge (host-filled; kernel uses min(qps, auto))
+    // Kernel-side fail mirror on a PLAIN (non-NIC-registered) allocation: the
+    // post-launch check D2Hs this word, and the SDMA engine must not touch the
+    // NIC-registered scratch while fabric traffic is in flight.
+    uint32_t hostFail;
 };
 
 // rdma scratch MR layout (one allocation per rank, registered once, rkey

@@ -28,7 +28,7 @@ RDMA（RoCE/HCCP）路径为跨机通信组提供设备侧直驱的 AllGather/Re
 | 环境变量 | 类型 | 默认值 | 说明 |
 | --------- | ------ | -------- | ------ |
 | `XLITE_RDMA_CCL` | 布尔 | `false` | RDMA 路径总开关。开启后：跨机通信组挂载 RoCE 传输并使用 RDMA 算子；机内组仍走 XCCL IPC 内核（除非 `XLITE_RDMA_FORCE_INTRA`）。注意：`HCCL_DETERMINISTIC` 开启时 XCCL 通信不创建，RDMA 亦不可用。 |
-| `XLITE_RDMA_PORT_BASE` | 整数 | 无（开启时必填） | RDMA 会合与 QP 建链的端口基。上界守卫：`PORT_BASE + 4096 ≤ 65535`，越界初始化失败。 |
+| `XLITE_RDMA_PORT_BASE` | 整数 | `31000` | RDMA 会合与 QP 建链的端口基（与其它占用 31xxx 段的服务冲突时改配）。上界守卫：`PORT_BASE + 4096 ≤ 65535`，越界初始化失败。 |
 | `XLITE_RDMA_SCRATCH_MB` | 整数 | `96` | 每卡注册 scratch 大小（MB）。决定单分片容量上限 `chunkCap ≈ (scratch/5)/rankSize`：96MB 下 8-rank 组 chunkCap≈2.4MB、2-rank 组≈9.6MB。不满足容量的调用回退 HCCL。decode 高并发可提至 256。 |
 | `XLITE_RDMA_DEV_IPS` | 字符串 | 自动发现 | rank→RoCE IP 表（`0=ip,1=ip,...`，key 为 rank id 且升序）。未设置时每卡经 `hccn_tool` 自发现并通过会合交换建表。 |
 | `XLITE_RDMA_FORCE_INTRA` | 布尔 | `false` | 强制机内通信组也走 RDMA 算子（单机验证用；传输挂载条件之一）。未设置时机内组走 XCCL，不挂载传输（节省 96MB/卡 scratch）。 |

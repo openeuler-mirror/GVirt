@@ -70,7 +70,6 @@ file(GLOB KERNEL_FILES_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/unpermutation_float.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/all_reduce.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/reduce_scatter.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rdma_ccl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/all_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_int8_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/indexer_topk_int8_t.cpp
@@ -176,7 +175,11 @@ file(GLOB KERNEL_FILES_BF16
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rms_norm_sigmoid_gate_bfloat16_t.cpp
 )
 
+# rdma_ccl.cpp lives in the f16 image, not common: its WQE/engine code pushes
+# the common AIV merged image past the linker's range-extension-thunk bound on
+# some CANN releases (clean builds fail with "InputSection too large").
 file(GLOB KERNEL_FILES_F16
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rdma_ccl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/beta_decay_native_float16_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/recurrent_gated_delta_rule_prefill_paged_float16_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/recurrent_gated_delta_rule_kda_prefill_paged_float16_t.cpp
