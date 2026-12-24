@@ -55,6 +55,7 @@ from ci_comments import (
     ack_commands,
     all_suite_requested,
     build_comment,
+    build_fetch_error_comment,
     build_timeout_comment,
     ci_requested,
     commit_link,
@@ -281,23 +282,29 @@ def _process_pr(
         )
         return
 
-    head_repo = pr["head"]["repo"] or {}
-    repo_path = head_repo.get("full_name")  # "owner/repo" on GitCode (no owner.login)
-    if not repo_path:
-        log(f"PR #{pr_number}: head repository unavailable, skipping")
-        return
-
     refs_repo = Path(args.refs_repo)
+    # The head comes from the upstream's own merge-request ref, never the
+    # contributor's fork: an anonymous fetch of a private fork's URL blocks
+    # on a credential prompt, while refs/merge-requests/<n>/head is served
+    # by the same repository the bot already fetches master from.
+    head_ref = f"refs/merge-requests/{pr_number}/head"
+    head_local = f"refs/prbot/pr-{pr_number}"
     try:
-        sha = fetch_ref(
-            refs_repo,
-            f"https://gitcode.com/{repo_path}.git",
-            pr["head"]["ref"],
-            f"refs/prbot/pr-{pr_number}",
-            shallow=True,
-        )
+        sha = fetch_ref(refs_repo, args.master_url, head_ref, head_local, shallow=True)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         log(f"PR #{pr_number}: failed to fetch head: {e}")
+        body = build_fetch_error_comment(head_sha, request, suite, str(e))
+        if args.dry_run:
+            log(f"PR #{pr_number}: dry run, fetch-error comment would be:\n{body}")
+        else:
+            post_comment(
+                client,
+                pr_number,
+                find_bot_comments(comments),
+                body,
+                args.comment_mode,
+                head_sha,
+            )
         return
 
     wt = prepare_worktree(
@@ -324,10 +331,10 @@ def _process_pr(
                 else pr_digest == master["digest"]
                 or bool(
                     ref_contains(
-                        Path(args.refs_repo),
-                        f"https://gitcode.com/{repo_path}.git",
-                        pr["head"]["ref"],
-                        f"refs/prbot/pr-{pr_number}",
+                        refs_repo,
+                        args.master_url,
+                        head_ref,
+                        head_local,
                         master["harness_anchor"],
                     )
                 )
@@ -391,11 +398,7 @@ def _process_pr(
                 "Ask a `.gitcode` owner to comment `/ci` to re-check with this PR's harness."
             )
         if any(check.status == "failed" for check in checks) and base_is_stale(
-            Path(args.refs_repo),
-            f"https://gitcode.com/{repo_path}.git",
-            pr["head"]["ref"],
-            f"refs/prbot/pr-{pr_number}",
-            master["sha"],
+            refs_repo, args.master_url, head_ref, head_local, master["sha"]
         ):
             notes.append(
                 f"This PR branched from a master older than the current tip ({master['sha'][:8]}) — "
@@ -543,6 +546,9 @@ def main() -> int:
     if not args.token:
         parser.error("--token or GITCODE_TOKEN is required")
     log(f"Scrubbed {scrub_env()} secret-shaped environment variable(s)")
+    # No fetch may ever block on an interactive credential prompt — a URL
+    # that wants authentication would ask for it on the controlling tty.
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
     if args.worktree_root is None:
         if args.local_test:
             # Local scratch next to the checkout; the neutral-root default

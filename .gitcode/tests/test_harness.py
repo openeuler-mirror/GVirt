@@ -1305,6 +1305,7 @@ def run_process_pr(monkeypatch, tmp_path, comments, checks, stale_base=False):
         dry_run=True,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="post",
         keep_worktrees=False,
     )
@@ -1336,6 +1337,139 @@ def test_process_pr_nudge_survives_check_objects(tmp_path, monkeypatch):
     logs = run_process_pr(monkeypatch, tmp_path, [], checks, stale_base=True)
     assert any("Rebase onto the latest master" in line for line in logs)
     assert any("dry run, comment would be:" in line for line in logs)
+
+
+def test_process_pr_fetches_head_from_the_upstream_merge_request_ref(
+    monkeypatch, tmp_path
+):
+    """The head never comes from the contributor's fork: a private fork's
+    URL makes an anonymous fetch block on a credential prompt. The
+    upstream's merge-request ref is public instead, so the PR payload's
+    head repo/ref are not read at all."""
+    calls = []
+
+    def record_fetch(*a, **k):
+        calls.append(a)
+        return "b" * 40
+
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", record_fetch)
+    monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
+    monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+    )
+    monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: []
+    client.get_pr_files = lambda n: []
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=True,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
+        comment_mode="post",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "someone"},
+        "head": {},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    assert len(calls) == 1
+    _, url, ref, local_ref = calls[0][:4]
+    assert url == "https://gitcode.example/openeuler/GVirt.git"
+    assert ref == "refs/merge-requests/712/head"
+    assert local_ref == "refs/prbot/pr-712"
+
+
+def test_process_pr_posts_one_fetch_error_comment_per_head(monkeypatch, tmp_path):
+    """A failed head fetch tells the PR author instead of skipping
+    silently — one comment per head under advance delivery: the retrying
+    scan edits the same comment in place instead of posting again."""
+    logs = []
+    patch_log(monkeypatch, logs.append)
+
+    def unreachable(*a, **k):
+        raise RuntimeError(
+            "git fetch https://gitcode.example/openeuler/GVirt.git: "
+            "fatal: could not read Username: terminal prompts disabled"
+        )
+
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", unreachable)
+    client = FakeClient()
+    thread = []
+    client.get_pr_comments = lambda n: list(thread)
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_files = lambda n: []
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
+        comment_mode="advance",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "someone"},
+        "head": {"repo": None},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    assert len(client.posted) == 1
+    body = client.posted[0][1]
+    assert "❌ Head fetch failed" in body
+    assert "terminal prompts disabled" in body
+    marker = ci_comments.bot_marker(body)
+    assert marker and marker.group("digest") == ci_comments.TIMEOUT_DIGEST
+    assert marker.group("sha") == "b" * 40
+
+    thread.append({"id": 901, "user": {"login": "bot"}, "body": body})
+    pr_ci_bot.process_pr(client, pr, args, master)
+    assert len(client.posted) == 1  # no duplicate comment
+    assert len(client.patched) == 1  # the retry edits the notice in place
+    assert client.patched[0][0] == 901
+
+
+def test_build_fetch_error_comment_is_notice_shaped():
+    body = ci_comments.build_fetch_error_comment(
+        "a" * 40,
+        7,
+        "all",
+        "git fetch https://user:secret@example.git: fatal:\ncould not read Username",
+    )
+    assert "### CI results for [`aaaaaaaa`]" in body
+    assert "❌ Head fetch failed" in body
+    assert "user:secret" not in body  # the reason is vetted
+    assert "could not read Username" in body  # multi-line reason flattened
+    marker = ci_comments.bot_marker(body)
+    assert marker and marker.group("sha") == "a" * 40
+    assert marker.group("digest") == ci_comments.TIMEOUT_DIGEST
+    assert marker.group("source") == "0" * 40
+    assert (marker.group("request"), marker.group("suite")) == ("7", "all")
 
 
 # --- request notes and command acks ------------------------------------------
@@ -1655,6 +1789,7 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="post",
         keep_worktrees=False,
     )
@@ -1856,6 +1991,7 @@ def test_process_pr_rerun_updates_same_sha_comment_in_place(tmp_path, monkeypatc
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2026,6 +2162,7 @@ def run_stacked_process_pr(
         dry_run=True,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2236,6 +2373,7 @@ def test_process_pr_rerun_after_verdict_acked_on_in_place_update(tmp_path, monke
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2357,6 +2495,7 @@ def test_process_pr_acks_rerun_as_a_threaded_reply(tmp_path, monkeypatch):
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2458,6 +2597,7 @@ def test_process_pr_timeout_posts_notice_and_moves_on(tmp_path, monkeypatch):
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2534,6 +2674,7 @@ def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
         dry_run=True,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="advance",
         keep_worktrees=False,
     )
@@ -2618,6 +2759,7 @@ def test_timeout_notice_targets_the_verdict_slot_under_replace(tmp_path, monkeyp
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="replace",
         keep_worktrees=False,
     )
