@@ -72,7 +72,7 @@ hc_act_float(GM_ADDR mixes, GM_ADDR hcBase, GM_ADDR post, GM_ADDR comb, GM_ADDR 
 
 所有段(pre/post/comb)拼在一条 `mixHc` 长度的向量里处理,用 64 位向量掩码区分段(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `maskPre`/`maskPost`/`maskComb`):`maskPre` = 低 K 位,`maskPost` = 接着 K 位,`maskComb` = 其后 K*K 位(head 模式置 0)。这也是限制 K ≤ 7 的原因(`1ULL << (K*K)` 在 K ≥ 8 时溢出,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `(1ULL << (hcMult*hcMult))` 注释与 `assert(hcMult >= 1 && hcMult <= 7)`)。
 
-UB 共享前缀(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `mixesUb0`/`calcUb`/`onesUb`/`offRamp` 的 UB 分配段):mixes 双缓冲、calc 计算区、postOut/combOut 双缓冲、combAlign(comb 的对齐副本,K 行每行 `hcMultAlign = ROUND_UP(K, 8)` 个元素,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `hcMultAlign`/`combAlign`)、baseUb、colBuf/scalarBuf/brcbBuf(Sinkhorn 归一化 scratch)、onesUb(常数 1.0,用 `Div` 实现 1/x)、scaleUb、offRamp(`Gather` 的字节偏移斜坡)。
+UB 共享前缀(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `mixesUb0`/`calcUb`/`onesUb`/`offRamp` 的 UB 分配段):mixes 双缓冲、calc 计算区、postOut/combOut 双缓冲、combAlign(comb 的对齐副本,K 行每行 `hcMultAlign = ROUND_UP(K, 8)` 个元素,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `hcMultAlign`/`combAlign`)、baseUb、colBuf/scalarBuf/brcbBuf(Sinkhorn 归一化 scratch;D1 组批后 `brcbBuf` 扩为 G=8 token 的广播窗口,`scalarBuf`/`colBuf` 的既有 256B 分配恰覆盖批化窗口 `G*hcMult ≤ 56`、`G*hcMultAlign = 64` 个 float)、onesUb(常数 1.0,用 `Div` 实现 1/x)、scaleUb、offRamp(`Gather` 的字节偏移斜坡)。
 
 尾部按 `preSum` 分配(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `if (preSum)` 尾部 UB 分支):
 
@@ -102,7 +102,7 @@ UB 共享前缀(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `mixesUb0`/`calcU
 
 ### Sinkhorn 归一化(comb)
 
-head 模式跳过整段。普通模式下(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `// for comb` 分支),在 `combAlign` 上依次调用三个 UB 辅助函数(形参为裸 `__ubuf__ float*`,各使用点经 `UbView` 绑定视图,position 保持编译期):
+head 模式跳过整段。普通模式两条路径:`fullGroups > 0` 的组(每 AIV 的连续 token 按 `HC_BATCH_GROUP = 8` 分组,`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `HC_BATCH_GROUP`/`fullGroups`)相位 1 逐 token 跑门控链、comb 段 Gather 进 `[G, K, hcMultAlign]` 的 `combBatch`(事件 `EVENT_ID2` 门控组间 GM 写回与下一组 Gathers 的 WAR),相位 2 在 `combBatch` 上以组实参(`tokens=HC_BATCH_GROUP`)调用与逐行路径相同的三个辅助函数 `hc_softmax_rows` → `hc_col_normalize` → `(hc_row_normalize, hc_col_normalize) × (sinkhornIters-1)`(每 repeat 计数按组放大,整组原地迭代)后把组内各行写回 GM(`csrc/kernels/hc_act.h` 的 `hc_act`,关键字 `HC_BATCH_GROUP`);head 模式与组尾不足一组的 token 在 `combAlign` 上依次调用三个 per-token UB 辅助函数(形参为裸 `__ubuf__ float*`,各使用点经 `UbView` 绑定视图,position 保持编译期):
 
 - `hc_softmax_rows`(`csrc/kernels/hc_act.h` 的 `hc_softmax_rows`):逐行 softmax——`WholeReduceMax` 取行最大(带 `ReduceOrder::ORDER_ONLY_VALUE`)、`Brcb` 广播、减 max(`Sub`)、`Exp`、`WholeReduceSum` 行求和、广播、`Div`、最后 `+eps`(`Adds`);两次 whole-reduce 保留自发射的 hcMult-lane 掩码窗口(与全窗链互斥),count 形态的 `Sub`/`Exp`/`Div`/`Adds` 在每次 reduce/Brcb 之后 `set_vector_mask(-1,-1)` pin 全窗,再以 Level-0 `isSetMask=false` 调用;
 - `hc_col_normalize`(`csrc/kernels/hc_act.h` 的 `hc_col_normalize`):列归一——helper 入口把 hcMult-lane 位掩码窗口 `set_vector_mask` pin 一次,其后跨行同列 `Add` 累加出 `colSum`、`Adds +eps` 作分母、`Div`(src1BlkStride=0/src1RepStride=0 广播分母)逐列除,全部 `isSetMask=false` 读该 pin 值;先执行一次;
@@ -116,9 +116,9 @@ MTE2(载入)/ V(计算)/ MTE3(写出)之间用事件对流水:`EVENT_ID0+curr` �
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`hc_act` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_act.h` 的 `hc_act`(关键字 `mixesUb0` 起的 UB 分配段)自偏移 0 顺序累进排布——门控共享前缀(15 个槽)之后按 `preSum` 分配两互不重叠的尾部,末尾 `assert(off <= UB_SIZE)` 防溢出。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 侧 196608B = 4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
+`hc_act` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_act.h` 的 `hc_act`(关键字 `mixesUb0` 起的 UB 分配段)自偏移 0 顺序累进排布——门控共享前缀(15 个槽,D1 组批后 `brcbBuf` 扩为 1024 B 批化窗口)之后按 `preSum` 分配两互不重叠的尾部,最末为组批 `combBatch`(仅非 head 模式),末尾 `assert(off <= UB_SIZE)` 防溢出。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 侧 196608B = 4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
 
-dtype 记法(模板实参 `Dtype`,仅影响 `preSum=1` 时 `xResid`/`yOut`):唯一实例化 `hc_act_float`(`csrc/kernels/hc_act_float.cpp`)内部固定 `Dtype = bfloat16_t`(2B),门控 mixes/hcScale/hcBase/post/comb/pre 恒为 FP32,故单占用列;两列对应 `preSum` 两条路径,同取一组配置使占用差异仅来自路径本身。典型模型配置取 DeepSeek-V4:hcMult K=4、hidden=4096(dim)、sinkhornIters=20(不影响 UB,Sinkhorn 全在 `combAlign` 上原地迭代)、残差/输出 BF16、门控 FP32;模型侧经 `csrc/model.cpp` 的 `XModel::ForwardHcPre` 由融合算子 `XliteOpHcPreFused` 间接消费(其 act 段逐行复刻 `hc_act` 的循环体、共用 `hc_act.h` 的 Sinkhorn 辅助函数),`XliteOpHcAct` 直连入口由 `_C` pybind 的单测与性能对拍调用。K=4 时门控段各槽取整后均为 256B:mixes/calc/combOut/base 按 `ROUND_UP(mixHc*4, 256)`(mixHc=24),pre/post 段各缓冲按 `ROUND_UP(K*4, 256)`,`combAlign` 按 `ROUND_UP(K*hcMultAlign*4, 256)`(`hcMultAlign = ROUND_UP(K, 8) = 8`)。
+dtype 记法(模板实参 `Dtype`,仅影响 `preSum=1` 时 `xResid`/`yOut`):唯一实例化 `hc_act_float`(`csrc/kernels/hc_act_float.cpp`)内部固定 `Dtype = bfloat16_t`(2B),门控 mixes/hcScale/hcBase/post/comb/pre 恒为 FP32,故单占用列;两列对应 `preSum` 两条路径,同取一组配置使占用差异仅来自路径本身。典型模型配置取 DeepSeek-V4:hcMult K=4、hidden=4096(dim)、sinkhornIters=20(迭代次数不影响 UB;D1 组路径的 Sinkhorn 全在 `combBatch` 上批化迭代,head/组尾仍在 `combAlign` 原地迭代)、残差/输出 BF16、门控 FP32;模型侧经 `csrc/model.cpp` 的 `XModel::ForwardHcPre` 由融合算子 `XliteOpHcPreFused` 间接消费(其 act 段与 `hc_act` 的 D1 组循环同构,共用 `hc_act.h` 的组参数化 Sinkhorn 助手(`tokens` 尾参)与逐行 Sinkhorn 助手,head/组尾保留逐行循环体),`XliteOpHcAct` 直连入口由 `_C` pybind 的单测与性能对拍调用。K=4 时门控段各槽取整后均为 256B:mixes/calc/combOut/base 按 `ROUND_UP(mixHc*4, 256)`(mixHc=24),pre/post 段各缓冲按 `ROUND_UP(K*4, 256)`,`combAlign` 按 `ROUND_UP(K*hcMultAlign*4, 256)`(`hcMultAlign = ROUND_UP(K, 8) = 8`)。
 
 **AIV UB(容量 192KB,每 block 一份)**
 
@@ -132,7 +132,7 @@ dtype 记法(模板实参 `Dtype`,仅影响 `preSum=1` 时 `xResid`/`yOut`):唯�
 | `baseUb` | 24 个 float 偏置 | float | 1 | 256 B | 256 | 256 |
 | `colBuf` | K 个 float 列和 scratch(列归一分母) | float | 1 | 256 B | 256 | 256 |
 | `scalarBuf` | K 个 float 行统计 scratch(ReduceSum/ReduceMax 行归约) | float | 1 | 256 B | 256 | 256 |
-| `brcbBuf` | K 个 float 的行广播展开(Brcb 广播) | float | 1 | 256 B | 256 | 256 |
+| `brcbBuf` | (G, K, hcMultAlign) = (8, 4, 8) 的行广播展开(Brcb 广播;D1 组化窗口,per-token 窗口为其前缀) | float | 1 | 1024 B(非 head;head 仍 256 B) | 1024 | 1024 |
 | `onesUb` | 1.0 常数(Div 实现 1/x) | float | 1 | 256 B | 256 | 256 |
 | `scaleUb` | 3 个 float 缩放 | float | 1 | 256 B | 256 | 256 |
 | `offRamp` | K 个 uint32(Gather 字节偏移斜坡) | uint32 | 1 | 256 B | 256 | 256 |
@@ -141,19 +141,20 @@ dtype 记法(模板实参 `Dtype`,仅影响 `preSum=1` 时 `xResid`/`yOut`):唯�
 | `xFp32` | `(hidden,)` 单行残差 fp32(逐 h 原地复用) | float | 1 | `ROUND_UP(hidden*4,256)` = 16384 B | 16384 | — |
 | `yCalc` | 融合:`(hidden,)` 累加器;拆分:pre 的 Gather 暂存 | float | 1 | 融合 `ROUND_UP(hidden*4,256)` = 16384 B;拆分 256 B | 16384 | 256 |
 | `preOut0/1` | K 个 float(pre 写出缓冲) | float | 2(事件 EVENT_ID6/7,写出族) | `ROUND_UP(K*4,256)` = 256 B | — | 512 |
-| **合计** | | | | | **118528** | **4608** |
+| `combBatch` | (G, K, hcMultAlign) = (8, 4, 8) 组批 Sinkhorn 暂存(D1 组循环:Gathers 逐 token 落入、助手以 `tokens=HC_BATCH_GROUP` 实参整组原地迭代) | float | 1(事件 EVENT_ID2 管组间 GM 写回) | `ROUND_UP(G*K*hcMultAlign*4,256)` = 1024 B(非 head) | 1024 | 1024 |
+| **合计** | | | | | **120320** | **6400** |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
 
 | 存储级 | 硬件容量 | 融合 preSum=1 占用 | 占比 | 拆分 preSum=0 占用 | 占比 |
 |---|---|---|---|---|---|
-| UB(每 AIV block) | 192 KB | 118528 B | 60.3% | 4608 B | 2.3% |
+| UB(每 AIV block) | 192 KB | 120320 B | 61.2% | 6400 B | 3.3% |
 
 要点:
 
-- 融合路径(`hc_act` op)UB 占 60.3%(余量 78080 B),大头是 `inDtype0/1` 的 `[K, hidden]` 残差 bf16 双缓冲(合计 65536 B)与 `outDtype0/1`/`xFp32`/`yCalc` 三个 hidden 级槽(合计 49152 B)——残差以 bf16 整块双缓冲驻留,fp32 只驻留单行 hidden(`xFp32` 逐 h 转换原地复用;整块 `[K, hidden]` fp32 副本会把大 hidden 配置顶穿自管 UB 预算,如 K=4、hidden=5120 即 hcDim 20480),K=4、BF16 下总占用 ≈ `28*hidden + 3840`(B),`assert(off <= UB_SIZE)` 把 hidden 卡在约 6884 以内(hidden=4096 有余量);
-- 拆分路径(`hc_split_sinkhorn` op)仅占 2.3%(4608 B)——pre sum 的整块残差槽不在此路径分配,门控段 15 个 256B 小槽合计仅 3840 B,几乎不构成约束;
-- head 模式(`hc_head`)走 `preSum=1` 布局,占用同 118528 B:门控段槽位照常分配、仅使用被 `headOnly` 裁剪(comb 段不算),收尾 wait 裁剪不影响占用;
+- 融合路径(`hc_act` op)UB 占 61.2%(余量 76288 B),大头是 `inDtype0/1` 的 `[K, hidden]` 残差 bf16 双缓冲(合计 65536 B)与 `outDtype0/1`/`xFp32`/`yCalc` 三个 hidden 级槽(合计 49152 B)——残差以 bf16 整块双缓冲驻留,fp32 只驻留单行 hidden(`xFp32` 逐 h 转换原地复用;整块 `[K, hidden]` fp32 副本会把大 hidden 配置顶穿自管 UB 预算,如 K=4、hidden=5120 即 hcDim 20480),K=4、BF16 下总占用 ≈ `28*hidden + 5632`(B;固定项含 D1 组批的 `combBatch` 1024 B 与 `brcbBuf` 扩容 +768 B),`assert(off <= UB_SIZE)` 把 hidden 卡在约 6820 以内(hidden=4096 有余量);
+- 拆分路径(`hc_split_sinkhorn` op)仅占 3.3%(6400 B)——pre sum 的整块残差槽不在此路径分配,门控段 14 个 256B 小槽 + `brcbBuf`/`combBatch` 各 1024 B(D1 组批)合计 5632 B,几乎不构成约束;
+- head 模式(`hc_head`)走 `preSum=1` 布局,占用 118528 B(与 D1 组批前完全相同:D1 组批的 `brcbBuf` 扩容与 `combBatch` 仅非 head 分配,而 `combOut0/1` 与 `combAlign` 为无条件分配):门控段槽位照常分配、仅使用被 `headOnly` 裁剪(comb 段不算),收尾 wait 裁剪不影响占用;
 - 容量来源是 kernel 内的 `assert(off <= UB_SIZE)`(`csrc/kernels/hc_act.h` 的 `hc_act`);`hcMult` 另受 `assert(hcMult >= 1 && hcMult <= 7)` 约束(K≥8 时 `1ULL << (hcMult*hcMult)` 位掩码溢出),host 侧对 hidden 无校验,靠模型配置(hidden=4096)保证。
 
 ## dav_c310(A5)Reg-base VF 计算路径(issue #47 T4)

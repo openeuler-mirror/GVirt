@@ -391,8 +391,12 @@ def test_hc_pre_fused_ext_merge(runtime_large, b, s, hidden):
 @pytest.mark.parametrize("hc_mult", [1, 2, 7], ids=["k1", "k2", "k7"])
 def test_hc_pre_fused_hc_mult(runtime_large, hc_mult):
     """hc_mult sweep: 1 (1x1 comb corner), 2, and 7 (mix_hc=63 against the n0 floor of
-    64 -- the tightest fit the n0 >= mixHc host guard allows). merge_mode=1."""
-    run_case(runtime_large, 2, 4, 256, hc_mult=hc_mult)
+    64 -- the tightest fit the n0 >= mixHc host guard allows). merge_mode=1. On the
+    24-cube/48-AIV grid n=520 gives 47/48 AIVs one full HC_BATCH_GROUP group plus a
+    3-token tail (the last AIV only tail tokens), so the D1 group-batched Sinkhorn
+    derivations (combRepBatch, the G=8 reduce windows, the col-normalize srcGap=K-1)
+    are exercised for every hc_mult, not just 4."""
+    run_case(runtime_large, 2, 260, 256, hc_mult=hc_mult)
 
 
 def test_hc_pre_fused_ext_merge_scratch_pre(runtime_large):
