@@ -491,6 +491,17 @@ public:
             Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+            // The Brcb spread feeds only the Level-0 form below; the VF reads
+            // delta straight from the fp32 row. The trailing PipeBarrier drains
+            // the VF stores before MatVec reads the state (asc_vf_call program
+            // order is not a V-pipe RAW fence).
+            for (uint32_t col = 0; col < kDim; col += 64) {
+                asc_vf_call<OuterProductAccVF<float>>(stateF + col, delta, kF + col,
+                                                      MIN(64u, kDim - col), kDim, 64);
+                PipeBarrier<PIPE_V>();
+            }
+#else
             // Each delta scalar becomes one 32B block, reused across K blocks;
             // the u32 LocalTensor views bind the same fp32 addresses.
             Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
@@ -511,6 +522,7 @@ public:
                                        (uint8_t)rowStride));
                 PipeBarrier<PIPE_V>();
             }
+#endif
             MatVec(qUb, outUb[row]);
             StoreState(offset);
         }
@@ -591,6 +603,15 @@ public:
                 Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+                // Same VF swap as decode; the trailing PipeBarrier covers the
+                // next MatVec state read.
+                for (uint32_t col = 0; col < kDim; col += 64) {
+                    asc_vf_call<OuterProductAccVF<float>>(stateF + col, delta, kF + col,
+                                                          MIN(64u, kDim - col), kDim, 64);
+                    PipeBarrier<PIPE_V>();
+                }
+#else
                 Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
                 uint32_t rowStride = kDim / 8;
@@ -605,6 +626,7 @@ public:
                                            (uint8_t)rowStride));
                     PipeBarrier<PIPE_V>();
                 }
+#endif
                 MatVec(qUb, outUb);
                 StoreVector(GmView(outGm + vo), outUb, 64);
                 uint64_t rowBase = (uint64_t)b * tableRowStride;

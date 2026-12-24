@@ -477,6 +477,38 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
     SetVectorMask<uint8_t>(0, mask);
 }
 
+#if __NPU_ARCH__ == 3510
+// Rank-1 state update state[r][c] += delta[r] * k[c] over one 64-row x one
+// 64-column chunk, register-resident: separate Mul/Add matches the Level-0
+// op order bit-for-bit; plain pointers (no CreateAddrReg -- the vag drops
+// the loop index on 3510) and a per-row fresh count for UpdateMask.
+template <typename T>
+__simd_vf__ inline void OuterProductAccVF(__ubuf__ T *stateAddr, __ubuf__ T *deltaAddr,
+                                          __ubuf__ T *kAddr, uint32_t count, uint32_t rowElems,
+                                          uint16_t rows)
+{
+    AscendC::Reg::RegTensor<T> kReg;
+    AscendC::Reg::RegTensor<T> dReg;
+    AscendC::Reg::RegTensor<T> sReg;
+    AscendC::Reg::RegTensor<T> prodReg;
+    AscendC::Reg::MaskReg mask;
+    __ubuf__ T *stateRow = stateAddr;
+    __ubuf__ T *deltaRow = deltaAddr;
+    for (uint16_t r = 0; r < rows; ++r) {
+        uint32_t remain = count;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_BRC_B32>(dReg, deltaRow);
+        AscendC::Reg::LoadAlign(kReg, kAddr);
+        AscendC::Reg::LoadAlign(sReg, stateRow);
+        AscendC::Reg::Mul(prodReg, dReg, kReg, mask);
+        AscendC::Reg::Add(sReg, sReg, prodReg, mask);
+        AscendC::Reg::StoreAlign(stateRow, sReg, mask);
+        stateRow += rowElems;
+        deltaRow += 1;
+    }
+}
+#endif
+
 // Tree-reduction helpers exist in two signatures per entry point: raw __ubuf__
 // pointer overloads (build entry views per call) and LocalTensor overloads (take
 // caller-held views; the softmax hot loops call these — see the LocalTensor-family
