@@ -31,7 +31,7 @@ docker run --rm \
     -e ASCEND_SLURM_ALLOCATED_NPUS="$ASCEND_SLURM_ALLOCATED_NPUS" \
     -e QUOTED_ARGS="$QUOTED_ARGS" \
     -m "$MEM" \
-    -v /mnt/sdb/ipr:/mnt/sdb/ipr \
+    -v "$REPO":"$REPO" \
     "$IMAGE" bash -c "
 set -euo pipefail
 cd \"$REPO\"
