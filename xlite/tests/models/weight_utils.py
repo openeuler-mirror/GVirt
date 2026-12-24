@@ -160,6 +160,19 @@ def int4_matmul_skip_reason() -> str | None:
     return None
 
 
+def fp8_matmul_skip_reason() -> str | None:
+    """Why the fp8 e4m3 matmul kernel cannot run here, or None.
+    fp8 Mmad is dav_3510-only (issue #47 T5): the TU + host FP8 dispatch compile out on non-950 builds (XLITE_DISABLE_FP8_MATMUL), so FP8 requests fail fast; None keeps an unidentified SoC's real result visible."""
+    soc = npu_soc_name()
+    if soc is not None and not soc.startswith("Ascend950"):
+        return (
+            f"SoC {soc}: fp8 e4m3 Mmad is a dav_3510-only dtype combo (issue #47 T5), so the "
+            "fp8 matmul kernel and its host dispatch are compiled out "
+            "(XLITE_DISABLE_FP8_MATMUL) and FP8 requests fail fast with 'not supported'"
+        )
+    return None
+
+
 def require_nz_format(tensor, context):
     """Verify the tag right after an NZ cast; report the skip loudly otherwise.
 

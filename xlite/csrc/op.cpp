@@ -939,6 +939,13 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         launchKernel = aclrtlaunch_matmul_float;
     } else if (EachXDtype(INT8, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int8_t;
+#ifndef XLITE_DISABLE_FP8_MATMUL
+        // fp8: no transposed-B load and no deqScale wiring on dav_3510 yet (Phase B); bias
+        // (MatDtype=float) must be FP32 or absent, else the kernel reads n*4B off an n*2B buffer.
+    } else if (EachXDtype(FP8_E4M3, in, weight) && out.dtype == FP16 && !transpose &&
+               deqScale.ptr == nullptr && (bias.ptr == nullptr || bias.dtype == FP32)) {
+        launchKernel = aclrtlaunch_matmul_fp8_e4m3fn_t;
+#endif
 #ifndef XLITE_DISABLE_INT4_MATMUL
         // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
         // the aclrtlaunch symbol does not exist. Leave the branch out; INT4 requests hit the
@@ -968,6 +975,10 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         mmName = "matmul_float";
     } else if (launchKernel == aclrtlaunch_matmul_int8_t) {
         mmName = "matmul_int8_t";
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    } else if (launchKernel == aclrtlaunch_matmul_fp8_e4m3fn_t) {
+        mmName = "matmul_fp8_e4m3fn_t";
+#endif
     }
     const msprofshape::TensorDesc mmInputs[] = {{inPtr, inDtype, in.shape},
                                                 {weight.ptr, weight.dtype, weight.shape}};
