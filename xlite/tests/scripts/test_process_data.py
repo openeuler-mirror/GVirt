@@ -32,9 +32,9 @@ Output token throughput (tok/s): 100.00
 """
 
 
-def write_log(folder: Path, name: str) -> None:
+def write_log(folder: Path, name: str, text: str = LOG) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / name).write_text(LOG, encoding="utf-8")
+    (folder / name).write_text(text, encoding="utf-8")
 
 
 def run_compare(base, folders, report_name="report.log"):
@@ -73,7 +73,24 @@ def main() -> None:
         assert "未找到三个文件夹共有的log文件" in result.stdout, result.stdout
         assert not (base / "none.log").exists()
 
-    print("PASS: process_data.py only compares logs common to all three folders")
+        # Same log filename exists in all three folders, but one side can miss a
+        # single metric line. Missing values must render as N/A, not crash on None
+        # formatting.
+        partial_base = LOG.replace("P99 TPOT (ms): 40.00\n", "")
+        partial_full = LOG.replace("Request throughput (req/s): 5.00\n", "")
+        partial_decode = LOG.replace("P99 TTFT (ms): 20.00\n", "")
+        pa, pb, pc = base / "partial-a", base / "partial-b", base / "partial-c"
+        write_log(pa, "concurrency5.log", partial_base)
+        write_log(pb, "concurrency5.log", partial_full)
+        write_log(pc, "concurrency5.log", partial_decode)
+        result = run_compare(base, [pa, pb, pc], "partial.log")
+        assert result.returncode == 0, result.stderr
+        report = (base / "partial.log").read_text(encoding="utf-8")
+        assert "| 5 | baseline-aclgraph | 10.00 | 20.00 | 30.00 | N/A | 5.00 | 100.00 |" in report, report
+        assert "| 5 | xlite-full | 10.00 | 20.00 | 30.00 | 40.00 | N/A | 100.00 |" in report, report
+        assert "| 5 | xlite-decode-only | 10.00 | N/A | 30.00 | 40.00 | 5.00 | 100.00 |" in report, report
+
+    print("PASS: process_data.py compares common logs and renders missing metric lines as N/A")
 
 
 if __name__ == "__main__":
