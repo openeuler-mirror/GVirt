@@ -326,7 +326,15 @@ public:
     bool disableSwizzleTable = false;
     bool enableMoEAllToAll = false;
     bool disableMoeQuantHoist = false;
-    bool disableMoeSwiGLUFusion = false;
+    // MoE routed-expert SwiGLU fusion defaults OFF: the dtype-only gate (w8a8
+    // + bf16 hidden) and the groupmatmul-dequant exclusion (m >= 4096) leave
+    // small-m decode steps on the fused chain with no shape-based avoidance.
+    // The 26.12.22 daily regressed 512/512 decode-only TPOT/thr ~5-7% vs rc7
+    // (910B4 GLM-5.2-w8a8) right after the fusion landed, while on-box A/B on
+    // the same build with the fusion disabled sat back at the rc7 water level.
+    // Opt back in via XLITE_ENABLE_MOE_SWIGLU_FUSION until the fusion is
+    // shape-gated for decode.
+    bool disableMoeSwiGLUFusion = true;
     double activeTokensRatioPerEp = 1.0f;
 
     // cross-layer buffer

@@ -2019,8 +2019,7 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
         StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]);
     // Route, in priority order: dense-gather → non-flash → flash.
     const uint32_t scoreRowWidth = swaSegWidth + kvsize;
-    const bool useFlash =
-        (ratio != 0 && scoreRowWidth > SoftmaxPingPongLenCap(rt.hw.ubSize));
+    const bool useFlash = (ratio != 0 && scoreRowWidth > SoftmaxPingPongLenCap(rt.hw.ubSize));
     // Dense-gather: gather the compress top-k into a contiguous cache, then run
     // the dense CXA branch (no block table, no top-k mask, clamped to
     // indexTopK). Needs an indexer selection (long seq), decode/MTP-shaped

@@ -242,8 +242,9 @@ void XRuntime::ParseRuntimeEnv(void)
         isEnvironmentVariableTrue(std::getenv("XLITE_DISABLE_MOE_QUANT_HOIST"))) {
         disableMoeQuantHoist = true;
     }
+    // Opt-in switch (default off); see the runtime.h field for rationale.
     disableMoeSwiGLUFusion =
-        isEnvironmentVariableTrue(std::getenv("XLITE_DISABLE_MOE_SWIGLU_FUSION"));
+        !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_MOE_SWIGLU_FUSION"));
 }
 
 XRuntime::~XRuntime(void)
