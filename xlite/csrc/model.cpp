@@ -4473,13 +4473,15 @@ size_t XModel::DummyRun(int dbg)
         uint64_t tokenBudget;       // 0 -> _c.maxBatchedTokens
         uint32_t minFirstQueryLen;  // 0 -> none (sfaC8 long-query uses THRESHOLD+1)
         const char *tag;
+        uint64_t totalLen = 0;  // 0 -> _c.maxSeqLen; set by the non-flash boundary probe
     };
 
     // maxUsedSize is monotonic, so aggregation is one final read. indices takes the
     // post-clamp batch: XliteOpEmbed dummy-gates before any shape read.
     auto runProbe = [&](const DummyProbeSpec &p) {
+        const uint64_t totalLen = p.totalLen > 0 ? p.totalLen : _c.maxSeqLen;
         uint32_t cachedLen =
-            _c.maxSeqLen > p.queryLen ? static_cast<uint32_t>(_c.maxSeqLen - p.queryLen) : 0;
+            totalLen > p.queryLen ? static_cast<uint32_t>(totalLen - p.queryLen) : 0;
         auto attnMeta =
             buildV2AttnMeta(p.batchSize, p.queryLen, cachedLen, p.tokenBudget, p.minFirstQueryLen);
         uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
@@ -4518,6 +4520,24 @@ size_t XModel::DummyRun(int dbg)
               << ToSizeStr(rt.maxUsedSize()) << std::endl;
         }
     };
+
+    // CXA non-flash score-row geometry, shared by the boundary probe and the
+    // analytic floor: rows past MAX_SOFTMAX_PINGPONG_LEN go Flash, so the widest
+    // non-flash workspace sits at a mid-range total length the T=maxSeqLen
+    // probes (flash on ratio=1) never allocate.
+    const uint32_t kvAlign = 4 * CXA_SVCK0;
+    const uint32_t swaSegWidth = _c.windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
+    uint32_t minRatio = 0;
+    for (uint32_t r : _c.compressRatios) {
+        if (r > 0 && (minRatio == 0 || r < minRatio)) {
+            minRatio = r;
+        }
+    }
+    // Widest kvsize the flash bound admits; 0 when non-flash is unreachable.
+    uint32_t kvNonFlashBound = 0;
+    if (_c.attnType == XMODEL_ATTN_CXA && minRatio > 0 && swaSegWidth < MAX_SOFTMAX_PINGPONG_LEN) {
+        kvNonFlashBound = ROUND_DOWN(MAX_SOFTMAX_PINGPONG_LEN - swaSegWidth, kvAlign);
+    }
 
     // Declarative worst-case enumeration: every forward branch owns a tagged row.
     // Order-independent (monotonic high-water), so guards preserve the probe SET.
@@ -4622,10 +4642,37 @@ size_t XModel::DummyRun(int dbg)
         specs.push_back({static_cast<uint32_t>(_c.maxBatch), 1, 0, 0, "dsacp:head-tp"});
     }
 
+    // -- CXA non-flash boundary: probe the largest total length whose kvsize
+    //    still fits the bound (maxSeqLen itself routes flash there).
+    if (kvNonFlashBound >= kvAlign) {
+        const uint32_t kvAtMax = ROUND_UP(_c.maxSeqLen / minRatio, kvAlign);
+        if (kvAtMax > kvNonFlashBound) {
+            // the guard implies minRatio*B < maxSeqLen, so this total always fits
+            const uint64_t totalLen = static_cast<uint64_t>(minRatio) * kvNonFlashBound;
+            const uint32_t queryLen =
+                static_cast<uint32_t>(std::min<uint64_t>(_c.maxBatchedTokens, totalLen));
+            if (queryLen > 0) {
+                specs.push_back({1u, queryLen, 0, 0, "prefill:nonflash-boundary", totalLen});
+            }
+        }
+    }
+
     for (const DummyProbeSpec &p : specs) {
         runProbe(p);
     }
-    return rt.maxUsedSize();
+
+    // Analytic floor: the pool must admit the worst score tensor even if no probe
+    // lands on its branch; rows cap at the bound, so the worst case is closed-form
+    // (aicNum is the dummy runtime's, same as the probes).
+    size_t peak = rt.maxUsedSize();
+    if (kvNonFlashBound >= kvAlign) {
+        const uint32_t kvAtMax = ROUND_UP(_c.maxSeqLen / minRatio, kvAlign);
+        const uint32_t kvWidest = std::min(kvNonFlashBound, kvAtMax);
+        const size_t floorBytes = static_cast<size_t>(rt.aicNum) * XLITE_MAX_M0 * 2 *
+                                  (swaSegWidth + kvWidest) * (XDtypeBit(embed.dtype) / 8);
+        peak = std::max(peak, floorBytes);
+    }
+    return peak;
 }
 
 size_t XModel::GetTensorPoolSize(int dbg)
