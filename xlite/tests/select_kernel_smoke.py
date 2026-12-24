@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from kernel_smoke_list import SmokeListError, write_smoke_cases
 from kernel_smoke_manifest import KIND, SCHEMA_VERSION, SmokeManifestError, write_manifest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -459,8 +460,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--baseline-only", action="store_true", help="select dtype/function baselines without coverage data"
     )
-    parser.add_argument("--output", type=Path, default=REPO / "tests" / "kernel_smoke_cases.json")
-    parser.add_argument("--force", action="store_true", help="replace the output manifest")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=REPO / "tests" / "kernel_smoke_cases.txt",
+        help="output node-ID list (default: tests/kernel_smoke_cases.txt)",
+    )
+    parser.add_argument("--report-output", type=Path, help="optional JSON selection and coverage report")
+    parser.add_argument("--force", action="store_true", help="replace the output files")
     parser.add_argument("--python", default=sys.executable, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -499,22 +506,26 @@ def main(argv: list[str] | None = None) -> int:
     if coverage is not None and not document["coverage_equivalent"]:
         missing = len(document["coverage"]["uncovered_lines"])
         raise SelectionError(f"internal selection error: {missing} full-suite lines remain uncovered")
-    write_manifest(args.output, document, force=args.force)
+    write_smoke_cases(args.output, (entry["nodeid"] for entry in document["selected"]), force=args.force)
+    if args.report_output:
+        write_manifest(args.report_output, document, force=args.force)
     report = document["coverage"]
     print(f"Selected {report['selected_tests']} of {report['full_tests']} kernel tests: {args.output.resolve()}")
+    if args.report_output:
+        print(f"Selection report: {args.report_output.resolve()}")
     if document["coverage_equivalent"]:
         print(
             f"Retained all {report['full_covered_lines']} lines covered by the full suite "
             f"({report['full_covered_lines']} positive-line target)."
         )
     else:
-        print("WARNING: baseline-only manifest; coverage equivalence has not been established.", file=sys.stderr)
+        print("WARNING: baseline-only smoke list; coverage equivalence has not been established.", file=sys.stderr)
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (SelectionError, SmokeManifestError, OSError, subprocess.TimeoutExpired) as error:
+    except (SelectionError, SmokeListError, SmokeManifestError, OSError, subprocess.TimeoutExpired) as error:
         print(f"error: {error}", file=sys.stderr)
         raise SystemExit(2) from None

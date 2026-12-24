@@ -22,6 +22,7 @@ sys.path.insert(0, str(TESTS))
 SELECT = runpy.run_path(str(TESTS / "select_kernel_smoke.py"))
 GROUP = runpy.run_path(str(TESTS / "select_kernel_smoke_groups.py"))
 MANIFEST = runpy.run_path(str(TESTS / "kernel_smoke_manifest.py"))
+SMOKE_LIST = runpy.run_path(str(TESTS / "kernel_smoke_list.py"))
 SMOKE_SCRIPT = TESTS / "kernel_smoke.py"
 FP16 = [["dtype", ["torch.float16"]]]
 BF16 = [["dtype", ["torch.bfloat16"]]]
@@ -367,7 +368,7 @@ def test_collection_and_coverage_must_match() -> None:
             SELECT["make_candidates"](collection, {f"{definition}[a]": {"lines": set(), "elapsed_seconds": 0.0}})
 
 
-def test_selector_cli_generates_verified_manifest_from_complete_run() -> None:
+def test_selector_cli_generates_smoke_list_and_optional_report() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         definition = "tests/kernels/test_demo.py::test_op"
@@ -403,7 +404,8 @@ def test_selector_cli_generates_verified_manifest_from_complete_run() -> None:
             json.dumps({"conversion_git": {"revision": "deadbeef", "kernels_dirty": False}}),
             encoding="utf-8",
         )
-        output = base / "smoke.json"
+        output = base / "smoke.txt"
+        report_output = base / "smoke-report.json"
         result = subprocess.run(
             [
                 sys.executable,
@@ -414,6 +416,8 @@ def test_selector_cli_generates_verified_manifest_from_complete_run() -> None:
                 str(collection_path),
                 "--output",
                 str(output),
+                "--report-output",
+                str(report_output),
             ],
             cwd=REPO,
             check=False,
@@ -421,7 +425,8 @@ def test_selector_cli_generates_verified_manifest_from_complete_run() -> None:
             text=True,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        document = MANIFEST["load_manifest"](output)
+        assert SMOKE_LIST["load_smoke_cases"](output) == names
+        document = MANIFEST["load_manifest"](report_output)
         assert document["coverage_equivalent"]
         assert document["source_revision"] == "deadbeef"
         assert document["coverage"]["source_kernels_dirty"] is False
@@ -431,7 +436,7 @@ def test_selector_cli_generates_verified_manifest_from_complete_run() -> None:
 
 
 @pytest.mark.parametrize("workers", [0, 2])
-def test_smoke_runner_selects_manifest_and_new_marked_cases(workers: int) -> None:
+def test_smoke_runner_runs_exact_nodeid_list(workers: int) -> None:
     if workers and importlib.util.find_spec("xdist") is None:
         pytest.skip("pytest-xdist is not installed")
     with tempfile.TemporaryDirectory() as tmp:
@@ -442,34 +447,24 @@ def test_smoke_runner_selects_manifest_and_new_marked_cases(workers: int) -> Non
             "@pytest.mark.parametrize('value', [1, 2])\n"
             "def test_param(value):\n"
             "    pass\n"
-            "@pytest.mark.smoke\n"
-            "def test_new_corner():\n"
+            "def test_explicit():\n"
             "    pass\n"
             "def test_other():\n"
             "    pass\n",
             encoding="utf-8",
         )
         selected = "test_cases.py::test_param[1]"
-        manifest_path = base / "smoke.json"
-        MANIFEST["write_manifest"](
-            manifest_path,
-            {
-                "schema_version": 1,
-                "kind": "xlite-kernel-smoke-selection",
-                "coverage_equivalent": False,
-                "selected": [{"nodeid": selected, "reasons": ["dtype-baseline"]}],
-            },
-        )
+        explicit = "test_cases.py::test_explicit"
+        cases_path = base / "smoke.txt"
+        SMOKE_LIST["write_smoke_cases"](cases_path, [selected, explicit])
         env = os.environ.copy()
         env["PYTEST_ADDOPTS"] = ""
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         command = [
             sys.executable,
             str(SMOKE_SCRIPT),
-            "--manifest",
-            str(manifest_path),
-            "--test-path",
-            test_file.name,
+            "--cases",
+            str(cases_path),
             *(["-p", "xdist.plugin", "-n", str(workers)] if workers else []),
             "--collect-only",
             "--strict-markers",
@@ -478,25 +473,30 @@ def test_smoke_runner_selects_manifest_and_new_marked_cases(workers: int) -> Non
         result = subprocess.run(command, cwd=base, env=env, check=False, capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr
         assert selected in result.stdout
-        assert "test_cases.py::test_new_corner" in result.stdout
+        assert explicit in result.stdout
         assert "test_cases.py::test_param[2]" not in result.stdout
         assert "test_cases.py::test_other" not in result.stdout
 
-        document = json.loads(manifest_path.read_text(encoding="utf-8"))
-        document["selected"].append({"nodeid": "test_cases.py::test_missing", "reasons": ["unique-coverage"]})
-        manifest_path.write_text(json.dumps(document), encoding="utf-8")
+        with cases_path.open("a", encoding="utf-8") as stream:
+            stream.write("test_cases.py::test_missing\n")
         result = subprocess.run(command, cwd=base, env=env, check=False, capture_output=True, text=True)
         assert result.returncode != 0
-        assert "smoke manifest is stale" in result.stdout + result.stderr
         assert "test_cases.py::test_missing" in result.stdout + result.stderr
 
 
-def test_checked_in_default_manifest_is_valid() -> None:
-    document = MANIFEST["load_manifest"](TESTS / "kernel_smoke_cases.json")
-    assert document["selected"]
-    assert document["coverage"]["selected_tests"] == len(document["selected"])
-    assert document["coverage"]["full_tests"] >= len(document["selected"])
-    assert all(entry["nodeid"].startswith("tests/kernels/test_") for entry in document["selected"])
+def test_checked_in_smoke_list_is_valid() -> None:
+    nodeids = SMOKE_LIST["load_smoke_cases"](TESTS / "kernel_smoke_cases.txt")
+    assert nodeids
+    assert all(nodeid.startswith("tests/kernels/test_") for nodeid in nodeids)
+
+
+def test_smoke_list_rejects_duplicate_nodeids() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "smoke.txt"
+        nodeid = "tests/kernels/test_a.py::test_a"
+        path.write_text(f"{nodeid}\n{nodeid}\n", encoding="utf-8")
+        with pytest.raises(SMOKE_LIST["SmokeListError"], match="duplicate smoke test"):
+            SMOKE_LIST["load_smoke_cases"](path)
 
 
 def test_manifest_rejects_duplicate_nodeids() -> None:

@@ -19,6 +19,7 @@ from unittest import mock
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO / "tests"))
 SCRIPT = REPO / "tests" / "kernel_coverage.py"
 RUN = runpy.run_path(str(SCRIPT))
 ADD_FILE = "tests/kernels/test_add.py"
@@ -379,6 +380,21 @@ def test_direct_cli_and_default_run_directory() -> None:
     assert datetime.strptime(timestamp, "%Y%m%d-%H%M%S")
     assert pid == str(os.getpid())
     assert not run_dir.exists()
+
+
+def test_nodeid_file_accepts_json_and_smoke_list() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        json_path = base / "candidate.json"
+        json_path.write_text(json.dumps(ADD_NODES), encoding="utf-8")
+        assert RUN["read_nodeid_file"](json_path) == ADD_NODES
+
+        text_path = base / "smoke.txt"
+        text_path.write_text(f"# editable selection\n\n{ADD_NODES[0]}\n{ADD_NODES[1]}\n", encoding="utf-8")
+        assert RUN["read_nodeid_file"](text_path) == ADD_NODES[:2]
+        text_path.write_text(f"{ADD_NODES[0]}\n{ADD_NODES[0]}\n", encoding="utf-8")
+        with pytest.raises(RUN["CoverageError"], match="duplicate smoke test"):
+            RUN["read_nodeid_file"](text_path)
 
 
 def test_unsupported_pytest_args_are_rejected() -> None:

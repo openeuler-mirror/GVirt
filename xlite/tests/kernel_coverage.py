@@ -29,6 +29,7 @@ from itertools import count
 from pathlib import Path
 
 import pytest
+from kernel_smoke_list import SmokeListError, load_smoke_cases
 
 
 class CoverageError(RuntimeError):
@@ -1162,11 +1163,31 @@ def convert_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def read_nodeid_file(path: Path) -> list[str]:
+    if path.suffix != ".json":
+        try:
+            return load_smoke_cases(path)
+        except SmokeListError as exc:
+            raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
+    try:
+        nodeids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
+    if (
+        not isinstance(nodeids, list)
+        or not nodeids
+        or any(not isinstance(nodeid, str) or not nodeid for nodeid in nodeids)
+        or len(set(nodeids)) != len(nodeids)
+    ):
+        raise CoverageError("candidate node ID file must be a nonempty list of unique strings")
+    return nodeids
+
+
 def parse_run_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     PytestSelection.add_arguments(parser)
     parser.add_argument("--run-dir", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--nodeid-file", type=Path, help="JSON list of candidate pytest node IDs")
+    parser.add_argument("--nodeid-file", type=Path, help="JSON list or newline-delimited pytest node IDs")
     parser.add_argument("--manifest", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--python", help=argparse.SUPPRESS)
     parser.add_argument("--devices", help=argparse.SUPPRESS)
@@ -1193,18 +1214,7 @@ def parse_run_args(argv: Sequence[str]) -> argparse.Namespace:
 def run_main(argv: Sequence[str] | None = None) -> int:
     args = parse_run_args(sys.argv[1:] if argv is None else argv)
     if args.nodeid_file:
-        try:
-            nodeids = json.loads(args.nodeid_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
-        if (
-            not isinstance(nodeids, list)
-            or not nodeids
-            or any(not isinstance(nodeid, str) or not nodeid for nodeid in nodeids)
-            or len(set(nodeids)) != len(nodeids)
-        ):
-            raise CoverageError("candidate node ID file must be a nonempty list of unique strings")
-        args.pytest_args.extend(nodeids)
+        args.pytest_args.extend(read_nodeid_file(args.nodeid_file))
     run_dir = (args.run_dir or default_run_dir()).resolve()
     if run_dir.exists():
         raise CoverageError(f"output directory already exists: {run_dir}")
