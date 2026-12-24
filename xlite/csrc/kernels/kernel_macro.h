@@ -505,6 +505,76 @@ __simd_vf__ inline void OuterProductAccVF(__ubuf__ T *stateAddr, __ubuf__ T *del
         deltaRow += 1;
     }
 }
+
+// Row dot products dst[r] = sum_c state[r][c] * vec[c] over one 64-row x kDim
+// tile (dav_c310 only): the Level-0 chain is the broadcast Mul (src1 repeat
+// stride 0) + half-fold Add + WholeReduceSum, which round-trips the product
+// tile through UB between every op. Per row the products stay
+// register-resident and the row sum comes from the same vcadd tree the
+// memory WholeReduceSum lowers to on 3510 (LoadAlign + Reg::Reduce +
+// StoreUnAlign), so the reduction order is identical. Separate Mul/Add keeps
+// the Level-0 op order, so active lanes match it bit-for-bit. FOLD mirrors
+// the kDim == 128 fold-into-upper-half: the register Add folds the two
+// 64-column chunks before the single tree, exactly the membase op order.
+// !FOLD && TAIL mirrors the double WholeReduceSum + repeat=1 Add path for
+// other kDim: each chunk reduces to a scalar and the scalars are added
+// (vcadd leaves each row sum in lane 0; the one-lane Add window matches the
+// per-row scalar add). !FOLD && !TAIL is the single-chunk kDim <= 64 path.
+// The vec row is re-read per row, the register equivalent of the Level-0
+// Rep0 broadcast re-read of the same UB window. Per-row fresh counts feed
+// UpdateMask's POST_UPDATE state; plain pointers instead of CreateAddrReg
+// because the vag drops the loop index on 3510.
+template <typename T, bool FOLD, bool TAIL>
+__simd_vf__ inline void MatVecRowReduceVF(__ubuf__ T *stateAddr, __ubuf__ T *vecAddr,
+                                          __ubuf__ T *dstAddr, uint32_t headCount,
+                                          uint32_t tailCount, uint32_t rowElems, uint16_t rows)
+{
+    AscendC::Reg::RegTensor<T> s0Reg;
+    AscendC::Reg::RegTensor<T> s1Reg;
+    AscendC::Reg::RegTensor<T> v0Reg;
+    AscendC::Reg::RegTensor<T> v1Reg;
+    AscendC::Reg::RegTensor<T> p0Reg;
+    AscendC::Reg::RegTensor<T> p1Reg;
+    AscendC::Reg::RegTensor<T> sum0Reg;
+    AscendC::Reg::RegTensor<T> sum1Reg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::MaskReg tailMask;
+    AscendC::Reg::UnalignReg ureg;
+    __ubuf__ T *stateRow = stateAddr;
+    __ubuf__ T *dstRow = dstAddr;
+    for (uint16_t r = 0; r < rows; ++r) {
+        // Fresh per-row copies: UpdateMask's POST_UPDATE countdown consumes the
+        // scalar it is handed, so the row-invariant counts must be re-armed.
+        uint32_t head = headCount;
+        uint32_t tail = tailCount;
+        uint32_t oneLane = 1;
+        mask = AscendC::Reg::UpdateMask<T>(head);
+        AscendC::Reg::LoadAlign(s0Reg, stateRow);
+        AscendC::Reg::LoadAlign(v0Reg, vecAddr);
+        AscendC::Reg::Mul(p0Reg, s0Reg, v0Reg, mask);
+        if constexpr (FOLD) {
+            AscendC::Reg::LoadAlign(s1Reg, stateRow + 64);
+            AscendC::Reg::LoadAlign(v1Reg, vecAddr + 64);
+            AscendC::Reg::Mul(p1Reg, s1Reg, v1Reg, mask);
+            AscendC::Reg::Add(p1Reg, p0Reg, p1Reg, mask);
+            AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum0Reg, p1Reg, mask);
+        } else {
+            AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum0Reg, p0Reg, mask);
+            if constexpr (TAIL) {
+                tailMask = AscendC::Reg::UpdateMask<T>(tail);
+                AscendC::Reg::LoadAlign(s1Reg, stateRow + 64);
+                AscendC::Reg::LoadAlign(v1Reg, vecAddr + 64);
+                AscendC::Reg::Mul(p1Reg, s1Reg, v1Reg, tailMask);
+                AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum1Reg, p1Reg, tailMask);
+                mask = AscendC::Reg::UpdateMask<T>(oneLane);
+                AscendC::Reg::Add(sum0Reg, sum0Reg, sum1Reg, mask);
+            }
+        }
+        AscendC::Reg::StoreUnAlign<T>(dstRow, sum0Reg, ureg, 1);
+        stateRow += rowElems;
+    }
+    AscendC::Reg::StoreUnAlignPost<T>(dstRow, ureg, 0);
+}
 #endif
 
 // Tree-reduction helpers exist in two signatures per entry point: raw __ubuf__

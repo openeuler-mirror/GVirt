@@ -424,6 +424,29 @@ public:
 
     __aicore__ inline void MatVec(const LocalTensor<float> &vec, const LocalTensor<float> &dst)
     {
+#if __NPU_ARCH__ == 3510
+        // Register-resident broadcast-multiply + row reduction; see
+        // MatVecRowReduceVF. The kDim dispatch selects the template form whose
+        // fold/reduce structure mirrors the Level-0 branch below. The VF
+        // leaves the mask window at the last row count; the exit restore
+        // returns the full window the false-form callers read.
+        __ubuf__ float *vecAddr = reinterpret_cast<__ubuf__ float *>(vec.GetPhyAddr());
+        __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr());
+        if (kDim == 128) {
+            asc_vf_call<MatVecRowReduceVF<float, true, false>>(stateF, vecAddr, dstAddr, 64, 64,
+                                                               kDim, 64);
+        } else if (kDim > 64) {
+            asc_vf_call<MatVecRowReduceVF<float, false, true>>(stateF, vecAddr, dstAddr, 64,
+                                                               kDim - 64, kDim, 64);
+        } else {
+            asc_vf_call<MatVecRowReduceVF<float, false, false>>(stateF, vecAddr, dstAddr, kDim, 0,
+                                                                kDim, 64);
+        }
+        // Drain the VF scalar stores before the next V-pipe reader of dst;
+        // then restore the full mask window for the false-form callers.
+        PipeBarrier<PIPE_V>();
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#else
         uint32_t rowStride = kDim / 8;
         LocalTensor<float> stateUb = UbView(stateF, STATE_ELEMS);
         LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
@@ -470,6 +493,7 @@ public:
         // leave the last KdaMask window, while the next consumers (false-form
         // Sub/Muls, downcasts) read the entry-pinned full mask.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#endif
     }
 
     __aicore__ inline void ProcessHead(uint32_t b, uint32_t h)
