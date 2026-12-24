@@ -31,7 +31,7 @@ out = dynamic_quant(h)
 
 ## 支持的数据类型
 
-`csrc/kernels/dequant_swiglu_quant_bfloat16_t.cpp` 使用 FP16 输入、BF16 中间舍入、FP32 计算及 INT8 输出。Xlite 的 W8A8 routed expert 在宽度符合契约且 gate/up 投影走串行 grouped matmul 派发时使用该路径。设置 `XLITE_DISABLE_MOE_SWIGLU_FUSION=1` 可关闭此融合。
+`csrc/kernels/dequant_swiglu_quant_bfloat16_t.cpp` 使用 FP16 输入、BF16 中间舍入、FP32 计算及 INT8 输出。Xlite 的 W8A8 routed expert 在宽度符合契约且 gate/up 投影走串行 grouped matmul 派发时使用该路径。该融合当前默认关闭（26.12.22 daily 中 512/512 decode-only 场景较 rc7 回退 ~5-7% TPOT/吞吐，同构建 A/B 关闭融合后回到 rc7 水位；待融合按 shape 回避后再评估恢复默认），设置 `XLITE_ENABLE_MOE_SWIGLU_FUSION=1` 可启用。
 
 ## 实现原理
 
