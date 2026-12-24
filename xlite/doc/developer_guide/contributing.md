@@ -122,7 +122,7 @@ python tests/kernel_coverage.py --nodeid-file tests/kernel_smoke_cases.txt
 GRES=npu:8 TIME=02:00:00 COVERAGE_TIMEOUT=100m ./job_smoke_coverage.sh  # Slurm/Docker
 ```
 
-报告位于 `tests/test_output/kernel-coverage/run-*/report/`；`coverage.json` 按源文件列出每行执行次数，`coverage.lcov` 可转换为 HTML。详见 [kernel_coverage.md](kernel_coverage.md)。
+报告位于 `tests/test_output/kernel-coverage/run-*/report/`；`coverage.json` 按源文件列出每行执行次数，`coverage.lcov` 可转换为 HTML。`job_smoke_coverage.sh` 还会合并编译产物的 DWARF 行信息，使未启动的已编译内核文件也能以 0% 显示。详见 [kernel_coverage.md](kernel_coverage.md)。
 
 需要自动刷新列表时，可先在不执行测试的情况下收集 pytest 并生成基线：
 

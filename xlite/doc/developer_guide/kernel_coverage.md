@@ -84,6 +84,27 @@ To build xlite and run smoke coverage as one Slurm/Docker job:
 GRES=npu:8 TIME=02:00:00 COVERAGE_TIMEOUT=100m ./job_smoke_coverage.sh
 ```
 
+### Include every compiled kernel
+
+By default, the denominator contains only mappings observed in Source profiles.
+Add `--all-kernels` to merge those mappings with line-program rows and
+subprogram declarations from the merged CANN device objects:
+
+```bash
+python tests/kernel_coverage.py \
+    --all-kernels --build-dir "$PWD/build" \
+    --nodeid-file tests/kernel_smoke_cases.txt
+```
+
+This emits every baseline source file, including unlaunched files with zero-hit
+`DA` records and `LH:0`, so `genhtml` displays them at 0% instead of omitting
+them. The JSON report uses schema 3 and records device-object hashes, baseline
+provenance, and `zero_coverage_files`.
+
+A recent `readelf` with DWARF 5 support is required; Ubuntu binutils 2.38 is too
+old for the CANN objects. Use `--readelf /path/to/readelf` when necessary. The
+Slurm script enables `--all-kernels` and uses `READELF` to select the binary.
+
 Other pytest options are intentionally outside the supported interface. The
 runner rejects parallel-plugin and early-stopping options. `ASCEND_RT_VISIBLE_DEVICES`
 controls the available NPUs; every visible device gets one worker. If it is unset,
@@ -169,6 +190,14 @@ python tests/kernel_coverage.py convert \
   --profile /path/to/OPPROF_... \
   --source-root /path/to/xlite \
   --output /path/to/new-report
+
+# Include unlaunched compiled kernels as zero-hit records as well.
+python tests/kernel_coverage.py convert \
+  --profile /path/to/OPPROF_... \
+  --source-root /path/to/xlite \
+  --all-kernels --build-dir /path/to/xlite/build \
+  --readelf /path/to/readelf \
+  --output /path/to/new-report
 ```
 
 The output directory must not exist. JSON and LCOV are written to a temporary
@@ -200,9 +229,12 @@ genhtml /path/to/report/coverage.lcov --output-directory /path/to/report/html
 - msprof execution counters can wrap through signed int32 on hot loops. Negative
   values are retained as overflowed executions with hit count 1 and surfaced in
   `execution_count_overflow_records`; their exact counts are unrecoverable.
-- The denominator contains source mappings emitted for selected kernels. A
-  kernel never selected by msprof contributes no lines, so this is not an
-  all-compiled-kernels percentage.
+- Without `--all-kernels`, the denominator contains source mappings emitted for
+  selected kernels only. With `--all-kernels`, it is the union of observed
+  mappings and compiled-kernel DWARF mappings, including subprogram declaration
+  lines for optimized launch wrappers. This is an all-compiled view, but it is
+  still not language statement coverage: compiler optimization and differing
+  debug metadata can affect the denominator.
 - Prefixes are intentionally fuzzy. Use per-file ownership and prefix
   normalization to keep profiling focused without claiming exact-name filters.
 - Optimization, inlining, and compiler-eliminated code affect source mappings.
@@ -219,9 +251,10 @@ The metadata parser, converter, collection plugin, scheduler, and failure paths
 can be tested without CANN or an NPU:
 
 ```bash
-python -m pytest -q tests/scripts/test_kernel_coverage.py
+python -m pytest -q tests/scripts/test_kernel_coverage.py tests/scripts/test_kernel_dwarf_coverage.py
 ```
 
-The tests use synthetic Source records and mocked msprof/pytest executables,
-including forced launch-cap splits and multi-worker merging. Real NPU validation
+The tests use synthetic Source records, both binutils table formats, and mocked
+msprof/pytest executables, including forced launch-cap splits and multi-worker
+merging. Real NPU validation
 still requires the fixed `RelWithDebInfo` build and allocated physical devices.

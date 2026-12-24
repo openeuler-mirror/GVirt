@@ -615,6 +615,43 @@ def assert_cli_error(result: subprocess.CompletedProcess, message: str = "") -> 
     assert "Traceback" not in result.stderr
 
 
+def test_all_kernel_baseline_emits_unlaunched_files_with_zero_hits() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        source_root, source = make_source(base)
+        unlaunched = source_root / "csrc" / "kernels" / "never.cpp"
+        unlaunched.write_text("// never launched\n", encoding="utf-8")
+        profile = base / "OPPROF_TEST"
+        write_source_profile(profile / "demo" / "0" / "visualize_data.bin", source, 2)
+        device = base / "device.o"
+        device.write_bytes(b"synthetic device")
+
+        data = RUN["CoverageData"]()
+        baseline = RUN["DwarfBaseline"](
+            {
+                "csrc/kernels/demo.h": {11},
+                "csrc/kernels/never.cpp": {1, 2},
+            },
+            [device],
+        )
+        data.add_baseline(baseline)
+        inputs = RUN["read_profile"](profile, source_root, data)
+        output = base / "report"
+        RUN["write_reports"](output, profile, source_root, [str(path) for path in inputs], data)
+
+        report = json.loads((output / "coverage.json").read_text(encoding="utf-8"))
+        assert report["schema_version"] == 3
+        assert report["baseline"]["files"] == 2
+        assert report["baseline"]["lines"] == 3
+        assert report["baseline"]["objects"][0]["sha256"] == hashlib.sha256(device.read_bytes()).hexdigest()
+        assert report["zero_coverage_files"] == ["csrc/kernels/never.cpp"]
+        assert (report["covered_lines"], report["total_lines"]) == (2, 5)
+        never = next(file for file in report["files"] if file["path"] == "csrc/kernels/never.cpp")
+        assert never["lines"] == [{"line": 1, "count": 0}, {"line": 2, "count": 0}]
+        lcov = (output / "coverage.lcov").read_text(encoding="utf-8")
+        assert f"SF:{unlaunched}\nDA:1,0\nDA:2,0\nLF:2\nLH:0\nend_of_record\n" in lcov
+
+
 def test_kernel_coverage_report() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)

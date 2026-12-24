@@ -15,7 +15,8 @@ BUILD_DIR=${BUILD_DIR:-$REPO/build-coverage}
 BUILD_TIMEOUT=${BUILD_TIMEOUT:-20m}
 COVERAGE_TIMEOUT=${COVERAGE_TIMEOUT:-60m}
 BIND=${BIND:-/mnt/sdb/ipr}
-export REPO IMAGE MAX_JOBS BUILD_DIR BUILD_TIMEOUT COVERAGE_TIMEOUT BIND MEM
+READELF=${READELF:-/mnt/sdb/ipr/.linuxbrew/bin/readelf}
+export REPO IMAGE MAX_JOBS BUILD_DIR BUILD_TIMEOUT COVERAGE_TIMEOUT BIND MEM READELF
 
 QUOTED_ARGS=""
 for arg in "$@"; do
@@ -42,6 +43,7 @@ docker run --rm \
     -e BUILD_DIR="$BUILD_DIR" \
     -e BUILD_TIMEOUT="$BUILD_TIMEOUT" \
     -e COVERAGE_TIMEOUT="$COVERAGE_TIMEOUT" \
+    -e READELF="$READELF" \
     -e QUOTED_ARGS="$QUOTED_ARGS" \
     -m "$MEM" \
     -v "$BIND:$BIND" \
@@ -60,6 +62,9 @@ timeout --kill-after=30s \"$BUILD_TIMEOUT\" \
 timeout --kill-after=1m \"$COVERAGE_TIMEOUT\" \
     python tests/kernel_coverage.py \
     --manifest \"$BUILD_DIR/aclrtlaunch_all.h\" \
+    --all-kernels \
+    --build-dir \"$BUILD_DIR\" \
+    --readelf \"$READELF\" \
     --nodeid-file \"$REPO/tests/kernel_smoke_cases.txt\" \
     $QUOTED_ARGS
 "
