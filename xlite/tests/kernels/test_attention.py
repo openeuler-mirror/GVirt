@@ -84,6 +84,11 @@ def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], BLOCK_SIZE
     return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
 
 
+# ~64MB of score rows per chunk: bounds the [h, chunk, clen+qlen] reference
+# score temporaries on long-KV / long-query cases
+_SCORE_CHUNK_ELEMS = 32 * 1024 * 1024
+
+
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     rms = x.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
     return x / rms
@@ -114,23 +119,17 @@ def check_attention(
     k_cache = rms_norm_last_dim(k_cache)
     v_cache = rms_norm_last_dim(v_cache)
 
-    masks = []
-    for i in range(batch):
-        query_len = query_len_list[i]
-        cached_len = cached_lens_list[i]
-        # causal mask: -inf where col > cached_len + row, else 0
-        cols = torch.arange(query_len + cached_len).unsqueeze(0)
-        rows = torch.arange(query_len).unsqueeze(1)
-        mask = torch.where(cols > cached_len + rows, float("-inf"), 0.0).to(test_dtype)
-        masks.append(mask)
-
     # xlite
     qkv_xlite = qkv_standard.clone()
     output_xlite = torch.zeros(total_query_len, n_heads * head_dim, dtype=test_dtype)
 
+    # identity block tables make the paged layout a pure reshape of the standard
+    # cache: share its storage instead of a second full-size copy (the reference
+    # loop below writes the new tokens straight into k_cache/v_cache, so both
+    # sides always observe identical content; the fill loop becomes a no-op)
     kvcache_block_num = max_num_blocks * batch
-    k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, n_kv_heads, head_dim, dtype=test_dtype)
-    v_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, n_kv_heads, head_dim, dtype=test_dtype)
+    k_cache_xlite = k_cache.view(kvcache_block_num, BLOCK_SIZE, n_kv_heads, head_dim)
+    v_cache_xlite = v_cache.view(kvcache_block_num, BLOCK_SIZE, n_kv_heads, head_dim)
 
     query_lens = torch.tensor(query_len_list, dtype=torch.int32).flatten()
     cached_lens = torch.tensor(cached_lens_list, dtype=torch.int32).flatten()
@@ -143,7 +142,14 @@ def check_attention(
     padded[:, :max_num_blocks] = valid
     block_tables = padded
 
-    # standard GQA forward: process each sample with its own query_len and cached_len
+    # standard GQA forward: process each sample with its own query_len and
+    # cached_len. The GQA expansion is a group-batched view (matmul broadcasts
+    # the repeat factor over the [n_kv, rep] head grid) instead of a
+    # repeat_interleave copy of the full cache, and score rows are chunked so
+    # the [n_heads, chunk, clen+qlen] temporaries stay bounded. Every op here
+    # is row-local (contraction over head_dim / softmax over the last dim), so
+    # the outputs are bit-identical to the one-shot repeat_interleave form.
+    rep = n_heads // n_kv_heads
     outputs = []
     offset = 0
     for i in range(batch):
@@ -164,61 +170,54 @@ def check_attention(
         k_cache[i : i + 1, clen : clen + qlen] = k_chunk
         v_cache[i : i + 1, clen : clen + qlen] = v_chunk
 
-        keys = k_cache[i : i + 1, : clen + qlen]
-        values = v_cache[i : i + 1, : clen + qlen]
+        if rep == 1:
+            # MHA fast path: the original repeat_interleave(1) was a pure copy;
+            # plain 4-D matmul on the permuted views skips both that copy and
+            # the 5-D broadcast-GEMM slowdown of the grouped form below
+            keys = k_cache[i : i + 1, : clen + qlen].permute(0, 2, 3, 1)  # [1, h, head_dim, kv]
+            values = v_cache[i : i + 1, : clen + qlen].permute(0, 2, 1, 3)  # [1, h, kv, head_dim]
+            q_mat = q_chunk.transpose(1, 2)  # [1, h, ql, head_dim]
+        else:
+            # GQA: unsqueeze(2) gives the matmul batch dims [1, n_kv, 1] so the
+            # rep dim of the grouped q broadcasts (stride-0 batched GEMM, no
+            # copy); without it matmul left-pads [1, n_kv] to [1, 1, n_kv] and
+            # crosses the n_kv dims. Head index = kv_idx * rep + rep_idx,
+            # matching repeat_interleave's consecutive-duplicate head order.
+            keys = k_cache[i : i + 1, : clen + qlen].permute(0, 2, 3, 1).unsqueeze(2)  # [1, n_kv, 1, head_dim, kv]
+            values = v_cache[i : i + 1, : clen + qlen].permute(0, 2, 1, 3).unsqueeze(2)  # [1, n_kv, 1, kv, head_dim]
+            q_grouped = q_chunk.view(1, qlen, n_kv_heads, rep, head_dim).permute(0, 2, 3, 1, 4)
 
-        keys = keys.repeat_interleave(n_heads // n_kv_heads, dim=2)
-        values = values.repeat_interleave(n_heads // n_kv_heads, dim=2)
+        chunk = max(1, min(qlen, _SCORE_CHUNK_ELEMS // (n_heads * (clen + qlen))))
+        for rs in range(0, qlen, chunk):
+            re = min(rs + chunk, qlen)
+            # scores [..., chunk, kv]: [1, h, chunk, kv] for rep == 1, else
+            # [1, n_kv, rep, chunk, kv]
+            if rep == 1:
+                scores = torch.matmul(q_mat[:, :, rs:re, :], keys)
+            else:
+                scores = torch.matmul(q_grouped[:, :, :, rs:re, :], keys)
 
-        # compute scores [1, n_heads, qlen, qlen+clen]
-        scores = torch.matmul(q_chunk.transpose(1, 2), keys.permute(0, 2, 3, 1))
+            # causal mask: -inf where col > cached_len + row
+            cols = torch.arange(clen + qlen, device=scores.device).unsqueeze(0)
+            rows = torch.arange(rs, re, device=scores.device).unsqueeze(1)
+            mask_chunk = torch.where(cols > clen + rows, float("-inf"), 0.0).to(test_dtype)
+            scores = scores + mask_chunk
 
-        if masks is not None:
-            scores = scores + masks[i].unsqueeze(0).unsqueeze(1)
-
-        probs = torch.softmax(scores, dim=-1)
-
-        out = torch.matmul(probs, values.transpose(1, 2)).transpose(1, 2).contiguous()  # [1, qlen, n_heads, head_dim]
-
-        outputs.append(out.view(qlen, n_heads * head_dim))
+            probs = torch.softmax(scores, dim=-1)
+            out_c = torch.matmul(probs, values)
+            if rep == 1:
+                out_c = out_c.transpose(1, 2).reshape(re - rs, n_heads * head_dim)
+            else:
+                out_c = out_c.permute(0, 3, 1, 2, 4).reshape(re - rs, n_heads * head_dim)
+            outputs.append(out_c)
 
     output_standard = torch.cat(outputs, dim=0)
 
-    # xlite: split flat qkv and write per-sample KV into block cache
-    q_xlite_all, k_xlite_all, v_xlite_all = qkv_xlite.split(
-        [n_heads * head_dim, n_kv_heads * head_dim, n_kv_heads * head_dim], dim=1
-    )
-
-    for i in range(batch):
-        start = sum(query_len_list[:i])
-        qlen = query_len_list[i]
-        clen = cached_lens_list[i]
-
-        current_k = k_xlite_all[start : start + qlen].view(1, qlen, n_kv_heads, head_dim)
-        current_v = v_xlite_all[start : start + qlen].view(1, qlen, n_kv_heads, head_dim)
-
-        # stage the cached prefix too, so the paged copy covers [0, clen + qlen)
-        cached_k_part = (
-            k_cache[i : i + 1, :clen] if clen > 0 else torch.empty(1, 0, n_kv_heads, head_dim, dtype=test_dtype)
-        )
-        cached_v_part = (
-            v_cache[i : i + 1, :clen] if clen > 0 else torch.empty(1, 0, n_kv_heads, head_dim, dtype=test_dtype)
-        )
-
-        full_k = torch.cat([cached_k_part, current_k], dim=1)
-        full_v = torch.cat([cached_v_part, current_v], dim=1)
-
-        total_len = clen + qlen
-        num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-        sample_cache_start = i * max_num_blocks
-        dst_k = k_cache_xlite[sample_cache_start : sample_cache_start + num_blocks_needed].view(
-            -1, n_kv_heads, head_dim
-        )
-        dst_v = v_cache_xlite[sample_cache_start : sample_cache_start + num_blocks_needed].view(
-            -1, n_kv_heads, head_dim
-        )
-        dst_k[:total_len] = full_k.flatten(0, 1)
-        dst_v[:total_len] = full_v.flatten(0, 1)
+    # The paged caches share storage with the standard caches (identity block
+    # tables), and the reference loop already staged the new tokens into
+    # k_cache/v_cache, so both sides observe identical content and the old
+    # block-wise fill pass is gone. qkv_xlite stays a separate clone because
+    # it is the op's q input.
 
     torch.npu.synchronize()
     attention(

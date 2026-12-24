@@ -162,7 +162,9 @@ def run_case(runtime, m, n, k, weight_nz, transpose, dyn_quant, has_bias=True, h
     else:
         quant(runtime, x, quant_scale_rec, quant_offset, serial_xq)
     matmul_dequant(runtime, serial_xq, y_in, bias, scale, serial_tmp, weight_nz=weight_nz, transpose=transpose)
+    del serial_xq  # consumed by matmul_dequant; frees [m, k] int8 before the fused launch
     dequant(runtime, serial_tmp, serial_scale, standard, dyn_quant)
+    del serial_tmp  # consumed by dequant; frees the [m, n] fp16 scratch
     torch.npu.synchronize()
 
     # optional args are passed only when the feature is present; absent ones

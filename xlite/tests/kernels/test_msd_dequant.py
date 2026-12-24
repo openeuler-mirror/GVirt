@@ -206,19 +206,24 @@ def check_determinism(runtime, m, n, num_experts, token_counts, runs=DETERMINISM
         if i == 0:
             out0 = out.clone()
             continue
+        # bit-equality fast path: torch.equal is the same predicate as
+        # neq == 0 (NaN positions count as differing on both), and it avoids
+        # the full-size fp32 upcast/subtract/abs chain that dominated the
+        # case peak across the 10-run loop
+        if torch.equal(out0, out):
+            continue
+        all_same = False
         diff = (out0.float() - out.float()).abs()
         md = diff.max().item()
         max_diff = max(max_diff, md)
         neq = (out0 != out).sum().item()
-        if neq > 0:
-            all_same = False
-            idx = torch.where(out0 != out)
-            r0, c0 = idx[0][0].item(), idx[1][0].item()
-            fail_msgs.append(
-                f"run{i} vs run0: {neq} elems differ, max_diff={md:.6f}, "
-                f"first at [{r0},{c0}]: run0={out0[r0, c0].item()} "
-                f"run{i}={out[r0, c0].item()}"
-            )
+        idx = torch.where(out0 != out)
+        r0, c0 = idx[0][0].item(), idx[1][0].item()
+        fail_msgs.append(
+            f"run{i} vs run0: {neq} elems differ, max_diff={md:.6f}, "
+            f"first at [{r0},{c0}]: run0={out0[r0, c0].item()} "
+            f"run{i}={out[r0, c0].item()}"
+        )
     assert all_same, f"max_diff={max_diff:.6f}\n" + "\n".join(fail_msgs)
 
 
