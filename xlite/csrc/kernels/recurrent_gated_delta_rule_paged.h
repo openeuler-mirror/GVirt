@@ -556,11 +556,6 @@ public:
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 #if __NPU_ARCH__ == 3510
-            // The VF carries its own count-parameterized MaskReg, so no ambient
-            // pin is needed (MatVec re-pins its window at entry). The trailing
-            // PipeBarrier drains the VF stores before MatVec's V-pipe read of
-            // the state tile; the StoreStateIssue MTE3 read is fenced by the
-            // existing V_MTE3 events.
             uint32_t fullEnd = kDim & ~(64u - 1);
             if (fullEnd > 0) {
                 for (uint32_t col = 0; col < fullEnd; col += 64) {
@@ -721,10 +716,6 @@ public:
                                        UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
 #if __NPU_ARCH__ == 3510
-                    // Same VF swap as decode; the trailing PipeBarrier drains
-                    // the VF stores before the next MatVec state read (the
-                    // snapshot StoreState MTE3 read is fenced by the existing
-                    // V_MTE3 events).
                     uint32_t fullEnd = kDim & ~(64u - 1);
                     if (fullEnd > 0) {
                         for (uint32_t col = 0; col < fullEnd; col += 64) {
