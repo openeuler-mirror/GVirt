@@ -621,6 +621,28 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                  1, 1));
                     PipeBarrier<PIPE_V>();
                 }
+#if __NPU_ARCH__ == 3510
+                // A5 VF scatter — mirror of the vgather scan: one Reg::Scatter per
+                // 128-slot topLoop, reusing its byte-offset index tensor and hit bitmap.
+                for (int i = firstHitBlock < 0 ? topKLoopCnt : firstHitBlock;
+                     i <= lastHitBlock && i < topKLoopCnt; i++) {
+                    uint64_t mask0 = maskCache[i * 2];
+                    uint64_t mask1 = maskCache[i * 2 + 1];
+                    if (!mask0 && !mask1) {
+                        continue;
+                    }
+                    uint64_t scatterMaskArr[2] = {mask0, mask1};
+                    Scatter(UbView<Dtype>(out[curr], dtypeCap)[swaSegWidth],
+                            UbView<Dtype>(softmaxOut, softmaxCap)[swaSegWidth + i * 128],
+                            UbView<uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(indices[curr]),
+                                             indicesCap)[i * 128],
+                            0, scatterMaskArr, (uint8_t)1, (uint8_t)0);
+                }
+                // Bit-mode Scatter reprograms the vector mask register; restore
+                // the pinned full window (same contract as the post-gather restore).
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                PipeBarrier<PIPE_V>();
+#else
                 // The scatter block stays on raw __ubuf__ scalar loads/stores: its
                 // 16-bit pair reads at (swaSegWidth + k)*2 offsets are not expressible
                 // as wider-dtype views for odd swaSegWidth, and it is S-pipe code.
@@ -674,6 +696,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 }
                 SetFlag<HardEvent::S_V>(EVENT_ID0);
                 WaitFlag<HardEvent::S_V>(EVENT_ID0);
+#endif
                 actualCalcLen = origActualCalcLen;
             }
 
