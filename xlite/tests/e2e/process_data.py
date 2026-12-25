@@ -106,7 +106,7 @@ def main():
             if filename.endswith(".log") and "concurrency" in filename:
                 log_path = os.path.join(folder, filename)
                 metrics = extract_metrics_from_log(log_path)
-                if any(metrics.values()):
+                if any(value is not None for value in metrics.values()):
                     file_metrics[filename][folder] = metrics
 
     valid_files = [

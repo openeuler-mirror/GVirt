@@ -62,6 +62,19 @@ def main() -> None:
         assert report.count("| baseline-aclgraph |") == 1, report
         assert "| 10.00 | 20.00 | 30.00 | 40.00 |" in report, report
 
+        # A measured zero counts as data, while a log without metrics still does not.
+        for folder in (a, b, c):
+            write_log(folder, "concurrency3.log")
+            write_log(folder, "concurrency4.log")
+        write_log(b, "concurrency3.log", "Request throughput (req/s): 0.00\n")
+        write_log(b, "concurrency4.log", "No results\n")
+        result = run_compare(base, [a, b, c], "zero.log")
+        assert result.returncode == 0, result.stderr
+        report = (base / "zero.log").read_text(encoding="utf-8")
+        assert "| 3 | xlite-full | N/A | N/A | N/A | N/A | 0.00 | N/A |" in report, report
+        assert "| 3 | diff1 | N/A | N/A | N/A | N/A | -100.00% | N/A |" in report, report
+        assert "| 4 | baseline-aclgraph |" not in report, report
+
         # Three folders with no shared log produce the clear "no common logs"
         # message instead of a formatting traceback.
         only_a, only_b, only_c = base / "a2", base / "b2", base / "c2"
