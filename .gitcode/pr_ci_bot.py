@@ -6,6 +6,9 @@ PR's own `.gitcode/run_ci_checks.py` when the PR author is a `.gitcode`
 owner or an owner commented `/ci` on the PR, otherwise the latest
 master copy — run it against a per-PR worktree, and post one comment
 with per-check statuses and every check's log in collapsible sections.
+A `/pytest` comment from a `.gitcode` owner or the PR author adds the
+kernel pytest suite (tests/kernels) to the PR's next check — one shot
+per comment, recorded in the verdict marker like `/rerun`.
 This file is the stable skeleton: argument parsing, the scan loop, and
 the per-PR orchestration. The mechanics live in the sibling modules and
 change there instead — ci_client (the API surface and logging),
@@ -58,8 +61,10 @@ from ci_comments import (
     find_bot_comments,
     find_fresh_comment,
     fresh_ci_request,
+    latest_pytest_request,
     latest_rerun_request,
     post_comment,
+    pytest_request_consumed,
     request_consumed,
     stale_reason,
     touches_gitcode,
@@ -174,7 +179,10 @@ def process_pr(
             "— retry next scan"
         )
         body = build_timeout_comment(
-            head_sha, ctx.get("request", 0), ctx.get("suite", "ci")
+            head_sha,
+            ctx.get("request", 0),
+            ctx.get("suite", "ci"),
+            ctx.get("pytest_request", 0),
         )
         if args.dry_run:
             log(f"PR #{pr_number}: dry run, timeout comment would be:\n{body}")
@@ -222,22 +230,41 @@ def _process_pr(
     )
     rerun = latest_rerun_request(comments, master["owners"] | {author})
     request = rerun[0] if rerun else 0
+    pytest_req = latest_pytest_request(comments, master["owners"] | {author})
+    pytest_request = pytest_req[0] if pytest_req else 0
+    # A served /pytest is recorded in the marker of the verdict that ran
+    # (or accounted for) it; only an unconsumed request runs the phase.
+    run_pytest = bool(pytest_req) and not pytest_request_consumed(
+        comments, pytest_request
+    )
     notes = []
-    if rerun and not request_consumed(comments, request):
+    rerun_pending = bool(rerun) and not request_consumed(comments, request)
+    if rerun_pending:
         notes.append(f"Re-check requested by @{rerun[1]} (comment {request}).")
+    if run_pytest:
+        notes.append(
+            f"Pytest run requested by @{pytest_req[1]} (comment {pytest_request})."
+        )
     trusted = author in master["owners"] or ci_approved
     fresh_ci = fresh_ci_request(comments, master["owners"])
     suite = "all" if all_suite_requested(comments, master["owners"]) else "ci"
-    ctx.update(comments=comments, author=author, request=request, suite=suite)
+    ctx.update(
+        comments=comments,
+        author=author,
+        request=request,
+        suite=suite,
+        pytest_request=pytest_request,
+    )
     log(
         f"PR #{pr_number}: author {author!r}, harness trust: {'PR copy' if trusted else 'master copy'}"
-        + (f", re-check requested in comment {request}" if notes else "")
+        + (f", re-check requested in comment {request}" if rerun_pending else "")
         + (f", fresh /ci grant in comment {fresh_ci}" if fresh_ci else "")
         + (", whole suite requested" if suite == "all" else "")
+        + (f", pytest requested in comment {pytest_request}" if run_pytest else "")
     )
 
     if not trusted and find_fresh_comment(
-        comments, head_sha, master["digest"], request, suite
+        comments, head_sha, master["digest"], request, suite, pytest_request
     ):
         log(
             f"PR #{pr_number}: CI comment already covers this commit and harness, skipping"
@@ -326,7 +353,7 @@ def _process_pr(
                 else ""
             )
         )
-        if find_fresh_comment(comments, sha, digest, request, suite):
+        if find_fresh_comment(comments, sha, digest, request, suite, pytest_request):
             log(
                 f"PR #{pr_number}: CI comment already covers this commit and harness, skipping"
             )
@@ -341,7 +368,9 @@ def _process_pr(
                 args.dry_run,
             )
             return
-        reason = stale_reason(comments, sha, BOT_VERSION, digest, request, suite)
+        reason = stale_reason(
+            comments, sha, BOT_VERSION, digest, request, suite, pytest_request
+        )
         if reason:
             log(f"PR #{pr_number}: re-checking {sha[:8]} (stale comment: {reason})")
 
@@ -352,7 +381,7 @@ def _process_pr(
         # per-PR budget afterwards; run_cmd's BaseException cleanup
         # still kills the tree if the (long) watchdog does fire.
         signal.setitimer(signal.ITIMER_REAL, PER_PR_TIMEOUT + HARNESS_TIMEOUT)
-        checks = run_harness(script, wt, args)
+        checks = run_harness(script, wt, args, run_pytest)
         signal.setitimer(signal.ITIMER_REAL, PER_PR_TIMEOUT)
         if script == master["script"] and touches_gitcode(
             client.get_pr_files(pr_number)
@@ -375,7 +404,15 @@ def _process_pr(
             )
 
         body = build_comment(
-            sha, checks, harness, notes, digest, source, request, suite
+            sha,
+            checks,
+            harness,
+            notes,
+            digest,
+            source,
+            request,
+            suite,
+            pytest_request,
         )
         if args.dry_run:
             log(f"PR #{pr_number}: dry run, comment would be:\n{body}")

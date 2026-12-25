@@ -3,7 +3,8 @@ and comment delivery.
 
 Bot comments record the checked head sha, the harness digest, the
 harness commit, the /rerun comment id consumed by that check, the suite
-that ran — and the bot package's version. A comment is fresh when head
+that ran, the /pytest comment id accounted for by that check — and the
+bot package's version. A comment is fresh when head
 sha and digest match the current target, whatever bot account posted
 it: a second instance acknowledges the first's verdict instead of
 duplicating it (the accepted tradeoff: a forged marker, built entirely
@@ -19,7 +20,8 @@ notify nobody, so the /rerun ack reply links the verdict it updated.
 The post mode posts a fresh comment per check; replace always edits
 this account's own newest comment (the placeholder flow).
 
-Command acks: a consumed `/rerun`, `/ci` or `/ci all` is answered by a
+Command acks: a consumed `/rerun`, `/ci`, `/ci all` or `/pytest` is
+answered by a
 short reply nested into the command comment's own thread, carrying an
 HTML marker naming the served command id — any account's ack counts, so
 two instances converge instead of duplicating.
@@ -72,7 +74,8 @@ TIMEOUT_DIGEST = "0" * 64
 
 BOT_TAG_RE = re.compile(
     r"<!-- gvirt-ci-bot:(?P<version>[0-9a-f]{12}):(?P<sha>[0-9a-f]{40}):"
-    r"(?P<digest>[0-9a-f]{64}):(?P<source>[0-9a-f]{40}):(?P<request>[0-9]+):(?P<suite>ci|all) -->"
+    r"(?P<digest>[0-9a-f]{64}):(?P<source>[0-9a-f]{40}):(?P<request>[0-9]+):"
+    r"(?P<suite>ci|all):(?P<pytest_request>[0-9]+) -->"
 )
 
 # What check logs must never post: URL credentials (proxies, mirrors,
@@ -94,6 +97,7 @@ ASSIGNMENT_RE = re.compile(
 AUTH_HEADER_RE = re.compile(r"\b((?:proxy-)?authorization)\s*:\s*\S.*", re.IGNORECASE)
 
 CI_REQUEST_RE = re.compile(r"/ci\b")
+PYTEST_REQUEST_RE = re.compile(r"/pytest\b")
 ACK_TAG_RE = re.compile(r"<!-- gvirt-ci-ack:(?P<id>\d+) -->")
 
 
@@ -140,7 +144,9 @@ def tail(text: str, max_lines: int = COMMENT_MAX_LINES) -> str:
     )
 
 
-def build_timeout_comment(sha: str, request: int, suite: str) -> str:
+def build_timeout_comment(
+    sha: str, request: int, suite: str, pytest_request: int = 0
+) -> str:
     """The abandoned-run notice — a verdict-shaped comment with the
     sentinel digest, so freshness machinery treats it as stale and the
     next scan re-checks; advance mode patches the eventual results into
@@ -151,7 +157,10 @@ def build_timeout_comment(sha: str, request: int, suite: str) -> str:
         "| xlite CI | ⏱️ Timed out — the run exceeded the per-PR budget "
         f"({PER_PR_TIMEOUT}s) and was abandoned; it re-runs next scan |\n"
     )
-    body += f"\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{TIMEOUT_DIGEST}:{'0' * 40}:{request}:{suite} -->\n"
+    body += (
+        f"\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{TIMEOUT_DIGEST}:"
+        f"{'0' * 40}:{request}:{suite}:{pytest_request} -->\n"
+    )
     body += (
         "*Posted automatically by the GVirt CI bot; it reruns on every new "
         "commit, bot update, CI harness update, or a `/rerun` comment from "
@@ -169,6 +178,7 @@ def build_comment(
     source: str,
     request: int,
     suite: str,
+    pytest_request: int = 0,
 ) -> str:
     # A status outside the known trio can only come from a corrupted harness
     # result; failing closed beats a KeyError on the emoji lookup below.
@@ -200,7 +210,9 @@ def build_comment(
     lines.append(
         "<details>\n<summary>CI commands</summary>\n\n"
         "- `/ci` — a `.gitcode` owner: check this PR with its own harness copy\n"
-        "- `/ci all` — additionally run the slow vllm-ascend integration mypy check (sticky for the PR)\n"
+        "- `/ci all` — mark the PR for the whole suite (reserved for slow extras; sticky for the PR)\n"
+        "- `/pytest` — a `.gitcode` owner or the PR author: additionally run the "
+        "kernel pytest suite (`tests/kernels`) on this PR's next check\n"
         "- `/rerun` — a `.gitcode` owner or the PR author: force one re-check even when this comment is fresh\n"
         "\n</details>"
     )
@@ -233,7 +245,13 @@ def build_comment(
         )
         body += f"\n\n<details{open_attr}>\n<summary>{summary}</summary>\n\n{fence}text\n{out}\n{fence}\n\n</details>"
 
-    body += f"\n\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{digest}:{source}:{request}:{suite} -->\n*Posted automatically by the GVirt CI bot; it reruns on every new commit, bot update, CI harness update, or a `/rerun` comment from a codeowner or the PR author.*\n"
+    body += (
+        f"\n\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{digest}:{source}:"
+        f"{request}:{suite}:{pytest_request} -->\n"
+        "*Posted automatically by the GVirt CI bot; it reruns on every new "
+        "commit, bot update, CI harness update, or a `/rerun` comment from "
+        "a codeowner or the PR author.*\n"
+    )
     return body
 
 
@@ -248,15 +266,17 @@ def find_fresh_comment(
     digest: str,
     request: int,
     suite: str,
+    pytest_request: int = 0,
 ):
     """The bot comment that already covers this head sha, harness digest,
-    /rerun request and suite — an `all` run also covers a `ci` request,
-    never the other way around — with its parsed marker; None when the PR
-    needs a re-check. Any bot account's comment counts, so a second instance
-    (another deployment or token) acknowledges the first's verdict instead
-    of duplicating it. Comments from earlier bot generations (no marker or
-    a marker without the newer fields) never match, so the next check
-    posts a new comment rather than treating them as current."""
+    /rerun request, suite and /pytest request — an `all` run also covers
+    a `ci` request, never the other way around — with its parsed marker;
+    None when the PR needs a re-check. Any bot account's comment counts,
+    so a second instance (another deployment or token) acknowledges the
+    first's verdict instead of duplicating it. Comments from earlier bot
+    generations (no marker or a marker without the newer fields) never
+    match, so the next check posts a new comment rather than treating
+    them as current."""
     for comment in comments:
         # `or ""`: a body of null (an emptied or placeholder comment) must
         # read as no marker, not crash the search — the same guard every
@@ -268,6 +288,7 @@ def find_fresh_comment(
             and m.group("sha") == head_sha
             and m.group("digest") == digest
             and m.group("request") == str(request)
+            and m.group("pytest_request") == str(pytest_request)
             and (m.group("suite") == suite or m.group("suite") == "all")
         ):
             return comment, m
@@ -304,6 +325,23 @@ def latest_rerun_request(comments: list, allowed: set[str]):
     return latest
 
 
+def latest_pytest_request(comments: list, allowed: set[str]):
+    """The (comment id, author) of the newest `/pytest` comment from a
+    harness owner or the PR author, if any — one kernel-pytest run per
+    such comment: the posted CI comment records the id it served, and
+    only a newer /pytest counts again, the same one-shot contract as
+    latest_rerun_request. Newest is the greatest comment id."""
+    latest = None
+    for comment in comments:
+        author = (comment.get("user") or {}).get("login")
+        is_request = author in allowed and PYTEST_REQUEST_RE.match(
+            (comment.get("body") or "").strip()
+        )
+        if is_request and (latest is None or comment["id"] > latest[0]):
+            latest = (comment["id"], author)
+    return latest
+
+
 def request_consumed(comments: list, request: int) -> bool:
     """Whether a posted CI comment already covers `request`: the greatest
     request id recorded in any account's marker — cross-instance
@@ -321,6 +359,24 @@ def request_consumed(comments: list, request: int) -> bool:
         # fresh_ci_request).
         if m and m.group("digest") != TIMEOUT_DIGEST:
             consumed = max(consumed, int(m.group("request")))
+    return request <= consumed
+
+
+def pytest_request_consumed(comments: list, request: int) -> bool:
+    """Whether a posted CI comment already accounts for the /pytest
+    `request`: the greatest pytest-request id recorded in any account's
+    marker — cross-instance convergence and the timeout-notice rule,
+    exactly as request_consumed. A verdict that ran no pytest still
+    records the current request level, so a served request stays served
+    while later checks of other heads run without pytest."""
+    consumed = 0
+    for c in comments:
+        m = bot_marker(c.get("body") or "")
+        # An abandoned run is not an answer: a timeout notice carries the
+        # request it was meant to serve, but the pytest phase never ran —
+        # the retry's verdict is what consumes it.
+        if m and m.group("digest") != TIMEOUT_DIGEST:
+            consumed = max(consumed, int(m.group("pytest_request")))
     return request <= consumed
 
 
@@ -379,12 +435,15 @@ def command_label(body: str) -> str | None:
     """The CI command a comment starts with — most specific first, so
     `/ci all` is not also counted as plain `/ci` — or None for a
     non-command. Mirrors the detectors the bot honors
-    (latest_rerun_request, ci_requested, all_suite_requested)."""
+    (latest_rerun_request, latest_pytest_request, ci_requested,
+    all_suite_requested)."""
     text = (body or "").strip()
     if re.match(r"/ci\s+all\b", text):
         return "/ci all"
     if CI_REQUEST_RE.match(text):
         return "/ci"
+    if PYTEST_REQUEST_RE.match(text):
+        return "/pytest"
     if text.startswith("/rerun"):
         return "/rerun"
     return None
@@ -420,12 +479,14 @@ def stale_reason(
     digest: str,
     request: int,
     suite: str,
+    pytest_request: int = 0,
 ) -> str | None:
     """The operator-facing reason the newest bot comment on this very head
     does not count as fresh — None when there is no comment to explain.
     Answers 'it re-checked despite its comment': a differing version is a
     new bot build re-verifying by design, a differing digest a harness
-    update, a differing request a fresh /rerun."""
+    update, a differing request a fresh /rerun, a differing pytest
+    request a fresh /pytest."""
     newest = None
     for c in comments:
         m = bot_marker(c.get("body") or "")
@@ -447,6 +508,8 @@ def stale_reason(
         fields.append(f"request {m.group('request')}!={request}")
     if not (m.group("suite") == suite or m.group("suite") == "all"):
         fields.append(f"suite {m.group('suite')}!={suite}")
+    if m.group("pytest_request") != str(pytest_request):
+        fields.append(f"pytest request {m.group('pytest_request')}!={pytest_request}")
     return ", ".join(fields) if fields else None
 
 
@@ -531,7 +594,9 @@ def ack_commands(
     served when a results comment with a greater id exists, or when it
     is a /rerun at or below the greatest request any marker recorded
     (an overwritten verdict keeps its id but records the request it
-    consumed). Each ack is one short reply nested into the command
+    consumed), and a /pytest at or below the greatest pytest request —
+    the two one-shot dimensions never consume each other's commands.
+    Each ack is one short reply nested into the command
     comment's own discussion thread — right where the reader asked —
     linking the verdict it served, saying the results were updated in
     place when this run's delivery overwrote the same-sha comment, and
@@ -551,6 +616,7 @@ def ack_commands(
     if not anchor:
         return
     max_request = 0
+    max_pytest_request = 0
     for c in comments:
         m = bot_marker(c.get("body") or "")
         # Timeout notices record the request they were meant to serve but
@@ -558,6 +624,7 @@ def ack_commands(
         # here (same rule as fresh_ci_request and request_consumed).
         if m and m.group("digest") != TIMEOUT_DIGEST:
             max_request = max(max_request, int(m.group("request")))
+            max_pytest_request = max(max_pytest_request, int(m.group("pytest_request")))
     acked = set()
     for c in comments:
         m = ACK_TAG_RE.search(c.get("body") or "")
@@ -567,8 +634,14 @@ def ack_commands(
         cid = c["id"]
         label = command_label(c.get("body") or "")
         login = (c.get("user") or {}).get("login")
-        authorized = login in owners or (label == "/rerun" and login == author)
-        served = delivered or cid < anchor or cid <= max_request
+        authorized = login in owners or (
+            label in ("/rerun", "/pytest") and login == author
+        )
+        served = (
+            delivered
+            or cid < anchor
+            or cid <= (max_pytest_request if label == "/pytest" else max_request)
+        )
         if cid in acked or not served or not label or not authorized:
             continue
         anchor_comment = next((c for c in comments if c["id"] == anchor), {})

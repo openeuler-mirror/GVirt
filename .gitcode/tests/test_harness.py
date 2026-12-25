@@ -308,6 +308,29 @@ def test_rerun_latest_request_wins():
     )
 
 
+def test_pytest_request_latest_wins_and_word_boundary():
+    """A `/pytest` command counts from a harness owner or the PR author,
+    newest (greatest id) wins, and only a word-bounded command at the
+    comment's start — the same shape rules as /rerun and /ci."""
+    comments = [
+        {"id": 50, "user": {"login": "someone"}, "body": "/pytest"},
+        {"id": 51, "user": {"login": "fusijie"}, "body": "/pytest please"},
+        {"id": 52, "user": {"login": "duyiwei7w"}, "body": "/pytests are loud"},
+        {"id": 53, "user": {"login": "rando"}, "body": "please /pytest"},
+    ]
+    owners = {"fusijie", "duyiwei7w"}
+    allowed = owners | {"author"}
+    assert ci_comments.latest_pytest_request(comments, allowed) == (51, "fusijie")
+    assert ci_comments.latest_pytest_request(comments[:1], allowed) is None
+    assert ci_comments.latest_pytest_request(comments[:1], owners | {"someone"}) == (
+        50,
+        "someone",
+    )
+    author_only = [{"id": 60, "user": {"login": "author"}, "body": "/pytest"}]
+    assert ci_comments.latest_pytest_request(author_only, allowed) == (60, "author")
+    assert ci_comments.latest_pytest_request(author_only, owners) is None
+
+
 def test_rerun_newest_is_greatest_id_not_list_position():
     """The comments API's ordering must not decide which /rerun counts —
     descending listings (newest first) pick the same id as ascending ones."""
@@ -366,7 +389,7 @@ def test_marker_records_suite_and_all_covers_ci():
     all_body = ci_comments.build_comment(
         "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "all"
     )
-    assert ":ci -->" in ci_body and ":all -->" in all_body
+    assert ":ci:0 -->" in ci_body and ":all:0 -->" in all_body
     all_comment = [{"id": 1, "user": {"login": "bot"}, "body": all_body}]
     assert ci_comments.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "ci")
     assert ci_comments.find_fresh_comment(all_comment, "a" * 40, "b" * 64, 0, "all")
@@ -392,6 +415,60 @@ def test_rerun_one_shot_semantics():
     assert not ci_comments.find_fresh_comment(cs0, "a" * 40, "b" * 64, 51, "ci")
     assert ci_comments.find_fresh_comment(cs1, "a" * 40, "b" * 64, 51, "ci")
     assert not ci_comments.find_fresh_comment(cs1, "a" * 40, "b" * 64, 52, "ci")
+
+
+def test_pytest_request_one_shot_semantics():
+    """A /pytest request re-checks exactly once: the verdict records the
+    request level it accounts for, so the next scan is fresh — and a
+    verdict without pytest still records the level, which keeps a served
+    request served on later heads (no re-check loop)."""
+    body_p0 = ci_comments.build_comment(
+        "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci"
+    )
+    body_p40 = ci_comments.build_comment(
+        "a" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci", 40
+    )
+    cs0 = [{"id": 1, "user": {"login": "bot"}, "body": body_p0}]
+    cs40 = [{"id": 1, "user": {"login": "bot"}, "body": body_p40}]
+    assert ci_comments.find_fresh_comment(cs0, "a" * 40, "b" * 64, 0, "ci", 40) is None
+    assert ci_comments.find_fresh_comment(cs40, "a" * 40, "b" * 64, 0, "ci", 40)
+    assert not ci_comments.pytest_request_consumed(cs0, 40)
+    assert ci_comments.pytest_request_consumed(cs40, 40)
+    # A newer /pytest counts again; an older one does not.
+    assert not ci_comments.pytest_request_consumed(cs40, 41)
+    assert ci_comments.pytest_request_consumed(cs40, 39)
+    # A verdict on a later head (new comment, no pytest run) carrying the
+    # same level is fresh — the request stays accounted for.
+    later = ci_comments.build_comment(
+        "d" * 40, sample_checks(), "h", [], "b" * 64, "c" * 40, 0, "ci", 40
+    )
+    assert ci_comments.find_fresh_comment(
+        [{"id": 2, "user": {"login": "bot"}, "body": later}],
+        "d" * 40,
+        "b" * 64,
+        0,
+        "ci",
+        40,
+    )
+
+
+def test_pytest_request_consumed_ignores_timeout_notices():
+    """An abandoned run never served the /pytest it was meant to run: the
+    notice carries the level but only the retry's verdict consumes it."""
+    notice = {
+        "id": 30,
+        "user": {"login": "bot"},
+        "body": ci_comments.build_timeout_comment("c" * 40, 0, "ci", 20),
+    }
+    assert not ci_comments.pytest_request_consumed([notice], 20)
+    verdict = [
+        {
+            "id": 31,
+            "user": {},
+            "body": marker_comment(31, 0, "c" * 40, pytest_request=20)["body"],
+        }
+    ]
+    assert ci_comments.pytest_request_consumed([notice, *verdict], 20)
 
 
 # --- comment shaping, vetting, links ----------------------------------------
@@ -645,12 +722,14 @@ def test_client_login_override_and_resolution_failure(monkeypatch):
 
 def test_freshness_matches_the_recorded_715_marker(monkeypatch):
     """Regression pin with the exact marker the deployed bot recorded on
-    !715 (head 2064002b, trusted run, harness digest f78dcfe7): a run with
-    the same version, digest, request and suite must skip — if a manual
-    rerun re-checks, one of those inputs differs, not the matching logic."""
+    !715 (head 2064002b, trusted run, harness digest f78dcfe7), carried
+    forward through each marker-format extension (the /pytest request
+    field): a run with the same version, digest, request, suite and
+    pytest request must skip — if a manual rerun re-checks, one of those
+    inputs differs, not the matching logic."""
     sha = "2064002bb2b477c95232f30c14d5a7d2e3b80a40"
     digest = "f78dcfe7ea910545f06a754dd7a0b787ca528b0d3cedd8c712d7daaee0f56e6a"
-    marker = f"abffe439ca84:{sha}:{digest}:{sha}:0:ci"
+    marker = f"abffe439ca84:{sha}:{digest}:{sha}:0:ci:0"
     comment = {
         "id": 203164004,
         "user": {"login": "lulina2"},
@@ -658,9 +737,13 @@ def test_freshness_matches_the_recorded_715_marker(monkeypatch):
     }
     monkeypatch.setattr(ci_comments, "BOT_VERSION", "abffe439ca84")
     assert ci_comments.find_fresh_comment([comment], sha, digest, 0, "ci") is not None
+    assert ci_comments.find_fresh_comment([comment], sha, digest, 0, "ci", 1) is None
     assert (
         ci_comments.stale_reason([comment], sha, "abffe439ca84", digest, 0, "ci")
         is None
+    )
+    assert "pytest request 0!=1" in ci_comments.stale_reason(
+        [comment], sha, "abffe439ca84", digest, 0, "ci", 1
     )
 
 
@@ -915,6 +998,61 @@ def test_hook_names_sanitized_for_comment_tables():
 
 def test_default_timeouts():
     assert run_ci_checks.timeout(run_ci_checks.DEFAULT_CONFIG, "static") == 1800
+    assert run_ci_checks.timeout(run_ci_checks.DEFAULT_CONFIG, "pytest") == 1800
+    assert "pytest" in run_ci_checks.ALL_CHECKS
+
+
+def test_run_device_tests_pytest_phase(monkeypatch, tmp_path):
+    """The /pytest-requested phase runs the repo's stable kernel gate
+    (tests/kernels, one xdist worker per visible NPU) against the freshly
+    built package, as its own check row after the accuracy tests."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setattr(run_ci_checks, "build_xlite", lambda *a: ("", 0))
+    commands = []
+
+    def fake_run_cmd(cmd, cwd, timeout, env=None):
+        commands.append((cmd, cwd, timeout))
+        if "-c" in cmd:  # the binding contract bootstrap
+            return "contract wrappers probed", 0
+        if "run_accuracy.sh" in str(cmd):
+            return "All accuracy tests PASSED!", 0
+        assert cmd == [sys.executable, "-m", "pytest", "tests/kernels", "-n", "auto"]
+        return "12 passed in 30s", 0
+
+    monkeypatch.setattr(run_ci_checks, "run_cmd", fake_run_cmd)
+    checks = run_ci_checks.run_device_tests(
+        wt, {}, run_ci_checks.DEFAULT_CONFIG, with_pytest=True
+    )
+    assert [(c["name"], c["status"]) for c in checks] == [
+        ("binding contract", "passed"),
+        ("accuracy tests", "passed"),
+        ("pytest kernel tests", "passed"),
+    ]
+    _, pytest_cwd, pytest_timeout = commands[-1]
+    assert pytest_cwd == wt / "xlite"
+    assert pytest_timeout == 1800
+
+    # Without the request the phase never launches (exact-element match:
+    # a tmp_path under pytest-of- embeds "pytest" in the other commands'
+    # path arguments).
+    commands.clear()
+    checks = run_ci_checks.run_device_tests(
+        wt, {}, run_ci_checks.DEFAULT_CONFIG, with_pytest=False
+    )
+    assert [c["name"] for c in checks] == ["binding contract", "accuracy tests"]
+    assert not any("pytest" in cmd for cmd, _, _ in commands)
+
+    # A failed PR build fails every device check, pytest included.
+    monkeypatch.setattr(run_ci_checks, "build_xlite", lambda *a: ("boom", 1))
+    checks = run_ci_checks.run_device_tests(
+        wt, {}, run_ci_checks.DEFAULT_CONFIG, with_pytest=True
+    )
+    assert [(c["name"], c["status"], c["note"]) for c in checks] == [
+        ("binding contract", "failed", "PR build failed"),
+        ("accuracy tests", "failed", "PR build failed"),
+        ("pytest kernel tests", "failed", "PR build failed"),
+    ]
 
 
 # --- comment hardening --------------------------------------------------------
@@ -956,6 +1094,7 @@ def test_comment_carries_collapsed_ci_commands_reminder():
     assert 0 < start < body.find("<details open>")  # after the harness line
     block = body[start : body.find("</details>", start)]
     assert "`/ci`" in block and "`/ci all`" in block and "`/rerun`" in block
+    assert "`/pytest`" in block and "tests/kernels" in block
     assert "<details open>" not in block  # the reminder stays collapsed
 
 
@@ -1153,7 +1292,9 @@ def run_process_pr(monkeypatch, tmp_path, comments, checks, stale_base=False):
     monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
-    monkeypatch.setattr(pr_ci_bot, "run_harness", lambda script, wt, args: checks)
+    monkeypatch.setattr(
+        pr_ci_bot, "run_harness", lambda script, wt, args, with_pytest=False: checks
+    )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: stale_base)
     client = FakeClient()
     client.get_pr_head = lambda n: {"sha": "b" * 40}
@@ -1201,10 +1342,24 @@ def test_process_pr_nudge_survives_check_objects(tmp_path, monkeypatch):
 
 
 def marker_comment(
-    cid, request, sha, login="bot", created="2026-11-24T10:00:00+08:00", updated=None
+    cid,
+    request,
+    sha,
+    login="bot",
+    created="2026-11-24T10:00:00+08:00",
+    updated=None,
+    pytest_request=0,
 ):
     body = ci_comments.build_comment(
-        sha, sample_checks(), "h", [], "d" * 64, "e" * 40, request, "ci"
+        sha,
+        sample_checks(),
+        "h",
+        [],
+        "d" * 64,
+        "e" * 40,
+        request,
+        "ci",
+        pytest_request,
     )
     return {
         "id": cid,
@@ -1278,8 +1433,11 @@ def test_command_label_classification():
     assert ci_comments.command_label("/ci all") == "/ci all"
     assert ci_comments.command_label("/ci all extra") == "/ci all"
     assert ci_comments.command_label("  /ci") == "/ci"
+    assert ci_comments.command_label("/pytest") == "/pytest"
+    assert ci_comments.command_label("/pytest please") == "/pytest"
     assert ci_comments.command_label("/rerun") == "/rerun"
     assert ci_comments.command_label("/cider") is None
+    assert ci_comments.command_label("/pytests") is None
     assert ci_comments.command_label("✅ `/rerun` consumed") is None
     assert ci_comments.command_label("review comment") is None
 
@@ -1303,6 +1461,29 @@ def test_ack_commands_serves_only_consumed_authorized():
         in body
     )
     assert "<!-- gvirt-ci-ack:2 -->" in body
+
+
+def test_ack_commands_pytest_dimension():
+    """The /pytest one-shot dimension is judged by the pytest-request ids
+    markers record, never by the /rerun request ids — the two commands
+    never serve each other's requests."""
+    client = FakeClient()
+    commands = [
+        {"id": 5, "user": {"login": "lulina1"}, "body": "/pytest"},
+        {"id": 6, "user": {"login": "lulina1"}, "body": "/rerun"},
+    ]
+    ci_comments.ack_commands(
+        client, 700, [marker_comment(3, 4, "c" * 40), *commands], {"lulina1"}, "author"
+    )
+    assert client.posted == []  # request 4, pytest_request 0: both commands pending
+
+    client = FakeClient()
+    served = [marker_comment(3, 6, "c" * 40, pytest_request=5), *commands]
+    ci_comments.ack_commands(client, 700, served, {"lulina1"}, "author")
+    bodies = [body for _, body in client.posted]
+    assert len(bodies) == 2
+    assert "✅ `/pytest` (comment 5) consumed" in bodies[0]
+    assert "✅ `/rerun` (comment 6) consumed" in bodies[1]
 
 
 def test_ack_commands_any_account_ack_counts():
@@ -1464,7 +1645,9 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
     monkeypatch.setattr(
-        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+        pr_ci_bot,
+        "run_harness",
+        lambda script, wt, args, with_pytest=False: sample_checks(),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     args = argparse.Namespace(
@@ -1498,6 +1681,73 @@ def test_process_pr_posts_then_acks_with_posted_anchor(tmp_path, monkeypatch):
         in ack_body
     )
     assert "<!-- gvirt-ci-ack:20 -->" in ack_body
+
+
+def test_process_pytest_request_runs_pytest_and_records_marker(tmp_path, monkeypatch):
+    """A `/pytest` comment from the PR author: the next check includes the
+    pytest phase, the verdict notes and records the request level, the
+    command is acked — and once served, the same head is fresh again (the
+    one-shot contract terminates instead of re-checking every scan)."""
+    pytest_cmd = {"id": 20, "user": {"login": "someone"}, "body": "/pytest"}
+    seen = []
+
+    def fake_harness(script, wt, args, with_pytest=False):
+        seen.append(with_pytest)
+        return sample_checks()
+
+    client = FakeClient()
+    client.get_pr_head = lambda n: {"sha": "b" * 40}
+    client.get_pr_comments = lambda n: [pytest_cmd]
+    client.get_pr_files = lambda n: []
+    patch_log(monkeypatch)
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: "b" * 40)
+    monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
+    monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(pr_ci_bot, "run_harness", fake_harness)
+    monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
+    args = argparse.Namespace(
+        local_test=True,
+        dry_run=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        comment_mode="post",
+        keep_worktrees=False,
+    )
+    pr = {
+        "number": 712,
+        "title": "t",
+        "draft": False,
+        "user": {"login": "someone"},
+        "head": {"repo": {"full_name": "fork/repo"}, "ref": "branch"},
+    }
+    master = {
+        "owners": {"lulina1"},
+        "digest": "d" * 64,
+        "script": tmp_path / "master-script.py",
+        "sha": "e" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+    }
+    pr_ci_bot.process_pr(client, pr, args, master)
+    assert seen == [True]
+    results_body, ack_body = [body for _, body in client.posted]
+    assert "Pytest run requested by @someone (comment 20)." in results_body
+    m = ci_comments.BOT_TAG_RE.search(results_body)
+    assert m and m.group("pytest_request") == "20"
+    assert "✅ `/pytest` (comment 20) consumed" in ack_body
+    assert "<!-- gvirt-ci-ack:20 -->" in ack_body
+
+    # Second scan: the served request keeps the verdict fresh — no
+    # harness re-run, no duplicate results comment.
+    logs = []
+    patch_log(monkeypatch, logs.append)
+    verdict = {"id": 901, "user": {"login": "bot"}, "body": results_body}
+    client.get_pr_comments = lambda n: [pytest_cmd, verdict]
+    client.posted.clear()
+    pr_ci_bot.process_pr(client, pr, args, master)
+    assert seen == [True]
+    assert any("already covers this commit and harness, skipping" in l for l in logs)
+    assert not any("### CI results" in body for _, body in client.posted)
 
 
 # --- advance-mode delivery ----------------------------------------------------
@@ -1595,7 +1845,9 @@ def test_process_pr_rerun_updates_same_sha_comment_in_place(tmp_path, monkeypatc
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
     monkeypatch.setattr(
-        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+        pr_ci_bot,
+        "run_harness",
+        lambda script, wt, args, with_pytest=False: sample_checks(),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     monkeypatch.setattr(pr_ci_bot, "ref_contains", lambda *a, **k: True)
@@ -1758,7 +2010,9 @@ def run_stacked_process_pr(
     monkeypatch.setattr(
         pr_ci_bot,
         "run_harness",
-        lambda script, wt_, args: scripts.append(script) or sample_checks(),
+        lambda script, wt_, args, with_pytest=False: (
+            scripts.append(script) or sample_checks()
+        ),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     if contains is not None:
@@ -1971,7 +2225,9 @@ def test_process_pr_rerun_after_verdict_acked_on_in_place_update(tmp_path, monke
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
     monkeypatch.setattr(
-        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+        pr_ci_bot,
+        "run_harness",
+        lambda script, wt, args, with_pytest=False: sample_checks(),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     monkeypatch.setattr(pr_ci_bot, "ref_contains", lambda *a, **k: True)
@@ -2090,7 +2346,9 @@ def test_process_pr_acks_rerun_as_a_threaded_reply(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
     monkeypatch.setattr(
-        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+        pr_ci_bot,
+        "run_harness",
+        lambda script, wt, args, with_pytest=False: sample_checks(),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     monkeypatch.setattr(pr_ci_bot, "ref_contains", lambda *a, **k: True)
@@ -2224,7 +2482,7 @@ def test_process_pr_timeout_posts_notice_and_moves_on(tmp_path, monkeypatch):
     assert pr_no == 712 and "Timed out" in notice
     assert (
         f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:"
-        f"{'b' * 40}:{'0' * 64}:{'0' * 40}:40:ci -->" in notice
+        f"{'b' * 40}:{'0' * 64}:{'0' * 40}:40:ci:0 -->" in notice
     )
     ((pr_no, discussion, ack_body),) = client.replies
     assert (pr_no, discussion) == (712, "d40")
@@ -2256,7 +2514,7 @@ def test_watchdog_steps_aside_for_the_harness_window(tmp_path, monkeypatch):
     verdict)."""
     captured = []
 
-    def fake_harness(script, wt, args):
+    def fake_harness(script, wt, args, with_pytest=False):
         captured.append(signal.getitimer(signal.ITIMER_REAL)[0])
         return sample_checks()
 
@@ -2451,7 +2709,7 @@ def test_injected_markers_in_check_output_are_neutralized():
     markers broken) so they cannot break the table or summary."""
     forged = (
         f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
-        f"{'d' * 64}:{'e' * 40}:999999:ci -->"
+        f"{'d' * 64}:{'e' * 40}:999999:ci:999999 -->"
     )
     checks = [ci_harness.Check("bad | name <!--", "passed", forged)]
     body = ci_comments.build_comment(
@@ -2474,12 +2732,16 @@ def test_marker_consumers_read_the_trailing_marker():
     real = marker_comment(10, 5, "c" * 40)
     forged = (
         f"<!-- gvirt-ci-bot:{ci_comments.BOT_VERSION}:{'c' * 40}:"
-        f"{'f' * 64}:{'e' * 40}:999999:ci -->\n"
+        f"{'f' * 64}:{'e' * 40}:999999:ci:999999 -->\n"
     )
     combined = {"id": 10, "user": {"login": "bot"}, "body": forged + real["body"]}
     # request_consumed: the real marker's request (5) governs, not 999999.
     assert not ci_comments.request_consumed([combined], 6)
     assert ci_comments.request_consumed([combined], 5)
+    # The pytest dimension reads the same trailing marker, not the forged
+    # 999999 ahead of it.
+    assert not ci_comments.pytest_request_consumed([combined], 6)
+    assert ci_comments.pytest_request_consumed([combined], 0)
     # find_fresh_comment: the real digest governs, not the forged one.
     assert (
         ci_comments.find_fresh_comment([combined], "c" * 40, "d" * 64, 5, "ci")
@@ -2522,6 +2784,36 @@ def test_run_harness_fails_closed_on_empty_results(tmp_path, monkeypatch):
     assert len(checks) == 1
     assert checks[0].status == "failed"
     assert checks[0].note == "harness did not produce results"
+
+
+def test_run_harness_passes_pytest_phase_only_when_requested(tmp_path, monkeypatch):
+    """The /pytest slow extra joins --checks only when the run carries an
+    unconsumed request: a default verdict's table lists only the checks
+    that ran."""
+    args = argparse.Namespace(
+        worktree_root=str(tmp_path), vllm_ascend_dir=None, vllm_dir=None
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    captured = []
+
+    def fake_run_cmd(cmd, cwd, timeout, env=None):
+        captured.append(cmd)
+        out = tmp_path / "ci-results" / f"{wt.name}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text('{"checks": [{"name": "n", "status": "passed"}]}')
+        return "", 0
+
+    monkeypatch.setattr(ci_harness, "run_cmd", fake_run_cmd)
+    ci_harness.run_harness(tmp_path / "script.py", wt, args)
+    assert (
+        captured[0][captured[0].index("--checks") + 1] == "static,integration,accuracy"
+    )
+    ci_harness.run_harness(tmp_path / "script.py", wt, args, True)
+    assert (
+        captured[1][captured[1].index("--checks") + 1]
+        == "static,integration,accuracy,pytest"
+    )
 
 
 def test_ensure_master_worktree_rebuilds_a_broken_worktree(tmp_path):
