@@ -79,7 +79,7 @@ Homepage = "https://atomgit.com/openeuler/GVirt"
 include-package-data = false
 
 [tool.setuptools.packages.find]
-exclude = ["*.tools", "*.tools.*", "tests", "tests.*"]
+exclude = ["build*", "*.tools", "*.tools.*", "tests", "tests.*"]
 
 [tool.setuptools.package-data]
 xlite = ["py.typed", "*.pyi", "*.so", "lib/*.so", "include/xlite/*.h", "lib/cmake/xlite/*.cmake"]

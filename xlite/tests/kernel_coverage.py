@@ -29,6 +29,9 @@ from itertools import count
 from pathlib import Path
 
 import pytest
+from kernel_dwarf_coverage import DwarfBaseline, DwarfError, load_dwarf_baseline
+from kernel_dwarf_coverage import source_relative_path as dwarf_source_relative_path
+from kernel_smoke_list import SmokeListError, load_smoke_cases
 
 
 class CoverageError(RuntimeError):
@@ -105,7 +108,6 @@ def pytest_runtest_logreport(report):
         _append_event({"event": "failed", "nodeid": report.nodeid, "when": report.when})
 
 
-SOURCE_PREFIX = "csrc/kernels/"
 HEADER_SIZE = 12
 SOURCE_BLOCK = 1
 API_FILE_BLOCK = 3
@@ -116,6 +118,8 @@ class CoverageData:
     def __init__(self) -> None:
         self.mapped: dict[str, set[int]] = defaultdict(set)
         self.hits: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        self.baseline: dict[str, set[int]] = defaultdict(set)
+        self.baseline_provenance: dict | None = None
         self.profile_files = 0
         self.line_records = 0
         self.execution_count_overflow_records = 0
@@ -128,11 +132,25 @@ class CoverageData:
     def add_hit(self, relative_path: str, line: int, count: int) -> None:
         self.hits[relative_path][line] += count
 
+    def add_baseline(self, baseline: DwarfBaseline) -> None:
+        for path, lines in baseline.lines.items():
+            self.baseline[path].update(lines)
+        self.baseline_provenance = {
+            "kind": "ascend-device-dwarf-line-and-subprogram-declaration-mappings",
+            "objects": [{"path": str(path), "sha256": binary_sha256(path)} for path in baseline.objects],
+            "files": baseline.file_count,
+            "lines": baseline.line_count,
+        }
+
     def file_lines(self, relative_path: str) -> set[int]:
-        return self.mapped.get(relative_path, set()) | self.hits.get(relative_path, {}).keys()
+        return (
+            self.baseline.get(relative_path, set())
+            | self.mapped.get(relative_path, set())
+            | self.hits.get(relative_path, {}).keys()
+        )
 
     def files(self) -> list[str]:
-        return sorted(self.mapped.keys() | self.hits.keys())
+        return sorted(self.baseline.keys() | self.mapped.keys() | self.hits.keys())
 
     def totals(self) -> tuple[int, int]:
         covered = 0
@@ -145,6 +163,8 @@ class CoverageData:
 
 
 def merge_coverage(target: CoverageData, source: CoverageData) -> None:
+    for path, lines in source.baseline.items():
+        target.baseline[path].update(lines)
     for path, lines in source.mapped.items():
         target.mapped[path].update(lines)
     for path, lines in source.hits.items():
@@ -166,25 +186,10 @@ def covered_line_files(data: CoverageData) -> list[dict]:
 
 
 def source_relative_path(raw_path: str, source_root: Path) -> str | None:
-    """Return an existing in-tree kernel file, ignoring external sources."""
-    raw_path = raw_path.strip()
-    if not raw_path or raw_path.startswith("??"):
-        return None
-    source_root = source_root.resolve()
-    path = Path(raw_path)
-    candidates = [path] if path.is_absolute() else [source_root / path, source_root.parent / path]
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-            relative = resolved.relative_to(source_root)
-        except (OSError, ValueError):
-            continue
-        posix = relative.as_posix()
-        if posix.startswith(SOURCE_PREFIX):
-            if not resolved.is_file():
-                raise CoverageError(f"kernel source is not an existing regular file: {resolved}")
-            return posix
-    return None
+    try:
+        return dwarf_source_relative_path(raw_path, source_root)
+    except DwarfError as exc:
+        raise CoverageError(str(exc)) from exc
 
 
 def iter_visualize_blocks(path: Path) -> Iterator[tuple[int, bytes]]:
@@ -343,12 +348,18 @@ def write_reports(output: Path, profile: Path, source_root: Path, input_paths: l
         )
 
     report = {
-        "schema_version": 2,
+        "schema_version": 3 if data.baseline_provenance else 2,
         "kind": "ascend-msprof-source-basic-block-line-coverage",
         "profile": str(profile),
         "source_root": str(source_root),
         "conversion_git": source_provenance(source_root),
-        "scope": "only kernels selected in each Source profile; includes their zero-count mapped lines",
+        "scope": (
+            "compiled-kernel DWARF mappings plus observed Source mappings; includes unlaunched files"
+            if data.baseline_provenance
+            else "only kernels selected in each Source profile; includes their zero-count mapped lines"
+        ),
+        "baseline": data.baseline_provenance,
+        "zero_coverage_files": [file_report["path"] for file_report in files if file_report["covered_lines"] == 0],
         "launches": len(data.launches),
         "profile_files": data.profile_files,
         "ignored_source_less_inputs": [str(path) for path in data.ignored_inputs],
@@ -379,6 +390,11 @@ def print_summary(output: Path, data: CoverageData) -> None:
     covered, total = data.totals()
     percent = 100.0 * covered / total if total else 0.0
     print(f"msprof Source mapped-line coverage: {covered}/{total} ({percent:.2f}%)")
+    if data.baseline_provenance:
+        baseline = data.baseline_provenance
+        print(f"Compiled-kernel DWARF baseline: {baseline['files']} files; {baseline['lines']} lines")
+        zero_files = sum(not any(count > 0 for count in data.hits.get(path, {}).values()) for path in data.files())
+        print(f"Files with no executed lines: {zero_files}")
     print(f"Launches: {len(data.launches)}; Source profiles: {data.profile_files}; line records: {data.line_records}")
     if data.execution_count_overflow_records:
         print(
@@ -563,6 +579,7 @@ class CoverageRunner:
         msprof: str = "msprof",
         emit_test_coverage: bool = False,
         emit_work_coverage: bool = False,
+        baseline: DwarfBaseline | None = None,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.repo = Path(__file__).resolve().parent.parent
@@ -603,6 +620,8 @@ class CoverageRunner:
         self.run_errors: list[str] = []
         self.accepted_inputs = 0
         self.coverage = CoverageData()
+        if baseline is not None:
+            self.coverage.add_baseline(baseline)
         self.input_paths: list[str] = []
         self.pytest_failed = False
 
@@ -1092,6 +1111,7 @@ class CoverageRunner:
             "pytest_failed": self.pytest_failed,
             "failed_tests": sorted(self.failed_tests),
             "run_errors": self.run_errors,
+            "baseline": self.coverage.baseline_provenance,
             "report_rc": report_rc,
             "attempts": self.records,
         }
@@ -1141,11 +1161,21 @@ class CoverageRunner:
         return 0
 
 
+def _load_baseline(build_dir: Path, source_root: Path, readelf: str) -> DwarfBaseline:
+    try:
+        return load_dwarf_baseline(build_dir, source_root, readelf=readelf)
+    except DwarfError as exc:
+        raise CoverageError(str(exc)) from exc
+
+
 def parse_convert_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True, help="Source OPPROF_* directory or visualize_data.bin")
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output", type=Path, required=True, help="directory for coverage.json and coverage.lcov")
+    parser.add_argument("--all-kernels", action="store_true", help="include all compiled kernels with zero-hit lines")
+    parser.add_argument("--build-dir", type=Path, help="CANN build tree containing merged device objects")
+    parser.add_argument("--readelf", default="readelf", help="readelf binary used with --all-kernels")
     return parser.parse_args(argv)
 
 
@@ -1155,6 +1185,11 @@ def convert_main(argv: list[str] | None = None) -> int:
     profile = args.profile.resolve()
     output = args.output.absolute()
     data = CoverageData()
+    if args.build_dir and not args.all_kernels:
+        raise CoverageError("--build-dir requires --all-kernels")
+    if args.all_kernels:
+        build_dir = (args.build_dir or source_root / "build").resolve()
+        data.add_baseline(_load_baseline(build_dir, source_root, args.readelf))
     inputs = read_profile(profile, source_root, data)
     input_paths = [str(path) for path in inputs]
     write_reports(output, profile, source_root, input_paths, data)
@@ -1162,11 +1197,34 @@ def convert_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def read_nodeid_file(path: Path) -> list[str]:
+    if path.suffix != ".json":
+        try:
+            return load_smoke_cases(path)
+        except SmokeListError as exc:
+            raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
+    try:
+        nodeids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
+    if (
+        not isinstance(nodeids, list)
+        or not nodeids
+        or any(not isinstance(nodeid, str) or not nodeid for nodeid in nodeids)
+        or len(set(nodeids)) != len(nodeids)
+    ):
+        raise CoverageError("candidate node ID file must be a nonempty list of unique strings")
+    return nodeids
+
+
 def parse_run_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     PytestSelection.add_arguments(parser)
     parser.add_argument("--run-dir", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--nodeid-file", type=Path, help="JSON list of candidate pytest node IDs")
+    parser.add_argument("--nodeid-file", type=Path, help="JSON list or newline-delimited pytest node IDs")
+    parser.add_argument("--all-kernels", action="store_true", help="include all compiled kernels with zero-hit lines")
+    parser.add_argument("--build-dir", type=Path, help="CANN build tree containing merged device objects")
+    parser.add_argument("--readelf", default="readelf", help="readelf binary used with --all-kernels")
     parser.add_argument("--manifest", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--python", help=argparse.SUPPRESS)
     parser.add_argument("--devices", help=argparse.SUPPRESS)
@@ -1193,22 +1251,16 @@ def parse_run_args(argv: Sequence[str]) -> argparse.Namespace:
 def run_main(argv: Sequence[str] | None = None) -> int:
     args = parse_run_args(sys.argv[1:] if argv is None else argv)
     if args.nodeid_file:
-        try:
-            nodeids = json.loads(args.nodeid_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise CoverageError(f"cannot load candidate node IDs: {exc}") from exc
-        if (
-            not isinstance(nodeids, list)
-            or not nodeids
-            or any(not isinstance(nodeid, str) or not nodeid for nodeid in nodeids)
-            or len(set(nodeids)) != len(nodeids)
-        ):
-            raise CoverageError("candidate node ID file must be a nonempty list of unique strings")
-        args.pytest_args.extend(nodeids)
+        args.pytest_args.extend(read_nodeid_file(args.nodeid_file))
     run_dir = (args.run_dir or default_run_dir()).resolve()
     if run_dir.exists():
         raise CoverageError(f"output directory already exists: {run_dir}")
     repo = Path(__file__).resolve().parent.parent
+    baseline = None
+    if args.build_dir and not args.all_kernels:
+        raise CoverageError("--build-dir requires --all-kernels")
+    if args.all_kernels:
+        baseline = _load_baseline((args.build_dir or repo / "build").resolve(), repo, args.readelf)
     manifest = (args.manifest or repo / "build" / "aclrtlaunch_all.h").resolve()
     read_kernel_names(manifest)
     if shutil.which(args.msprof) is None:
@@ -1227,6 +1279,7 @@ def run_main(argv: Sequence[str] | None = None) -> int:
         msprof=args.msprof,
         emit_test_coverage=args.emit_test_coverage,
         emit_work_coverage=args.emit_work_coverage,
+        baseline=baseline,
     )
     return runner.run()
 
