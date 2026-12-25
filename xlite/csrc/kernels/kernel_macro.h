@@ -95,6 +95,20 @@ using namespace AscendC;
 
 #define GetDTypeBits(Dtype) (std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS))
 
+// fp8 device dtypes (dav_3510-only cube operands, issue #47 T5); specializations 3510-gated — fp8
+// type names are only visible in dav-c310 compilation.
+template <typename T>
+struct IsFp8Type : std::false_type {
+};
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+template <>
+struct IsFp8Type<fp8_e4m3fn_t> : std::true_type {
+};
+template <>
+struct IsFp8Type<fp8_e5m2_t> : std::true_type {
+};
+#endif
+
 // PipeBarrier for cube-core-only pipes (M/MTE1/FIX): A5's vec channel rejects them
 // (pipe_barrier accepts only MTE2/MTE3/ALL), so gate to the AIC where Mmad/fixpipe
 // code actually runs; the vec-channel compilation drops the call (g_coreType is
@@ -194,14 +208,33 @@ __aicore__ inline void CopyToL0BCol(const LocalTensor<Dtype> &dst, const LocalTe
 {
     int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
     int cubeSize = 512 * 8 / dtypeBits;
-    if (srcNzC0Stride == 0) {
-        LoadData2dParams params(0, kBlockNum * nBlockNum, 1, 0, 0, 0, inc);
-        LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+    if constexpr (IsFp8Type<Dtype>::value) {
+#if __NPU_ARCH__ == 3510
+        // fp8: the legacy LoadData2dParams dtype list rejects fp8 — the V2 form feeds the same
+        // load_cbuf_to_cb intrinsic with identical arguments (mStep=1, kStep=repeatTimes,
+        // dstStride=dstGap+1).
+        if (srcNzC0Stride == 0) {
+            LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(kBlockNum * nBlockNum), 1, 1,
+                                      false, 0);
+            LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+        } else {
+            LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(nBlockNum), 1, 1, false, 0);
+            for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
+                LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
+                         src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+            }
+        }
+#endif
     } else {
-        LoadData2dParams params(0, nBlockNum, 1, 0, 0, 0, inc);
-        for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
-            LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
-                     src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+        if (srcNzC0Stride == 0) {
+            LoadData2dParams params(0, kBlockNum * nBlockNum, 1, 0, 0, 0, inc);
+            LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+        } else {
+            LoadData2dParams params(0, nBlockNum, 1, 0, 0, 0, inc);
+            for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
+                LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
+                         src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+            }
         }
     }
 }
@@ -210,7 +243,7 @@ template <typename Dtype>
 __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
                                      int nBlockNum, int kBlockStart, int kBlockNum, int srcStride)
 {
-    int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
+    constexpr int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
     if constexpr (std::is_same<Dtype, int8_t>::value || std::is_same<Dtype, int4b_t>::value) {
         int cubeSize = 32 * 8 / dtypeBits;
         cubeSize = cubeSize * cubeSize;
@@ -220,6 +253,10 @@ __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalT
             LoadDataWithTranspose(dst[(k - kBlockStart) * nBlockNum * cubeSize], src[k * cubeSize],
                                   params);
         }
+    } else if constexpr (IsFp8Type<Dtype>::value) {
+        // Unreachable: dav_3510 has no fp8 transposed L1->L0B load and the host rejects fp8
+        // transpose; the empty branch keeps legacy LoadData static_asserts out of the fp8
+        // instantiation.
     } else {
         int cubeSize = 512 * 8 / dtypeBits;
         LoadData2dParams params(0, nBlockNum, srcStride, 0, 0, 1, inc);

@@ -571,6 +571,12 @@ private:
             Matmul<dtype, int32_t, half> op;                                                       \
             op.Init(m0, n0, k0, bias != nullptr, deqScale != nullptr, transpose, nz, swizzl);      \
             op.Run(x, y, z, bias, deqScale, m, n, k);                                              \
+        } else if constexpr (IsFp8Type<dtype>::value) {                                            \
+            /* fp8 (issue #47 T5): fp32 L0C + fp32 bias, fp16 out via fixpipe F322F16 (int8 W8A8   \
+             * out dtype); 1-byte geometry from dtypeBits, transpose rejected host-side. */        \
+            Matmul<dtype, float, half> op;                                                         \
+            op.Init(m0, n0, k0, bias != nullptr, deqScale != nullptr, transpose, nz, swizzl);      \
+            op.Run(x, y, z, bias, deqScale, m, n, k);                                              \
         } else {                                                                                   \
             Matmul<dtype, float, dtype> op;                                                        \
             op.Init(m0, n0, k0, bias != nullptr, deqScale != nullptr, transpose, nz, swizzl);      \
