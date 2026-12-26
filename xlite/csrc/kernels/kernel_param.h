@@ -181,7 +181,19 @@ inline uint32_t MSD_MERGE_DEQUANT_MAX_N(uint64_t ubSize)
 #define KPOOL_TAIL_MAX_KPOOL 8
 
 // muls
-#define MAX_MULS_CALC_NUM 16320
+#define MAX_MULS_CALC_NUM 16320  // uint8 repeat ceiling (255*64), arch-independent
+// Chunked fast path cap: DIV_ROUND_UP packing of half the max row keeps every
+// chunk envelope <= MAX_MULS_CALC_NUM; wider rows run as single-row chunks.
+// Expression macros (host/device mirror; DIV_ROUND_UP expands only at use sites).
+#define MULS_CHUNK_ELEMS (MAX_MULS_CALC_NUM / 2)
+#define MULS_ROWS_PER_CHUNK(calcNum_) DIV_ROUND_UP(MULS_CHUNK_ELEMS, (calcNum_))
+// 2D-burst eligibility: 32B-granular blockLen/rowGap/offset and rowGap within
+// the uint16 stride field; shape0, calcNum and the calc range are host-checked.
+#define MULS_CHUNK_ELIGIBLE(shape1_, calcOffset_, calcNum_, elemBytes_) \
+    (((calcOffset_) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&             \
+     ((calcNum_) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&                \
+     (((shape1_) - (calcNum_)) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&  \
+     ((shape1_) - (calcNum_)) * (elemBytes_) / UB_BLOCK_SIZE <= UINT16_MAX)
 
 // add
 // Row width (in elements) of the elementwise kernel's 64-lane fp32 repeat
