@@ -195,15 +195,25 @@ inline uint32_t MSD_MERGE_DEQUANT_MAX_N(uint64_t ubSize)
 #define ADD_MAX_ROW_ELEMS 16320
 
 // silu_gate_mul / sigmoid_gate_mul flat-stream tile cap (elements), shared by the
-// device kernel and the host grid setup; 2048 fp16 = 96-104KB UB worst case.
+// device kernel and the host grid setup; measured 950PR_9599: 4096 beats 2048 by 2-5%.
+#if __NPU_ARCH__ != 3510
 #define SILU_GATE_MUL_MAX_TILE 2048
+#else
+#define SILU_GATE_MUL_MAX_TILE 4096
+#endif
+// Host mirror of the arch branch: hwCap.ubSize is 196608 (C220) vs 253952 (C310).
+inline uint64_t SiluGateMulTileCap(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 4096 : 2048;
+}
 
 // Outer grid rows for XliteOpSiluGateMul: with dim no wider than the tile the
 // kernel packs whole rows per chunk, else the grid stays per-row.
-inline uint64_t SiluGateMulGridRows(uint64_t numTokens, uint64_t dim)
+inline uint64_t SiluGateMulGridRows(uint64_t ubSize, uint64_t numTokens, uint64_t dim)
 {
-    if (dim >= 1 && dim <= SILU_GATE_MUL_MAX_TILE) {
-        const uint64_t chunkTokens = SILU_GATE_MUL_MAX_TILE / dim;
+    const uint64_t tile = SiluGateMulTileCap(ubSize);
+    if (dim >= 1 && dim <= tile) {
+        const uint64_t chunkTokens = tile / dim;
         return DIV_ROUND_UP(numTokens, chunkTokens);
     }
     return numTokens;

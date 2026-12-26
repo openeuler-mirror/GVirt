@@ -4746,9 +4746,8 @@ void XliteOpSiluGateMul(XRuntime &rt, XTensor &normed, XTensor &gate, XTensor &o
     } else {
         throw std::runtime_error("GDN output gate: unsupported activation dtype");
     }
-    // Grid rows must mirror the kernel's chunked-tile packing; the derivation
-    // lives in kernel_param.h next to the shared tile cap.
-    const uint64_t gateRows = SiluGateMulGridRows(normed.shape[0], normed.shape[1]);
+    // Grid rows mirror the kernel's arch-branched chunking, keyed on the runtime UB size.
+    const uint64_t gateRows = SiluGateMulGridRows(rt.hw.ubSize, normed.shape[0], normed.shape[1]);
     kernel(PickMinBlockNum(rt.aivNum, gateRows), rt.stream, normed.ptr, gate.ptr, out.ptr,
            normed.shape[0], normed.shape[1]);
 }
