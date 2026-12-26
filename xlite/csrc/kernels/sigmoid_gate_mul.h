@@ -27,8 +27,6 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
     constexpr int calcPad = VECTOR_MAX_NUM_OF_FP32;
     // UB layout per pingpong slot: attn_dtype | gate_dtype | attn_f32 | gate_f32 | out_dtype
     // Tile cap lives in kernel_param.h so the host grid setup derives the same chunking.
-    const uint64_t flatTotal =
-        siluGate ? static_cast<uint64_t>(numTokens) * dim : static_cast<uint64_t>(dim);
     int tile = SILU_GATE_MUL_MAX_TILE;
 
     int actualTileBytes = tile * sizeof(Dtype);
@@ -115,6 +113,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
         const uint64_t chunkTokens = static_cast<uint64_t>(tile) / dim;
         const uint64_t chunkElems = chunkTokens * dim;
         const uint64_t chunks = DIV_ROUND_UP(static_cast<uint64_t>(numTokens), chunkTokens);
+        const uint64_t flatTotal = static_cast<uint64_t>(numTokens) * dim;
         for (uint64_t chunk = block_idx; chunk < chunks; chunk += uint32_t(block_num)) {
             const uint64_t tokenOff = chunk * chunkElems;
             const uint64_t remain = flatTotal - tokenOff;
@@ -252,9 +251,6 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                 }
                 int actualLen = calcNum * sizeof(Dtype);
                 int repeat = DIV_ROUND_UP(static_cast<int>(calcNum), calcPad);
-                // vecCount carries the repeat envelope so the count APIs cover the whole
-                // tile's lanes, matching the block-rounded GM writeback.
-                int vecCount = repeat * calcPad;
 
                 uint32_t tokenOff = token * dim + col;
 
