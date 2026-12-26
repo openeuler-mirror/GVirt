@@ -1085,6 +1085,130 @@ inline __aicore__ void RunAivSoftmaxUpdate(__gm__ Dtype *currSv, __gm__ float *c
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
 }
 
+#if __NPU_ARCH__ == 3510
+// dav-c310 VF rework of the long-kernel stage chain: one Vector Function per stage
+// replaces the membase Level-0 op chain, removing per-op round trips and reduce trees.
+
+// Cast traits for the VF chains (parity with the beta_decay/silu VF precedents): widening
+// is exact; narrowing RNE + saturation, matching the membase ConvertOutput exit bits.
+static constexpr Reg::CastTrait SMX_VF_WIDEN_TO_F32 = {
+    Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN, Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr Reg::CastTrait SMX_VF_NARROW_TO_DT = {
+    Reg::RegLayout::ZERO, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+// Stage-1 pass A: widen the 16-bit row to fp32 (+scale), store it, fold the row max;
+// tail lanes beyond count masked out. winSize>0 block-0 max is recomputed post-mask.
+template <typename Dtype, bool kHasScale>
+__simd_vf__ inline void SmxWidenMaxVF(__ubuf__ Dtype *srcAddr, __ubuf__ float *calcAddr,
+                                      __ubuf__ float *maxOutAddr, float scale, uint32_t count,
+                                      uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<Dtype> srcReg;
+    Reg::RegTensor<float> calcReg;
+    Reg::RegTensor<float> maxAcc;
+    Reg::MaskReg mask;
+    Reg::MaskReg maskAll;
+    maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    // Element-wise fold, one cross-lane reduce at the end; ZEROING-zero tail lanes
+    // only floor the fold at 0, which softmax absorbs (any max basis normalizes away).
+    Reg::Duplicate(maxAcc, -3.4028235e+38f);
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fRep;
+        __ubuf__ float *calc = calcAddr + i * fRep;
+        uint32_t remain = count - i * fRep;
+        mask = Reg::UpdateMask<float>(remain);
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, src);
+        Reg::Cast<float, Dtype, SMX_VF_WIDEN_TO_F32>(calcReg, srcReg, mask);
+        if constexpr (kHasScale) {
+            Reg::Muls(calcReg, calcReg, scale, mask);
+        }
+        Reg::StoreAlign<float>(calc, calcReg, mask);
+        Reg::Max(maxAcc, maxAcc, calcReg, mask);
+    }
+    Reg::Reduce<ReduceType::MAX, float>(maxAcc, maxAcc, maskAll);
+    Reg::Duplicate(maxAcc, maxAcc, maskAll);
+    Reg::StoreAlign<float>(maxOutAddr, maxAcc, maskAll);
+}
+
+// Stage-1 pass B: exp(x - usedMax) fused with the running exp-sum, in place; the max
+// arrives pre-broadcast (DIST_BRC_B32), the sum lands broadcast-valid in sumOutAddr.
+template <typename Dtype>
+__simd_vf__ inline void SmxSubExpSumVF(__ubuf__ float *calcAddr, __ubuf__ float *maxBcastAddr,
+                                       __ubuf__ float *sumOutAddr, uint32_t count,
+                                       uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<float> calcReg;
+    Reg::RegTensor<float> maxReg;
+    Reg::RegTensor<float> sumAcc;
+    Reg::MaskReg mask;
+    Reg::MaskReg maskAll;
+    maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(maxReg, maxBcastAddr);
+    Reg::Duplicate(sumAcc, 0.0f);
+    // Element-wise fold: ZEROING zeroes the tail-repeat dst lanes, so no stale
+    // lane ever enters the final cross-lane reduce.
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ float *calc = calcAddr + i * fRep;
+        uint32_t remain = count - i * fRep;
+        mask = Reg::UpdateMask<float>(remain);
+        Reg::LoadAlign<float>(calcReg, calc);
+        Reg::Sub(calcReg, calcReg, maxReg, mask);
+        Reg::Exp<float, &EXP_FAST_MODE>(calcReg, calcReg, mask);
+        Reg::StoreAlign<float>(calc, calcReg, mask);
+        Reg::Add(sumAcc, sumAcc, calcReg, mask);
+    }
+    Reg::Reduce<ReduceType::SUM, float>(sumAcc, sumAcc, maskAll);
+    Reg::Duplicate(sumAcc, sumAcc, maskAll);
+    Reg::StoreAlign<float>(sumOutAddr, sumAcc, maskAll);
+}
+
+// Stage-1 pass B, exp store only (no sum): used for the last sub-block of a
+// tail row, whose sum must come from the membase V2 tree (see the call site).
+template <typename Dtype>
+__simd_vf__ inline void SmxSubExpVF(__ubuf__ float *calcAddr, __ubuf__ float *maxBcastAddr,
+                                    uint32_t count, uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<float> calcReg;
+    Reg::RegTensor<float> maxReg;
+    Reg::MaskReg mask;
+    Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(maxReg, maxBcastAddr);
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ float *calc = calcAddr + i * fRep;
+        uint32_t remain = count - i * fRep;
+        mask = Reg::UpdateMask<float>(remain);
+        Reg::LoadAlign<float>(calcReg, calc);
+        Reg::Sub(calcReg, calcReg, maxReg, mask);
+        Reg::Exp<float, &EXP_FAST_MODE>(calcReg, calcReg, mask);
+        Reg::StoreAlign<float>(calc, calcReg, mask);
+    }
+}
+
+// Stage-2: normalize the exp row by 1/sum and narrow-pack to the output dtype,
+// one pass replacing the membase Muls + ConvertOutput pair.
+template <typename Dtype>
+__simd_vf__ inline void SmxNormPackVF(__ubuf__ float *calcAddr, __ubuf__ Dtype *dstAddr,
+                                      float invSum, uint32_t count, uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<float> calcReg;
+    Reg::RegTensor<Dtype> dstReg;
+    Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ float *calc = calcAddr + i * fRep;
+        __ubuf__ Dtype *dst = dstAddr + i * fRep;
+        uint32_t remain = count - i * fRep;
+        mask = Reg::UpdateMask<float>(remain);
+        Reg::LoadAlign<float>(calcReg, calc);
+        Reg::Muls(calcReg, calcReg, invSum, mask);
+        Reg::Cast<Dtype, float, SMX_VF_NARROW_TO_DT>(dstReg, calcReg, mask);
+        Reg::StoreAlign<Dtype, Reg::StoreDist::DIST_PACK_B32>(dst, dstReg, mask);
+    }
+}
+#endif
+
 /*
  * UB capacity (192KB), mirroring the allocation sequence below exactly:
  *   in + out + calc  (VECTOR_MAX_REPEAT - 1) * VECTOR_MAX_BYTESIZE * 2
@@ -1236,9 +1360,29 @@ inline __aicore__ void RunAivSoftmaxLong(
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+            // useV2 tier: widen (+scale) + row max in one VF (replaces ConvertInput +
+            // ReduceMaxV2 + UB tree); the membase plain-reduce chain wins above it.
+            if (useV2) {
+                if (hasScale) {
+                    asc_vf_call<SmxWidenMaxVF<Dtype, true>>(in, calc, calcDst, scale, curLen,
+                                                            (uint16_t)curRepeat);
+                } else {
+                    asc_vf_call<SmxWidenMaxVF<Dtype, false>>(in, calc, calcDst, 1.0f, curLen,
+                                                             (uint16_t)curRepeat);
+                }
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            } else {
+                ConvertInput(calcLt, inLt, (uint16_t)curRepeat);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            }
+#else
             ConvertInput(calcLt, inLt, (uint16_t)curRepeat);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+#endif
 
             // winSize == 0 (compress-only attention) has no SWA segment: swaSegWidth == 0
             // and actualCaclWinLen == 0, so both masks below are no-ops.
@@ -1307,6 +1451,24 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
             }
 
+#if __NPU_ARCH__ == 3510
+            if (!useV2) {
+                if (hasScale) {
+                    Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
+                                       UnaryRepeatParams(1, 1, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                }
+                ReduceMax(calcDstLt, calcLt, curLen);
+                Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            } else if (block == 0 && winSize > 0) {
+                // Block 0's SWA/causal masks ran after the VF fold, so the masked columns
+                // still hold raw workspace residue: recompute the max via the membase V2 tree.
+                ReduceMaxV2(calcDstLt, calcLt, curLen);
+                PipeBarrier<PIPE_V>();
+                Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            }
+            // useV2 tier otherwise: scale + row max + broadcast done by SmxWidenMaxVF.
+#else
             if (hasScale) {
                 Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
                                    UnaryRepeatParams(1, 1, 8, 8));
@@ -1321,6 +1483,7 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+#endif
 
             if (block == 0) {
                 // init max[]/sum[] slots for the sub-block merge and trailing total
@@ -1360,6 +1523,49 @@ inline __aicore__ void RunAivSoftmaxLong(
                 }
             }
 
+#if __NPU_ARCH__ == 3510
+            // Last tail-row block (curLen not a multiple of 64): the Reg fold+vcadd sum
+            // rounds 1-2 ULP off the membase V2 tree (gate is bit-exact) -- ReduceSumV2 owns it.
+            const bool kTailSum =
+                useV2 && block == subBlockNum - 1 &&
+                (curLen % static_cast<uint32_t>(VECTOR_MAX_BYTESIZE / sizeof(float))) != 0;
+            if (useV2) {
+                // exp(x - usedMax) [+ running sum] in one VF, in place on calc; the sum
+                // lands broadcast-valid in sumLt[block]. calcDst holds the used-max slot.
+                if (kTailSum) {
+                    asc_vf_call<SmxSubExpVF<Dtype>>(calc, calcDst, curLen, (uint16_t)curRepeat);
+                    PipeBarrier<PIPE_V>();
+                    if (subBlockNum > 1) {
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+                    }
+                    ReduceSumV2(calcDstLt, calcLt, curLen);
+                    PipeBarrier<PIPE_V>();
+                    Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+                    PipeBarrier<PIPE_V>();
+                } else {
+                    asc_vf_call<SmxSubExpSumVF<Dtype>>(calc, calcDst, sum + block * calcPad, curLen,
+                                                       (uint16_t)curRepeat);
+                    PipeBarrier<PIPE_V>();
+                    if (subBlockNum > 1) {
+                        // SmxSubExpSumVF above is the last calc writer: release the expBuf store.
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+                    }
+                }
+            } else {
+                Sub<float, false>(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                PipeBarrier<PIPE_V>();
+                Exp<float, false>(calcLt, calcLt, (uint64_t)-1, (uint8_t)curRepeat,
+                                  UnaryRepeatParams(1, 1, 8, 8));
+                PipeBarrier<PIPE_V>();
+                if (subBlockNum > 1) {
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+                }
+                ReduceSum(calcDstLt, calcLt, curLen);
+                Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+                PipeBarrier<PIPE_V>();
+            }
+#else
             Sub<float, false>(calcLt, calcLt, calcDstLt, maskFull, (uint8_t)curRepeat,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
@@ -1379,11 +1585,37 @@ inline __aicore__ void RunAivSoftmaxLong(
 
             Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
+#endif
 
             if (subBlockNum > 1) {
                 if (block > 0) {
                     LocalTensor<float> lastMaxLt = maxLt[(block - 1) * calcPad];
                     LocalTensor<float> lastSumLt = sumLt[(block - 1) * calcPad];
+#if __NPU_ARCH__ == 3510
+                    // The raw running sum sits in sumLt[block] (VF chain) or calcDstLt
+                    // (V2 tree + Brcb); fold the max-basis correction into its owner.
+                    LocalTensor<float> blkSumLt =
+                        (useV2 && !kTailSum) ? sumLt[block * calcPad] : calcDstLt;
+                    if (curMaxVal > totalMaxVal) {
+                        LocalTensor<float> calcTempLt = calcDstLt[calcPad];
+                        Sub<float, false>(calcTempLt, lastMaxLt, totalMaxLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Exp<float, false>(calcTempLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                          UnaryRepeatParams(1, 1, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Mul<float, false>(calcTempLt, lastSumLt, calcTempLt, (uint64_t)-1,
+                                          (uint8_t)1, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Add<float, false>(blkSumLt, blkSumLt, calcTempLt, (uint64_t)-1, (uint8_t)1,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        Add<float, false>(blkSumLt, blkSumLt, lastSumLt, (uint64_t)-1, (uint8_t)1,
+                                          BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                    }
+#else
                     if (curMaxVal > totalMaxVal) {
                         LocalTensor<float> calcTempLt = calcDstLt[calcPad];
                         Sub<float, false>(calcTempLt, lastMaxLt, totalMaxLt, (uint64_t)-1,
@@ -1403,8 +1635,17 @@ inline __aicore__ void RunAivSoftmaxLong(
                                           BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         PipeBarrier<PIPE_V>();
                     }
+#endif
                 }
+#if __NPU_ARCH__ == 3510
+                if (!useV2 || kTailSum) {
+                    // The fold above landed in calcDstLt: publish it to the sumLt slot;
+                    // non-tail useV2 blocks skip this (SmxSubExpSumVF wrote sumLt[block]).
+                    DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
+                }
+#else
                 DataCopy(sumLt[block * calcPad], calcDstLt, DataCopyParams(1, 8, 1, 1));
+#endif
 
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
                 CopyUbufToGmAligned(GmView(expBuf + offset),
@@ -1412,7 +1653,15 @@ inline __aicore__ void RunAivSoftmaxLong(
                                     curLen * sizeof(float));
             }
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+            if (useV2 && !kTailSum) {
+                DataCopy(totalSumLt, sumLt[block * calcPad], DataCopyParams(1, 8, 1, 1));
+            } else {
+                DataCopy(totalSumLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+            }
+#else
             DataCopy(totalSumLt, calcDstLt, DataCopyParams(1, 8, 1, 1));
+#endif
             PipeBarrier<PIPE_V>();
         }
 
@@ -1470,22 +1719,31 @@ inline __aicore__ void RunAivSoftmaxLong(
             }
 
 #if __NPU_ARCH__ == 3510
-            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp exonerated by
-            // A/B); 1/sum once via GetValue — its __inout_pipe__(S) fences the S read
-            // against the V writes, and the V-pipe Muls reuses that ordering.
+            // dav_c310: vdiv INTRINSIC is the only issue #57 defect (exp exonerated by A/B);
+            // GetValue fences the S read. useV2 then normalizes + narrow-packs as one VF.
             const float invTotalSum = 1.0f / totalSumLt.GetValue(0);
-            Muls<float, false>(calcLt, calcLt, invTotalSum, maskFull, (uint8_t)curRepeat,
-                               UnaryRepeatParams(1, 1, 8, 8));
+            if (useV2) {
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+                asc_vf_call<SmxNormPackVF<Dtype>>(calc, out, invTotalSum, curLen,
+                                                  (uint16_t)curRepeat);
+                PipeBarrier<PIPE_V>();
+            } else {
+                Muls<float, false>(calcLt, calcLt, invTotalSum, maskFull, (uint8_t)curRepeat,
+                                   UnaryRepeatParams(1, 1, 8, 8));
+                PipeBarrier<PIPE_V>();
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+                ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);
+            }
 #else
             // dav_c220: vdiv is accurate here; keep the broadcast Div and
             // skip the S-pipe scalar read (its implicit pipe dependency has a
             // known 2201 perf cost).
             Div<float, false>(calcLt, calcLt, totalSumLt, maskFull, (uint8_t)curRepeat,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
-#endif
             PipeBarrier<PIPE_V>();
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
             ConvertOutput(outLt, calcLt, (uint16_t)curRepeat);
+#endif
             if (subBlockNum > 1) {
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
             }
