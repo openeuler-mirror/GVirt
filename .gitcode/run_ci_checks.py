@@ -7,7 +7,8 @@ stdout when omitted; progress logs go to stderr). Checks: the static
 pre-commit set including clang-tidy and the manual-stage binding contract
 probe, the vllm-ascend integration mypy check, and the device tests — the
 binding contract against the freshly built PR package plus the accuracy
-suite — against one AGENTS.md cmake build of the worktree.
+suite, and, when selected, the kernel pytest suite (tests/kernels) —
+against one AGENTS.md cmake build of the worktree.
 
 pr_ci_bot.py invokes this from a trusted .gitcode copy; every check runs
 that copy's sibling scripts (run_static_checks.py, run_accuracy.sh)
@@ -42,10 +43,16 @@ DEFAULT_CONFIG: dict = {
         "vllm_ascend_dir": "/workspaces/code/opencode/vllm-ascend",
         "vllm_dir": "/workspaces/code/opencode/vllm",
     },
-    "timeouts": {"static": 1800, "mypy": 1800, "build": 1800, "accuracy": 1200},
+    "timeouts": {
+        "static": 1800,
+        "mypy": 1800,
+        "build": 1800,
+        "accuracy": 1200,
+        "pytest": 1800,
+    },
 }
 
-ALL_CHECKS = ("static", "integration", "accuracy")
+ALL_CHECKS = ("static", "integration", "accuracy", "pytest")
 HOOK_LINE = re.compile(
     r"^(?P<name>.+?)\.{2,}(?P<status>Passed|Failed|Skipped)\s*$", re.MULTILINE
 )
@@ -261,17 +268,33 @@ def build_xlite(wt: Path, env: dict, config: dict) -> tuple[str, int]:
     )
 
 
-def run_device_tests(wt: Path, env: dict, config: dict) -> list[dict]:
+def run_device_tests(
+    wt: Path, env: dict, config: dict, with_pytest: bool = False
+) -> list[dict]:
     """Build the PR worktree once and run the device-dependent checks against
     the freshly built package: the binding contract (catches _C.pyi vs
     TORCH_LIBRARY name drift and enum/value drift that would silently bind
-    None) and the accuracy tests."""
+    None), the accuracy tests, and — when selected — the kernel pytest
+    suite. The pytest gate is the repo's stable set (pyproject
+    [tool.pytest.ini_options]: tests/kernels, flaky/broken/multi_npu/slow
+    excluded); -n auto gives every visible NPU one xdist worker, the
+    conftest-pinned parallel mode."""
     build_output, build_rc = build_xlite(wt, env, config)
     if build_rc != 0:
-        return [
+        failed = [
             result("binding contract", "failed", build_output, note="PR build failed"),
             result("accuracy tests", "failed", build_output, note="PR build failed"),
         ]
+        if with_pytest:
+            failed.append(
+                result(
+                    "pytest kernel tests",
+                    "failed",
+                    build_output,
+                    note="PR build failed",
+                )
+            )
+        return failed
     env = {
         **env,
         "XLITE_ACCURACY_CKPT": config.get("accuracy", {}).get(
@@ -316,6 +339,20 @@ def run_device_tests(wt: Path, env: dict, config: dict) -> list[dict]:
             output,
         )
     )
+    if with_pytest:
+        pytest_output, pytest_rc = run_cmd(
+            [sys.executable, "-m", "pytest", "tests/kernels", "-n", "auto"],
+            wt / "xlite",
+            timeout(config, "pytest"),
+            env=env,
+        )
+        checks.append(
+            result(
+                "pytest kernel tests",
+                "passed" if pytest_rc == 0 else "failed",
+                pytest_output,
+            )
+        )
     return checks
 
 
@@ -389,24 +426,33 @@ def main() -> int:
     gate = (static is None or static["status"] == "passed") and (
         integration is None or integration["status"] == "passed"
     )
-    if "accuracy" in selected:
+    if "accuracy" in selected or "pytest" in selected:
         if gate:
-            checks.extend(run_device_tests(wt, env, config))
-        else:
             checks.extend(
-                [
-                    result(
-                        "binding contract",
-                        "skipped",
-                        note="static/integration checks failed",
-                    ),
-                    result(
-                        "accuracy tests",
-                        "skipped",
-                        note="static/integration checks failed",
-                    ),
-                ]
+                run_device_tests(wt, env, config, with_pytest="pytest" in selected)
             )
+        else:
+            skipped = [
+                result(
+                    "binding contract",
+                    "skipped",
+                    note="static/integration checks failed",
+                ),
+                result(
+                    "accuracy tests",
+                    "skipped",
+                    note="static/integration checks failed",
+                ),
+            ]
+            if "pytest" in selected:
+                skipped.append(
+                    result(
+                        "pytest kernel tests",
+                        "skipped",
+                        note="static/integration checks failed",
+                    )
+                )
+            checks.extend(skipped)
 
     payload = json.dumps({"checks": checks}, ensure_ascii=False)
     if args.json_out:

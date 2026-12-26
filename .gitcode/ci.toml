@@ -43,6 +43,9 @@ static = 1800
 mypy = 1800
 build = 1800
 accuracy = 1200
+# The /pytest-requested kernel suite (tests/kernels, one xdist worker
+# per visible NPU).
+pytest = 1800
 
 [tidy]
 # Parallel clang-tidy analysis processes per static run. The hook's own
