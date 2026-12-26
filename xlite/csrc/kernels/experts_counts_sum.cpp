@@ -21,11 +21,11 @@ __aicore__ inline uint32_t dupZeroElems(uint32_t bytes)
 
 // Compile-time UB proof for the host-enforced envelope (n_routed_experts <=
 // EXPERTS_COUNTS_SUM_MAX_EXPERTS, ep_size <= EXPERTS_COUNTS_SUM_MAX_EP_SIZE): the disjoint
-// layout needs 2*ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en) bytes, monotone in both
+// layout needs ROUND_UP(4n) + ROUND_UP(4e) + ROUND_UP(4en) bytes, monotone in both
 // arguments, so every in-envelope shape stays under this corner and the corner fits UB.
 // The rectangular bounds deliberately reject unbalanced shapes (e.g. (512, 16),
 // (256, 128)) that would individually fit UB; the host keeps a decoupled component check.
-static_assert(2 * ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EXPERTS * sizeof(uint32_t), VECTOR_MAX_BYTESIZE) +
+static_assert(ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EXPERTS * sizeof(uint32_t), VECTOR_MAX_BYTESIZE) +
                       ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EP_SIZE * sizeof(uint32_t),
                                VECTOR_MAX_BYTESIZE) +
                       ROUND_UP(EXPERTS_COUNTS_SUM_MAX_EXPERTS * EXPERTS_COUNTS_SUM_MAX_EP_SIZE *
@@ -138,21 +138,13 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
     if (block_idx == phase2Block) {
         uint32_t input_bytes = ep_size * n_routed_experts * sizeof(uint32_t);
 
-        // Both Phase 2 buffers base at phase1Bytes (UB isolation): on the same-block path
-        // (ep_size >= block_num, phase2Block = 0, which also ran Phase 1) the MTE2 load and
-        // Duplicate only touch [phase1Bytes, off), disjoint from the Phase 1 window
-        // [0, phase1Bytes) the write-out may still be reading through MTE3, so no
-        // cross-phase MTE3 -> MTE2 drain fence is needed. On the cross-block path
-        // phase2Block is an idle block that only ran Phase 2.
+        // Phase 2 bases at phase1Bytes (UB isolation from the Phase 1 window
+        // the same-block path's write-out may still be reading via MTE3).
         uint64_t off = phase1Bytes;
         __ubuf__ uint32_t *c = (__ubuf__ uint32_t *)((uintptr_t)off);
         LocalTensor<uint32_t> cLocal(TPosition::VECCALC, (uint32_t)off,
                                      ROUND_UP(input_bytes, VECTOR_MAX_BYTESIZE) / sizeof(uint32_t));
         off += ROUND_UP(input_bytes, VECTOR_MAX_BYTESIZE);
-        __ubuf__ uint32_t *experts_counts = (__ubuf__ uint32_t *)((uintptr_t)off);
-        LocalTensor<uint32_t> expertsCountsLocal(TPosition::VECCALC, (uint32_t)off,
-                                                 dupZeroElems(n_routed_experts * sizeof(uint32_t)));
-        off += ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE);
         // Device-side backstop: the static_assert above plus the host envelope prove
         // off <= UB_SIZE for every accepted shape, so this only fires if a future layout
         // edit drifts past the proven envelope (Release builds keep device asserts alive).
@@ -160,31 +152,46 @@ __aicore__ inline void experts_counts_sum_kernel(GM_ADDR experts_counts_input,
 
         DataCopy(cLocal, inputGm,
                  DataCopyParams(1, (uint16_t)DIV_ROUND_UP(input_bytes, BLOCK_SIZE), 0, 0));
+        // Both pipes read the load: the V adds (full column blocks) through
+        // MTE2_V and the odd-width scalar tail through MTE2_S.
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-        // Level-0 isSetMask=false under the entry-pinned full mask: the count
-        // is the exact repeat envelope (dupZeroElems), so the covered span is
-        // identical to the count form.
+        // Pairwise in-place row reduction on the V pipe: level log2(ep_size) adds
+        // disjoint row pairs (one V barrier per level), leaving column sums in row
+        // 0; int32 views are bit-exact (positive tallies); odd widths keep the
+        // <64-lane scalar tail (disjoint lanes).
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
-        Duplicate<uint32_t, false>(
-            expertsCountsLocal, uint32_t(0), fullMask,
-            (uint8_t)DIV_ROUND_UP(n_routed_experts * sizeof(uint32_t), VECTOR_MAX_BYTESIZE),
-            (uint16_t)1, (uint8_t)8);
-        PipeBarrier<PIPE_V>();
-        SetFlag<HardEvent::V_S>(EVENT_ID0);
-        WaitFlag<HardEvent::V_S>(EVENT_ID0);
-
-        for (uint32_t ep_idx = 0; ep_idx < ep_size; ep_idx++) {
-            __ubuf__ uint32_t *c_row = c + ep_idx * n_routed_experts;
-            for (uint32_t curr_expert = 0; curr_expert < n_routed_experts; curr_expert++) {
-                experts_counts[curr_expert] += c_row[curr_expert];
+        const uint32_t fullBlocks = n_routed_experts / VECTOR_MAX_NUM_OF_FP32;
+        const uint32_t tailBase = fullBlocks * VECTOR_MAX_NUM_OF_FP32;
+        for (uint32_t level = 1; level < ep_size; level <<= 1) {
+            for (uint32_t i = 0; i + level < ep_size; i += 2 * level) {
+                __ubuf__ int32_t *dst =
+                    reinterpret_cast<__ubuf__ int32_t *>(c + (uint64_t)i * n_routed_experts);
+                __ubuf__ int32_t *src = reinterpret_cast<__ubuf__ int32_t *>(
+                    c + (uint64_t)(i + level) * n_routed_experts);
+                if (fullBlocks > 0) {
+                    Add<int32_t, false>(UbView(dst, fullBlocks * VECTOR_MAX_NUM_OF_FP32),
+                                        UbView(dst, fullBlocks * VECTOR_MAX_NUM_OF_FP32),
+                                        UbView(src, fullBlocks * VECTOR_MAX_NUM_OF_FP32), fullMask,
+                                        (uint8_t)fullBlocks, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                }
+                for (uint32_t e = tailBase; e < n_routed_experts; e++) {
+                    dst[e] += src[e];
+                }
             }
+            PipeBarrier<PIPE_V>();
         }
 
+        // Row 0 has two producers: V adds the full column blocks, S the scalar tail
+        // [64*fullBlocks, n) (the whole row when n < 64) — MTE3 waits for both pipes.
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyPad(outputGm, expertsCountsLocal,
+        DataCopyPad(outputGm, cLocal,
                     DataCopyExtParams(1, n_routed_experts * sizeof(uint32_t), 0, 0, 0));
         PipeBarrier<PIPE_ALL>();
     }

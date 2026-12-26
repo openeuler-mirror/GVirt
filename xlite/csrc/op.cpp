@@ -3564,8 +3564,13 @@ void XliteOpMuls(XRuntime &rt, XTensor &input, float scale, XTensor &output, uin
         throw std::runtime_error(std::string(__func__) +
                                  ": calcNum should be <= " + std::to_string(MAX_MULS_CALC_NUM));
     }
-    launchKernel(PickMinBlockNum(rt.aivNum, shape0), rt.stream, input.ptr, scale, output.ptr,
-                 shape0, shape1, calcOffset, calcNum);
+    // Task count mirrors the kernel's packing; the core cap is left to PickMinBlockNum.
+    const uint64_t elemBytes = XDtypeBit(input.dtype) / 8;
+    const uint64_t tasks = MULS_CHUNK_ELIGIBLE(shape1, calcOffset, calcNum, elemBytes)
+                               ? DIV_ROUND_UP(shape0, MULS_ROWS_PER_CHUNK(calcNum))
+                               : shape0;
+    launchKernel(PickMinBlockNum(rt.aivNum, tasks), rt.stream, input.ptr, scale, output.ptr, shape0,
+                 shape1, calcOffset, calcNum);
 }
 
 void XliteOpExpertsCountsSum(XRuntime &rt, XTensor &expertsCountsInput, XTensor &tokensPerEpgroup,
