@@ -82,11 +82,12 @@ uint8_t PickIndexerKvSplit(const std::vector<uint32_t> &cachedLens,
 // args are the caller's runtime-resolved hwCap fields (runtime.h): aicNum is the block
 // budget, l0cBytes fixes the base n0 (the L0C-full fractal column count at m0=128), and
 // biasBufBytes/deqBufBytes clamp the bias/deq staging windows. launchAicNum receives
-// the block count to launch.
+// the block count to launch. mxScales adds the MXFP8 e8m0 scale tiles to the L1
+// footprint and shrinks k0 until it fits the dav_c310 L1.
 void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
                       uint64_t deqBufBytes, uint64_t m, uint64_t n, uint64_t k,
                       uint64_t weightDtypeBits, bool hasBias, bool hasDeqScale, uint64_t &m0,
-                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum);
+                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum, bool mxScales = false);
 
 // Per-core overhead grows with the number of cores used, so for microsecond-scale ops
 // with small single-core compute, fewer cores with more work each performs better.

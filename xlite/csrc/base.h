@@ -54,8 +54,10 @@ enum XDtype {
     FP32,
     CPLXF,
     // Append-only: XDtype values reach traces/saved metadata. FP8_E4M3 = fp8_e4m3fn_t
-    // (dav_3510-only cube dtype, issue #47 T5).
+    // (dav_3510-only cube dtype, issue #47 T5); E8M0 = MXFP8 e8m0 scale codes (Phase B1).
     FP8_E4M3,
+    UINT8,
+    E8M0,
     MAX_XDTYPE,
 };
 
@@ -111,6 +113,10 @@ inline const char *XDtypeStr(enum XDtype dtype)
             return "CPLXF";
         case FP8_E4M3:
             return "FP8_E4M3";
+        case UINT8:
+            return "UINT8";
+        case E8M0:
+            return "E8M0";
         default:
             return "unknown";
     }
@@ -137,6 +143,8 @@ size_t inline XDtypeBit(enum XDtype dtype)
             return 4;
         case INT8:
         case FP8_E4M3:
+        case UINT8:
+        case E8M0:
             return 8;
         case FP16:
         case BF16:
@@ -188,6 +196,9 @@ at::ScalarType inline ToScalarType(enum XDtype dtype)
             return at::ScalarType::Char;
         case FP8_E4M3:
             return at::ScalarType::Float8_e4m3fn;
+        case UINT8:
+        case E8M0:
+            return at::ScalarType::Byte;
         case FP16:
             return at::ScalarType::Half;
         case BF16:

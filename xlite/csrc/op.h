@@ -60,11 +60,13 @@ void XliteOpL2Norm(XRuntime &rt, XTensor &in, XTensor &out, float normEps, uint3
                    uint32_t cntPerToken = 1, uint32_t inStartOffset = 0,
                    uint32_t outStartOffset = 0);
 void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out);
+// out = (A * B + bias) * scaleB (W8A8: per-column dequant scale); MXFP8 on dav_3510
+// (issue #47 T5): fp8 + per-32-group e8m0 scaleB [n,k/32] + scaleA [m,k/32] in-cube.
 void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out,
-                   const XTensor &bias = XTensor(), const XTensor &deqScale = XTensor(),
+                   const XTensor &bias = XTensor(), const XTensor &scaleB = XTensor(),
                    bool transpose = false, uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                    uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
-                   uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE);
+                   uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE, const XTensor &scaleA = XTensor());
 
 void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &num = XTensor(),
                        float swigluLimit = 0.0f);
@@ -313,6 +315,9 @@ void XliteOpQuant(XRuntime &rt, XTensor &x, XTensor &scale_reciprocal, XTensor &
                   XTensor &out);
 void XliteOpQuantDyn(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out,
                      const XTensor &num = XTensor());
+// MXFP8 dynamic activation quant (dav_3510): fp8_e4m3(x/2^e) + e8m0 byte per
+// (row, 32-element group); k % 64.
+void XliteOpQuantDynMx(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out);
 void XliteOpDeQuant(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &scale = XTensor(),
                     const XTensor &num = XTensor());
 void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPtrs, XTensor &counts,

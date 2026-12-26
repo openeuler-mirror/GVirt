@@ -173,6 +173,12 @@ def fp8_matmul_skip_reason() -> str | None:
     return None
 
 
+def fp8_mx_skip_reason() -> str | None:
+    """Why the MXFP8 (MmadMx + e8m0) kernels cannot run here, or None.
+    Same dav_3510-only gating as the plain fp8 path (issue #47 T5 Phase B1); None keeps an unidentified SoC's result visible."""
+    return fp8_matmul_skip_reason()
+
+
 def require_nz_format(tensor, context):
     """Verify the tag right after an NZ cast; report the skip loudly otherwise.
 

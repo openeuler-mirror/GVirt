@@ -207,7 +207,7 @@ uint32_t GetTileSizeOfCachedKV(std::vector<uint32_t> &cachedLens, std::vector<ui
 void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
                       uint64_t deqBufBytes, uint64_t m, uint64_t n, uint64_t k,
                       uint64_t weightDtypeBits, bool hasBias, bool hasDeqScale, uint64_t &m0,
-                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum)
+                      uint64_t &n0, uint64_t &k0, uint32_t &launchAicNum, bool mxScales)
 {
     if (m0 == MATMUL_M0_N0_K0_DEFAULT_VALUE || n0 == MATMUL_M0_N0_K0_DEFAULT_VALUE ||
         k0 == MATMUL_M0_N0_K0_DEFAULT_VALUE) {
@@ -263,6 +263,22 @@ void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
         uint64_t n0Clamp = std::min(biasBufBytes / sizeof(uint32_t), deqBufBytes / 8);
         if ((hasBias || hasDeqScale) && n0 > n0Clamp) {
             n0 = n0Clamp;
+        }
+    }
+    if (mxScales) {
+        // Mirror of the Mx L1 layout in Matmul::Init (2 data + 2 e8m0 scale slots per
+        // side); shrink k0 until the footprint fits dav_c310's 512KB L1.
+        constexpr uint64_t mxL1Budget = 512ULL * 1024;
+        auto mxL1Bytes = [](uint64_t m0_, uint64_t n0_, uint64_t k0_) {
+            return 2ULL * (m0_ * k0_ * 8 + n0_ * k0_ * 4 + m0_ * k0_ / 4 + n0_ * k0_ / 8);
+        };
+        uint64_t l1Bytes = mxL1Bytes(m0, n0, k0);
+        while (l1Bytes > mxL1Budget && k0 > 64) {
+            k0 /= 2;
+            l1Bytes = mxL1Bytes(m0, n0, k0);
+        }
+        if (l1Bytes > mxL1Budget) {
+            throw std::runtime_error("PickMatmulTiling: mx L1 footprint exceeds 512KB!");
         }
     }
     uint64_t totalLoops = DIV_ROUND_UP(m, m0) * DIV_ROUND_UP(n, n0);

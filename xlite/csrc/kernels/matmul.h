@@ -18,7 +18,9 @@ using namespace AscendC;
 // out = ((A * B) + bias) * deqScale
 // bias: int32 or float; deqScale: TF32 (1 sign, 8 exponent, 10 mantissa bits),
 // remaining 13 bits ignored. The entry kernel must set KERNEL_TASK_TYPE_DEFAULT.
-template <typename Dtype, typename MatDtype, typename OutDtype>
+// MxScale=true (MXFP8, dav_3510 only): per-32-group e8m0 scales ride LoadData into
+// the L0A_MX/L0B_MX companions and are applied by MmadMx in-cube; no deqScale.
+template <typename Dtype, typename MatDtype, typename OutDtype, bool MxScale = false>
 class Matmul
 {
 public:
@@ -42,6 +44,9 @@ public:
             m0 = 128;
             n0 = 256;
             k0 = 128 * BYTE_BITS / dtypeBits;
+            if constexpr (MxScale) {
+                k0 = 64;  // the (128,256,128) mx layout with scale tiles exceeds the 512KB L1
+            }
         }
         // C2 BiasTable / fixpipe FB deqTensor staging capacity: n0 beyond this
         // overflows the one-shot staging windows (256 on A2/A3; 512,
@@ -132,6 +137,26 @@ public:
         }
         l0cBuf.address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
         l0cBuf.address_.bufferAddr = reinterpret_cast<uint64_t>(off);
+        if constexpr (MxScale) {
+            assert(k0 % 64 == 0);  // scale window starts must land on pair boundaries
+            // E8M0 scale L1 tiles (rows * kWin/64 pairs * 2B): a fresh region after
+            // the four data tiles — bias/deq alias l1bBuf[0] and must not extend.
+            int l1AScaleTileBytes = m0 * (k8TileSize / 64) * 2;
+            int l1BScaleTileBytes = n0 * (k4TileSize / 64) * 2;
+            uint64_t scaleOff =
+                (static_cast<uint64_t>(l1ATileBytes) + l1BTileBytes) * PINGPONG_BUF_NUM;
+            for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
+                l1AScaleBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::A1);
+                l1AScaleBuf[i].address_.bufferAddr = scaleOff;
+                scaleOff += l1AScaleTileBytes;
+            }
+            for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
+                l1BScaleBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::B1);
+                l1BScaleBuf[i].address_.bufferAddr = scaleOff;
+                scaleOff += l1BScaleTileBytes;
+            }
+            assert(scaleOff <= TOTAL_L1_SIZE);
+        }
     }
 
     __aicore__ inline void SetFlags()
@@ -158,13 +183,21 @@ public:
     __aicore__ inline int64_t TaskTilesInit(GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR bias,
                                             GM_ADDR deqScale, uint64_t m, uint64_t n, uint64_t k,
                                             int xSrcDValue = -1, int zDstDValue = -1,
-                                            int bSrcDValue = -1)
+                                            int bSrcDValue = -1, GM_ADDR scaleA = nullptr,
+                                            GM_ADDR scaleB = nullptr)
     {
         this->aGmBuf.SetGlobalBuffer((__gm__ Dtype *)x);
         this->bGmBuf.SetGlobalBuffer((__gm__ Dtype *)y);
         this->biasGmBuf.SetGlobalBuffer((__gm__ MatDtype *)bias);
         this->deqScaleGmBuf.SetGlobalBuffer((__gm__ uint64_t *)deqScale);
         this->cGmBuf.SetGlobalBuffer((__gm__ OutDtype *)z);
+        if constexpr (MxScale) {
+            assert(k % 64 == 0);  // pair-packed scale rows (the host guards this too)
+            // e8m0 scales as half rows (2 scales = 1 half); pitch k/32 bytes =
+            // k/64 halves; windows shift by kOffset/64 halves.
+            this->aScaleGmBuf.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(scaleA));
+            this->bScaleGmBuf.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(scaleB));
+        }
         this->m = m;
         this->n = n;
         this->k = k;
@@ -183,6 +216,8 @@ public:
             this->nROffset[i] = -1;
             this->kRAOffset[i] = -1;
             this->kRBOffset[i] = -1;
+            this->aScaleWinPairs[i] = 0;
+            this->bScaleWinPairs[i] = 0;
         }
         this->biasROffset = -1;
         return static_cast<int64_t>(nLoop) * mLoop;
@@ -262,10 +297,12 @@ public:
     // Convenience: TaskTilesInit + tile dispatch + WaitFlags
     __aicore__ inline void Run(GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR bias, GM_ADDR deqScale,
                                uint64_t m, uint64_t n, uint64_t k, int xSrcDValue = -1,
-                               int zDstDValue = -1)
+                               int zDstDValue = -1, GM_ADDR scaleA = nullptr,
+                               GM_ADDR scaleB = nullptr)
     {
         SetFlags();
-        int64_t tiles = TaskTilesInit(x, y, z, bias, deqScale, m, n, k, xSrcDValue, zDstDValue);
+        int64_t tiles = TaskTilesInit(x, y, z, bias, deqScale, m, n, k, xSrcDValue, zDstDValue, -1,
+                                      scaleA, scaleB);
         for (int64_t idx = block_idx; idx < tiles; idx += block_num) {
             RunTileByIdx(idx);
         }
@@ -374,6 +411,25 @@ private:
                     }
                     CopyGmToL1Nd2Nz(l1aBuf[pingpongL1A], aGmBuf[mOffset * srcDValue + kOffset],
                                     mActual, kRemSize, srcDValue, mActualBlockPad);
+                    if constexpr (MxScale) {
+#if __NPU_ARCH__ == 3510
+                        // Same MTE2 slot lifecycle as its data tile. dn2nz, not nd2nz —
+                        // the two ISA variants swap nValue/dValue source roles (GetGMLen).
+                        int kRemPairs = kRemSize / 64;
+                        aScaleWinPairs[pingpongL1A] = kRemPairs;
+                        Dn2NzParams scaleParams;
+                        scaleParams.dnNum = 1;
+                        scaleParams.dValue = mActual;
+                        scaleParams.nValue = kRemPairs;
+                        scaleParams.srcDnMatrixStride = 0;
+                        scaleParams.srcDValue = static_cast<uint64_t>(k / 64);
+                        scaleParams.dstNzC0Stride = kRemPairs;
+                        scaleParams.dstNzNStride = 1;
+                        scaleParams.dstNzMatrixStride = 0;
+                        DataCopy(l1AScaleBuf[pingpongL1A].template ReinterpretCast<half>(),
+                                 aScaleGmBuf[mOffset * (k / 64) + kOffset / 64], scaleParams);
+#endif
+                    }
                     if (residency) {
                         mROffset[pingpongL1A] = mOffset;
                         kRAOffset[pingpongL1A] = kOffset;
@@ -392,6 +448,23 @@ private:
                         kRemSize = k - kOffset;
                     }
                     k4TileActualBlockNum[pingpongL1B] = DIV_ROUND_UP(kRemSize, kBlockSize);
+                    if constexpr (MxScale) {
+#if __NPU_ARCH__ == 3510
+                        int kRemPairs = kRemSize / 64;
+                        bScaleWinPairs[pingpongL1B] = kRemPairs;
+                        Dn2NzParams scaleParams;
+                        scaleParams.dnNum = 1;
+                        scaleParams.dValue = nActual;
+                        scaleParams.nValue = kRemPairs;
+                        scaleParams.srcDnMatrixStride = 0;
+                        scaleParams.srcDValue = static_cast<uint64_t>(k / 64);
+                        scaleParams.dstNzC0Stride = kRemPairs;
+                        scaleParams.dstNzNStride = 1;
+                        scaleParams.dstNzMatrixStride = 0;
+                        DataCopy(l1BScaleBuf[pingpongL1B].template ReinterpretCast<half>(),
+                                 bScaleGmBuf[nOffset * (k / 64) + kOffset / 64], scaleParams);
+#endif
+                    }
                     if (transpose == 0 && nz == 0) {
                         // Pitch is bSrcDValue (the parent k for split-K slices), NOT the
                         // sliced k: they differ whenever a caller overrides bSrcDValue.
@@ -430,8 +503,14 @@ private:
             if (kIdx8 == 0) {
                 WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0 + pingpongL1A);
             }
-            CopyToL0ACol(l0aBuf[kIdx2], l1aBuf[pingpongL1A], mActualBlockNum, kIdx8 * kTileBlockNum,
-                         kActualBlockNum);
+            if constexpr (MxScale) {
+                CopyToL0AColMx(l0aBuf[kIdx2], l1aBuf[pingpongL1A], l1AScaleBuf[pingpongL1A],
+                               mActualBlockNum, kIdx8 * kTileBlockNum, kActualBlockNum,
+                               aScaleWinPairs[pingpongL1A]);
+            } else {
+                CopyToL0ACol(l0aBuf[kIdx2], l1aBuf[pingpongL1A], mActualBlockNum,
+                             kIdx8 * kTileBlockNum, kActualBlockNum);
+            }
             if (kIdx8 == 7 || kIdx == (kLoop - 1)) {
                 SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0 + pingpongL1A);
                 pingpongL1A = 1 - pingpongL1A;
@@ -445,6 +524,10 @@ private:
                 CopyToL0BTCol(l0bBuf[kIdx2], l1bBuf[pingpongL1B], nActualBlockNum,
                               kIdx4 * kTileBlockNum, kActualBlockNum,
                               k4TileActualBlockNum[pingpongL1B]);
+            } else if constexpr (MxScale) {
+                CopyToL0BColMx(l0bBuf[kIdx2], l1bBuf[pingpongL1B], l1BScaleBuf[pingpongL1B],
+                               nActualBlockNum, kIdx4 * kTileBlockNum, kActualBlockNum,
+                               bScaleWinPairs[pingpongL1B]);
             } else {
                 CopyToL0BCol(l0bBuf[kIdx2], l1bBuf[pingpongL1B], nActualBlockNum,
                              kIdx4 * kTileBlockNum, kActualBlockNum);
@@ -470,11 +553,11 @@ private:
                 if (loadBias) {
                     WaitFlag<HardEvent::MTE1_M>(EVENT_ID4);
                 }
-                CalMmadWithBias(l0cBuf, l0aBuf[kIdx2], l0bBuf[kIdx2], l0BiasBuf, mActualBlockPad,
-                                nActualBlockPad, kActualBlockPad);
+                CalMmadWithBias<MxScale>(l0cBuf, l0aBuf[kIdx2], l0bBuf[kIdx2], l0BiasBuf,
+                                         mActualBlockPad, nActualBlockPad, kActualBlockPad);
             } else {
-                CalMmad(l0cBuf, l0aBuf[kIdx2], l0bBuf[kIdx2], mActualBlockPad, nActualBlockPad,
-                        kActualBlockPad, kIdx == 0);
+                CalMmad<MxScale>(l0cBuf, l0aBuf[kIdx2], l0bBuf[kIdx2], mActualBlockPad,
+                                 nActualBlockPad, kActualBlockPad, kIdx == 0);
             }
             SetFlag<HardEvent::M_MTE1>(EVENT_ID0 + kIdx2);
             kOffset += kActual;
@@ -509,10 +592,14 @@ private:
     GlobalTensor<OutDtype> cGmBuf;
     GlobalTensor<MatDtype> biasGmBuf;
     GlobalTensor<uint64_t> deqScaleGmBuf;
+    GlobalTensor<half> aScaleGmBuf;
+    GlobalTensor<half> bScaleGmBuf;
     LocalTensor<Dtype> l1aBuf[PINGPONG_BUF_NUM];
     LocalTensor<Dtype> l1bBuf[PINGPONG_BUF_NUM];
     LocalTensor<MatDtype> l1BiasBuf;
     LocalTensor<uint64_t> l1DeqScaleBuf;
+    LocalTensor<fp8_e8m0_t> l1AScaleBuf[PINGPONG_BUF_NUM];
+    LocalTensor<fp8_e8m0_t> l1BScaleBuf[PINGPONG_BUF_NUM];
     LocalTensor<Dtype> l0aBuf[PINGPONG_BUF_NUM];
     LocalTensor<Dtype> l0bBuf[PINGPONG_BUF_NUM];
     LocalTensor<MatDtype> l0BiasBuf;
@@ -558,6 +645,10 @@ private:
     // at the wrong n-fractal stride. Consumers: CopyToL0BTCol (srcStride), the
     // nz==1 CopyGmToL1 (block count).
     int k4TileActualBlockNum[PINGPONG_BUF_NUM];
+    // Per-L1-slot staged E8M0 scale window width in pairs (kRemSize/64), keyed
+    // like k4TileActualBlockNum. Consumed by the Mx LoadData srcStride.
+    int aScaleWinPairs[PINGPONG_BUF_NUM];
+    int bScaleWinPairs[PINGPONG_BUF_NUM];
 };
 
 #define MATMUL_FUNC_DEFINE(dtype)                                                                  \
@@ -582,6 +673,21 @@ private:
             op.Init(m0, n0, k0, bias != nullptr, deqScale != nullptr, transpose, nz, swizzl);      \
             op.Run(x, y, z, bias, deqScale, m, n, k);                                              \
         }                                                                                          \
+    }
+
+// MXFP8 entry (issue #47 T5 Phase B1): fp8 operands with per-32-group e8m0
+// scales applied in-cube by MmadMx. deqScale is structurally absent; bias stays
+// fp32; fp16 out via the shared fixpipe path.
+#define MATMUL_MX_FUNC_DEFINE(dtype)                                                              \
+    extern "C" __global__ __aicore__ void matmul_mx_##dtype(                                      \
+        GM_ADDR x, GM_ADDR y, GM_ADDR z, uint64_t m, uint64_t n, uint64_t k, uint64_t nz,         \
+        uint64_t transpose, uint64_t m0, uint64_t n0, uint64_t k0, uint64_t swizzl, GM_ADDR bias, \
+        GM_ADDR scaleA, GM_ADDR scaleB)                                                           \
+    {                                                                                             \
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);                                           \
+        Matmul<dtype, float, half, true> op;                                                      \
+        op.Init(m0, n0, k0, bias != nullptr, false, transpose, nz, swizzl);                       \
+        op.Run(x, y, z, bias, nullptr, m, n, k, -1, -1, scaleA, scaleB);                          \
     }
 
 #endif

@@ -2210,6 +2210,40 @@ def matmul_with_bias(
     """
     ...
 
+def matmul_mx(
+    rt: Runtime,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    weight_nz: bool = False,
+    transpose: bool = False,
+) -> None:
+    """MXFP8 matmul: per-32-group e8m0 scales applied in-cube (dav_3510 only).
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Left matrix, shape ``[m, k]``, fp8 e4m3.
+        y (torch.Tensor): Right matrix/weight, shape ``[n, k]`` (ND or NZ), fp8 e4m3.
+        z (torch.Tensor): Output matrix, shape ``[m, n]``, fp16.
+        scale_a (torch.Tensor): Activation e8m0 scale bytes, shape ``[m, k/32]``, uint8;
+            ``k`` must be a multiple of 64 (pair-packed scale rows).
+        scale_b (torch.Tensor): Weight e8m0 scale bytes, shape ``[n, k/32]``, uint8.
+        bias (Optional[torch.Tensor]): Per-column fp32 bias, shape ``[n]``, or None.
+        weight_nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
+        transpose (bool): Unsupported for fp8 (the transposed-B load rejects it).
+
+    Returns:
+        None: `z` is written in place.
+
+    Raises:
+        RuntimeError: If the native kernel launch fails or a guard rejects the request.
+    """
+    ...
+
 def embed(
     rt: Runtime,
     weight: torch.Tensor,
@@ -3578,6 +3612,23 @@ def quant_dynamic(rt: Runtime, x: torch.Tensor, scale: torch.Tensor, out: torch.
         x (torch.Tensor): Input tensor, shape ``[m, n]``, bf16.
         scale (torch.Tensor): Output dynamic per-token scale, shape ``[m]``, fp32.
         out (torch.Tensor): Quantized output tensor, shape ``[m, n]``, int8.
+
+    Returns:
+        None: `scale` and `out` are written in place.
+    """
+    ...
+
+def quant_dynamic_mx(rt: Runtime, x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    """MXFP8 dynamic activation quant: one e8m0 scale byte per (row, 32-element group).
+
+    CEIL scale algorithm, ``e = ceil(log2(absmax/448))``; fp8 e4m3 output (dav_3510 only).
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Input tensor, shape ``[m, k]``, fp16 or bf16; ``k`` must be a
+            multiple of 64 (pair-packed scale rows).
+        scale (torch.Tensor): Output e8m0 scale bytes, shape ``[m, k/32]``, uint8.
+        out (torch.Tensor): Quantized output tensor, shape ``[m, k]``, fp8 e4m3.
 
     Returns:
         None: `scale` and `out` are written in place.
