@@ -515,6 +515,11 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
 }
 
 #if __NPU_ARCH__ == 3510
+// Fast Exp trait for Reg::Exp: one hardware vexp, subnormal results (< FLT_MIN)
+// flushed to zero; skips the INTRINSIC-mode 8-op subnormal fixup chain per repeat.
+static constexpr AscendC::Reg::ExpSpecificMode EXP_FAST_MODE = {
+    AscendC::Reg::MaskMergeMode::ZEROING, AscendC::ExpAlgo::PRECISION_1ULP_FTZ_TRUE};
+
 // Rank-1 state update state[r][c] += delta[r] * k[c], register-resident:
 // separate Mul/Add matches the Level-0 op order bit-for-bit.
 template <typename T>
