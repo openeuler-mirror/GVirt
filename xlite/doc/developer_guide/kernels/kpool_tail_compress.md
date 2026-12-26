@@ -18,7 +18,7 @@ indexerCache[mainSlot/kpool 池槽] = out                # 分页写入, 池槽�
 
 **spill kernel**(每条保留行一个程序,共 `numReqs * cap` 个程序):把当前 batch 的每个 token 的 k/gate 行(两个 FP32 行)追加写入该请求的 tail ring 绝对槽 `physical*tailStrideT + (pos % cap)*2*headDim`(`physical = tailBlockTable[req]`),即 ring 的**最新 `cap` 个有效行**被逐条覆写。
 
-两个 kernel 同 stream 顺序执行:compress 先读历史 ring 行、spill 后覆写它们,host 的下发顺序保证历史行在被读取前不被破坏。模型路径在阶段 2 的 adapter 中于 `indexKpoolCompress && indexKpool > 1` 时调用,tail ring 与分页 indexer cache 分别为层 cache 元组的第 4/3 项。
+两个 kernel 同 stream 顺序执行:compress 先读历史 ring 行、spill 后覆写它们,host 的下发顺序保证历史行在被读取前不被破坏。模型路由在 `csrc/model.cpp` 的 `XModel::ForwardAttnMLAV2`(GLM-5.3 HYBRID_KDA sparse-MLA 层)经 `XModel::ForwardAttnIndexerKpool` 于 `indexKpoolCompress && indexKpool > 1` 时调用,tail ring 与分页 indexer cache 分别为层 cache 元组的第 4/3 项。
 
 ## 输入输出参数
 
@@ -44,7 +44,7 @@ kpool_tail_compress_and_spill(
 )
 ```
 
-host 侧派生参数(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`):`numTokens = k.shape[0]`、`numReqs = queryStartLoc.numel - 1`、`cap = tailCache.shape[1]`、`tailBlocks = tailCache.shape[0]`、`indexerBlockSize = indexerCache.shape[1]`、`idxBlocks = indexerCache.shape[0]`、`tailStrideT = tailCache.stride[0]`、`idxStrideT = indexerCache.stride[0]`。kernel 签名见 `csrc/kernels/kpool_tail_compress.h` 的 `KPOOL_TAIL_COMPRESS_FUNC_DEFINE` / `KPOOL_TAIL_SPILL_FUNC_DEFINE`(spill 多出的派生参数只有 `numTokens`,其余同源)。
+host 侧派生参数(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`):`numTokens = k.shape[0]`、`numReqs = queryStartLoc.numel - 1`、`cap = tailCache.shape[1]`、`tailBlocks = tailCache.shape[0]`、`indexerBlockSize = indexerCache.shape[1]`、`idxBlocks = indexerCache.shape[0]`、`tailStrideT = tailCache.stride[0]`、`idxStrideT = indexerCache.stride[0]`。kernel 签名见 `csrc/kernels/kpool_tail_compress.h` 的 `KPOOL_TAIL_COMPRESS_FUNC_DEFINE` / `KPOOL_TAIL_SPILL_FUNC_DEFINE`(两个 kernel 都接收 host 派生的 `numReqs`/`numTokens`;spill 的形参集是 compress 的子集——不含 `indexerCache`/`ape`/`cachedLens`/`slotMapping`/`kpool` 与 `indexerBlockSize`/`idxBlocks`/`mainBlockSize`/`idxStrideT`)。
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 |---|---|---|---|---|
@@ -83,7 +83,7 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 
 - **compress**:`KpoolTailCompress::Process` 以 `for (ti = block_idx; ti < numTokens; ti += block_num)` 跨核跨步,每程序处理若干 token;launch 网格为 `PickMinBlockNum(rt.aivNum, numTokens)`(`csrc/op.cpp` 的 `XliteOpKpoolTailCompressAndSpill`)。每程序在 `Init` 后先用 `LoadFloatVec` 把 `ape` 整体(`kpool*headDim` fp32)搬入 UB `apeF` 一次,之后逐 token 复用。
 - **spill**:`KpoolTailSpill::Process` 以 `pid = block_idx; pid += block_num` 跨步,任务空间为 `numReqs * cap`(`pid / cap` 为请求号、`pid % cap` 为保留偏移 `retainedOffset`);launch 网格为 `PickMinBlockNum(rt.aivNum, numReqs * cap)`。
-- 两 kernel 均以静默早退守护退化形状:compress 守护 `headDim == 0 || kpool == 0 || cap == 0 || numTokens == 0 || numReqs == 0` 及超预算(`headDim > KPOOL_TAIL_MAX_HEAD_DIM`、`kpool > KPOOL_TAIL_MAX_KPOOL`);spill 守护 `headDim == 0 || numTokens == 0 || numReqs == 0 || cap == 0`(spill 无 kpool 参数)。host 侧将这些条件全部镜像为 fail-closed 抛错(见下文),避免"跳过 launch 导致 cache 停留旧值且无任何报错"。
+- 两 kernel 均以静默早退守护退化形状:compress 守护 `headDim == 0 || kpool == 0 || cap == 0 || numTokens == 0 || numReqs == 0` 及超预算(`headDim > KPOOL_TAIL_MAX_HEAD_DIM`、`kpool > KPOOL_TAIL_MAX_KPOOL`);spill 守护 `headDim == 0 || numTokens == 0 || numReqs == 0 || cap == 0`(spill 无 kpool 参数)。host 侧将这些条件镜像为 fail-closed 抛错(仅 `numTokens == 0` 例外:`k.numel == 0` 短路直接返回、不报错,见下文「短路返回」),避免"跳过 launch 导致 cache 停留旧值且无任何报错"。
 
 ### compress:KpoolTailCompress
 
@@ -121,7 +121,7 @@ FP32 契约(对齐原生实现 `sparse_attn_indexer_kpool.py`):**k/gate/ape/tail
 - **stride 契约**:池视图 `tailCache`/`indexerCache` 要求内维 stride 链式致密且 `stride[0] >= 内维跨度`(dim-0 页 padding,`RequireDim0Pitched`),dim-0 stride 取元素数传入 kernel;逐步张量(`k`/`gate`/`ape`/`positions`/`queryStartLoc`/`lens`/`cachedLens`/`slotMapping`/`tailBlockTable`)要求全维连续(`RequireContiguous`)。
 - **rank 检查先行**:所有 `shape.size() >= n` 检查先于任何 `shape[i]` 下标访问(坏 descriptor 必须抛错而非触发 host 侧越界);`queryStartLoc` 非空。
 - **维度有效性**:`headDim`/`kpool`/`cap`/`numReqs`/`mainBlockSize` 均非 0。
-- **kernel 预算镜像**:`headDim <= 256`(`KPOOL_TAIL_MAX_HEAD_DIM`)、`kpool <= 8`(`KPOOL_TAIL_MAX_KPOOL`)。
+- **kernel 预算镜像**:`headDim <= 256`(`KPOOL_TAIL_MAX_HEAD_DIM`)、`kpool <= 8`(`KPOOL_TAIL_MAX_KPOOL`)、`headDim % 64 == 0`(fp32 repeat 包络恰好覆盖整行,无尾部余数)。
 - **池/分页相容性**:`cap >= kpool`(spill ring 必须容得下一个完整 compress 窗口)、`mainBlockSize % kpool == 0`(pooled 写槽 `mainSlot/kpool` 保持整除)。
 - **表容量**:`tailBlockTable.numel >= numReqs`。
 - **形状一致性**:`tailCache.shape[2] == 2*headDim`、`indexerCache.shape[3] == headDim`、`k.shape[1] == gate.shape[1] == headDim`、`ape.shape == [kpool, headDim]`、`positions.numel >= numTokens`、`slotMapping.numel >= numTokens`、`lens`/`cachedLens.numel >= numReqs`。
@@ -150,7 +150,7 @@ compress 读 ring 的历史行、spill 覆写同一批 ring 行,二者通过同 
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-两个 kernel 各自拥有独立的每 block UB,顺序 launch,占用**不叠加**。典型配置取 GLM-5.3-Flash 的 `headDim=128, kpool=4`;`headDim` 必须为 64 的倍数且 ≤256,`kpool` ≤8。
+两个 kernel 各自拥有独立的每 block UB,顺序 launch,占用**不叠加**。典型配置取 GLM-5.3-Flash 的 `headDim=128, kpool=4`;`headDim` 必须为 64 的倍数且 ≤256,`kpool` ≤8。下表按约束侧 C220 的 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)计;C310/3510 的可用 UB 为 248KB,占比相应更低。
 
 **compress kernel(KpoolTailCompress,AIV UB 容量 192KB,每 block 一份)**
 

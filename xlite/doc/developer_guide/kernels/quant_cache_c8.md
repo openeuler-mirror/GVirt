@@ -72,7 +72,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 [muls](muls.md) 式 ping-pong:**per-slot 事件 ID**(`EVENT_ID0 + curr`)保证归还等待与对应缓冲槽的归还配对——相邻两行用不同槽,两行后才复用,单 ID 会让下一行的等待错配两行前的归还。循环前预置四个归还 flag(`V→MTE2` × 2、`MTE3→V` × 2),`curr` 每行翻转,末尾 drain 四路 + `PipeBarrier<PIPE_ALL>()`——空 launch 时循环不执行,四个预置 flag 恰好被 drain 配平,无需特判:
 
 - **载入链**(循环顶部,GM→UB 仅此一处):等 `V→MTE2[curr]`(该槽上一位使用者两行前归还;首两行由预置 flag 满足)后把行数据 + slot 经 `CopyGmToUbufAligned`(共享 helper 直调,乒乓槽实参经 `UbView` 重绑)载入槽 curr;`MTE2→S` 同 ID set/wait 对让标量(`slotBuf[curr][0]` 裸指针下标读)读 slot 判有效性,`MTE2→V` 同 ID set/wait 对放行升精度 `ConvertInput`,`V→MTE2[curr]` 归还 xRow[curr](供两行后的载入复用);
-- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线以 `GetPhyAddr` 裸解引用读 `absValues` 段首(次序由前置 `V_S` 事件对保证)得 absmax,标量算 `factor = 127/absmax`(零行为 0)作为后续 `Muls` 的立即数——参照 indexer_prepare_c8 的 `rowFactor` 模式,标量只进指令操作数,不经 UB 回流 V;scale 本体在 V 管线算(`Muls` + `ConvertOutput` f32→f16);
+- **scale/factor 链**:`ReduceMax` 后 `V→S`,S 管线以 `GetPhyAddr` 裸解引用读 `absValues` 段首(次序由前置 `V_S` 事件对保证)得 absmax,标量算 `factor = 127/absmax`(零行为 0)作为后续 `Muls` 的立即数——参照 indexer_prepare_c8 的 `factor` 标量模式,标量只进指令操作数,不经 UB 回流 V;scale 本体在 V 管线算(`Muls` + `ConvertOutput` f32→f16);
 - **写出链**:写 scaleF16[curr]/quant[curr] 前等 `MTE3→V[curr]`(两行前的写出已归还);量化链完成后 `V→MTE3` 同 ID set/wait 对,两笔写出(int8 行 + 2B scale)后 `MTE3→V[curr]` 归还——当前行的 MTE3 写出与下一行的 MTE2 载入重叠;
 - **无效行中继**:slot 越界的行不计算不写出;load-done 已被循环顶部的 `MTE2→V` 对消费,中继只需归还 `V→MTE2[curr]`、消费并重置 `MTE3→V[curr]`,保持每槽每行恰好一 set/wait 对(漏归还会让两行后的等待错配更早的 flag,产生覆写竞态)。
 
@@ -123,7 +123,7 @@ host 仅接受 `x.dtype == BF16`,kernel 入口符号为 `quant_cache_c8_bfloat16
 要点:
 
 - **UB 是唯一使用的片上级,上界配置也仅占 42.3%**,布局远未触顶:绑定约束不是 UB 容量,而是 `csrc/kernels/kernel_param.h` 的 `QUANT_CACHE_C8_MAX_DIM=4096` 上界(host 侧 `XliteOpQuantCacheC8` 检查 dim 为非零 64 倍数且 ≤ 4096,kernel 内 `assert(off <= UB_SIZE)` 兜底);
-- 该常量的注释按「17B/elem UB footprint + scale staging」口径记录量级来源——17B/元素是 xRow/quant 各计一份的单槽口径(2+4+4+4+2+1 B/元素),当前乒乓化布局实际 20B/元素 + 5 个 256B 暂存(与上文「UB 内存布局」的 20B/元素一致);两种口径下 dim=4096 均远低于 192KB,故上界留有充分余量;
+- 上界 4096 的量级与当前乒乓化布局匹配:20B/元素 + 5 个 256B 暂存(即上文「UB 内存布局」口径;xRow/quant 双槽摊平后 xRow 4B、xRowF32/absValues/rounded 各 4B、halfValues 2B、quant 2B)下 dim=4096 合计 83200 B,远低于 192KB,上界留有充分余量;
 - 占用大头是四个 `dim` 宽的 fp32/int32 中转(xRowF32/absValues/rounded 各 16384 B + xRow 双槽 16384 B,合计约 79%),64-lane 标量暂存(slotBuf/scaleF32/scaleF16)合计 1280 B,占比可忽略;
 - V4 实配 dim=128 时全表仅 4096 B(2.1%),UB 布局对行宽几乎不设实际限制。
 

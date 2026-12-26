@@ -26,7 +26,7 @@ hc_pre_bfloat16_t(GM_ADDR pre, GM_ADDR xResid, GM_ADDR yOut, uint32_t m, uint32_
 |---|---|---|---|---|
 | pre | 输入 | `[m, K]` | FP32 | pre 门(`hc_split_sinkhorn` 写到 GM 的输出) |
 | xResid | 输入 | `[m, K, hidden]` | BF16 | 未归一化残差(pre-sum 输入) |
-| yOut | 输出 | `[m, hidden]` | BF16 | pre-sum 结果 `Σ_h pre[h]*xResid[:,h,:]`(in-place 写出) |
+| yOut | 输出 | `[m, hidden]` | BF16 | pre-sum 结果 `Σ_h pre[h]*xResid[:,h,:]`(独立输出张量,非原位) |
 | m | 标量 | - | uint32 | token 数 n |
 | hcMult | 标量 | - | uint32 | Hyper-Connection 流数 K |
 | hidden | 标量 | - | uint32 | 每流特征维 D |
@@ -53,9 +53,9 @@ host 校验 `xResid`/`yOut` 为 BF16、`pre` 为 FP32(`csrc/op.cpp` 的 `XliteOp
 
 1. MTE2 载入 `preStage[curr]`(K 个 fp32)与 `inDtypeArr[curr]`(K×hidden bf16 残差,逐 h 载入;`CopyGmToUbufAligned` 直调用,helper 内部按 32B 对齐性分派,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `CopyGmToUbufAligned(UbView(preStage[curr], preElems)`);
 2. `DataCopy(UbView(preCalc, preElems), UbView(preStage[curr], preElems), DataCopyParams(...))` 把 pre 中转到标量可读区(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `DataCopy(UbView(preCalc, preElems), UbView(preStage[curr], preElems)`);
-3. bf16 残差逐行升精度转 fp32(`ConvertInput(UbView(xFp32[xfp], rowF32Elems), UbView(inDtypeArr[curr], residElems)[h * hidden], vecRep)` 直调用,升精度固定 CAST_NONE,repeat 包络,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertInput(UbView(xFp32[xfp], rowF32Elems)`),`Duplicate(yCalc, 0.0f, ...)` 清零累加器(Level-0 全窗口形态,读入口 pin 的全 1 掩码,lane 包络同 `vecCount`);
-4. `PipeBarrier<PIPE_V>()` 排空上述 V 操作,随后 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0+curr)` 释放 `inDtypeArr[curr]` 给下一轮 MTE2(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `PipeBarrier<PIPE_V>()` 与紧随其后的 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)`);
-5. 经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`),标量核从 `preCalc` 裸解引用(`preCalc[h]`,直接 `__ubuf__` 解引用,绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式按读管道处理;V_S 事件对已把 ub2ub 中转排序)逐个读出 `preH`,对 fp32 残差做 `Axpy(UbView(yCalc, mergeF32Elems), UbView(xFp32[xfp], rowF32Elems), preH, ...)`(Level-0 `isSetMask=false` 读入口 pin 的全窗)累加 K 次(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Axpy<float, float, false>(UbView(yCalc, mergeF32Elems), UbView(xFp32[xfp], rowF32Elems)`);
+3. `Duplicate(yCalc, 0.0f, ...)` 清零累加器(Level-0 全窗口形态,读入口 pin 的全 1 掩码,lane 包络同 `vecCount`),随后 `PipeBarrier<PIPE_V>()` 排空上述 V(ub2ub 中转 + 清零)操作(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Duplicate<float, false>(UbView(yCalc, mergeF32Elems)` 与 `PipeBarrier<PIPE_V>()`);
+4. 经 `SetFlag/WaitFlag<HardEvent::V_S>(EVENT_ID4)` 让 V→S 可见(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `SetFlag<HardEvent::V_S>(EVENT_ID4)`/`WaitFlag<HardEvent::V_S>(EVENT_ID4)`),进入 K 行 merge 循环:每行先做 bf16→fp32 升精度(`ConvertInput(UbView(xFp32[xfp], rowF32Elems), UbView(inDtypeArr[curr], residElems)[h * hidden], vecRep)` 直调用,升精度固定 CAST_NONE,repeat 包络,`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertInput(UbView(xFp32[xfp], rowF32Elems)`),标量核从 `preCalc` 裸解引用(`preCalc[h]`,直接 `__ubuf__` 解引用,绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式按读管道处理;V_S 事件对已把 ub2ub 中转排序)逐个读出 `preH`,对 fp32 残差做 `Axpy(UbView(yCalc, mergeF32Elems), UbView(xFp32[xfp], rowF32Elems), preH, ...)`(Level-0 `isSetMask=false` 读入口 pin 的全窗)累加——`xFp32_0/1` 双槽乒乓使第 h+1 行的 ConvertInput 与第 h 行的 Axpy 在 V 内重叠,K 次累加得 `y`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `Axpy<float, float, false>(UbView(yCalc, mergeF32Elems), UbView(xFp32[xfp], rowF32Elems)`);
+5. merge 循环结束后才 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0+curr)` 释放 `inDtypeArr[curr]` 给下一轮 MTE2——每一行 ConvertInput 都要读它,只能在整行循环后释放(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `release inDtype[curr] for next work's prefetch` 注释处的 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr)`);
 6. `ConvertOutput(UbView(outDtypeArr[curr], yElems), UbView(yCalc, mergeF32Elems), vecRep)` 直调用(bf16 舍入 round-to-nearest-even,由 helper 按 dtype 选 `CAST_RINT`)把 `yCalc` 转 bf16,MTE3 写 `yRow`(`csrc/kernels/hc_pre.h` 的 `hc_pre`,关键字 `ConvertOutput(UbView(outDtypeArr[curr], yElems), UbView(yCalc, mergeF32Elems)` 与 `CopyUbufToGmAligned(GmView(yOut + yRow)`)。
 
 ### 流水线同步
@@ -64,7 +64,7 @@ host 校验 `xResid`/`yOut` 为 BF16、`pre` 为 FP32(`csrc/op.cpp` 的 `XliteOp
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`hc_pre` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `inDtype0` 起的 UB 分配段)自偏移 0 顺序累进排布,IO 槽按 `UB_BUF_ALIGN_SIZE`(32B)、标量 pre 槽按 `VECTOR_MAX_BYTESIZE`(256B)向上取整,末尾 `assert(off <= UB_SIZE)` 防溢出。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 侧 196608B = 4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
+`hc_pre` 为单 AIV 向量核 kernel,片上缓冲全部在 UB 上:`csrc/kernels/hc_pre.h` 的 `hc_pre`(关键字 `inDtype0` 起的 UB 分配段)自偏移 0 顺序累进排布,残差输入槽按 `UB_BUF_ALIGN_SIZE`(32B)、其余各槽按 64-lane 向量包络向上取整(`outDtype` 按 `calcPad*sizeof(Dtype)`=128B,`xFp32_0/1`/`yCalc` 按 `VECTOR_MAX_BYTESIZE`=256B,pre 标量槽按 256B),防止 `hidden % 64 != 0` 时转换/Axpy 的包络 lane 溢出到相邻槽,末尾 `assert(off <= UB_SIZE)` 防溢出。硬件容量基准(910B/dav C220,NpuArch 2201):UB 取 `UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,C220 侧 196608B = 4KB×48 bank),每个 AIV block 各持一份独立 UB、布局相同。
 
 dtype 记法(模板实参 `Dtype`,仅影响 `xResid`/`yOut`):唯一实例化 `hc_pre_bfloat16_t`(`csrc/kernels/hc_pre_bfloat16_t.cpp`)固定 2B,门控 `pre` 恒为 FP32,故单占用列。典型模型配置取 DeepSeek-V4(`csrc/model.cpp` 的 `XModel::ForwardHcPre` 调用 `_c.hcMult`/`_c.hiddenSize`):hcMult K=4、hidden=4096(dim)、残差/输出 BF16、门控 FP32。
 
@@ -73,11 +73,11 @@ dtype 记法(模板实参 `Dtype`,仅影响 `xResid`/`yOut`):唯一实例化 `hc
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
 | `inDtype0/1` | `(K, hidden)` = (4, 4096) 残差 | Dtype(bf16) | 2(事件 EVENT_ID0/1,MTE2 载入与 V 计算交接) | `ROUND_UP(K*hidden*sizeof(Dtype),32)` = 32768 B | 65536 |
-| `outDtype0/1` | `(hidden,)` = (4096,) y 行 | Dtype(bf16) | 2(事件 EVENT_ID2/3,V 转换与 MTE3 写出交接) | `ROUND_UP(hidden*sizeof(Dtype),32)` = 8192 B | 16384 |
+| `outDtype0/1` | `(hidden,)` = (4096,) y 行 | Dtype(bf16) | 2(事件 EVENT_ID2/3,V 转换与 MTE3 写出交接) | `ROUND_UP(hidden*sizeof(Dtype),128)` = 8192 B | 16384 |
 | `preStage0/1` | K 个 float(pre 门载入) | float | 2(随 EVENT_ID0/1 载入组) | `ROUND_UP(K*sizeof(float),256)` = 256 B | 512 |
 | `preCalc` | K 个 float(ub2ub 中转,标量核读取) | float | 1 | `ROUND_UP(K*sizeof(float),256)` = 256 B | 256 |
-| `xFp32_0/1` | `(hidden,)` = (4096,) 残差 fp32 单行 | float | 2(V 内行级乒乓:convert h+1 与 Axpy h 重叠) | `ROUND_UP(hidden*sizeof(float),32)` = 16384 B | 32768 |
-| `yCalc` | `(hidden,)` fp32 累加器 | float | 1 | `ROUND_UP(hidden*sizeof(float),32)` = 16384 B | 16384 |
+| `xFp32_0/1` | `(hidden,)` = (4096,) 残差 fp32 单行 | float | 2(V 内行级乒乓:convert h+1 与 Axpy h 重叠) | `ROUND_UP(hidden*sizeof(float),256)` = 16384 B | 32768 |
+| `yCalc` | `(hidden,)` fp32 累加器 | float | 1 | `ROUND_UP(hidden*sizeof(float),256)` = 16384 B | 16384 |
 | **合计** | | | | | **131840** |
 
 **占用汇总**(各表占用列之和 vs 硬件容量;字节数):
@@ -122,7 +122,7 @@ hc_pre 内核已从 CCE 内联 API 迁移到 AscendC 官方 API,采用**路线 A
 
 ### 验证结果(NPU 实测,910B3)
 
-- `tests/kernels/test_hc_pre_sum.py`(直接 launch `hc_pre_bfloat16_t`,7 个直接场景 + 7 个 premix 路径场景):**14/14 全部通过**,与迁移前基线逐场景一致(y 检查 atol=1e-5/rtol=1e-3,对 bf16 输出而言接近逐位一致);
+- `tests/kernels/test_hc_pre_sum.py`(直接 launch `hc_pre_bfloat16_t`,7 个直接场景 + 7 个 premix 路径场景):**14/14 全部通过**,与迁移前基线逐场景一致(y 检查 `(1e-2, 1e-2)`:kernel 与 torch 是两条独立 fp32 链,1-ulp 摆动翻转最终 bf16 舍入,口径同 `test_hc_act`);
 - `tests/kernels/test_hc_pre.py`(`ForwardHcPre` 宿主链路 e2e,走 `hc_act` `preSum=1` 融合路径,不 launch 本内核):4 个场景 × 5 个检查项 **20/20 全部通过**,与迁移前基线一致。
 
 ### 预存在缺陷与行为备注

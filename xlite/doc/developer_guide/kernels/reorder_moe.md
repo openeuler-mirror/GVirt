@@ -99,12 +99,12 @@ host 侧不做 dtype 限制，dtype 通过 `elemBytes` 传入；测试覆盖 flo
 | `set_flag`/`wait_flag(PIPE_A, PIPE_B, ID)`（含 `EVENT_ID0 + 运行时变量`） | `SetFlag`/`WaitFlag<HardEvent::A_B>(ID)`（MTE2_S、MTE3_MTE2、MTE2_MTE3 三种方向，编排逐条平移） |
 | `pipe_barrier(PIPE_V)` / `pipe_barrier(PIPE_ALL)` | `PipeBarrier<PIPE_V>()` / `PipeBarrier<PIPE_ALL>()` |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`（kernel_macro.h 共享 helper，裸指针签名） | 同名共享 helper 直调（张量签名，`kernel_macro.h`），调用点传使用点现取的 `UbView(dataBuf[..], chunkBufSize)` / `GmView(inputGm/outputGm + 偏移)` 视图（见下） |
-| `(__gm__ uint8_t *)input + off` 指针算术 | GM 基址保留裸 `__gm__ int8_t*`（`countsGm`/`inputGm`/`outputGm`），每个使用点经 `GmView`（`kernel_macro.h`）现取 `GlobalTensor` 视图 |
+| `(__gm__ uint8_t *)input + off` 指针算术 | GM 基址保留裸 `__gm__` 指针（`countsGm` int32_t、`inputGm`/`outputGm` int8_t），每个使用点经 `GmView`（`kernel_macro.h`）现取 `GlobalTensor` 视图 |
 | `__gm__ uint8_t *pendDst` 待写指针 | `uint64_t pendDstOff` 字节偏移 + `GmView(outputGm + pendDstOff)` 视图 |
 
 绑定方式：
 
-- 三个偏移表（`countsBuf`/`expertOffsets`/`chunkOffsets`）保留 `__ubuf__` 裸指针做 S 管道标量读写；counts 暂存装载（MTE2）按同地址绑 `LocalTensor`（`(TPosition::VECCALC, addr, size)` 三参构造，`int8_t` 字节视角），数据乒乓半区 `dataBuf[2]` 维持裸 `__ubuf__` 指针形态、在每个使用点经 `UbView`（`kernel_macro.h`）现取视图——成员持有的张量对象会把位置洗成运行期值、激活 `--cce-auto-sync` 包裹每次调用（58fbc34e 的 auto-sync 回归修复即恢复该形态）。
+- 三个偏移表（`countsBuf`/`expertOffsets`/`chunkOffsets`）保留 `__ubuf__` 裸指针做 S 管道标量读写；counts 暂存装载（MTE2）按同地址绑 `LocalTensor`（`(TPosition::VECCALC, addr, size)` 三参构造，`int32_t` 元素视角，size = 字节容量/4），数据乒乓半区 `dataBuf[2]` 维持裸 `__ubuf__` 指针形态、在每个使用点经 `UbView`（`kernel_macro.h`）现取视图——成员持有的张量对象会把位置洗成运行期值、激活 `--cce-auto-sync` 包裹每次调用（58fbc34e 的 auto-sync 回归修复即恢复该形态）。
 - UB 布局逐字节不变：视图的 addr 就是原 `__ubuf__` 指针的 0 基字节偏移，`dataLen` 取各槽位保留容量（counts 槽 = `ROUND_UP(countsBytes, VECTOR_MAX_BYTESIZE)`，暂存半区 = `chunkBufSize`）。
 
 字节粒度搬运（共享 helper `CopyGmToUbufAligned`/`CopyUbufToGmAligned`，张量签名）：32B 整倍数尺寸走元素计数 `DataCopy`（int8 计数 = 字节数，内部即 `copy_gm_to_ubuf`/`copy_ubuf_to_gm(0, 1, bytes/32, 0, 0)`）；其余尺寸走 `DataCopyPad` + `DataCopyExtParams`（`blockLen` 为 uint32 字节数，与原 CCE align 原语的 uint32 `lenBurst` 位宽一致——`DataCopyParams.blockLen` 是 uint16，>64KB 的非对齐子块会被截断，故 pad 路径必须用 ext 形态），uint8_t 下 Pad 落 `copy_*_align_b8`，与原 helper 偶数字节所选 b16 原语搬同样字节。GM→UB 方向第 4 参 `DataCopyPadExtParams<uint8_t>()` 须显式传（本 arch 无默认值），全 0 NSDMI 等价原 helper 的全 0 padding 实参。GM 侧地址 2B 对齐即可、UB 侧地址恒 32B 对齐（两个暂存半区基址均为 32B 倍数）。

@@ -38,7 +38,7 @@ fp16 变体的 CalType 也是 fp16，即 silu 的中间计算（exp、div 等）
 
 ### 数据流与 UB 布局
 
-UB 分成 5 等份，每份 `SILU_AND_MUL_MAX_HIDDENSIZE_BYTES` 字节（C220 38912 = (196608 - 2048 尾部余量) / 5，恰为 256B 倍数；C310(3510) 248KB 同式为 50176，issue #47；注意单位是字节而非元素，元素容量 = 该值 / sizeof(元素类型)，`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体 UB 偏移分配段，关键字 `ubuf0`/`ubuf1`/`ubuf2`/`ubuf3`/`cal_ubuf`）：
+UB 分成 5 等份，每份 `SILU_AND_MUL_MAX_HIDDENSIZE_BYTES` 字节（C220 38912 = (196608 - 2048 尾部余量) / 5，恰为 256B 倍数；C310(3510) 50176，5×50176 + 3072 = 253952 恰满 248KB，issue #47；注意单位是字节而非元素，元素容量 = 该值 / sizeof(元素类型)，`csrc/kernels/silu_and_mul.h` 的 `silu_and_mul` 函数体 UB 偏移分配段，关键字 `ubuf0`/`ubuf1`/`ubuf2`/`ubuf3`/`cal_ubuf`）：
 
 | 缓冲区 | 作用 |
 |--------|------|

@@ -48,7 +48,7 @@ flash_attention_<dtype>(input, kCache, vCache, qk, sv, max, sum, lastMax, lastSu
 | sv | workspace | `[aicNum * XLITE_MAX_M0 * 2, headSize]` | FP16/BF16 | 当前 tile 的 softmax·V 部分和(未归一化),按核双缓冲 |
 | max / sum | workspace | `[aivNum * XLITE_MAX_M0 * 2]` | FP32 | 当前 tile 每行的局部 max / Σexp,按核×subblock 双缓冲 |
 | lastMax / lastSum | workspace | `[total_tokens, nHeads]` | FP32 | 跨 tile 的全局 max / Σexp(online softmax 状态) |
-| sync | workspace | `[1, aivNum]` | INT32 | RingSync 跨核同步计数器(host Memset(0),见 `csrc/_C.cpp` 的 `Attention` flash 分支,关键字 `sync.Memset(0)`) |
+| sync | workspace | `[1, aivNum]` | INT32 | RingSync 跨核同步计数器(host Memset(0),见 `csrc/_C.cpp` 的 `Attention` flash 分支,关键字 `sync.Memset(0, rt.stream)`) |
 | output | 输出 | `[total_tokens, nHeads * headSize]` | FP16/BF16 | 最终注意力输出 |
 | queryStartLoc / queryLens / cachedLens | 输入 | `[batch]` | INT32 | 同 attention |
 | blockTables | 输入 | `[rows >= batch, blockTableStride]` | INT32 | 逻辑块→物理块映射;持久化缓冲,行跨度为分配跨度(`blockTables.stride[0]`),行宽为每步运行期宽度 `shape[1]`,仅每行 lens 推导的有效前缀被读取(同 attention) |
@@ -106,13 +106,13 @@ output  = sv_out / new_sum
 ### 任务分配与 GQA
 
 - `queryTileSize = XLITE_MAX_M0 / headNumInGroup`(固定 m0=128,不分档),GQA 组内 query 头拼满 Cube 的 M 维(`csrc/kernels/flash_attention.h` 的 `RunAic`,关键字 `queryTileSize = XLITE_MAX_M0`)。
-- AIV 按 `get_subblockid()` 把 `queryTaskLen * headNumInGroup` 行对半分给 2 个 subblock;max/sum workspace 因此按 `block_idx * M0 * 2 + subblock * M0` 布局(`csrc/kernels/flash_attention.h` 的 `FlashAttention::Init`,关键字 `block_idx * XLITE_MAX_M0`)。
+- AIV 按 `GetSubBlockIdx()` 把 `queryTaskLen * headNumInGroup` 行对半分给 2 个 subblock;max/sum workspace 因此按 `block_idx * M0 * 2 + subblock * M0` 布局(`csrc/kernels/flash_attention.h` 的 `FlashAttention::Init`,关键字 `block_idx * XLITE_MAX_M0`)。
 - causal:每个 query tile 的 `calcLen = cachedLen + queryTaskStart + queryTaskLen`,整 tile 落在 calcLen 之外的 KV tile 直接跳过(`calcLen <= kvOffset` continue,见 `csrc/kernels/flash_attention.h` 的 `RunAic`,关键字 `calcLen <= kvOffset`)。
 
 ### 关键代码位置
 
 - 主类与流水调度:`csrc/kernels/flash_attention.h` 的 `FlashAttention::RunAic` / `FlashAttention::RunAiv`
-- QK/SV:`csrc/kernels/attention_aic_helper.h`(与 attention 共用;SV 的 flash 紧凑写分支见 `AicHelper::RunAicSV`,关键字 `gqaScatter=false` / `static_cast<int>(headSize)`)
+- QK/SV:`csrc/kernels/attention_aic_helper.h`(与 attention 共用;SV 的 flash 紧凑写分支见 `AicHelper::RunAicSV`,关键字 `gqaScatter` / `static_cast<int>(headSize)`)
 - tile 内 softmax(ping-pong 单趟):`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxPingPong`
 - online softmax update:`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`
 - 跨核同步:`csrc/kernels/ring_sync.h`
@@ -194,7 +194,7 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 attention 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致(`tests/kernels/test_attention_native_tail.py` 12 场景的逐场景 max_abs_error 与基线 md5 级一致;`attention` 156 flash 场景零误差,两轮对拍一致):
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/flash_attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 attention 共用)与 AIV 侧 `RunAivSoftmaxPingPong`/`RunAivSoftmaxUpdate`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名、事件对语义与迁移前逐位一致(`tests/kernels/test_attention_native_tail.py` 12 场景的逐场景 max_abs_error 与基线 md5 级一致;`attention` 170 flash 场景零误差,两轮对拍一致):
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|
@@ -204,7 +204,7 @@ dtype 记法:`Dtype` 为 qkv/KV cache/qk/sv 的元素类型,fp16 与 bf16 实例
 
 **有意保留的 CCE 表面**:
 
-- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
 - `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 ffts 握手(indexer_prepare_c8 实证死锁);AIC 侧 `dbg_printf` 现已换用裸 `block_idx`;
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(flash_cxa/flash_mla_v2 等同款保留面);
 - `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。

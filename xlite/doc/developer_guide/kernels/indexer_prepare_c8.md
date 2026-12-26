@@ -104,7 +104,7 @@ heads=64 需要改动 Q 侧任务分解:旧实现假设 Q **每 token 恰好一�
 - Q 行寻址去掉硬编码 32:`row = token * heads + first`,head weight 改为 `token * rowStride + first`(每 token 携带 `heads` 个权重,chunk 任务只取自己的切片);
 - mm 片高改 `MIN(32, heads - chunkOffset)`,尾块只算有效行;position 每任务只搬 1 个(token 级)。
 
-`heads` 本就是 kernel 参数(host 一直传,仅用于旧校验 `indexNHeads == 32`),现在参与 kernel 内任务分解。head 数约束由 **Top-K 消费侧的 cube 分形粒度**决定。prepare 自身的下限更松:K 路径逐行 scatter + slot 哨兵,count 可为任意值(token 数运行时可变,必须如此);Q 路径任务切分同样任意,但 head weight 的搬运用 `DataCopyPad` 对齐 2 字节粒度(`count * 2` 字节,等价原 `copy_gm_to_ubuf_align_b16` 形态),要求 count 为 8 的倍数,即 `heads % 8 == 0`。host 侧对 prepare 也检查 `%16`,是因为其输出(q8/qScale/scaledWeights)与 Top-K 同属一条流水线,在最早入口拒掉非法 head 数比留到 Top-K 截断/错位要好:
+`heads` 本就是 kernel 参数(host 一直传,仅用于旧校验 `indexNHeads == 32`),现在参与 kernel 内任务分解。head 数约束由 **Top-K 消费侧的 cube 分形粒度**决定。prepare 自身的下限更松:K 路径逐行 scatter + slot 哨兵,count 可为任意值(token 数运行时可变,必须如此);Q 路径任务切分同样任意,head weight 的搬运用 `DataCopyPad` 字节粒度(`count * 2` 字节,等价原 `copy_gm_to_ubuf_align_b16` 形态;原裸形态的 lenBurst 16B 整倍数约束——count 为 8 的倍数——已被字节粒度 `DataCopyPad` 解除)。host 侧对 prepare 也检查 `%16`,是因为其输出(q8/qScale/scaledWeights)与 Top-K 同属一条流水线,在最早入口拒掉非法 head 数比留到 Top-K 截断/错位要好:
 
 - `%16 == 0`:Top-K 把 head 权重矩阵按 `weightBlockSize = 32/sizeof(WeightDtype)`(fp16 即 16)列一块做 Nd2Nz 转置搬入 L1,`wkBlockNum = nHeads / weightBlockSize` 为整除运算;其 QK mmad 逐 query token 发起,n 维为 `nHeads`(N0 分形 16 列)——heads 非 16 倍数时前者截断、后者落在非整数个分形上;
 - `≤ XLITE_MAX_M0(128)`:沿用历史 M0 维上限作为入口宽上界;现行 Top-K 因 L0C 容量把有效上限收紧到 **nHeads ≤ 64**(`csrc/op.cpp` 的 `XliteOpIndexerTopK` 共通校验 `nHeads > 64` + `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init` 断言 `nHeads <= 64 && blockSize <= 128`),head 数 > 64 的配置会在 Top-K 处被直接拒绝。
@@ -117,7 +117,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 `Init`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`)在进入循环前**预计算全部 gather 索引与符号表**,使逐行变换用 `Gather` 替代标量寻址:
 
-- `cos_indices`/`sin_indices`/`swap_indices`:RoPE 相邻对(cos 取偶位、sin 取奇位、swap 取配对元素)的 UB 字节偏移,用 `Adds`(Level-0 位掩码形态)+ `sign_masks`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`,关键字 `sign_masks` / `Adds(rounded, rounded, int32_t((1u << bit) * sizeof(float))`)在 `rounded` 上生成,再为每行加上对应的基址偏移;
+- `cos_indices`/`sin_indices`/`swap_indices`:RoPE 相邻对(cos 取偶位、sin 取奇位、swap 取配对元素)的 UB 字节偏移,用 `Adds`(Level-0 位掩码形态)+ `sign_masks`(`csrc/kernels/indexer_prepare_c8.h` 的 `IndexerC8Buffers::Init`,关键字 `sign_masks` / `Adds(roundedUb, roundedUb, int32_t((1u << bit) * sizeof(float))`)在 `rounded` 上生成,再为每行加上对应的基址偏移;
 - `rope_sign` 初始化为全 1,再用 0x5555 位掩码 `Duplicate`(Level-0)在对应位写 -1。
 
 `row_indices` 用于把各行的均值、方差和 amax 汇集成连续向量,批量计算倒数与 scale。
@@ -245,7 +245,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 | `copy_gm_to_ubuf_align_b32`(weight/bias 常驻加载) | `DataCopyPad` + `DataCopyExtParams(1, bytes, 0,0,0)` + `DataCopyPadExtParams<T>()`(字段 1:1,b32 直调形态) |
 | `copy_gm_to_ubuf_align_b16`(K 行多 burst gather、Q head weight 字节粒度) | `DataCopyPad` + `DataCopyExtParams`(nBurst/lenBurst 字节/srcGap 逐字段平移;blockLen=字节) |
 | `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(position/slot/trig/prepared/rotated/q8/scale) | 运行时分支复刻 helper 分派:32B 整倍数走 `DataCopy`(params/count 形态),否则 `DataCopyPad`(GM→UB 显式第 4 参,UB→GM 无第 4 参;R10 同款) |
-| `copy_ubuf_to_gm_align_b8`(K 行 INT8 scatter)/ 2 字节 scale scatter | `DataCopyPad`(`DataCopyExtParams(1, dim, 0,0,0)` b8 1:1 / `DataCopyParams(1, 2, 0, 0)` b16 1:1) |
+| `copy_ubuf_to_gm_align_b8`(K 行 INT8 scatter)/ 2 字节 scale scatter | `DataCopyPad`(`DataCopyExtParams(1, dim, 0,0,0)` b8 1:1);2 字节 scale 经 `CopyUbufToGmAligned` 非 32B 分支下发(`DataCopyExtParams(1, 2, 0, 0, 0)`,见上行) |
 | `vbrcb`(scale 散射) | `Brcb`(u16 视图,repeat=ceil(count/8)、`BrcbRepeatParams{1,8}`) |
 | UB/GM 标量读(`position[curr][r]`/`slot[curr][r]`/`stats[r]`/`factor[r]`/位图 u64) | 裸 `__ubuf__` 成员指针解引用(Raw UB deref:`GetValue` 的 `__inout_pipe__(S)` 附加每次读取的隐式管线处理,prepare_tile 的 MTE2_S 配对已定序),每处先取 `__ubuf__` 指针再按行下标直读 |
 | `set_flag`/`wait_flag`(V↔MTE2/MTE3、MTE2↔S/V、V↔S、MTE3↔MTE2、MTE3→V EVENT_ID1)/`pipe_barrier`/`set_atomic_none` | `SetFlag`/`WaitFlag<HardEvent::…>`/`PipeBarrier`/`SetAtomicNone`(事件对逐条平移,含 AIC/AIV 两侧 EVENT_ID1 计数) |
@@ -255,7 +255,7 @@ Top-K kernel 本体逐 head 行独立打分(head-generic),heads=64 只需 host �
 
 计数语义:向量化调用现为 Level-0 `isSetMask=false`(全宽段读入口钉住的全位掩码,repeat 包络保持原值——包络≥精确值,尾部 lane 的 UB 残留行为与迁移前一致,GM 写回恒为字节精确);`SetMask(count)` 钉位窗供 `[0, count)` 窗口段读取(count-form `Gather` 仍为精确 count);RoPE/LayerNorm 的行距/广播步长指令保持 Level-0 原步长。迁移前后 GM 字节逐位一致。
 
-验证:`tests/kernels/test_indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/test_indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness;日志 `agent_log_scripts/ascendc_migration/indexer_prepare_c8/`,含单场景 probe 复现死锁与修复的完整过程)。
+验证:`tests/kernels/test_indexer_c8.py` 全量(prepare 52 场景 + Top-K 260 场景)与 `tests/kernels/test_indexer_k_cache_c8.py`(26 场景)迁移前基线与迁移后均 PASS(NPU 实测,另有一次全量复跑防 flakiness)。
 
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 

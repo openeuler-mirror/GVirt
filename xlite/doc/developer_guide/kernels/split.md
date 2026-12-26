@@ -26,14 +26,14 @@ Python 调用方式：
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（byte-wise 拷贝） | `csrc/kernels/split.cpp` | `split` |
 
-host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8（`tests/kernels/test_split.py` 的 `run_test` 用例段）、split_col 覆盖 bf16/fp16（`tests/kernels/test_split_col.py` 的 `run_case` 用例段）。仅支持 `__DAV_C220_VEC__` / `__DAV_C310_VEC__`（双架构守卫，C220 与 C310/A5 向量核均有实现）。`concat`（`csrc/kernels/concat.cpp`）是其镜像操作。
+host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8（`tests/kernels/test_split.py` 的 `check_split` 用例段）、split_col 覆盖 bf16/fp16（`tests/kernels/test_split_col.py` 的 `test_split_col` 用例段）。仅支持 `__DAV_C220_VEC__` / `__DAV_C310_VEC__`（双架构守卫，C220 与 C310/A5 向量核均有实现）。`concat`（`csrc/kernels/concat.cpp`）是其镜像操作。
 
 ## 实现原理
 
 ### 段偏移表与任务切分（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `outOff[i] = outOff[i - 1] + sizes[i - 1]` 前缀和与 `for (uint64_t gbo =` 任务切分段）
 
 - `outOff[j]`：输出 j 的段在包内的起始字节偏移（前缀和，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `outOff[i] = outOff[i - 1] + sizes[i - 1]` 前缀和段）；
-- 总工作量 = `totalBytes = numPackets * totalSize`。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦源区间 `[0, totalBytes)`：`for (gbo = (uint64_t)block_idx * segBufSize; gbo < totalBytes; gbo += (uint64_t)block_num * segBufSize)`。头注释明确该平坦切分替代旧的 `totalJobs = numPackets * nOutputs` 分配方式（numPackets==1 时 3 个 job 摊到 48 核大量闲置，`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `totalJobs = numPackets * nOutputs` 注释段）；
+- 总工作量 = `totalBytes = numPackets * totalSize`。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦源区间 `[0, totalBytes)`：`for (gbo = (uint64_t)block_idx * segBufSize; gbo < totalBytes; gbo += (uint64_t)block_num * segBufSize)`。头注释说明该平坦切分让所有块均分工作、不随 packet/输出数变少而闲置（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `a job-per-packet split leaves cores idle` 注释段——旧的按 job 分任务在 numPackets==1 时大量核闲置）；
 - block 数由 host 侧按 `numPackets * totalSize` 字节缩放（`CopyKernelBlockNum`，tilePerCore≈2MB，`csrc/op.cpp` 的 `CopyKernelBlockNum` 定义与 `XliteOpSplitCol` / `XliteOpSplit` 中的调用点）。
 
 ### 子段分解与乒乓搬运（`csrc/kernels/split.cpp` 的 `split_kernel`，关键字 `while (remain > 0)` 子段分解段）
@@ -66,7 +66,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8�
 | `set_atomic_none()` + `set_mask_norm()` + `set_vector_mask(-1,-1)` | `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask((uint64_t)-1,(uint64_t)-1)`（原样保留） | 入口 mask 初始化已恢复，避免依赖前序算子的 mask 状态 |
 | `block_idx` / `block_num` | 裸内建 `block_idx` / `block_num`（迁移初版曾换 `GetBlockIdx()`/`GetBlockNum()`，后随全仓 `6e342119` 恢复） | |
 
-验证（Ascend910B3 / CANN 9.1.0，NPU 6，迁移前后各跑一遍）：`tests/kernels/test_split.py` 全部 166 例 PASS（小尺寸 5 dtype × numPackets{1,2,4,8} × 7 组 sizes 含奇数字节段 [1]/[7,3]、多核大尺寸 fp16/bf16、minimax_m2 规模 210MB），迁移前后逐场景一致；`tests/kernels/test_split_col.py`（8×4096×6144 bf16 三等分，numPackets=32768 的列拆分路径）迁移前后均通过。数值为纯字节搬运，天然逐位一致。
+验证（Ascend910B3 / CANN 9.1.0，NPU 6，迁移前后各跑一遍）：`tests/kernels/test_split.py` 全部 166 例 PASS（小尺寸 5 dtype × numPackets{1,2,4,8} × 7 组 sizes 含奇数字节段 [1]/[7,3]、多核大尺寸 fp16/bf16、minimax_m2 规模（m=32768，~230MB/packet）），迁移前后逐场景一致；`tests/kernels/test_split_col.py`（8×4096×6144 bf16 三等分，numPackets=32768 的列拆分路径）迁移前后均通过。数值为纯字节搬运，天然逐位一致。
 
 ### 边界处理与 host 侧校验
 

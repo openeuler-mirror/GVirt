@@ -131,10 +131,11 @@ AIV 两阶段在各自相位独占 UB,相位之间以跨核等待 + 尾部 `PIPE
 - norm 阶段:复刻 `norm.h` 两套路由。`hcDim > 6144` 走
   `rmsnorm_noaffine_tiled` 的两遍扫描(8192 元素 tile、bf16 in×2 + fp32 calc +
   fp32 out×2 + 32B 标量,共 ~128KB);`hcDim <= 6144` 走 `norm()` 的单遍序列
-  (bf16 in×2 + fp32 out×2 + calc0/calc1,≤ ~98KB)。
+  (bf16 in×2 + fp32 out×2 + calc0/calc1,hcDim=6144 上限档共 ~120KB)。
 - act 阶段:`hc_act.h` 的布局(D1 组批后含 `combBatch` 1024 B 与批化
   `brcbBuf`)+ split reduce 的
-  `(splitK-1) × ROUND_UP(mix_hc*4, 256)` partial 槽(每片独立,无复用),
+  `max(splitK-1, 1) × ROUND_UP(mix_hc*4, 256)` partial 槽(每片独立,无复用;
+  splitK=1 也保留 1 槽),
   (merged IO ping-pong + 门控小段),
   hidden=4096/hcMult=4 时 merge 模式约 118~119KB ≤ 192KB;`mergeMode` 分支按需绑定
   inDtype/outDtype/xFp32/yCalc(merge)与 preOut×2(mergeMode 0/2)、
@@ -168,11 +169,135 @@ preMix 是否为空决定 1/2)。`norm_bfloat16_t` / `matmul_float` / `hc_act_fl
 `hc_pre_bfloat16_t` / `hc_split_sinkhorn` 保留:独立算子仍被其它路径与
 `tests/kernels/test_hc_*.py` 使用,也是本算子的逐位参照。
 
+### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
+
+混核算子,两侧片上缓冲来源不同:AIC 侧无自有布局,完全继承共享 `Matmul` 类
+(`csrc/kernels/matmul.h` 的 `Matmul::Init`,本算子以
+`Matmul<float, float, float>`、`bias=false`/`deqScale=false`/`transpose=false`
+实例化,`l1BiasBuf`/`l1DeqScaleBuf` 故不分配);AIV 侧为两套互不共存的相位布局
+(norm 先行、act 后行,以两道 `SyncAll` 分隔,各自从偏移 0 起排,`off` 各自独立
+累进,`assert(off <= UB_SIZE)` 各一),UB 峰值取两相位较大者。硬件容量基准
+(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/
+`l0_c_size`/`l1_size`):L1 512KB、L0A 64KB、L0B 64KB、L0C 128KB
+(`l0_c_size=131072`,CO1 的 Mmad 累加缓冲占满整个 L0C),UB 取
+`UB_SIZE=192KB`(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`,4KB×48 bank);AIC
+与 AIV 分属不同物理核,L1/L0 与 UB 互不挤占。
+
+典型模型配置取 DeepSeek-V4:hcMult K=4、hidden=4096(hcDim=16384)、mixHc=24、
+bf16 I/O + fp32 GEMM。AIC 占用只由分块决定、与 m/n/k 无关,两条典型 regime 同列
+对照:prefill(m > 32)沿用 `PickMatmulTiling` 原结果(24-cube 网格、小 n=24 触发
+均载 tier:m0=64/n0=64/k0=32,k0 = 1024/dtypeBits = 32);decode(m ≤ 32)host
+强制 m0=32/n0=64/k0=32(k0 不变,splitK 只切 k 范围、不改缓冲尺寸)。dtype 单一
+实例化,故各表占两列 regime 而非 dtype。
+
+**AIC L1(A1/B1,容量 512KB)**
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | decode split-K(m0=32/n0=64/k0=32) | prefill tier(m0=64/n0=64/k0=32) |
+|---|---|---|---|---|---|---|
+| `l1aBuf` | `(m0, k8TileSize)`=`(m0, 8×k0)` | float | 2(事件 0/1) | `m0*k8TileSize*sizeof(Dtype)` | 65536 | 131072 |
+| `l1bBuf` | `(n0, k4TileSize)`=`(n0, 4×k0)` | float | 2(事件 2/3) | `n0*k4TileSize*sizeof(Dtype)` | 65536 | 65536 |
+| **合计** | | | | | **131072** | **196608** |
+
+**AIC L0A(A2,容量 64KB)**
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | decode split-K | prefill tier |
+|---|---|---|---|---|---|---|
+| `l0aBuf` | `(m0, k0)` | float | 2(事件 0/1,kIdx2) | `m0*k0*sizeof(Dtype)` | 8192 | 16384 |
+| **合计** | | | | | **8192** | **16384** |
+
+**AIC L0B(B2,容量 64KB)**
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | decode split-K | prefill tier |
+|---|---|---|---|---|---|---|
+| `l0bBuf` | `(n0, k0)` | float | 2(事件 0/1,kIdx2) | `n0*k0*sizeof(Dtype)` | 16384 | 16384 |
+| **合计** | | | | | **16384** | **16384** |
+
+**AIC L0C(`TPosition::CO1`,容量 128KB)**
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | decode split-K | prefill tier |
+|---|---|---|---|---|---|---|
+| `l0cBuf` | `(m0, n0)` | float | 1(事件 0) | `m0*n0*sizeof(MatDtype)`(Mmad 分形累加,按满 tile 计) | 8192 | 16384 |
+| **合计** | | | | | **8192** | **16384** |
+
+**AIV UB — norm 相位(`rmsnorm_rows_fp32`,hcDim=16384 走 tiled 两遍扫描,容量 192KB,每 AIV 一份)**
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
+|---|---|---|---|---|---|
+| `in0/in1` | `(tileDim,)` = (8192,) x tile | Dtype(bf16) | 2(事件 EVENT_ID0/1,MTE2 载入与 V 计算交接) | `ROUND_UP(tileDim*sizeof(Dtype),32)` = 16384 B | 32768 |
+| `calc` | `(tileDim,)` x²/缩放区 | float | 1 | `ROUND_UP(tileDim*sizeof(float),32)` = 32768 B | 32768 |
+| `outFp0/outFp1` | `(tileDim,)` fp32 输出 tile | float | 2(事件 EVENT_ID2/3,V 计算与 MTE3 写出交接) | `ROUND_UP(tileDim*sizeof(float),32)` = 32768 B | 65536 |
+| `scalar` | 1 个 float(vector_dup/vsqrt 落点) | float | 1 | 32 B | 32 |
+| **合计** | | | | | **131104** |
+
+**AIV UB — act 相位(`RunActRows`,splitK=1;容量 192KB,每 AIV 一份)**
+
+按 `mergeMode` 两条典型路径同列对照(同取 hidden=4096/K=4,差异仅来自 merge 分支
+槽位);槽位顺序即 `RunActRows` 的分配顺序,前缀段与 [hc_act](hc_act.md) 同构。
+
+| 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | mergeMode 1(V4 融合) | mergeMode 2(V4.1 extPre) |
+|---|---|---|---|---|---|---|
+| `mixesUb0/1` | mixHc=24 个 float | float | 2(事件 EVENT_ID0/1) | `ROUND_UP(mixHc*4,256)` = 256 B | 512 | 512 |
+| `calcUb` | 24 个 float 门控计算区 | float | 1 | 256 B | 256 | 256 |
+| `postOut0/1` | K 个 float(post gather 暂存) | float | 2(事件 EVENT_ID6/7) | `ROUND_UP(K*4,256)` = 256 B | 512 | 512 |
+| `combOut0/1` | mixHc 个 float(comb 写出缓冲) | float | 2(事件 EVENT_ID2/3) | 256 B | 512 | 512 |
+| `combAlign` | `(K, hcMultAlign)` = (4, 8) 对齐 comb | float | 1 | 256 B | 256 | 256 |
+| `baseUb` | 24 个 float 偏置 | float | 1 | 256 B | 256 | 256 |
+| `colBuf` | K 个 float 列和 scratch | float | 1 | 256 B | 256 | 256 |
+| `scalarBuf` | K 个 float 行统计 scratch | float | 1 | 256 B | 256 | 256 |
+| `brcbBuf` | `(G, K, hcMultAlign)` = (8, 4, 8) 广播窗口(非 head) | float | 1 | 1024 B | 1024 | 1024 |
+| `onesUb` | 1.0 常数 | float | 1 | 256 B | 256 | 256 |
+| `scaleUb` | 3 个 float 缩放 | float | 1 | 256 B | 256 | 256 |
+| `offRamp` | K 个 uint32(Gather 字节斜坡) | uint32 | 1 | 256 B | 256 | 256 |
+| `mixPartsUb` | split-K partial 槽,每片 mixHc 个 float | float | 1 | `max(splitK-1,1) × 256 B` = 256 B(splitK=1) | 256 | 256 |
+| `inDtype0/1` | `(K, hidden)` = (4, 4096) 残差(doMerge) | Dtype(bf16) | 2(事件 EVENT_ID0/1) | `ROUND_UP(K*hidden*2,32)` = 32768 B | 65536 | 65536 |
+| `outDtype0/1` | `(hidden,)` y 行(doMerge) | Dtype(bf16) | 2(事件 EVENT_ID6/7) | `ROUND_UP(hidden*2,128)` = 8192 B | 16384 | 16384 |
+| `xFp32` | `(hidden,)` 单行残差 fp32(doMerge) | float | 1 | `ROUND_UP(hidden*4,256)` = 16384 B | 16384 | 16384 |
+| `yCalc` | `(hidden,)` merge 累加器(doMerge;mergeMode 0 退为 256 B Gather 暂存) | float | 1 | 16384 B | 16384 | 16384 |
+| `preOut0/1` | K 个 float(pre 写出缓冲,writePre) | float | 2(事件 EVENT_ID6/7) | 256 B | — | 512 |
+| `preGather` | K 个 float(extPre 的 pre 段暂存) | float | 1 | 256 B | — | 256 |
+| `preMixRow0/1` | K 个 float 外部 merge 系数行(extPre,curr 双槽) | float | 2(载入随 EVENT_ID0/1 释放、读取走 EVENT_ID5 MTE2_S) | 256 B | — | 512 |
+| `combBatch` | `(G, K, hcMultAlign)` = (8, 4, 8) 组批 Sinkhorn 暂存(非 head) | float | 1(事件 EVENT_ID2) | 1024 B | 1024 | 1024 |
+| **合计** | | | | | **120576** | **121856** |
+
+**占用汇总**(各表占用列之和 vs 硬件容量;字节数;AIV UB 取两相位较大者):
+
+| 存储级 | 硬件容量 | decode split-K 占用 | 占比 | prefill tier 占用 | 占比 |
+|---|---|---|---|---|---|
+| L1(AIC) | 512 KB | 131072 B | 25% | 196608 B | 37.5% |
+| L0A(AIC) | 64 KB | 8192 B | 12.5% | 16384 B | 25% |
+| L0B(AIC) | 64 KB | 16384 B | 25% | 16384 B | 25% |
+| L0C(CO1,AIC) | 128 KB | 8192 B | 6.3% | 16384 B | 12.5% |
+| UB(AIV,相位峰值) | 192 KB | 131104 B | 66.7% | 131104 B | 66.7% |
+
+要点:
+
+- **UB 峰值在 norm 相位**(tiled 路径 131104 B,66.7%,大头是 `outFp0/1` 65536 B
+  与 `calc` 32768 B):两相位互不共存、各自从 0 起排,不叠加;act 相位
+  mergeMode 1 为 120576 B(61.3%)、mergeMode 2 为 121856 B(62.0%)、mergeMode 0
+  仅 6656 B(3.4%,前缀 4864 B + preOut 512 B + yCalc 256 B + combBatch 1024 B);
+- act 相位的大头同样是 `inDtype0/1` 的 `[K, hidden]` 残差 bf16 双缓冲
+  (65536 B),fp32 只驻留单行 hidden(`xFp32` 逐 h 转换原地复用,与
+  [hc_act](hc_act.md) 同款);decode split-K(hidden=4096 时 splitK=16)下
+  `mixPartsUb` 扩为 15×256 = 3840 B,act 相位 mode 1 合计 124160 B(63.2%),
+  仍低于 norm 相位峰值;
+- AIC 侧占用只由分块决定:非 tier 大 m(m0=128/n0=256/k0=32)回到
+  [matmul.md](matmul.md) 的标准格局(L1/L0B/L0C 顶满 100%、L0A 50%);本文两档
+  tier(m0≤64/n0=64)是 `PickMatmulTiling` 均载再平衡的结果,各级按比例缩小;
+- 容量来源是 kernel 内三处 `assert(off <= UB_SIZE)`
+  (`csrc/kernels/hc_pre_fused.h` 的 `rmsnorm_rows_fp32` tiled/single-pass 两分支
+  与 `HcPreFused::RunActRows` 各一);AIC 侧 CO1 之外的 C2 Bias Table /
+  C2PIPE2GM fixpipe buffer 本算子不用(bias/deqScale 均无);
+- `nLoop == 1` 的 host 硬约束(`PickMatmulTiling` 的 n0 下限 64 ≥ mixHc,
+  hc_mult ≤ 7 时 mixHc ≤ 63)保证 GEMM 单 tile 覆盖整行 mixes,任何合法 shape
+  都满足;split-K 的 per-slice partial 落 GM(`mixesWs` 尾部
+  `(1+splitK)*m` 行),不占片上。
+
 ## 正确性测试
 
 `tests/kernels/test_hc_pre_fused.py`:四种模式 × 多 shape(含 m=1 解码角、n=32/33
 split-K 边界、m=1024 多 tile 多组、hidden=256/512 单遍 norm 路径、hidden=5120 即
-hc_dim=20480 的 act-UB 上限档、hc_mult ∈ {1,2,7} 扫描(mix_hc=63 贴 n0 下限;
+hc_dim=20480 的 act-UB 上限档、hidden=96 即 hidden%64!=0 的包络边角
+(xFp32/yCalc 256B 取整槽)、hc_mult ∈ {1,2,7} 扫描(mix_hc=63 贴 n0 下限;
 n=520:本机 24-cube/48-AIV 网格实测 47/48 个 AIV 各得
 1 个完整组 + 3 个组尾 token,末位 AIV 仅 3 个尾 token——组路径与逐行路径均被
 覆盖)、
@@ -187,7 +312,7 @@ fused V4.1 四项,decode 到 prefill token 档,可 msprof 采集单 kernel 时�
 注意脚本的 `-T` 是确定性发射前等待,发射点需落在 msprof 采集窗口内,且进程须
 活过窗口尾部)。
 
-实测(hidden=4096/hcMult=4,Ascend 910B3,内核 Task Duration / wall-clock):
+实测(hidden=4096/hcMult=4,Ascend 910B3,融合合入时点,内核 Task Duration / wall-clock):
 
 | m | fused 内核 | 链路内核和 | fused wall | 链路 wall |
 |---|---|---|---|---|

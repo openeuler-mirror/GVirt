@@ -27,12 +27,12 @@ sigmoid_topk(
     indices,
     bias,
     scale,
-    weights_out,
-    indices_out,
+    out_weights,
+    out_routing,
     n_group,
-    topk_group,
-    topK,
-    True,
+    n_topk_group,
+    top_k,
+    norm_top_k_prob,
     expert_replica_routing_table=None,
 )
 ```
@@ -125,7 +125,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpSigmoidTopK`(dtype 分派分支,indice
 
 **迁移陷阱(本轮实证)**:`SetValue` 模板按实参类型实例化,直接传 `FLOAT_MIN`(`-3.4028235e+38`,double 字面量)会以 `S=double` 实例化,impl 内 `static_cast<float>(value)` 触发 aicore "cast to/from double precision floating variable is not allowed" 编译错;先 `const float tailFill = FLOAT_MIN;`(原实现 `float min = -3.4028235e+38` 同款常量初始化,编译期折叠)再传入。另注意成员名与 `GM_ADDR` 形参同名(如已删除的 raw 成员 `scores`)时必须 `this->` 限定,否则地址空间不匹配报错。
 
-`Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配,全部槽位持裸 `__ubuf__` 指针成员、使用点经 `UbView` 重绑(`*Elems` 计数随成员保存):`scoresInUb`/`biasInUb`/`routingMapOutUb`/`weightsOutUb`/`calcUnbiasedUb`/`calcUb`/`reduceTmpUb` 各一份 pad;**被排序触碰的** `indicesInUb`/`scoresUb`/`indicesUb` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmpUb`/`sortMrgTmpUb` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScoresUb`/`groupIndicesUb`/`weightsTopKUb`/`indicesTopKUb` 各一个 256B 向量块;bf16 额外 `scoresInTmpUb`/`weightsOutTmpUb`。输出侧缓冲(`routingMapOutUb`/`weightsOutUb`/`weightsOutTmpUb`/`tableRowUb`)按物理槽数上界 `padOut` 分配(无 EPLB 时等于 `pad`,布局不变)。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
+`Init`(`SigmoidTopK::Init`)按 `nRoutedExperts` 上界(`pad = ROUND_UP(N,64)*4` 字节)分配,全部槽位持裸 `__ubuf__` 指针成员、使用点经 `UbView` 重绑(`*Elems` 计数随成员保存):`scoresInUb`/`biasInUb`/`routingMapOutUb`/`weightsOutUb`/`calcUnbiasedUb`/`calcUb`/`reduceTmpUb` 各一份 pad;**被排序触碰的** `indicesInUb`/`scoresUb`/`indicesUb` 用 `idxPad = max(pad, ROUND_UP(nSortScores,64)*4)`(`SigmoidTopK::Init` 内关键字 `idxPad`),`sortTmpUb`/`sortMrgTmpUb` 用 `2*idxPad`(对应上文 SelectTopK 的 128 候选下限);`groupScoresUb`/`groupIndicesUb`/`weightsTopKUb`/`indicesTopKUb` 各一个 256B 向量块;bf16 额外 `scoresInTmpUb`/`weightsOutTmpUb`。输出侧缓冲(`routingMapOutUb`/`weightsOutUb`/`weightsOutTmpUb`)按物理槽数上界 `padOut` 分配、EPLB 表行 `tableRowUb` 按 `pad`(逻辑宽度)分配(无 EPLB 时均等于 `pad`,布局不变)。对 `nScores >= 128` 的所有配置 `idxPad == pad`,布局与历史版本逐字节一致。
 
 同步轨道:V↔MTE2 EVENT_ID0(得分搬入)、MTE3↔V EVENT_ID0/1(位图/权重搬出)、V↔S EVENT_ID0(排序结果供标量读,如组 top2、被选组拼接)、S↔MTE2 EVENT_ID2(EPLB 表行槽位环,机制同 `softmax_topk.md`)。`CalcSigmoid` 中提前释放 MTE2 轨道实现 token 间搬入/计算重叠是本算子流水的一个特点(`SigmoidTopK::CalcSigmoid` 内 `SetFlag<HardEvent::V_MTE2>(EVENT_ID0)` 提前释放段)。
 

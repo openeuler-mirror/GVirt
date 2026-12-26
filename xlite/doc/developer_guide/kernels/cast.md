@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-dtype 转换算子。当前实现两个方向：bf16 → float32（cast_up，升精度）和 float32 → bf16（cast_down 内部使用，舍入到偶数）。基于向量转换指令 `vconv_bf162f32` / `vconv_f322bf16r` 完成逐元素转换（2026-11 起经 AscendC `Cast` API 发起：升精度 `RoundMode::CAST_NONE`，降精度 round-to-nearest-even 为 `RoundMode::CAST_RINT`，见下文 AscendC 迁移说明）。
+dtype 转换算子。当前实现两个方向：bf16 → float32（cast_up，升精度）和 float32 → bf16（cast_down，舍入到偶数）。基于向量转换指令 `vconv_bf162f32` / `vconv_f322bf16r` 完成逐元素转换（2026-11 起经 AscendC `Cast` API 发起：升精度 `RoundMode::CAST_NONE`，降精度 round-to-nearest-even 为 `RoundMode::CAST_RINT`，见下文 AscendC 迁移说明）。
 
 ## 输入输出参数
 
@@ -14,8 +14,8 @@ dtype 转换算子。当前实现两个方向：bf16 → float32（cast_up，升
 
 Python 绑定：
 
-- `cast_up(rt, x, y)`（`csrc/_C.cpp` 的 `CastUp` wrapper 与 `m.def("cast_up", ...)` 绑定，`tests/kernels/test_cast.py` 的 `cast_up(rt, x, y)` 调用）：bf16 → float32，host 侧 `XliteOpCastUp` 只接受 `in.dtype == BF16 && out.dtype == FP32`，其余抛异常；inScale 参数当前实现中仅作占位；
-- fp32→bf16 方向（`aclrtlaunch_cast_float_bfloat16_t`）目前作为 matmul 等 host 侧组合路径的内部 kernel 使用（例如 `csrc/op.cpp` 的 `XliteOpMatmul`，关键字 `aclrtlaunch_cast_float_bfloat16_t` 在 matmul 输出 FP32 转 BF16 时调用），未单独导出 Python 接口；`XliteOpCastDown` 为 TODO。
+- `cast_up(rt, x, y)`（`csrc/_C.cpp` 的 `CastUp` wrapper 与 `.def("cast_up", ...)` 绑定，`tests/kernels/test_cast.py` 的 `cast_up(runtime, x, y)` 调用）：bf16 → float32，host 侧 `XliteOpCastUp` 只接受 `in.dtype == BF16 && out.dtype == FP32`，其余抛异常；inScale 参数当前实现中仅作占位；
+- `cast_down(rt, x, y)`（`csrc/_C.cpp` 的 `CastDown` wrapper 与 `.def("cast_down", ...)` 绑定，host 侧 `XliteOpCastDown` 只接受 `in.dtype == FP32 && out.dtype == BF16`，其余抛异常；outScale 占位张量仅作签名兼容）：fp32 → bf16；同一 kernel（`aclrtlaunch_cast_float_bfloat16_t`）也作为 matmul 等 host 侧组合路径的内部 kernel 使用（matmul 输出 FP32 转 BF16 段）。
 
 ## 支持的数据类型
 
