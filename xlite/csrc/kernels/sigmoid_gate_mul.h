@@ -4,6 +4,7 @@
 #pragma once
 #include "kernel_operator.h"
 #include "kernel_macro.h"
+#include "kernel_param.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 // out = attn * sigmoid(gate_raw) [+ add].
@@ -25,15 +26,10 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
 
     constexpr int calcPad = VECTOR_MAX_NUM_OF_FP32;
     // UB layout per pingpong slot: attn_dtype | gate_dtype | attn_f32 | gate_f32 | out_dtype
-    // Keep tile small enough for pingpong.
-    constexpr int maxTile = 2048;
+    // Tile cap lives in kernel_param.h so the host grid setup derives the same chunking.
     const uint64_t flatTotal =
         siluGate ? static_cast<uint64_t>(numTokens) * dim : static_cast<uint64_t>(dim);
-    int tile = flatTotal < static_cast<uint64_t>(maxTile) ? static_cast<int>(flatTotal) : maxTile;
-    tile = ROUND_DOWN(tile, calcPad);
-    if (tile == 0) {
-        tile = calcPad;
-    }
+    int tile = SILU_GATE_MUL_MAX_TILE;
 
     int actualTileBytes = tile * sizeof(Dtype);
     uint64_t dtypeLen = ROUND_UP(actualTileBytes, UB_BUF_ALIGN_SIZE);
@@ -166,6 +162,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                    UbView(attnInF[curr], attnInFElems), 0.0f, fullMask,
                                    (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
             }
+            // silu(gate) = gate / (1 + exp(-gate)); the denominator lands in rawGate.
             Muls<float, false>(UbView(rawGate, f32Elems), UbView(gateF[curr], f32Elems),
                                (float)-1.0, fullMask, (uint8_t)repeat,
                                UnaryRepeatParams(1, 1, 8, 8));
@@ -223,18 +220,19 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                           UbView(gateIn[curr], dtypeElems), RoundMode::CAST_NONE,
                                           fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 4));
                 PipeBarrier<PIPE_V>();
-                Muls<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
+                // sigmoid denominator 1 + exp(-gate) into rawGate, then gateF <- sigmoid.
+                Muls<float, false>(UbView(rawGate, f32Elems), UbView(gateF[curr], f32Elems),
                                    (float)-1.0, fullMask, (uint8_t)1,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Exp<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
-                                  fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+                Exp<float, false>(UbView(rawGate, f32Elems), UbView(rawGate, f32Elems), fullMask,
+                                  (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-                Adds<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
-                                   (float)1.0, fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
+                Adds<float, false>(UbView(rawGate, f32Elems), UbView(rawGate, f32Elems), (float)1.0,
+                                   fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
                 Div<float, false>(UbView(gateF[curr], f32Elems), UbView(ones, f32Elems),
-                                  UbView(gateF[curr], f32Elems), fullMask, (uint8_t)1,
+                                  UbView(rawGate, f32Elems), fullMask, (uint8_t)1,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_S>(EVENT_ID2);
@@ -313,6 +311,7 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                            (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
                         PipeBarrier<PIPE_V>();
                     }
+                    // silu(gate) = gate / (1 + exp(-gate)); the denominator lands in rawGate.
                     Muls<float, false>(UbView(rawGate, f32Elems), UbView(gateF[curr], f32Elems),
                                        (float)-1.0, fullMask, (uint8_t)repeat,
                                        UnaryRepeatParams(1, 1, 8, 8));
@@ -333,20 +332,20 @@ __aicore__ void sigmoid_gate_mul(__gm__ Dtype *attn, __gm__ Dtype *gate, __gm__ 
                                       UbView(gateF[curr], f32Elems), fullMask, (uint8_t)repeat,
                                       BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 } else {
-                    // sigmoid(gate) = 1 / (1 + exp(-gate))
-                    Muls<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
+                    // sigmoid(gate) = 1 / (1 + exp(-gate)); the 1+exp(-gate) lands in rawGate.
+                    Muls<float, false>(UbView(rawGate, f32Elems), UbView(gateF[curr], f32Elems),
                                        (float)-1.0, fullMask, (uint8_t)repeat,
                                        UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Exp<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
+                    Exp<float, false>(UbView(rawGate, f32Elems), UbView(rawGate, f32Elems),
                                       fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
-                    Adds<float, false>(UbView(gateF[curr], f32Elems), UbView(gateF[curr], f32Elems),
+                    Adds<float, false>(UbView(rawGate, f32Elems), UbView(rawGate, f32Elems),
                                        (float)1.0, fullMask, (uint8_t)repeat,
                                        UnaryRepeatParams(1, 1, 8, 8));
                     PipeBarrier<PIPE_V>();
                     Div<float, false>(UbView(gateF[curr], f32Elems), UbView(ones, f32Elems),
-                                      UbView(gateF[curr], f32Elems), fullMask, (uint8_t)repeat,
+                                      UbView(rawGate, f32Elems), fullMask, (uint8_t)repeat,
                                       BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                     PipeBarrier<PIPE_V>();
                     // Keep the gate activation and attention multiply in FP32.
