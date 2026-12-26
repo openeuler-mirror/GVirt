@@ -1356,7 +1356,9 @@ def test_process_pr_fetches_head_from_the_upstream_merge_request_ref(
     monkeypatch.setattr(pr_ci_bot, "prepare_worktree", lambda *a, **k: tmp_path / "wt")
     monkeypatch.setattr(pr_ci_bot, "remove_worktree", lambda *a, **k: None)
     monkeypatch.setattr(
-        pr_ci_bot, "run_harness", lambda script, wt, args: sample_checks()
+        pr_ci_bot,
+        "run_harness",
+        lambda script, wt, args, with_pytest=False: sample_checks(),
     )
     monkeypatch.setattr(pr_ci_bot, "base_is_stale", lambda *a, **k: False)
     client = FakeClient()
@@ -1459,17 +1461,133 @@ def test_build_fetch_error_comment_is_notice_shaped():
         "a" * 40,
         7,
         "all",
-        "git fetch https://user:secret@example.git: fatal:\ncould not read Username",
+        "git fetch https://user:secret@example.git: fatal:\ncould not read Username | --depth 1",
     )
     assert "### CI results for [`aaaaaaaa`]" in body
     assert "❌ Head fetch failed" in body
     assert "user:secret" not in body  # the reason is vetted
     assert "could not read Username" in body  # multi-line reason flattened
+    assert "| --depth 1" not in body  # pipes stripped: the table stays well-formed
+    assert " --depth 1" in body
     marker = ci_comments.bot_marker(body)
     assert marker and marker.group("sha") == "a" * 40
     assert marker.group("digest") == ci_comments.TIMEOUT_DIGEST
     assert marker.group("source") == "0" * 40
     assert (marker.group("request"), marker.group("suite")) == ("7", "all")
+    assert marker.group("pytest_request") == "0"
+
+
+def test_refresh_master_rebuilds_the_snapshot_when_master_advances(
+    monkeypatch, tmp_path
+):
+    """A sweep can outlast a master update: every per-PR judgment — the
+    harness digest and anchor, the owners, the stale-base nudge — reads
+    the refreshed snapshot, and an unchanged master skips the rebuild."""
+    shas = iter(["e" * 40, "9" * 40, "9" * 40])
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", lambda *a, **k: next(shas))
+    monkeypatch.setattr(
+        pr_ci_bot, "ensure_master_worktree", lambda *a, **k: tmp_path / "master-wt"
+    )
+    monkeypatch.setattr(pr_ci_bot, "load_digest_config", lambda wt: (set(), []))
+    digest_calls = []
+    monkeypatch.setattr(
+        pr_ci_bot,
+        "gitcode_digest",
+        lambda wt, exc, inc: (digest_calls.append(wt), "d" * 64)[1],
+    )
+    monkeypatch.setattr(
+        pr_ci_bot, "newest_harness_commit", lambda wt, sha, inc: "a" * 40
+    )
+    monkeypatch.setattr(pr_ci_bot, "gitcode_owners", lambda wt: {"owner"})
+    args = argparse.Namespace(
+        local_test=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
+        master_ref="master",
+    )
+    master = {
+        "sha": "e" * 40,
+        "wt": tmp_path / "master-wt",
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+        "owners": set(),
+        "script": tmp_path / "master-wt" / ".gitcode" / "run_ci_checks.py",
+    }
+    pr_ci_bot.refresh_master(args, master)  # same sha: no rebuild
+    assert len(digest_calls) == 0
+    pr_ci_bot.refresh_master(args, master)  # master advanced: rebuild
+    assert master["sha"] == "9" * 40
+    assert master["digest"] == "d" * 64
+    assert master["owners"] == {"owner"}
+    assert master["script"] == tmp_path / "master-wt" / ".gitcode" / "run_ci_checks.py"
+    pr_ci_bot.refresh_master(args, master)  # unchanged again: no rebuild
+    assert len(digest_calls) == 1
+
+
+def test_refresh_master_keeps_the_snapshot_when_the_fetch_fails(monkeypatch, tmp_path):
+    """A transient master-fetch failure mid-sweep must not abort the scan:
+    the current snapshot stays and the next scan re-tries."""
+
+    def unreachable(*a, **k):
+        raise RuntimeError("git fetch: network down")
+
+    monkeypatch.setattr(pr_ci_bot, "fetch_ref", unreachable)
+    args = argparse.Namespace(
+        local_test=False,
+        refs_repo=str(tmp_path / "refs.git"),
+        worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
+        master_ref="master",
+    )
+    master = {
+        "sha": "e" * 40,
+        "wt": tmp_path / "master-wt",
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+        "owners": set(),
+        "script": tmp_path / "master-wt" / ".gitcode" / "run_ci_checks.py",
+    }
+    pr_ci_bot.refresh_master(args, master)
+    assert master["sha"] == "e" * 40
+
+
+def test_refresh_master_local_test_rebuilds_without_a_head_move(monkeypatch, tmp_path):
+    """--local-test re-reads the working tree on every PR: uncommitted
+    harness edits change the snapshot even when HEAD stands still."""
+    shas = iter(["e" * 40, "e" * 40])
+    monkeypatch.setattr(pr_ci_bot, "git", lambda *a, **k: next(shas))
+    monkeypatch.setattr(pr_ci_bot, "load_digest_config", lambda wt: (set(), []))
+    digest_calls = []
+    monkeypatch.setattr(
+        pr_ci_bot,
+        "gitcode_digest",
+        lambda wt, exc, inc: (digest_calls.append(wt), "d" * 64)[1],
+    )
+    monkeypatch.setattr(
+        pr_ci_bot, "newest_harness_commit", lambda wt, sha, inc: "a" * 40
+    )
+    monkeypatch.setattr(pr_ci_bot, "gitcode_owners", lambda wt: {"owner"})
+    args = argparse.Namespace(local_test=True, xlite_dir=str(tmp_path / "xlite"))
+    master = {
+        "sha": "e" * 40,
+        "wt": tmp_path / "xlite",
+        "digest": "d" * 64,
+        "harness_anchor": "a" * 40,
+        "digest_exclude": set(),
+        "digest_include": [],
+        "owners": set(),
+        "script": tmp_path / "xlite" / ".gitcode" / "run_ci_checks.py",
+    }
+    pr_ci_bot.refresh_master(args, master)  # same HEAD: still rebuilt
+    assert len(digest_calls) == 1
+    assert master["wt"] == tmp_path / "xlite"
+    pr_ci_bot.refresh_master(args, master)
+    assert len(digest_calls) == 2
 
 
 # --- request notes and command acks ------------------------------------------
@@ -1845,6 +1963,7 @@ def test_process_pytest_request_runs_pytest_and_records_marker(tmp_path, monkeyp
         dry_run=False,
         refs_repo=str(tmp_path / "refs.git"),
         worktree_root=str(tmp_path),
+        master_url="https://gitcode.example/openeuler/GVirt.git",
         comment_mode="post",
         keep_worktrees=False,
     )

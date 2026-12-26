@@ -169,12 +169,16 @@ def build_timeout_comment(
     return body
 
 
-def build_fetch_error_comment(sha: str, request: int, suite: str, reason: str) -> str:
+def build_fetch_error_comment(
+    sha: str, request: int, suite: str, reason: str, pytest_request: int = 0
+) -> str:
     """The unfetchable-head notice — the same contract as the timeout
     notice: verdict-shaped with the sentinel digest, never fresh, so the
     next scan retries and advance mode patches the eventual results into
     this same comment."""
-    reason = " ".join(vet_output(reason).split())
+    # The reason lands in a table cell: strip pipes like build_comment
+    # strips them from every cell-bound text, so the row stays well-formed.
+    reason = " ".join(vet_output(reason).replace("|", " ").split())
     body = (
         f"### CI results for [`{sha[:8]}`]({COMMIT_URL}{sha})\n"
         "\n| Check | Result |\n| --- | --- |\n"
@@ -182,7 +186,7 @@ def build_fetch_error_comment(sha: str, request: int, suite: str, reason: str) -
         f"PR's head from the upstream merge-request ref: {reason}; it retries "
         "next scan |\n"
     )
-    body += f"\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{TIMEOUT_DIGEST}:{'0' * 40}:{request}:{suite} -->\n"
+    body += f"\n<!-- gvirt-ci-bot:{BOT_VERSION}:{sha}:{TIMEOUT_DIGEST}:{'0' * 40}:{request}:{suite}:{pytest_request} -->\n"
     body += (
         "*Posted automatically by the GVirt CI bot; it reruns on every new "
         "commit, bot update, CI harness update, or a `/rerun` comment from "

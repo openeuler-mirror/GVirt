@@ -149,6 +149,49 @@ def scrub_env() -> int:
     return len(secrets)
 
 
+def refresh_master(args: argparse.Namespace, master: dict) -> None:
+    """Re-resolve the trusted master before each PR: a sweep can outlast a
+    master update, and every per-PR judgment — the harness digest and
+    anchor, the owners, the stale-base nudge — reads this snapshot. A
+    failed re-fetch keeps the current snapshot; the next scan re-tries.
+    --local-test re-reads the working tree every time, since uncommitted
+    harness edits change it without moving HEAD."""
+    if args.local_test:
+        new_sha = git(Path(args.xlite_dir), ["rev-parse", "HEAD"])
+        wt = Path(args.xlite_dir)
+    else:
+        new_sha = _fetch_master_sha(args)
+        if new_sha is None or new_sha == master["sha"]:
+            return
+        wt = ensure_master_worktree(
+            Path(args.refs_repo), Path(args.worktree_root), new_sha
+        )
+    advanced = new_sha != master["sha"]
+    digest_exclude, digest_include = load_digest_config(wt)
+    master.update(
+        sha=new_sha,
+        wt=wt,
+        digest=gitcode_digest(wt, digest_exclude, digest_include),
+        harness_anchor=newest_harness_commit(wt, new_sha, digest_include),
+        digest_exclude=digest_exclude,
+        digest_include=digest_include,
+        owners=gitcode_owners(wt),
+        script=wt / HARNESS_RELATIVE_PATH,
+    )
+    if advanced:
+        log(f"master advanced to {commit_link(new_sha)} mid-sweep")
+
+
+def _fetch_master_sha(args: argparse.Namespace) -> str | None:
+    try:
+        return fetch_ref(
+            Path(args.refs_repo), args.master_url, args.master_ref, "refs/prbot/master"
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        log(f"master refresh failed ({e}); keeping {args.master_ref}")
+        return None
+
+
 def process_pr(
     client: GitCodeClient, pr: dict, args: argparse.Namespace, master: dict
 ) -> None:
@@ -293,7 +336,9 @@ def _process_pr(
         sha = fetch_ref(refs_repo, args.master_url, head_ref, head_local, shallow=True)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         log(f"PR #{pr_number}: failed to fetch head: {e}")
-        body = build_fetch_error_comment(head_sha, request, suite, str(e))
+        body = build_fetch_error_comment(
+            head_sha, request, suite, str(e), pytest_request
+        )
         if args.dry_run:
             log(f"PR #{pr_number}: dry run, fetch-error comment would be:\n{body}")
         else:
@@ -637,6 +682,7 @@ def main() -> int:
                 )
                 continue
             try:
+                refresh_master(args, master)
                 process_pr(client, pr, args, master)
             except Exception as e:  # noqa: BLE001 — one bad PR must not stop the rest
                 log(f"PR #{number}: unexpected error: {e}\n{traceback.format_exc()}")
@@ -648,6 +694,7 @@ def main() -> int:
     for pr in prs:
         started = time.monotonic()
         try:
+            refresh_master(args, master)
             process_pr(client, pr, args, master)
         except Exception as e:  # noqa: BLE001 — keep the loop alive for the remaining PRs
             log(
