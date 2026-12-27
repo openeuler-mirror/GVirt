@@ -320,11 +320,6 @@ XRuntime::~XRuntime(void)
     if (hcclSideStream) {
         (void)aclrtDestroyStream(hcclSideStream);
     }
-    if (stream) {
-        (void)aclrtDestroyStream(stream);
-    }
-    (void)aclrtResetDevice(static_cast<int32_t>(_devid));
-
     if (_position.ptr) {
         (void)aclrtFree(_position.ptr);
     }
@@ -375,7 +370,13 @@ XRuntime::~XRuntime(void)
         (void)aclrtFree(_attnZeroBuffer.ptr);
     }
 
-    if (!_initOutside) {
+    // Only the real runtime acquires a device and creates a stream. DummyRun
+    // must not reset the caller's device when its sizing pass ends.
+    if (stream) {
+        (void)aclrtDestroyStream(stream);
+        (void)aclrtResetDevice(static_cast<int32_t>(_devid));
+    }
+    if (_inited && !_initOutside) {
         (void)aclFinalize();
     }
 }
