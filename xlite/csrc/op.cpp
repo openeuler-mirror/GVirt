@@ -884,7 +884,8 @@ void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor 
 }
 
 void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, const XTensor &bias,
-                   const XTensor &deqScale, bool transpose, uint64_t m0, uint64_t n0, uint64_t k0)
+                   const XTensor &scaleB, bool transpose, uint64_t m0, uint64_t n0, uint64_t k0,
+                   const XTensor &scaleA)
 {
     if (IsDummyRuntime(rt)) {
         if (EachXDtype(BF16, in, weight, out) && bias.ptr != nullptr) {
@@ -901,6 +902,9 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         }
         return;
     }
+    if (in.numel == 0) {
+        return;
+    }
 
     const bool weightNZ = weight.nz;
     uint64_t m = in.shape[0];
@@ -913,7 +917,8 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         XlitePickSwizzle(n, k, &swizzle);
     }
 
-    KERNEL_PTR_TYPE(matmul) * launchKernel;
+    KERNEL_PTR_TYPE(matmul) *launchKernel = nullptr;
+    bool mxKernel = false;
     XTensor *castedIn = nullptr;
     XTensor *castedBias = nullptr;
     XTensor *castedOut = nullptr;
@@ -940,11 +945,38 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     } else if (EachXDtype(INT8, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int8_t;
 #ifndef XLITE_DISABLE_FP8_MATMUL
-        // fp8: no transposed-B load and no deqScale wiring on dav_3510 yet (Phase B); bias
-        // (MatDtype=float) must be FP32 or absent, else the kernel reads n*4B off an n*2B buffer.
+        // fp8 on dav_3510: no transposed-B load; bias must be FP32 or absent. scaleA +
+        // scaleB (e8m0 codes) select the in-cube MmadMx path; neither = plain fp8.
     } else if (EachXDtype(FP8_E4M3, in, weight) && out.dtype == FP16 && !transpose &&
-               deqScale.ptr == nullptr && (bias.ptr == nullptr || bias.dtype == FP32)) {
-        launchKernel = aclrtlaunch_matmul_fp8_e4m3fn_t;
+               (bias.ptr == nullptr || bias.dtype == FP32)) {
+        if (scaleA.ptr != nullptr || scaleB.ptr != nullptr) {
+            if (scaleA.ptr == nullptr || scaleB.ptr == nullptr) {
+                std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(err_str +
+                                         "mx matmul requires both scaleA and scaleB (or neither)!");
+            }
+            if ((scaleA.dtype != E8M0 && scaleA.dtype != UINT8) ||
+                (scaleB.dtype != E8M0 && scaleB.dtype != UINT8)) {
+                std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(err_str + "mx scales must be 1-byte e8m0 codes!");
+            }
+            if (scaleA.shape.size() != 2 || scaleA.shape[0] != m || scaleA.shape[1] != k / 32 ||
+                scaleB.shape.size() != 2 || scaleB.shape[0] != n || scaleB.shape[1] != k / 32) {
+                std::string err_str =
+                    DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(
+                    err_str + "mx scale shape mismatch (expected [m, k/32] / [n, k/32])!");
+            }
+            if (k % 64 != 0) {
+                // Pair-packed e8m0 scales need an even group count per row.
+                std::string err_str = DBG_PREFIX + XT_STR(in);
+                throw std::runtime_error(err_str +
+                                         "k (=shape[1]) must be a multiple of 64 for the mx path!");
+            }
+            mxKernel = true;
+        } else {
+            launchKernel = aclrtlaunch_matmul_fp8_e4m3fn_t;
+        }
 #endif
 #ifndef XLITE_DISABLE_INT4_MATMUL
         // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
@@ -955,6 +987,7 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
 #endif
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(out) +
+                              XT_STR(scaleA) + XT_STR(scaleB) +
                               " transpose=" + std::to_string(transpose);
         throw std::runtime_error(err_str + "not supported!");
     }
@@ -978,6 +1011,8 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
 #ifndef XLITE_DISABLE_FP8_MATMUL
     } else if (launchKernel == aclrtlaunch_matmul_fp8_e4m3fn_t) {
         mmName = "matmul_fp8_e4m3fn_t";
+    } else if (mxKernel) {
+        mmName = "matmul_mx_fp8_e4m3fn_t";
 #endif
     }
     const msprofshape::TensorDesc mmInputs[] = {{inPtr, inDtype, in.shape},
@@ -986,11 +1021,25 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         {outPtr, castedOut ? castedOut->dtype : out.dtype, out.shape}};
     msprofshape::StageLaunchShapes(mmName, mmInputs, 2, mmOutputs, 1);
 #endif
+    // The mx path has no fixpipe dequant (scaleB is the e8m0 companion there), so the
+    // deq staging clamp does not apply to it.
+    const bool hasDeqScale = !mxKernel && scaleB.ptr != nullptr;
     PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
-                     XDtypeBit(weight.dtype), biasPtr != nullptr, deqScale.ptr != nullptr, m0, n0,
-                     k0, aicNum);
-    launchKernel(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k, weightNZ, transpose, m0, n0,
-                 k0, swizzle, biasPtr, deqScale.ptr);
+                     XDtypeBit(weight.dtype), biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum,
+                     mxKernel);
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    if (mxKernel) {
+        // The mx entry takes one more GM pointer than KERNEL_PTR_TYPE(matmul), so it
+        // cannot ride the shared launchKernel pointer.
+        aclrtlaunch_matmul_mx_fp8_e4m3fn_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k,
+                                           weightNZ, transpose, m0, n0, k0, swizzle, biasPtr,
+                                           scaleA.ptr, scaleB.ptr);
+    } else
+#endif
+    {
+        launchKernel(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k, weightNZ, transpose, m0,
+                     n0, k0, swizzle, biasPtr, scaleB.ptr);
+    }
 
     if (castedOut) {
         aclrtlaunch_cast_float_bfloat16_t(rt.aivNum, rt.stream, castedOut->ptr, out.ptr, out.numel);
@@ -2888,6 +2937,48 @@ void XliteOpQuantDyn(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out, con
         std::string err_str = DBG_PREFIX + XT_STR(x);
         throw std::runtime_error(err_str + "not supported!");
     }
+}
+
+// MXFP8 dynamic activation quant (issue #47 T5 Phase B1, dav_3510): CEIL scale,
+// one e8m0 byte per (row, 32-element group); k%64 keeps the scale rows pair-even.
+void XliteOpQuantDynMx(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out)
+{
+    if (IsDummyRuntime(rt) || x.numel == 0) {
+        return;
+    }
+    if (x.ptr == nullptr || scale.ptr == nullptr || out.ptr == nullptr) {
+        std::string err_str = DBG_PREFIX + XT_STR(x) + XT_STR(scale) + XT_STR(out);
+        throw std::runtime_error(err_str + " null pointer!");
+    }
+    if (scale.dtype != E8M0 && scale.dtype != UINT8) {
+        std::string err_str = DBG_PREFIX + XT_STR(x) + XT_STR(scale);
+        throw std::runtime_error(err_str + "scale must be 1-byte e8m0 codes!");
+    }
+    size_t m = x.shape[0];
+    size_t n = x.shape[1];
+    if (n % 64 != 0) {
+        // Pair-packed e8m0 scales need an even group count per row.
+        std::string err_str = DBG_PREFIX + XT_STR(x);
+        throw std::runtime_error(err_str +
+                                 " k (=shape[1]) must be a multiple of 64 for the mx path!");
+    }
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    if (x.dtype == BF16) {
+        aclrtlaunch_quant_dynamic_mx_bfloat16_t(PickMinBlockNum(rt.aivNum, x.shape[0]), rt.stream,
+                                                x.ptr, scale.ptr, out.ptr, m, n);
+    } else if (x.dtype == FP16) {
+        aclrtlaunch_quant_dynamic_mx_float16_t(PickMinBlockNum(rt.aivNum, x.shape[0]), rt.stream,
+                                               x.ptr, scale.ptr, out.ptr, m, n);
+    } else {
+        std::string err_str = DBG_PREFIX + XT_STR(x);
+        throw std::runtime_error(err_str + "not supported!");
+    }
+#else
+    (void)m;
+    (void)scale;
+    (void)out;
+    throw std::runtime_error("mx quant not supported on this SoC!");
+#endif
 }
 
 void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPtrs, XTensor &counts,

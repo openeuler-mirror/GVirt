@@ -25,6 +25,8 @@ inline enum XDtype XDtypeOf(const torch::Tensor &t)
             return INT8;
         case at::ScalarType::Float8_e4m3fn:
             return FP8_E4M3;
+        case at::ScalarType::Byte:
+            return UINT8;
         case at::ScalarType::Int:
             return INT32;
         case at::ScalarType::Long:

@@ -2313,7 +2313,7 @@ void Matmul(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z, bool weig
             bool transpose)
 {
     (void)weightNZ;  // deprecated no-op
-    XTensor _x, _y, _z, _bias, _deqScale;
+    XTensor _x, _y, _z, _bias, _scaleB;
 
     InitXTensor(_x, x, DBG_LOC);
     InitXTensor(_y, y, DBG_LOC);
@@ -2322,7 +2322,7 @@ void Matmul(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z, bool weig
         _x.View(INT4);
         _y.View(INT4);
     }
-    XliteOpMatmul(rt, _x, _y, _z, _bias, _deqScale, transpose);
+    XliteOpMatmul(rt, _x, _y, _z, _bias, _scaleB, transpose);
 }
 
 uint64_t MatmulBench(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z,
@@ -2337,7 +2337,7 @@ uint64_t MatmulBench(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z,
         throw std::invalid_argument(std::string(__func__) + ": warmup_iterations must be >= 0");
     }
     (void)weightNZ;  // deprecated no-op
-    XTensor _x, _y, _z, _x_warmup, _y_warmup, _z_warmup, _bias, _deqScale;
+    XTensor _x, _y, _z, _x_warmup, _y_warmup, _z_warmup, _bias, _scaleB;
 
     InitXTensor(_x, x, DBG_LOC);
     InitXTensor(_y, y, DBG_LOC);
@@ -2348,13 +2348,13 @@ uint64_t MatmulBench(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z,
     InitXTensor(_z_warmup, z_warmup, DBG_LOC);
 
     for (int i = 0; i < warmup_iterations; i++) {
-        XliteOpMatmul(rt, _x_warmup, _y_warmup, _z_warmup, _bias, _deqScale, transpose);
+        XliteOpMatmul(rt, _x_warmup, _y_warmup, _z_warmup, _bias, _scaleB, transpose);
     }
     rt.Synchronize();
 
     auto begin = std::chrono::steady_clock::now();
     for (int i = 0; i < iterations; i++) {
-        XliteOpMatmul(rt, _x, _y, _z, _bias, _deqScale, transpose);
+        XliteOpMatmul(rt, _x, _y, _z, _bias, _scaleB, transpose);
     }
     rt.Synchronize();
     auto end = std::chrono::steady_clock::now();
@@ -2367,7 +2367,7 @@ void MatmulWithBias(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z, a
                     bool weightNZ)
 {
     (void)weightNZ;  // deprecated no-op
-    XTensor _x, _y, _z, _bias, _deqSacle;
+    XTensor _x, _y, _z, _bias, _scaleB;
 
     InitXTensor(_x, x, DBG_LOC);
     InitXTensor(_y, y, DBG_LOC);
@@ -2377,7 +2377,36 @@ void MatmulWithBias(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z, a
         _x.View(INT4);
         _y.View(INT4);
     }
-    XliteOpMatmul(rt, _x, _y, _z, _bias, _deqSacle);
+    XliteOpMatmul(rt, _x, _y, _z, _bias, _scaleB);
+    rt.Synchronize();
+}
+
+// MXFP8 matmul (issue #47 T5 Phase B1): fp8 + per-32-group e8m0 scales, optional
+// fp32 bias, fp16 out — thin wrapper over the shared XliteOpMatmul mx path.
+void MatmulMx(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &z, at::Tensor &scaleA,
+              at::Tensor &scaleB, std::optional<at::Tensor> bias, bool weightNZ, bool transpose)
+{
+    (void)weightNZ;  // deprecated no-op
+    XTensor _x, _y, _z, _scaleA, _scaleB, _bias;
+
+    InitXTensor(_x, x, DBG_LOC);
+    InitXTensor(_y, y, DBG_LOC);
+    InitXTensor(_z, z, DBG_LOC);
+    InitXTensor(_scaleA, scaleA, DBG_LOC);
+    InitXTensor(_scaleB, scaleB, DBG_LOC);
+    if (bias.has_value()) {
+        InitXTensor(_bias, bias.value(), DBG_LOC);
+    }
+    // torch has no e8m0 dtype — the scales ride Byte; re-tag so debug dumps decode
+    // them and the op sees the semantic dtype (other dtypes fail the op's guard).
+    if (_scaleA.dtype == UINT8) {
+        _scaleA.dtype = E8M0;
+    }
+    if (_scaleB.dtype == UINT8) {
+        _scaleB.dtype = E8M0;
+    }
+    XliteOpMatmul(rt, _x, _y, _z, _bias, _scaleB, transpose, MATMUL_M0_N0_K0_DEFAULT_VALUE,
+                  MATMUL_M0_N0_K0_DEFAULT_VALUE, MATMUL_M0_N0_K0_DEFAULT_VALUE, _scaleA);
     rt.Synchronize();
 }
 
@@ -3461,6 +3490,21 @@ void QuantDyn(XRuntime &rt, at::Tensor &x, at::Tensor &scale, at::Tensor &out)
     rt.Synchronize();
 }
 
+void QuantDynMx(XRuntime &rt, at::Tensor &x, at::Tensor &scale, at::Tensor &out)
+{
+    XTensor _x, _scale, _out;
+    InitXTensor(_x, x, DBG_LOC);
+    InitXTensor(_scale, scale, DBG_LOC);
+    InitXTensor(_out, out, DBG_LOC);
+    // The scale is e8m0 codes riding torch Byte (no native torch e8m0); re-tag so
+    // debug dumps decode them (other dtypes fail XliteOpQuantDynMx's guard).
+    if (_scale.dtype == UINT8) {
+        _scale.dtype = E8M0;
+    }
+    XliteOpQuantDynMx(rt, _x, _scale, _out);
+    rt.Synchronize();
+}
+
 void MSDMergeDequant(XRuntime &rt, at::Tensor &yMerged, std::vector<at::Tensor> &scaleBiases,
                      at::Tensor &counts, at::Tensor &perTokenScale, at::Tensor &out)
 {
@@ -3493,18 +3537,18 @@ void MatmulDeQuant(XRuntime &rt, at::Tensor &x, at::Tensor &y, at::Tensor &bias,
                    at::Tensor &deqScale, at::Tensor &z, bool weightNZ, bool transpose)
 {
     (void)weightNZ;  // deprecated no-op
-    XTensor _x, _y, _z, _bias, _deqScale;
+    XTensor _x, _y, _z, _bias, _scaleB;
 
     InitXTensor(_x, x, DBG_LOC);
     InitXTensor(_y, y, DBG_LOC);
     InitXTensor(_bias, bias, DBG_LOC);
-    InitXTensor(_deqScale, deqScale, DBG_LOC);
+    InitXTensor(_scaleB, deqScale, DBG_LOC);
     InitXTensor(_z, z, DBG_LOC);
     if (_x.dtype == INT32 && _y.dtype == INT32) {  // for int4 matmul
         _x.View(INT4);
         _y.View(INT4);
     }
-    XliteOpMatmul(rt, _x, _y, _z, _bias, _deqScale, transpose);
+    XliteOpMatmul(rt, _x, _y, _z, _bias, _scaleB, transpose);
     rt.Synchronize();
 }
 
@@ -3793,7 +3837,7 @@ void LinearAttProj(XRuntime &rt, at::Tensor &x, at::Tensor &W_qkv, at::Tensor &W
 {
     XTensor _x, _W_qkv, _W_z, _W_b, _W_a;
     XTensor _mix_qkv, _z, _b, _a;
-    XTensor bias, deqScale;
+    XTensor bias, scaleB;
 
     InitXTensor(_x, x, DBG_LOC);
     InitXTensor(_W_qkv, W_qkv, DBG_LOC);
@@ -3811,7 +3855,7 @@ void LinearAttProj(XRuntime &rt, at::Tensor &x, at::Tensor &W_qkv, at::Tensor &W
     XliteOpConcatCol(rt, inputs, W);
 
     XTensor &out = rt.GetTensor({m, n + v + h + h}, XDtypeOf(x), DBG_LOC);
-    XliteOpMatmul(rt, _x, W, out, bias, deqScale, true);
+    XliteOpMatmul(rt, _x, W, out, bias, scaleB, true);
     rt.PutTensor(W);
 
     std::vector<XTensor> outputs = {_mix_qkv, _z, _b, _a};
@@ -5676,6 +5720,10 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("matmul_with_bias", op<&MatmulWithBias>,
              {torch::arg("rt"), torch::arg("x"), torch::arg("y"), torch::arg("z"),
               torch::arg("bias"), torch::arg("weight_nz") = false})
+        .def("matmul_mx", op<&MatmulMx>,
+             {torch::arg("rt"), torch::arg("x"), torch::arg("y"), torch::arg("z"),
+              torch::arg("scale_a"), torch::arg("scale_b"), torch::arg("bias") = torch::arg::none(),
+              torch::arg("weight_nz") = false, torch::arg("transpose") = false})
         .def("embed", op<&Embed>,
              {torch::arg("rt"), torch::arg("weight"), torch::arg("in_"), torch::arg("out"),
               torch::arg("start"), torch::arg("end")})
@@ -5863,6 +5911,8 @@ TORCH_LIBRARY(xlite_sabi, m)
              {torch::arg("rt"), torch::arg("x"), torch::arg("scale_reciprocal"),
               torch::arg("offset"), torch::arg("out")})
         .def("quant_dynamic", op<&QuantDyn>,
+             {torch::arg("rt"), torch::arg("x"), torch::arg("scale"), torch::arg("out")})
+        .def("quant_dynamic_mx", op<&QuantDynMx>,
              {torch::arg("rt"), torch::arg("x"), torch::arg("scale"), torch::arg("out")})
         .def("msd_merge_dequant", op<&MSDMergeDequant>,
              {torch::arg("rt"), torch::arg("y_merged"), torch::arg("scale_biases"),

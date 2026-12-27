@@ -210,6 +210,18 @@ void XTensor::PrintMemoryVal(void *p, uint64_t off, XDtype dtype, std::ostream &
             oss.unsetf(std::ios::scientific);
             break;
         }
+        case E8M0: {
+            // e8m0 scale code: value = 2^(byte-127); byte 255 is the NaN encoding.
+            uint8_t val = (static_cast<uint8_t *>(p))[off];
+            float f = (val == 255) ? std::nanf("") : std::ldexp(1.0f, static_cast<int>(val) - 127);
+            if (f >= 0) {
+                oss << " ";
+            }
+            oss << std::scientific << std::setprecision(4);
+            oss << f;
+            oss.unsetf(std::ios::scientific);
+            break;
+        }
         default:
             break;
     }

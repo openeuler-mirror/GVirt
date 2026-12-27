@@ -266,7 +266,69 @@ __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalT
     }
 }
 
-template <typename Dtype, typename MatDtype>
+// ---- Mx (MXFP8) E8M0-scale companions, dav_3510 only ----
+// One LoadData moves fp8 data to L0A/L0B and its e8m0 scale to the L0A_MX/L0B_MX
+// companions (4KB, address = L0A/L0B / 16, hardware-derived). Scale fractal = 16
+// rows x 2 e8m0 = one 64-element k pair; Mx x units are 16-row fractals, y units
+// 32B pair fractals, L1 start = (xStart*srcStride + yStart)*32B. Scales stage GM -> L1
+// by the dn2nz DataCopy (dValue=rows, nValue=pairs) — inline at the matmul.h call sites.
+
+// Mx LoadData A: data geometry = CopyToL0ACol; the e8m0 companion rides the same
+// call into L0A_MX. kBlockStart/kBlockNum are 32-element blocks; pair units /2.
+template <typename Dtype>
+__aicore__ inline void CopyToL0AColMx(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                      const LocalTensor<fp8_e8m0_t> &srcScale, int mBlockNum,
+                                      int kBlockStart, int kBlockNum, int stagedPairs,
+                                      int srcNzC0Stride = 0)
+{
+#if __NPU_ARCH__ == 3510
+    int srcPitch = srcNzC0Stride == 0 ? mBlockNum : srcNzC0Stride / 16;
+    LoadData2DParamsV2 params;
+    params.mStartPosition = 0;
+    params.kStartPosition = static_cast<uint32_t>(kBlockStart);
+    params.mStep = static_cast<uint16_t>(mBlockNum);
+    params.kStep = static_cast<uint16_t>(kBlockNum);
+    params.srcStride = srcPitch;
+    params.dstStride = static_cast<uint16_t>(mBlockNum);
+    params.ifTranspose = false;
+    params.sid = 0;
+    LoadData2DMxParams mxParams;
+    mxParams.xStartPosition = 0;
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    mxParams.xStep = static_cast<uint8_t>(mBlockNum);
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
+    mxParams.dstStride = mxParams.yStep;
+    LoadData(dst, src, srcScale, params, mxParams);
+#endif
+}
+
+// Mx LoadData B: data geometry = the CopyToL0BCol fp8 ==0 branch (k-major L1);
+// the e8m0 companion rides the same call into L0B_MX (scale L1 layout is its own
+// X-major [n1][pairs], addressed by the Mx params).
+template <typename Dtype>
+__aicore__ inline void CopyToL0BColMx(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                      const LocalTensor<fp8_e8m0_t> &srcScale, int nBlockNum,
+                                      int kBlockStart, int kBlockNum, int stagedPairs)
+{
+#if __NPU_ARCH__ == 3510
+    constexpr int cubeSize = 512 * 8 / (sizeof(Dtype) * BYTE_BITS);
+    LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(kBlockNum * nBlockNum), 1, 1, false,
+                              0);
+    LoadData2DMxParams mxParams;
+    mxParams.xStartPosition = 0;
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    mxParams.xStep = static_cast<uint8_t>(nBlockNum);
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
+    mxParams.dstStride = mxParams.yStep;
+    LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], srcScale, params, mxParams);
+#endif
+}
+
+// Mx=true: microscaling Mmad — e8m0 scales ride the L0A_MX/L0B_MX companions
+// (CopyToL0AColMx/CopyToL0BColMx); only Mx instantiations reference MmadMx.
+template <bool Mx = false, typename Dtype, typename MatDtype>
 __aicore__ inline void CalMmad(const LocalTensor<MatDtype> &c, const LocalTensor<Dtype> &a,
                                const LocalTensor<Dtype> &b, int m, int n, int k, bool init,
                                int unit = 0)
@@ -277,10 +339,14 @@ __aicore__ inline void CalMmad(const LocalTensor<MatDtype> &c, const LocalTensor
     params.k = k;
     params.cmatrixInitVal = init;
     params.unitFlag = unit;
-    Mmad(c, a, b, params);
+    if constexpr (Mx) {
+        MmadMx(c, a, b, params);
+    } else {
+        Mmad(c, a, b, params);
+    }
 }
 
-template <typename Dtype, typename MatDtype>
+template <bool Mx = false, typename Dtype, typename MatDtype>
 __aicore__ inline void CalMmadWithBias(const LocalTensor<MatDtype> &c, const LocalTensor<Dtype> &a,
                                        const LocalTensor<Dtype> &b,
                                        const LocalTensor<MatDtype> &bias, int m, int n, int k)
@@ -290,7 +356,11 @@ __aicore__ inline void CalMmadWithBias(const LocalTensor<MatDtype> &c, const Loc
     params.n = n;
     params.k = k;
     params.cmatrixInitVal = false;
-    Mmad(c, a, b, bias, params);
+    if constexpr (Mx) {
+        MmadMx(c, a, b, bias, params);
+    } else {
+        Mmad(c, a, b, bias, params);
+    }
 }
 
 template <typename Dtype>
