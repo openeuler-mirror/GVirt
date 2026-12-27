@@ -26,7 +26,22 @@ __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, 
                                             __gm__ const int32_t *qLens, __gm__ int32_t *slots,
                                             uint32_t batch, uint32_t ratio, uint32_t storageBs)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     constexpr uint32_t LINE = 16;  // one 64B line = 16 int32 slots
+    // Scalar GM accesses run through the dcache; metadata may have just been
+    // DMA-updated, so dcci each line before reads and after writes.
+    GlobalTensor<int32_t> kvBlockTableGm;
+    kvBlockTableGm.SetGlobalBuffer((__gm__ int32_t *)kvBlockTable);
+    GlobalTensor<int32_t> cachedLensGm;
+    cachedLensGm.SetGlobalBuffer((__gm__ int32_t *)cachedLens);
+    GlobalTensor<int32_t> qLensGm;
+    qLensGm.SetGlobalBuffer((__gm__ int32_t *)qLens);
+    GlobalTensor<int32_t> slotsGm;
+    slotsGm.SetGlobalBuffer(slots);
+    for (uint32_t i = 0; i < batch; i += LINE) {
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(cachedLensGm[i]);
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(qLensGm[i]);
+    }
     uint32_t total = 0;
     for (uint32_t b = 0; b < batch; b++) {
         const uint32_t cl = static_cast<uint32_t>(cachedLens[b]);
@@ -61,6 +76,8 @@ __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, 
             }
             const uint32_t cpos = clQ + j;
             const uint32_t bIdx = cpos / storageBs;
+            DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(
+                kvBlockTableGm[static_cast<uint64_t>(b) * btStride + bIdx]);
             const int32_t blockId = kvBlockTable[static_cast<uint64_t>(b) * btStride + bIdx];
             slots[pos] = (blockId <= 0)
                              ? -1
@@ -85,6 +102,9 @@ __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, 
                 j = 0;
             }
         }
+        // Stores sit dirty in the dcache; programs own whole lines, so one flush
+        // per line publishes them.
+        DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(slotsGm[lineStart]);
     }
 }
 
