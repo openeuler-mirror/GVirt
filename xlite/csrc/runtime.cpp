@@ -17,6 +17,7 @@
 #include "ascend.h"
 #include "base.h"
 #include "runtime.h"
+#include "debug.h"
 #include "op.h"
 #include "sock.h"
 #include "ccl.h"
