@@ -99,7 +99,7 @@ dtype 记法（宏 `FUSED_QUANT_MATMUL_DEQUANT_FUNC_DEFINE` 固定 `FusedQuantMa
 | `scaleStage` | `(2*rows,)` | float | 1 | `2*rows*sizeof(float)` | 16 |
 | **合计** | | | | | **172112** |
 
-静态变体 `Quant`（同 k=6144，`csrc/kernels/quant.h` 的 `Quant::TaskTilesInitMultiRow`）布局共 `12*(rows+1)*kPad` 字节（rMax=1 → rows=1，即 147456 B）；单行路径（tileRows==1）为 `21*kPad`。两变体的行数上限公式 `(UB_SIZE-4*kPad)/(12*kPad+40)`（QuantDyn）与 `(UB_SIZE-12*kPad)/(12*kPad)`（Quant）即 UB 反推，kernel 内 `assert(... <= UB_SIZE)` 兜底。
+静态变体 `Quant`（同 k=6144，`csrc/kernels/quant.h` 的 `Quant::TaskTilesInitMultiRow`）布局共 `12*(rows+1)*kPad` 字节（rMax=1 → rows=1，即 147456 B）；单行路径（tileRows==1）无 ping-pong：`Quant` 为 `21*kPad`（`csrc/kernels/quant.h` 的 `Quant::TaskTilesInitSingleRow`），`QuantDyn` 为 `13*kPad` 加 32B 对齐垫片与 32B scale 槽（`csrc/kernels/quant_dyn.h` 的 `QuantDyn::TaskTilesInitSingleRow`）。两变体的行数上限公式 `(UB_SIZE-4*kPad)/(12*kPad+40)`（QuantDyn）与 `(UB_SIZE-12*kPad)/(12*kPad)`（Quant）即 UB 反推，kernel 内 `assert(... <= UB_SIZE)` 兜底。
 
 **AIV UB——阶段二（反量化 `Dequant<half>`，固定布局；每 AIV 一份）**
 

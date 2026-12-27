@@ -26,7 +26,7 @@ Python 调用方式（`tests/kernels/test_concat.py` 的 `concat(rt, inputs, out
 |------|--------|-------------|
 | 纯 cpp，dtype 无关（byte-wise 拷贝） | `csrc/kernels/concat.cpp` | `concat`（flat）、`concat_col`（按行/列） |
 
-host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/test_concat.py` 的 `run_test` / `run_test_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__` / `__DAV_C310_VEC__`（双架构守卫，C220 与 C310/A5 向量核均有实现）。
+host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 及混合 dtype 字节拼包（`tests/kernels/test_concat.py` 的 `check_flat_concat` / `check_mixed_dtypes` 用例段）。仅支持 `__DAV_C220_VEC__` / `__DAV_C310_VEC__`（双架构守卫，C220 与 C310/A5 向量核均有实现）。
 
 ## 实现原理
 
@@ -35,7 +35,7 @@ host 侧不做 dtype 分派；测试覆盖 float16/bfloat16/float32/int32/int8 �
 ### 列偏移表与任务切分
 
 - `inOff[i]`：输入 i 在输出行内的起始列（字节）偏移，前缀和计算（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `inOff[i] = inOff[i - 1] + sizes[i - 1]` 前缀和段）；
-- 总工作量 = `totalBytes = numPackets * totalSize`（输出总字节数）。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦的 `[0, totalBytes)` 区间：`for (bo = block_idx * segBufSize; bo < totalBytes; bo += block_num * segBufSize)`（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `for (uint64_t bo = (uint64_t)block_idx * segBufSize`），保证不论 packet/输入多少所有核均分数据（头注释：替代旧的按 `numPackets*nInputs` 分任务在少量 job 时闲置大量核的做法，见 split 同源说明）。
+- 总工作量 = `totalBytes = numPackets * totalSize`（输出总字节数）。block 以 `segBufSize`（半个 UB）为步长跨步切分平坦的 `[0, totalBytes)` 区间：`for (bo = block_idx * segBufSize; bo < totalBytes; bo += block_num * segBufSize)`（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `for (uint64_t bo = (uint64_t)block_idx * segBufSize`），保证不论 packet/输入多少所有核均分数据，替代按 job 分任务在少量 packet 时闲置大量核的做法（见 split 同源说明）。
 - block 数由 host 侧按总字节缩放（`CopyKernelBlockNum`，tilePerCore≈2MB：小传输只起 1 个 block 避免多核 launch+同步开销，大传输打满 AIV，`csrc/op.cpp` 的 `CopyKernelBlockNum` 定义与 `XliteOpConcat` 中的调用点）。
 
 ### 子段分解与乒乓搬运（`csrc/kernels/concat.cpp` 的 `concat_kernel`，关键字 `while (remain > 0)` 子段分解段）

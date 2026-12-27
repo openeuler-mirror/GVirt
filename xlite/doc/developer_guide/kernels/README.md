@@ -33,10 +33,12 @@
 |---|---|---|
 | norm | [norm.md](norm.md) | RMSNorm / LayerNorm / L2Norm |
 | qk_rms_norm | [qk_rms_norm.md](qk_rms_norm.md) | Q、K 联合 RMSNorm |
+| rms_norm_sigmoid_gate | [rms_norm_sigmoid_gate.md](rms_norm_sigmoid_gate.md) | KDA RMSNorm+sigmoid 输出门控融合 |
 | quant | [quant.md](quant.md) | 量化 |
 | quant_cache_c8 | [quant_cache_c8.md](quant_cache_c8.md) | C8 缓存写入(compressor 路径):BF16 行量化 INT8 写分页 key cache + 每 slot fp16 scale |
 | quant_q_c8 | [quant_q_c8.md](quant_q_c8.md) | C8 Indexer Q 量化(INT8 q8 + 融合逐行 scale 的 fp16 scaledWeights) |
 | quant_dyn | [quant_dyn.md](quant_dyn.md) | 动态量化 |
+| quant_dyn_mx | [quant_dyn_mx.md](quant_dyn_mx.md) | MXFP8 动态量化(每 (row, 32 元素组) e8m0 scale + fp8 e4m3 码,dav_3510 专属) |
 | dequant | [dequant.md](dequant.md) | 反量化 |
 | dequant_swiglu_quant | [dequant_swiglu_quant.md](dequant_swiglu_quant.md) | W8A8 MoE 反量化、BF16 SwiGLU 和动态 INT8 量化 |
 | msd_merge_dequant | [msd_merge_dequant.md](msd_merge_dequant.md) | MSD 多份合并反量化 |
@@ -75,6 +77,7 @@
 | cxa | [cxa.md](cxa.md) | C4A/C128A 滑窗+压缩稀疏注意力(DeepSeek-V4) |
 | flash_cxa | [flash_cxa.md](flash_cxa.md) | CXA 的 flash 在线 softmax 变体(KV-len 分 tile 合并,长 prefill/topk 行) |
 | compressor | [compressor.md](compressor.md) | DeepSeek-V4 KV 压缩(overlap_transform + softmax 加权求和 + RMSNorm + RoPE + cache 写) |
+| compressor_slot | [compressor_slot.md](compressor_slot.md) | 压缩 cache FLAT 写槽位派生(块表+cachedLens/qLens→slot,零片上缓冲纯标量 GM 核,PrepareAttn 设备侧替代 aclnnCompressorMetadata) |
 | dsa_cp | [dsa_cp.md](dsa_cp.md) | DSA-CP 上下文并行 prefill 算子族(分片元数据 / 复制写 cache / 每 query Top-K 收集 + dense MLA) |
 | dsa_cp_metadata | [dsa_cp.md](dsa_cp.md) | 全局请求元数据 → 本卡 token shard 局部元数据 |
 | dsa_cp_write_kv_cache_by_slot | [dsa_cp.md](dsa_cp.md) | AllGather 复制后的新 KV 按全局 slot 写入持久 paged cache |

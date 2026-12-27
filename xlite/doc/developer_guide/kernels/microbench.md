@@ -99,7 +99,23 @@ python tests/performance/micro_bench.py --analyze xlite_prof_results/<csv>
   Cube 的 `m0/n0/k0` 为 16 的倍数且满足 L0/L1 预算。
 - blockNum：empty / MTE / VEC 族 0 → 满核（chase 恒 1）；标量 / Cube 族 0 → 1。
 
-## 3. 实验原理与数据说明
+## 3. 实现原理与数据说明
+
+三个合并 kernel（`bench_aic` / `bench_aiv` / `bench_mix`，每 TU 一个 kernel，见 3.7）共用统一签名
+`bench_<ct>(GM_ADDR p0, p1, p2, p3, ticks, uint32_t seed, uint64_t sz0, sz1, sz2, uint32_t iters, uint32_t op)`，
+`op` 取 `csrc/kernels/kernel_param.h` 的 `BenchOp` 枚举，kernel 顶部 `switch(op)` 分发到对应 body 宏；除 `op`/`ticks` 外的参数槽按实验复用——scalar 用 `p0`(out) + `seed`/`iters`，MTE 用 `p0`(src)/`p1`(dst)/`sz0`(bytes)，vec 用 `p0`(src)/`p1`(out)/`sz0`(elems)，cube 用 `p0/p1/p2`(A/B/C) + `sz0/sz1/sz2`(m0/n0/k0)，empty 全不使用（host 以 nullptr 传入）。`seed` 以 uint32 位模式过桥（`fadd` 变体在核内经 union 还原 float：device 侧无双精度通路，csrc kernel 标量参数只有 32/64 位）。
+
+核型形态：`bench_aiv`/`bench_aic` 为单核 kernel（`KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY / KERNEL_TYPE_AIC_ONLY)`，AIV/AIC 各数自己的 block）；`bench_mix` 为 `KERNEL_TYPE_MIX_AIC_1_2`（1 AIC : 2 AIV 硬件配对，`blockNum` 指 Cube block 数），仅 EMPTY case。CANN 会把 AIC kernel 下发到全部 cube 核，cube case 以 `block_idx < block_num` 守卫早退（无 tile 的核不做 SetFlags/WaitFlags）。
+
+三种形态的数据流与同步一览（逐实验细节见 3.2–3.6）：
+
+| 族 | 核型 | 数据流 | 同步 / 屏障 |
+|----|------|--------|-------------|
+| empty | AIV / AIC / MIX | 无计算、无搬运 | 无 |
+| scalar | AIV / AIC | 寄存器依赖链（anti-DCE：累加结果直写 GM；anti-folding：操作数与计数器纠缠） | 收尾标量 store 后 `PipeBarrier<PIPE_ALL>()` |
+| mte | AIV | GM↔UB：read = MTE2 流式灌 `ring[2]` 双 tile；write = 计时段外填充 `pat` 后 MTE3 流式写；copy = `buf[2]` 上 MTE2↔MTE3 ping-pong；chase = 64B 块 GM→UB + 标量读出下一偏移的依赖链 | read 逐段无同步（尾段 `MTE2_S` 事件对后消费）；write 计时前 `MTE2_MTE3` ID0 一对；copy 每段 `MTE2_MTE3`/`MTE3_MTE2` 事件 0/1 flag 对 + 每 rep 双 flag 排空；chase 每步 `MTE2_S` ID0 |
+| vec | AIV | UB 驻留：计时前 MTE2 stage-in `dst`/`cst`，chunk 循环（≤ `VECTOR_MAX_REPEAT`=255 repeat/次）纯 V 管计算，计时后 MTE3 copy-out 到每 block 独立段 | stage-in 后 `MTE2_V` ID0 一对；每 chunk 末 `PipeBarrier<PIPE_V>()`（RAW 竞态） |
+| cube | AIC | 单次 `Matmul::Run()`（`csrc/kernels/matmul.h` 的 `Matmul`）：GM→L1(Nd2Nz)→L0A/L0B 乒乓→`CalMmad`→L0C→FIX 管写 GM；依赖链由 host 多次下发 | `Matmul` 的 `SetFlags`/`WaitFlags` 事件族（`M_MTE1`/`MTE1_MTE2`/`MTE2_MTE1`/`MTE1_M`/`M_FIX`/`FIX_M` 等） |
 
 ### 3.1 公共机制：kernel 内 SYS_CNT 计时
 
@@ -202,7 +218,7 @@ sqrt 不在依赖链上，差分量是“mul 链上再加一条超越指令”�
 
 ### 3.6 实验 5：Cube matmul 微基准
 
-每次下发执行一次完整 `Matmul::Run()`，复用 `matmul.h`。kernel 内不循环：flag
+每次下发执行一次完整 `Matmul::Run()`（`csrc/kernels/matmul.h` 的 `Matmul`）。kernel 内不循环：flag
 生命周期在 `kLoop <= 4` 的 tile 上不能干净重置，几轮后 L0A/L0B 读写冲突；依赖链
 由 host 多次下发实现。`blockNum` 恒 1，未分到 tile 的核早退。bench 的 k0 为被测 tile 的 K 量程：
 `cube_mmad_body` 直接以 `k0` 作为 `Matmul::Init` 的 `k0` 下发（GEMM 的 `k` 同为 `k0`，
@@ -221,7 +237,7 @@ host TU 内自带一份 `PINGPONG_BUF_NUM=2` 常量与 kernel 侧
 
 | 文件 | 职责 |
 |------|------|
-| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板。R15-2 将其核内同步原语（`pipe_barrier` ×22、`set_flag`/`wait_flag` ×20）换为 AscendC `PipeBarrier<PIPE_ALL/PIPE_V>` 与 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE2_MTE3/MTE3_MTE2/MTE2_V>`（映射逐条平移，指令不变；MTE/VEC body 仅在 AIV flavor 编译，AIC no-op 守卫不触达）；向量族计算内建（`vadd`/`vmul`/`vsqrt`/`vexp`）后换为 AscendC Level-0 `Add`/`Mul`/`Sqrt`/`Exp`（`isSetMask=false` + body 顶部钉满掩码，quant.h 同款）——CCE BuiltIn 无跨代兼容保证且 dav_3510 无实现，timed 向量族此前仅在 2201 可编（issue #47 T5）；910B 实测 A/B：二元链四变体全部档位 ≤1%（dav_c220 Level-0 实现即同一条内建指令），sqrt/exp 载体链（双算子依赖链）有固定 ~13 ns/chunk 代码生成附加（64 元素档 +70%、16384 元素饱和档 +4%），载体数字自成新基线、勿与旧 log 互比 |
+| `csrc/kernels/microbench.h` | 全部实现：五族 body 宏、核型路由、双风味守卫、`cube_mmad_body` 模板。R15-2 将其核内同步原语（`pipe_barrier` ×22、`set_flag`/`wait_flag` ×20）换为 AscendC `PipeBarrier<PIPE_ALL/PIPE_V>` 与 `SetFlag`/`WaitFlag<HardEvent::MTE2_S/MTE2_MTE3/MTE3_MTE2/MTE2_V>`（映射逐条平移，指令不变；MTE/VEC body 仅在 AIV flavor 编译，AIC no-op 守卫不触达）；向量族计算内建（`vadd`/`vmul`/`vsqrt`/`vexp`）后换为 AscendC Level-0 `Add`/`Mul`/`Sqrt`/`Exp`（`isSetMask=false` + body 顶部钉满掩码，`csrc/kernels/quant.h` 同款）——CCE BuiltIn 无跨代兼容保证且 dav_3510 无实现，timed 向量族此前仅在 2201 可编（issue #47 T5）；910B 实测 A/B：二元链四变体全部档位 ≤1%（dav_c220 Level-0 实现即同一条内建指令），sqrt/exp 载体链（双算子依赖链）有固定 ~13 ns/chunk 代码生成附加（64 元素档 +70%、16384 元素饱和档 +4%），载体数字自成新基线、勿与旧 log 互比 |
 | `csrc/kernels/kernel_param.h` | 共享常量与枚举；`BenchOp` 枚举（`BENCH_OP_*`），host 与 kernel 共用 |
 | `csrc/kernels/kernel_macro.h` | 通用 kernel 内 SYS_CNT 采样（`BENCH_TICK*`） |
 | `csrc/kernels/bench_aic.cpp` | 1 个 `bench_aic` kernel，`switch(op)` 分发 AIC 有效 op |
@@ -327,7 +343,10 @@ AIC L0C（CO1 区，容量 128KB）：
 - **两族 AIV 档几乎钉满 UB**：`BENCH_MTE_TILE = UB_SIZE/2` 让 read/copy 的双 tile
   乒乓恰好 2×96KB=192KB 顶满 UB；VEC 的 host 预算 `2*elems*sz + BENCH_VEC_TMP_BYTES
   (65280) ≤ UB_SIZE`（`csrc/op.cpp` 的 `XliteOpBenchVec`）即由此而来——4B 上限
-  16384 elems、2B 上限 32768，两者 bytes 相同（65536），最大档仅余 256B；
+  16384 elems、2B 上限 32768，两者 bytes 相同（65536），最大档仅余 256B。顶满 UB 的
+  档位与 c220 库保留 scratch 带（UB 顶端 8KB，`[TMP_UB_OFFSET=184KB, UB_SIZE)`，仅
+  `Select`/`AddDeqRelu` 会写，见 `csrc/kernels/kernel_macro.h` 的顶端保留区注释）相安：
+  MTE/VEC body 均不调用这两类 helper；
 - Cube 档占用随 tile 参数线性走：`L1=(8*m0+4*n0)*k0*4`、`L0A=4*m0*k0`、`L0B=4*n0*k0`、
   `L0C=4*m0*n0`（host 校验 L0A/L0B/L0C≤64KB、L1≤512KB，见 2.5）；缺省五档中
   (128,128,64) 与 (64,256,64) 的 L1 最深（393216B，75%），m0=n0=128 的 tile 把

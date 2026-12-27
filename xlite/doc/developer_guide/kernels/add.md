@@ -85,27 +85,27 @@ fp16/bf16 输入均升精度到 fp32 计算。入口先 `set_mask_norm()` + `set
 
 ### 片上缓冲分配与占用汇总
 
-`csrc/kernels/add.h` 的 `add` 模板函数为纯 AIV 算子，片上缓冲只有 UB：自偏移 0 手工排布 4 个单份缓冲（裸 `__ubuf__ Dtype*` / `__ubuf__ float*` 指针按字节偏移定位，调用处经 `csrc/kernels/kernel_macro.h` 的 `UbView` 构造视图），段长按包络 `envElems = DIV_ROUND_UP(y_numel, 64) * 64` 垫片，`t2_out` 与 `t2_float` 同址（fp32 中转与 MTE3 搬出缓冲按行复用）。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE` 4KB × `UB_BANK_NUM` 48）；无 L1/L0A/L0B/L0C 占用。dtype 记法：`Dtype` 为 x/y/z 元素类型，fp16 与 bf16 实例均为 2B，布局按字节偏移排布、占用与 dtype 无关，下表单占用列。典型配置：`tests/kernels/test_add.py` 的基准行宽 `y_numel = HIDDEN_SIZE = 7168`（64 的倍数，`envElems = y_numel`，残差累加的 hidden 宽）。
+`csrc/kernels/add.h` 的 `add` 模板函数为纯 AIV 算子，片上缓冲只有 UB：自偏移 0 手工排布 4 个单份缓冲（裸 `__ubuf__ Dtype*` / `__ubuf__ float*` 指针按字节偏移定位，调用处经 `csrc/kernels/kernel_macro.h` 的 `UbView` 构造视图），段长按包络 `envElems = DIV_ROUND_UP(y_numel, 64) * 64` 垫片，`t2_out` 与 `t2_float` 同址（fp32 中转与 MTE3 搬出缓冲按行复用）。硬件容量基准（910B/dav C220，NpuArch 2201）：UB 192KB（`csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE` 4KB × `UB_BANK_NUM` 48）；无 L1/L0A/L0B/L0C 占用。dtype 记法：`Dtype` 为 x/y/z 元素类型，fp16 与 bf16 实例均为 2B，布局按字节偏移排布、占用与 dtype 无关，下表单占用列。典型配置：`tests/kernels/test_add.py` 的基准形状 8×2048（行宽 `y_numel = 2048`，64 的倍数，`envElems = y_numel`）。
 
 **AIV UB（容量 192KB）**
 
-| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | y_numel=7168（envElems=7168）占用（B） |
+| 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | y_numel=2048（envElems=2048）占用（B） |
 |---|---|---|---|---|---|
-| `t1_dtype` | `envElems` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID0） | `envElems*sizeof(Dtype)` | 14336 |
-| `t2_dtype` | `envElems` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID1） | `envElems*sizeof(Dtype)` | 14336 |
-| `t1_float` | `envElems` 个 float | float | 1（V 管道内串行复用） | `envElems*sizeof(float)` | 28672 |
-| `t2_float` / `t2_out` | `envElems` 个 float / Dtype | float（同址双视图） | 1（MTE3↔V，事件 ID0） | `envElems*sizeof(float)` | 28672 |
-| **合计** | | | | | **86016** |
+| `t1_dtype` | `envElems` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID0） | `envElems*sizeof(Dtype)` | 4096 |
+| `t2_dtype` | `envElems` 个 Dtype | Dtype | 1（MTE2↔V，事件 ID1） | `envElems*sizeof(Dtype)` | 4096 |
+| `t1_float` | `envElems` 个 float | float | 1（V 管道内串行复用） | `envElems*sizeof(float)` | 8192 |
+| `t2_float` / `t2_out` | `envElems` 个 float / Dtype | float（同址双视图） | 1（MTE3↔V，事件 ID0） | `envElems*sizeof(float)` | 8192 |
+| **合计** | | | | | **24576** |
 
 **占用汇总**（vs 硬件容量）：
 
 | 存储级 | 硬件容量 | 占用（B） | 占比 |
 |---|---|---|---|
-| UB | 192 KB | 86016 | 43.8% |
+| UB | 192 KB | 24576 | 12.5% |
 
 要点：
 
 - 占用大头是 fp32 中转（`t1_float` + `t2_float` 共 8B/包络元素）与 dtype 双输入（4B/包络元素）：合计 `12 * envElems` B，随包络行宽线性增长；`y_numel` 非 64 倍数时按向上取整的 `envElems` 计（最多多垫 63 lane）；
 - 容量无 kernel 断言；host 校验两条：`y_numel % 16 == 0`（32B DMA 对齐）与 `y_numel <= 16320`（`csrc/kernels/kernel_param.h` 的 `ADD_MAX_ROW_ELEMS`，uint8 repeat 上限）。行宽达上限时 UB 占用 `12 * 16320 = 195840 B`（99.6%），是全 UB 最紧的合法配置；
 - 上限行宽 16320 由 repeat 计数字段而非 UB 容量决定：`12 * envElems ≤ 192KB` 本可容 16384，但 `envRep ≤ 255` 收得更紧，host 显式拒绝；
-- GM↔UB 搬运中读入按 32B 粒度取整（多读不计算）、写出按精确字节 pad。
+- GM↔UB 搬入/搬出共用同一 `copy_len = ROUND_UP(y_numel * sizeof(Dtype), 32)/sizeof(Dtype)` 窗口、均按 32B 粒度块拷贝，多读/多写不越过行尾最后一个 32B 块（对齐行宽下 `copy_len == y_numel`，无垫片）。

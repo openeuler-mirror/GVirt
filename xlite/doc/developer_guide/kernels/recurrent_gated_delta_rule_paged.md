@@ -80,13 +80,19 @@ state 与 g 可独立为 FP32(由 `stateFp32` / `gateFp32` launch 标志选择);
 4. `Brcb` 把每个 Delta 标量广播为 32B 块,Level-0 `Mul`+`Add` 外积更新 `S += Delta ⊗ k`(分离规避 A2 vmadd 广播冒险);
 5. `MatVec(state, q/sqrt(K))` 得 64 行输出。
 
+以上 1–5 为 Level-0(membase)形态,即 910B/dav C220(2201)路径;dav_3510(C310)上热点段改写为寄存器驻留 VF 快速通道(`#if __NPU_ARCH__ == 3510` 守卫,2201 路径逐字保留),分离 `Mul`/`Add` 保持 Level-0 操作序、活跃 lane 与之逐位一致:
+
+- **`MatVec` → `MatVecRowReduceVF`**(`csrc/kernels/kernel_macro.h` 的 `MatVecRowReduceVF`,模板 `<T, FOLD, TAIL>`):64 行 × kDim 行点积全程寄存器驻留,不再逐 op 往返 UB;kDim==128 走 FOLD(寄存器内折半 `Add` 后单棵归约树)、kDim>64 走 TAIL(头/尾块各自归约再单 lane 相加)、kDim≤64 单块——与 Level-0 的三条归约形态一一对应。行和经 `Reg::Reduce<SUM>`,3510 上 membase `WholeReduceSum` 内部同为 `LoadAlign + Reg::Reduce + StoreUnAlign`,归约同一条 vcadd、同树形。调用点按 kDim 三态分派,退出统一恢复全窗并 `PipeBarrier` 排水 VF 标量存,维持上述退出契约;
+- **delta 外积(步骤 4)→ `OuterProductAccVF`**(`csrc/kernels/kernel_macro.h` 的 `OuterProductAccVF`):delta 标量行经 `LoadDist::DIST_BRC_B32` 广播载入寄存器,`state[r] += delta[r]*k[c]` 分离 `Mul`/`Add` 后写回,64 列分块(full 段 64 列 + 尾块);
+- KDA 变体的 per-k 衰减 `ApplyDecay` 在 3510 上另有文件内模板 `ApplyDecayVF`(见「KDA safe-gate 变体」)。
+
 ### 页语义与边界处理
 
 initial 为零时忽略原页内容,从零状态开始;非零时从当前页继续。空段不改变页面。零或负页号输出零且不更新 state(vLLM 的 0 页为 null block,不解引用);有效正页号必须在页范围内,各请求的有效写入页不能重叠。decode raw-table 行的 `cached_lens <= 0` 视为 padding,不访问 state。所有 tensors 位于 Runtime 的 NPU;Python binding 同步,模型层 C++ launch 使用 Runtime stream 不额外同步。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 
-`RecurrentGatedDeltaRulePaged::Init`(`csrc/kernels/recurrent_gated_delta_rule_paged.h`)从 UB 偏移 0 顺序排布全部缓冲,decode 与 prefill 两个入口共用同一布局,`assert(off <= UB_SIZE)` 是容量断言。布局对维度定长:计算/中转缓冲按 host 上限 K=128、64 行 V tile(V≤128)分配,门控行按 `GATE_CAP = XLITE_GDN_GATE_CAP = 4096`(`csrc/gdn_metadata.h` 的 `XLITE_GDN_GATE_CAP`)个 FP32 元素分配——占用与头数/K/V 的具体取值无关,任意合法配置(如 Hk=16、Hv=32、K=128、V=128 的 GDN 模型)占用相同。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`)。dtype 记法:模板 `Dtype` 为激活类型,FP32 路径 `<float>`、FP16/BF16 路径 `<half|bfloat16_t>`(2B,另增 fp16/bf16 转换暂存区);两路径同取上述定长布局,占用差异仅来自 dtype——FP32 路径下五个转换暂存区(`stateTmp`/`stateTmp2`/`qStage`/`kStage`/`vStage`)分配量为 0(`Init` 的 `std::is_same<Dtype, float>` 条件分支,指针与后继缓冲别名但从不使用),下表以 0 计入合计。
+`RecurrentGatedDeltaRulePaged::Init`(`csrc/kernels/recurrent_gated_delta_rule_paged.h`)从 UB 偏移 0 顺序排布全部缓冲,decode 与 prefill 两个入口共用同一布局,`assert(off <= UB_SIZE)` 是容量断言。布局对维度定长:计算/中转缓冲按 host 上限 K=128、64 行 V tile(V≤128)分配,门控行按 `GATE_CAP = XLITE_GDN_GATE_CAP = 4096`(`csrc/gdn_metadata.h` 的 `XLITE_GDN_GATE_CAP`)个 FP32 元素分配——占用与头数/K/V 的具体取值无关,任意合法配置(如 Hk=16、Hv=32、K=128、V=128 的 GDN 模型)占用相同。硬件容量基准(910B/dav C220):UB 192KB(`csrc/kernels/kernel_param.h` 的 `UB_SIZE`);`__NPU_ARCH__ == 3510`(C310)为 248KB 可用(256KB bank 总量保留 8KB),下表按约束侧 C220 的 192KB 计。dtype 记法:模板 `Dtype` 为激活类型,FP32 路径 `<float>`、FP16/BF16 路径 `<half|bfloat16_t>`(2B,另增 fp16/bf16 转换暂存区);两路径同取上述定长布局,占用差异仅来自 dtype——FP32 路径下五个转换暂存区(`stateTmp`/`stateTmp2`/`qStage`/`kStage`/`vStage`)分配量为 0(`Init` 的 `std::is_same<Dtype, float>` 条件分支,指针与后继缓冲别名但从不使用),下表以 0 计入合计。
 
 **AIV UB(容量 192KB,每 block 一份)**
 
@@ -94,15 +100,18 @@ initial 为零时忽略原页内容,从零状态开始;非零时从当前页继�
 |---|---|---|---|---|---|---|
 | `ioTmp` | 定长 512B 中转区(≤128 元素) | Dtype | 1(串行,事件 EVENT_ID0) | `512` B | 512 | 512 |
 | `stateTmp`/`stateTmp2` | (64, 128) | Dtype | 2(事件 EVENT_ID3/4,decode 状态乒乓;prefill 仅用 `stateTmp` 兼作门控 gather 暂存) | `64*128*sizeof(Dtype)` B | 0 | 32768 |
-| `qF`/`qF2` | kDim(≤128) | float | 2(事件 EVENT_ID0,prefill token 乒乓;decode 仅用 `qF`) | `512` B | 1024 | 1024 |
-| `kF`/`kF2` | kDim(≤128) | float | 2(同上) | `512` B | 1024 | 1024 |
-| `vF`/`vF2` | vDim(≤128) | float | 2(同上) | `512` B | 1024 | 1024 |
+| `qF` | kDim(≤128) | float | 1(prefill token 乒乓 EVENT_ID0 槽 0;decode 仅用 `qF`) | `512` B | 512 | 512 |
+| `kF` | kDim(≤128) | float | 1(同上) | `512` B | 512 | 512 |
+| `vF` | vDim(≤128) | float | 1(同上) | `512` B | 512 | 512 |
 | `stateF`/`stateF2` | (64, 128) | float | 2(事件 EVENT_ID3/4,decode 状态乒乓;prefill 单份驻留 `stateF`) | `64*128*4` B | 65536 | 65536 |
 | `product` | (64, 128) | float | 1 | `64*128*4` B | 32768 | 32768 |
 | `delta` | 64(每 V 行一个标量) | float | 1 | `256` B | 256 | 256 |
 | `outF` | vDim(≤128) | float | 1 | `512` B | 512 | 512 |
 | `reduceTail` | 64 | float | 1 | `256` B | 256 | 256 |
 | `deltaBlocks` | (64, 8)(每标量广播为 32B 块) | float | 1 | `64*32` B | 2048 | 2048 |
+| `qF2` | kDim(≤128) | float | 1(上述 token 乒乓槽 1,仅 prefill) | `512` B | 512 | 512 |
+| `kF2` | kDim(≤128) | float | 1(同上) | `512` B | 512 | 512 |
+| `vF2` | vDim(≤128) | float | 1(同上) | `512` B | 512 | 512 |
 | `qStage` | kDim(≤128) | Dtype | 1(事件 EVENT_ID0,prefill 预取中转) | `128*sizeof(Dtype)` B | 0 | 256 |
 | `kStage` | kDim(≤128) | Dtype | 1(同上) | `128*sizeof(Dtype)` B | 0 | 256 |
 | `vStage` | 64 | Dtype | 1(同上) | `64*sizeof(Dtype)` B | 0 | 128 |
@@ -118,7 +127,7 @@ initial 为零时忽略原页内容,从零状态开始;非零时从当前页继�
 
 要点:
 
-- **UB 是唯一使用的存储级**(纯向量递推,无 cube),FP16/BF16 路径 87.0% 最紧:双份 64×128 FP32 state(`stateF`/`stateF2`,65536 B)+ `product`(32768 B)+ 双份 fp16 状态转换暂存(`stateTmp`/`stateTmp2`,32768 B)合计约 77%,是占用大头——这是 64 行 V tile + K=128 上限定长分配的直接结果,`assert(off <= UB_SIZE)` 即容量来源(源码注释"64 V rows keep even K=128 well below the A2 192 KiB UB limit"的落点);
+- **UB 是唯一使用的存储级**(纯向量递推,无 cube),FP16/BF16 路径 87.0% 最紧:双份 64×128 FP32 state(`stateF`/`stateF2`,65536 B)+ `product`(32768 B)+ 双份 fp16 状态转换暂存(`stateTmp`/`stateTmp2`,32768 B)合计约 77%(占 FP16/BF16 总占用;按 UB 容量计为 66.7%),是占用大头——这是 64 行 V tile + K=128 上限定长分配的直接结果,`assert(off <= UB_SIZE)` 即容量来源(源码注释"64 V rows keep even K=128 well below the A2 192 KiB UB limit"的落点);
 - `decayRow`/`betaRow` 各 16384 B(GATE_CAP=4096 个 FP32 元素)是第二大头,支撑 prefill 的批量门控预取;host 侧 prefill 约束 `Hv <= XLITE_GDN_GATE_CAP`(见上文约束段)正来自这对行缓冲;
 - FP32 路径省去全部转换暂存(比 FP16/BF16 少 33408 B,占 70.1%);FP16/BF16 增加 `stateTmp`×2 与 `qStage`/`kStage`/`vStage` 三段;
 - decode 的状态乒乓(EVENT_ID3/4)与 prefill 的 token 乒乓(EVENT_ID0)共用这一静态布局,占用不随执行阶段与请求规模变化。
@@ -127,8 +136,8 @@ initial 为零时忽略原页内容,从零状态开始;非零时从当前页继�
 
 - 主递推入口(基础变体):`csrc/kernels/recurrent_gated_delta_rule_paged.h` 的 `RecurrentGatedDeltaRulePaged::ProcessHead`(decode 单 token 递推,按 64 行 V tile)与 `RecurrentGatedDeltaRulePaged::ProcessPrefill`(packed 变长 prefill 递推,快照列契约)
 - DMA/计算重叠:`RecurrentGatedDeltaRulePaged::LoadStateIssue`/`LoadStateFinish`/`StoreStateIssue`(decode 状态双缓冲乒乓)与 `LoadGates`/`PrefetchIssue`/`PrefetchFinish`(prefill 门控批量预取 + q/k/v 逐 token 乒乓)
-- 核心向量步骤:`RecurrentGatedDeltaRulePaged::MatVec`(Level-0 行归约 + 掩码退出契约)与 delta 外积段(`Brcb` 广播 + `Mul`/`Add`,见上文「核心向量步骤」)
-- KDA 变体:`csrc/kernels/recurrent_gated_delta_rule_kda_paged.h` 的 `RecurrentGatedDeltaRuleKdaPaged`(`ApplyDecay` 的 K 行衰减、`KdaMask` 位掩码对、`L2Norm`/`SigmoidLane`/`LoadScalarF32`)
+- 核心向量步骤:`RecurrentGatedDeltaRulePaged::MatVec`(2201 Level-0 行归约 + 掩码退出契约;3510 走 `csrc/kernels/kernel_macro.h` 的 `MatVecRowReduceVF`)与 delta 外积段(2201 `Brcb` 广播 + `Mul`/`Add`;3510 走 `OuterProductAccVF`,见上文「核心向量步骤」)
+- KDA 变体:`csrc/kernels/recurrent_gated_delta_rule_kda_paged.h` 的 `RecurrentGatedDeltaRuleKdaPaged`(`ApplyDecay` 的 K 行衰减——2201 `KdaMask` 位掩码对 / 3510 文件内 `ApplyDecayVF`、`L2Norm`/`SigmoidLane`/`LoadScalarF32`)
 - host 约束与 launch:`csrc/op.cpp` 的 `XliteOpRecurrentGatedDeltaRulePaged` 与 `RecurrentPrefillImpl`(K/V 维度校验、raw 块表/`stateFp32`/`gateFp32` 分派)
 
 ## KDA safe-gate 变体
@@ -136,10 +145,10 @@ initial 为零时忽略原页内容,从零状态开始;非零时从当前页继�
 KDA safe-gate 用同一骨架的变体入口（当前 GLM-5.3-Flash 使用）,复用页寻址、MatVec 归约与 64 行 V tile(`csrc/kernels/recurrent_gated_delta_rule_kda_paged.h` 的 `RecurrentGatedDeltaRuleKdaPaged`),差异对应 native `run_recurrent_kda` 契约:
 
 - **beta 原始输入**:kernel 内 fp32 `sigmoid(b)`(native `beta_is_preprocessed=False`),不再要求调用者预处理;
-- **safe_gate 按 K 行衰减**:gate 输入为原始 `[T, Hk*K]`(逐 K head 逐维),kernel 内 fp32 计算 `gate = lowerBound * sigmoid(exp(A_log[h]) * (g1 + dt_bias))`,按 K 行施加 log-decay(state 每 K 行一个 `exp(gate[k])` 广播 `vmul`),而非基础变体的每 head 标量 `g`;
+- **safe_gate 按 K 行衰减**:gate 输入为原始 `[T, Hk*K]`(逐 K head 逐维,dtype 须与激活一致,host 拒绝 FP32 gate),kernel 内 fp32 计算 `gate = lowerBound * sigmoid(exp(A_log[h]) * (g1 + dt_bias))`,按 K 行施加 log-decay(state 每 K 行一个 `exp(gate[k])` 广播 `vmul`),而非基础变体的每 head 标量 `g`;
 - **A_log / dt_bias 参数**:`a_log` 为 FP32 `[Hk]`、`dt_bias` 为 FP32 `[Hk*K]`(host 校验,`csrc/op.cpp` 的 `XliteOpRecurrentGatedDeltaRuleKdaPaged`);
 - **L2 归一化核内完成**:q/k 在 kernel 内做 `rstd = rsqrt(sum(x^2) + norm_eps)` 归一化(基础变体要求调用者预归一化),q 额外乘 `scale` 标量;
-- **实现面已迁移 AscendC(路线 A)**:函数骨架、UB 布局(字节偏移逐字节一致)与事件编排保持不变,仅逐条调用替换——对齐拷贝直调共享 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(源/宿以 `UbView`/`GmView` 包装),`convert_input` 升精度直调共享 `ConvertInput`(repeat 取包络计数,`isSetMask=false` 读调用方 pin 的全窗),`convert_output` 降精度保留内联逐 dtype `Cast` 分派(f16 `CAST_NONE`、bf16 `CAST_RINT`;两拼写语义同为就近偶,dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写;Level-0 false 读全窗,由 `MatVec` 退出恢复保证),`vbrcb` → `Brcb`(delta/deltaBlocks 同址 uint32 双视图),`vector_dup` → `Duplicate`;批量数学(`SigmoidLane` 的 sigmoid 链、`LoadScalarF32`、`L2Norm` 的 eps/sqrt/div 链、delta 的 `Sub`/`Muls`)、清零 `Duplicate` 与降精度 `Cast` 均为 Level-0 `isSetMask=false` 形式读取入口 pin 的全窗(repeat 仍取 repeat×64 包络);行广播/跨步 `Mul`(`ApplyDecay` 的 K 行衰减、`MatVec` 列循环;src1 repeat stride=0 广播、行跨步 repStride)逐 64 列以 `KdaMask` 位掩码对发射(`mask[0]`=lane 0..63、`mask[1]`=lane 64..127),`MatVec` 的 `WholeReduceSum` 以寄存器写形态归约、退出前统一恢复全窗(供后续 false 形读者,CCE 时期末端恢复的等价物);单条 `vcadd` → `WholeReduceSum`(dav_c220 impl 直落同一条 `vcadd`);入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 为承载 pin(大量 false 形读者直接读它),核信息用裸内建 `block_idx`/`block_num`(纯 AIV,subblockdim==1);共享的 `kernel_macro.h` 树归约 `ReduceSum` 有 `LocalTensor` 与裸指针两个并存重载,KDA 变体的 `L2Norm` 以裸 `__ubuf__` 指针实参调用裸指针重载(`ReduceSum<float>(scalarF, product, kDim)`,自管掩码并以 `ResetMask` 全窗退出);UB 标量读(`scalarF` 的 beta/rstd/A_log 结果)为裸 `__ubuf__` 下标解引用(`scalarF[0]`,排序由邻接 V_S/S_V 事件对保证);GM 侧 `starts`/`initial` 经入口局部 `GlobalTensor` + `GetValue`,页表(`indicesGm`)为裸 `__gm__` 下标直读,`a_log`/`dt_bias` 经 `GmView` DMA 进 `scalarF`/`dtBiasF` 后按 UB 裸读消费。
+- **实现面已迁移 AscendC(路线 A)**:函数骨架、UB 布局(字节偏移逐字节一致)与事件编排保持不变,仅逐条调用替换——对齐拷贝直调共享 `CopyGmToUbufAligned`/`CopyUbufToGmAligned`(源/宿以 `UbView`/`GmView` 包装),`convert_input` 升精度直调共享 `ConvertInput`(repeat 取包络计数,`isSetMask=false` 读调用方 pin 的全窗),`convert_output` 降精度保留内联逐 dtype `Cast` 分派(f16 `CAST_NONE`、bf16 `CAST_RINT`;两拼写语义同为就近偶,dav_c220 仅为 f32→f16 实现 CAST_NONE 拼写;Level-0 false 读全窗,由 `MatVec` 退出恢复保证),`vbrcb` → `Brcb`(delta/deltaBlocks 同址 uint32 双视图),`vector_dup` → `Duplicate`;批量数学(`SigmoidLane` 的 sigmoid 链、`LoadScalarF32`、`L2Norm` 的 eps/sqrt/div 链、delta 的 `Sub`/`Muls`)、清零 `Duplicate` 与降精度 `Cast` 均为 Level-0 `isSetMask=false` 形式读取入口 pin 的全窗(repeat 仍取 repeat×64 包络);行广播/跨步 `Mul`(`ApplyDecay` 的 K 行衰减、`MatVec` 列循环;src1 repeat stride=0 广播、行跨步 repStride)逐 64 列以 `KdaMask` 位掩码对发射(`mask[0]`=lane 0..63、`mask[1]`=lane 64..127),`MatVec` 的 `WholeReduceSum` 以寄存器写形态归约、退出前统一恢复全窗(供后续 false 形读者,CCE 时期末端恢复的等价物);上述 `ApplyDecay`/`MatVec` 的 Level-0 形态适用 910B/dav C220,dav_3510 上 `ApplyDecay` 改为文件内寄存器驻留模板 `ApplyDecayVF`(逐 64 列分块,64 行 `state[r,k] *= gF[k]`,活跃 lane 与 KdaMask 形态逐位一致)、`MatVec` 改为共享 `MatVecRowReduceVF`(同「核心向量步骤」的 3510 快速通道),退出同样恢复全窗;单条 `vcadd` → `WholeReduceSum`(dav_c220 impl 直落同一条 `vcadd`);入口 `set_mask_norm`+`set_vector_mask(-1,-1)` 为承载 pin(大量 false 形读者直接读它),核信息用裸内建 `block_idx`/`block_num`(纯 AIV,subblockdim==1);共享的 `kernel_macro.h` 树归约 `ReduceSum` 有 `LocalTensor` 与裸指针两个并存重载,KDA 变体的 `L2Norm` 以裸 `__ubuf__` 指针实参调用裸指针重载(`ReduceSum<float>(scalarF, product, kDim)`,自管掩码并以 `ResetMask` 全窗退出);UB 标量读(`scalarF` 的 beta/rstd/A_log 结果)为裸 `__ubuf__` 下标解引用(`scalarF[0]`,排序由邻接 V_S/S_V 事件对保证);GM 侧 `starts`/`initial` 经入口局部 `GlobalTensor` + `GetValue`,页表(`indicesGm`)为裸 `__gm__` 下标直读,`a_log`/`dt_bias` 经 `GmView` DMA 进 `scalarF`/`dtBiasF` 后按 UB 裸读消费。
 
 入口与基础变体一一对应:`recurrent_gated_delta_rule_kda_paged`(decode,raw 块表同样支持 `cached_lens`/`state_block_size`/`aligned`)与 `recurrent_gated_delta_rule_kda_prefill_paged`(packed prefill,`starts`/`initial` 契约相同)。维度约束与基础变体一致(K 16 的倍数 ≤128,V 64 的倍数 ≤128,Hk 整除 Hv);dtype 实例同为 FP32/FP16/BF16 三套(`csrc/kernels/recurrent_gated_delta_rule_kda_paged_{float,float16_t,bfloat16_t}.cpp`、`recurrent_gated_delta_rule_kda_prefill_paged_{float,float16_t,bfloat16_t}.cpp`)。测试见 `tests/kernels/test_recurrent_gated_delta_rule_kda_paged.py`。
 
@@ -148,6 +157,9 @@ KDA safe-gate 用同一骨架的变体入口（当前 GLM-5.3-Flash 使用）,�
 `tests/kernels/test_recurrent_gated_delta_rule_paged.py` 验证 dtype、分组头、维度、raw-table 页选择和非法 descriptor;`tests/kernels/test_gdn_prefill_paged.py` 对独立 FP32 recurrence 校验 fresh/续算/ragged/空段、混合单/多 token、null 页、分组头、pitch 与跨阶段交接;`tests/models/gdn_paged.py` 验证小型混合模型的 V1/V2 metadata 和分段执行一致性。
 
 ## AscendC 迁移备注（路线 A，2026-11-26）
+
+> 注:本节记录迁移时点(2201 路径)的逐条映射;dav_3510 的 `MatVec`/delta 外积/KDA
+> `ApplyDecay` VF 快速通道为后续提交,当前形态见上文「核心向量步骤」与 KDA 节。
 
 本内核已按路线 A 从 CCE 内联 API 迁移到 AscendC 官方 API：函数骨架、UB
 布局（0 基累计偏移逐字节不变，含 FP32 路径五个转换暂存区 0 增量的 `std::is_same`

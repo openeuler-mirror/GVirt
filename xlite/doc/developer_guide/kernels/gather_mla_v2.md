@@ -130,7 +130,15 @@ fused 侧逐行物化走 MTE2/DMA（对 HBM 带宽敏感），flash 侧走 mma�
 - **任务划分**：`Run` 按 batch 扫描，组对齐 `firstCore = (block_idx − aicCoreOffset) mod block_num`（`aicCoreOffset` 跨 batch 累计 `queryLen` 轮转，负载均衡）；组内行是等差数列 `firstCore + k·block_num`（`nGroupRows` 计算式推导，无行数上限），连续 `ROW_TILE` 行组成一个 tile。CUBE 与 VEC 两半边对每个 tile 各执行一次 `RunTileByIdx`。
 - **tile 流水与两条延迟链**：CUBE 侧先 wait flag2（本 tile gather 完成）→ 上一 tile 的延迟 SV（wait flag1）→ 本 tile 各行 QK（每行 set flag0）→ `aicWsPhase` 前进；VEC 侧先 gather 本 tile 各行（槽位 0/1 轮转，行 i+1 的 MTE2 与行 i 的 MTE3 重叠）→ set flag2 → 上一 tile 的延迟 softmax（wait flag0 × curRows → 批量 softmax → 末尾 set flag1，`AivSoftmaxBatch` 内置，骑 `PIPE_MTE3`）→ 暂存本 tile 的 softmax 几何 ctx（`AivBuildSoftmaxCtx`）→ `aivWsPhase` 前进。尾批由 `WaitFlags` 两侧对称 flush（CUBE 冲尾批延迟 SV、VEC 冲尾批暂存 softmax 并排空 gather 管道 flag）。flag0/flag1 的 set/wait 计数逐核 1:1 配平。
 - **跨核同步**：三个 inner-group mode=2 flag 通道——flag2（AIV→AIC，gather tile 完成）与 flag1（AIV→AIC，softmax 完成）骑 `PIPE_MTE3`（存储退役后才触发），flag0（AIC→AIV，逐行 QK 完成）骑 `PIPE_FIX`（`CopyToGm` 退役后触发），与 FusedQuantMatmulDequant 的通知形式同构。
-- **子件复用**：gather 阶段嵌入 `GatherSparseKVCache` 子对象的 fused 路径（`isFused=true`：EVENT_ID6/7 双槽、`RunRow` 逐行、chunk 按子核奇偶分裂、rowBase 相位偏移由算子侧轮转，实现细节见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md) 的融合契约）；QK/SV 复用 `MlaAicHelper` 吸收式双 GEMM（`dense=1`，`qkn0=MAX_N0=128`，见 [mla_v2](mla_v2.md)）；softmax 复用 `RunAivSoftmax`（见上文「softmax 契约」）。
+- **子件复用**：gather 阶段嵌入 `GatherSparseKVCache` 子对象的 fused 路径（`isFused=true`：EVENT_ID6/7 双槽、`RunRow` 逐行、chunk 按子核奇偶分裂、rowBase 相位偏移由算子侧轮转，实现细节见 [gather_sparse_kv_cache](gather_sparse_kv_cache.md) 的融合契约）；QK/SV 复用 `MlaAicHelper` 吸收式双 GEMM（`dense=1`，`qkn0=MAX_N0=128`，见 [mla_v2](mla_v2.md)）；softmax 复用本 TU 私有的 `RunAivSoftmaxLongCapped`（见上文「softmax 契约」，非共享头 `softmax_attn_aiv.h` 的入口）。
+
+### 关键代码位置
+
+- 主类与 tile 流水:`csrc/kernels/gather_mla_v2.h` 的 `FusionGatherMLAV2::Run`(batch 扫描 + 组对齐任务枚举)与 `FusionGatherMLAV2::RunTileByIdx`(单 tile 四阶段编排)、`WaitFlags`(尾批 flush)
+- CUBE 半边单阶段助手:同文件的 `AicQkRows`(本 tile QK,逐行 flag0)与 `AicRunDeferredSV`(延迟 SV,兼 flush)
+- VEC 半边单阶段助手:同文件的 `AivBuildSoftmaxCtx`(暂存 softmax ctx)与 `AivSoftmaxBatch`(批量 softmax + flag0/flag1 握手)
+- UB 单源布局:同文件的 `LayoutAivFusedUb`(softmax 区 + gather 槽)与 `PlanSoftmaxLongUb`(softmax 区水位;`RunAivSoftmaxLongCapped` 为本 TU 私有 capped softmax,见上文「softmax 契约」)
+- host 契约与路由:`csrc/op.cpp` 的 `XliteOpGatherMLAV2`(几何校验与 launch)、`csrc/op.h` 的 `GatherMlaV2FusedEligible`(融合资格)、`csrc/auto_tuner.cpp` 的 `GatherMlaLargePrefillFusedPays` / `GatherMlaFusedWalkEquiv`(cost model)
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 

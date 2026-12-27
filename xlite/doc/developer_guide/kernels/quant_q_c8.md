@@ -130,7 +130,7 @@ host 仅接受 `q.dtype == BF16`,kernel 入口符号为 `quant_q_c8_bfloat16_t`(
 要点:
 
 - **UB 是唯一使用的片上级,上界配置也仅占 42.6%**,布局远未触顶:绑定约束不是 UB 容量,而是 `csrc/kernels/kernel_param.h` 的 `QUANT_Q_C8_MAX_DIM=4096` 上界(host 侧 `XliteOpQuantQC8` 检查 dim 为非零 64 倍数且 ≤ 4096,kernel 内 `assert(off <= UB_SIZE)` 兜底);
-- 该常量的注释按「17B/elem UB footprint + five 64-lane staging bufs」口径记录量级来源——17B/元素是 qRow/quant 各计一份的单槽口径(2+4+4+4+2+1 B/元素),「五段 64-lane staging」即 headWeightHalf/headWeightF32/scaleF32/scaledWeightsF32/scaledWeightsF16 五段标量缓冲(其中 headWeightHalf/scaledWeightsF16 双缓冲),共 7 个 256B 槽位、合计 1792 B——与上文「UB 内存布局」的「20B/元素 + 7 个 256B 暂存」一致(20B/元素为乒乓化后的实际口径);
+- 上界 4096 的量级与当前乒乓化布局匹配:20B/元素 + 7 个 256B 暂存(即上文「UB 内存布局」口径;7 个 256B 槽位来自 headWeightHalf/headWeightF32/scaleF32/scaledWeightsF32/scaledWeightsF16 五段标量缓冲,其中 headWeightHalf/scaledWeightsF16 双缓冲)下 dim=4096 合计 83712 B,远低于 192KB,上界留有充分余量;
 - 占用大头是四个 `dim` 宽的 fp32/int32 中转(qRowF32/absValues/rounded 各 16384 B + qRow 双槽 16384 B,合计约 78%),标量暂存合计 1792 B,占比可忽略;
 - V4 实配 dim=128 时全表仅 4608 B(2.3%),UB 布局对行宽几乎不设实际限制。
 

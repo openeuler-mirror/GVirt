@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-批量头独立的矩阵乘:`mhd = torch.einsum("mht,hdt->mhd", mht, hdt)`,对每个头 h 做一次 `[m,t] × [d,t]ᵀ = [m,d]` 的 GEMM(右操作数按 `[h, d, t]` 非转置布局直接给出,matmul 侧走 transpose=0 路径)。是 `einsum_mht_htd_mhd`(右操作数 `[h,t,d]` 转置布局)的姊妹算子,主要用于 MLA 类注意力的逐头吸收投影;当前模型代码中主要使用 htd 变体,本算子通过 Python 绑定暴露供测试与自定义流程使用。
+批量头独立的矩阵乘:`mhd = torch.einsum("mht,hdt->mhd", mht, hdt)`,对每个头 h 做一次 `[m,t] × [d,t]ᵀ = [m,d]` 的 GEMM(右操作数按 `[h, d, t]` 非转置布局直接给出,matmul 侧走 transpose=0 路径)。是 `einsum_mht_htd_mhd`(右操作数 `[h,t,d]` 转置布局)的姊妹算子。模型路径的唯一调用在 `csrc/model.cpp` 的 `XModel::ForwardAttnCXA`:`wo_a` 权重按注意力组块对角(`einsum "bsgd,grd->bsgr"`),`nLocalGroups > 1` 时以本算子按组批处理(`h` = 组数,平坦 matmul 仅在单组时正确);Python 绑定另供测试与自定义流程使用(MLA 吸收投影主要走 htd 变体)。
 
 ## 输入输出参数
 
@@ -18,7 +18,7 @@ Python 接口:`einsum_mht_hdt_mhd(rt, mht, hdt, mhd, m, h, t, d, weight_nz=False
 | t | 标量 | - | uint32 | 收缩维(GEMM 的 K 维),如 MLA 的 nopeHeadDim/kvLoraRank |
 | d | 标量 | - | uint32 | 输出维(GEMM 的 N 维) |
 | weight_nz | 标量 | - | bool | 已废弃:传入值被忽略(NZ 自动检测);将被移除 |
-| T / D | 标量(可选) | - | int | mht 行宽 / mhd 行宽的对齐覆盖;缺省(`-1`)时取 t / d。MLA 流程中传入 `nopeHeadDim + ropeHeadDim` 以跳过 head 中不参与计算的 rope 区(见 `csrc/_C.cpp` 的 `MLAV2`,关键字 `nopeHeadDim + ropeHeadDim`) |
+| T / D | 标量(可选) | - | int | mht 行宽 / mhd 行宽的对齐覆盖;缺省(`-1`)时取 t / d。覆盖形参仅存在于 host/kernel 签名(`XliteOpEinsumMhtHdtMhd` 声明默认 `-1`),Python 绑定未暴露,当前模型调用(`XModel::ForwardAttnCXA`)显式传 `-1/-1`;行宽覆盖的实际使用方是 htd 变体的 Q 吸收场景 |
 
 host 侧 swizzle 策略由 `XlitePickSwizzle(d, t, ...)` 依据 N/K 形状挑选(见 `csrc/op.cpp` 的 `XliteOpEinsumMhtHdtMhd`,关键字 `XlitePickSwizzle`);`m0/n0/k0` 取 `MATMUL_M0_N0_K0_DEFAULT_VALUE`(即 128/256/按 dtype)。
 
@@ -120,7 +120,7 @@ dtype 记法:`Dtype` 为 mht/hdt/mhd 三张量的元素类型,`MatDtype` 为 mma
 
 要点:
 
-- **L1 恰好占满 512KB,L0B 与 L0C(CO1)同步顶满**:默认 tile 形状 (m0,n0,k0)=(128,256,64) 正是按 910B 各级容量反推的上限组合,host 固定传 `MATMUL_M0_N0_K0_DEFAULT_VALUE` 是排布成立的前提——kernel 侧无运行期断言,传入更大的 m0/n0/k0 会直接越过 L1/L0 容量(`Matmul::Init` 仅在 `hasDeqScale`/`hasBias` 时把 n0 收到 256 以保护 C2 的 fixpipe/bias 小缓冲,本算子两者均关);
+- **L1 恰好占满 512KB,L0B 与 L0C(CO1)同步顶满**:默认 tile 形状 (m0,n0,k0)=(128,256,64) 正是按 910B 各级容量反推的上限组合,host 固定传 `MATMUL_M0_N0_K0_DEFAULT_VALUE` 是排布成立的前提——kernel 侧无运行期断言,传入更大的 m0/n0/k0 会直接越过 L1/L0 容量(`Matmul::Init` 仅在 `hasDeqScale`/`hasBias` 时把 n0 钳到 `MATMUL_N0_MAX`(2201 为 256、3510 为 512)以保护 C2 的 fixpipe/bias 小缓冲,本算子两者均关);
 - `l1aBuf` 与 `l1bBuf` 各占 L1 一半:每份 128×512(`k8TileSize=8*k0` 的 K 方向预取窗)与 256×256(`k4TileSize=4*k0`),单份各 128KB,是 L1 占用的绝对大头;
 - L0A 只用一半:`k0=64` 让 L0A 单份仅 16KB,一份 `l1aBuf` 预取窗服务 8 次(kIdx8)L0A 下搬、一份 `l1bBuf` 服务 4 次(kIdx4)L0B 下搬,是 L1 预取与 L0 计算粒度解耦的关键;
 - L0C 按 CO1 128KB 计:单份 m0×n0×4B=131072 恰好占满,K 方向按 `k0=64` 分段累加(`CalMmad` 的 kIdx==0 初始化),累加器无需超过一个输出 tile;`l0cBuf`/`l0bBuf` 等槽位大小与 htd 变体(transpose=1)完全一致,两变体只有 B 的装载/下搬分支不同。

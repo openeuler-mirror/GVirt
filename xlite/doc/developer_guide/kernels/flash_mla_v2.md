@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-MLA 吸收式注意力的 flash(在线 softmax)版本,是 mla_v2 的长序列路径:当 paged KV 运行期总长 `ceil(maxTotalLens/blockSize) * blockSize > tileSizeOfCachedKV`(即 `blockTables.shape[1] * blockSize`,运行期行宽,不取 block table 分配跨度)时由模型层路由(`csrc/model.cpp` 的 `ForwardAttnMLAV2`,flash 路由分支关键字 `XliteOpFlashMLAV2`)。KV 维按 `tileSizeOfCachedKV` 分块,每块上 AIC 算 `QK = (qAbsorb·kCache^T + qr·peCache^T)*scale` 与 `sv = softmax_local(QK)·kCache`(注意 MLA 的 V 也是 latent kCache),AIV 用 online softmax 跨 tile 增量合并,最终 `oAbsorb = softmax_causal(QK) · kCache`。支持 DSA top-k token 选择(topkIndices)，支持 paged 和 per-batch 连续 KV cache。
+MLA 吸收式注意力的 flash(在线 softmax)版本,是 mla_v2 的长序列路径:当 paged KV 运行期总长 `ceil(maxTotalLens/blockSize) * blockSize > tileSizeOfCachedKV`(即 `blockTables.shape[1] * blockSize`,运行期行宽,不取 block table 分配跨度)时由 host 路由(`csrc/model.cpp` 的 `ForwardAttnMLAV2` 以 `kvCapacity = maxNumBlocks * blockSize` 调 `csrc/op.cpp` 的 `XliteOpMLA`,其 `maxSeqLen <= tileSizeOfCachedKV` 的 else 分支即 `XliteOpFlashMLAV2`)。KV 维按 `tileSizeOfCachedKV` 分块,每块上 AIC 算 `QK = (qAbsorb·kCache^T + qr·peCache^T)*scale` 与 `sv = softmax_local(QK)·kCache`(注意 MLA 的 V 也是 latent kCache),AIV 用 online softmax 跨 tile 增量合并,最终 `oAbsorb = softmax_causal(QK) · kCache`。支持 DSA top-k token 选择(topkIndices)，支持 paged 和 per-batch 连续 KV cache。
 
 ## 输入输出参数
 
@@ -54,7 +54,7 @@ flash_mla_v2_<dtype>(qAbsorb, qr, kCache, peCache, topkIndices, qk, sv, max, sum
 | queryStartLoc / queryLens / cachedLens / blockTables | 输入 | `[batch]` / `[rows >= batch, blockTableStride]` | INT32 | 同 mla_v2(持久化表,仅每行有效前缀被读取)；dense 时不使用 blockTables |
 | nHeads / ropeHeadDim / kvLoraRank / blockSize / batch / blockTableStride | 标量 | - | uint32 | 同 mla_v2(blockTableStride 为表行跨度,仅用于行寻址) |
 | scale | 标量 | - | float | `(nopeHeadDim + ropeHeadDim)^-0.5` |
-| tileSizeOfCachedKV | 标量 | - | uint32 | KV tile 长度,host 要求 ≤ `MAX_SOFTMAX_PINGPONG_LEN`(10496 @C220 / 14592 @C310,issue #47;`csrc/op.cpp` 的 `XliteOpFlashMLAV2`,关键字 `MAX_SOFTMAX_PINGPONG_LEN`) |
+| tileSizeOfCachedKV | 标量 | - | uint32 | KV tile 长度,host 要求 ≤ `SoftmaxPingPongLenCap` 返回的行宽上界(10496 @C220 / 14592 @C310,issue #47;`csrc/kernels/kernel_param.h` 的 `SoftmaxPingPongLenCap`;`csrc/op.cpp` 的 `XliteOpFlashMLAV2`,关键字 `tileSizeOfCachedKV > SoftmaxPingPongLenCap`) |
 | topK | 标量 | - | uint32 | DSA 逻辑 top-k 选择数;`calcLen > topK` 时走 sparse。kernel 内派生 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)`，用于 `topkIndices` 行寻址与 mask 宽度 |
 | kCacheStride / peCacheStride | 标量 | - | uint32 | kCache / peCache 的 dim-0 跨度(元素数)：paged 为每物理块跨度，dense 为每请求跨度 |
 | dense | 标量 | - | uint32 | 0=paged(默认)，1=per-batch 连续缓存；两种布局都保留 Top-K 选择 |
@@ -97,7 +97,7 @@ topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内�
 
 **修复**:`zeroSum` 命中时跳过 `Div`,`Duplicate`(原 `vector_dup`)将 `svOutFloatUb` 与 `newSumOutUb` 直接置 0 再走正常写回——output 清零、`lastSum=0`、`lastMax` 保留,下一个命中 topk 的 tile 从干净的 `lastSum=0` 重新起步,不再继承 NaN(任何后续 tile 一旦有 token 入选 topk,newSum 即非 0,归一化恢复正常)。
 
-**同步链**:`newSumOutUb` 在 PIPE_V 上写入,标量读 `newSumScalar` 在 PIPE_S 上执行,跨 pipe 读必须显式同步——写读两侧用 `SetFlag`/`WaitFlag`(原 `set_flag`/`wait_flag`)的 V→S、S→V 两对事件(`HardEvent::V_S`/`HardEvent::S_V`,EVENT_ID6)夹住(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,函数头注释 `EVENT_ID6: V<->S sync around the newSum scalar read`);漏掉该链时标量读可能取到旧值,zeroSum 判定失真。
+**同步链**:`newSumOutUb` 在 PIPE_V 上写入,标量读 `newSumScalar` 在 PIPE_S 上执行,跨 pipe 读必须显式同步——写读两侧用 `SetFlag`/`WaitFlag`(原 `set_flag`/`wait_flag`)的 V→S、S→V 两对事件(`HardEvent::V_S`/`HardEvent::S_V`,EVENT_ID6)夹住(见 `csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxUpdate`,函数头注释 `6 V<->S around the newSum scalar read`);漏掉该链时标量读可能取到旧值,zeroSum 判定失真。
 
 **topk 缓冲上限**:`MAX_TOPK_NUM=2048` 仍是编译期 topk 槽上限,`csrc/kernels/softmax_attn_aiv.h` 顶部的 UB 预算 `static_assert` 仍按它计算;运行期 topk 行宽可超出——GLM-5.3 kpool 路径把 PKI causal tail 打包进 topk 缓冲的 `[topK, topK+kpool-1)` 列(逻辑行宽 2048+3=2051),再按 `TOPK_RUN_ALIGN=128` 补齐到 `MAX_TOPK_RUN_NUM=2176`(`csrc/kernels/kernel_param.h`),padding 为 -1。host 的 `XliteOpFlashMLAV2`/`XliteOpMLAV2` 按 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN)` 派生行距并拒绝超过 `MAX_TOPK_RUN_NUM` 的情况,同时校验 `topkIndices.shape[1]` 等于该派生值(`csrc/op.cpp`,关键字 `TOPK_RUN_ALIGN`);并用 `SoftmaxPingPongUbNeed(max(len, topkStride), topkStride)` 按实际行距校验 UB。kernel 内用同一个局部 `topkStride`,不再从参数或对象成员读取。逻辑 `topK` 只决定 `calcLen > topK` 时是否走 sparse。kernel 内 topk mask cache 按 `MAX_TOPK_RUN_NUM` 取上限,mask workspace 按 2048 槽粒度 `ROUND_UP(topkStride, 2048)` 分配;由于 topkStride 恒为 128 的倍数,`Gather`/scatter 的每个 128 槽 mask block 都是满块,不再需要 partial-tail 寄存器 clamp。编译期 static_assert 只覆盖基线 `MAX_TOPK_NUM` 形状,放宽后的运行期形状由 host 契约检查兜底。
 
@@ -117,12 +117,12 @@ topkIndices 形状 `[total_tokens, ROUND_UP(topK, TOPK_RUN_ALIGN)]`,kernel 内�
 
 **有意保留的 CCE 表面**:
 
-- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3/PIPE_MTE2>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
+- `ffts_cross_core_sync` ×4(PIPE_FIX/PIPE_MTE3)/ `wait_flag_dev` ×5(AIC↔AIV 组内同步):R15-2 已换 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE3>` / `CrossCoreWaitFlag`(dav_c220 impl 即同两条原语:NotifyEventImpl=ffts_cross_core_sync(pipe, 1|mode<<4|flag<<8)、WaitEventImpl=wait_flag_dev(flag),逐位等价;先前"无 1:1 等价"判断系未核 impl,已更正);
 - `block_idx`/`block_num`(qk/sv/max/sum workspace 条带布局 + `RunAic`/`RunAiv` 的 `totalIdx % block_num` 任务切分):**MIX_AIC_1_2 内核必须保留裸内建**——AscendC `GetBlockIdx()` 在 AIV 返回 subblock 展平值(`get_block_idx()*get_subblockdim()+get_subblockid()`)、AIC 返回裸值,两侧不一致会打断任务切分与 qk/sv ping-pong workspace 寻址(indexer_prepare_c8 实证死锁);`RunAic` 的 `dbg_printf` 现已换用裸 `block_idx`;
 - `set_padding(0)`/`set_nd_para(1)`(`RunAic` 入口,CUBE 侧 matmul 配置):CANN 9.1.0 无 AscendC 等价(与 attention/flash_cxa/mla_v2 等同款保留面);
 - `set_mask_norm()`+`set_vector_mask(-1,-1)`(`RunAiv` 入口):保守保留——RunAiv 自身无向量指令、两个 softmax 函数入口各自重置,但它们混用 Level-0 位掩码调用与树归约 helper(判据;helper 内部自 R15 起 AscendC 化、仍不自管掩码),入口全掩码 norm 初态与迁移前保持一致。
 
-验证(固定 seed=20261126,`tests/kernels/test_mla.py`):enable_flash=True 主路径 112 场景 + sparse-topk 260 场景(均经 `XliteOpFlashMLAV2` 走本算子)与 dense 260 场景(对照,走 gather+mla_v2 dense 分支)迁移前后执行场景集合逐行一致(556 executed / 0 FAIL / 0 skipped,flaky 集合为空);`tests/kernels/test_mla_flash_topk_align.py --seed 0` 30/30 PASS,判定逐条一致。日志 `agent_log_scripts/ascendc_migration/flash_mla_v2/`。
+验证(固定 seed=20261126,`tests/kernels/test_mla.py`):enable_flash=True 主路径 112 场景 + sparse-topk 260 场景(均经 `XliteOpFlashMLAV2` 走本算子)与 dense 260 场景(对照,走 gather+mla_v2 dense 分支)迁移前后执行场景集合逐行一致(556 executed / 0 FAIL / 0 skipped,flaky 集合为空);`tests/kernels/test_mla_flash_topk_align.py --seed 0` 30/30 PASS,判定逐条一致。
 
 ### 关键代码位置
 
@@ -169,8 +169,8 @@ dtype 记法:flash_mla_v2 仅 BF16 单路径(`csrc/kernels/flash_mla_v2_bfloat16
 |---|---|---|---|---|---|---|
 | `qkl0bBuf` | QK | `(MAX_N0, qkk0)`=(128,128) | Dtype | 2(事件0/1) | `MAX_N0*qkk0*sizeof(Dtype)` | 65536 |
 | **QK 相位小计** | | | | | | **65536** |
-| `svl0bBuf` | SV | `(svn0, svk0)`=(256,64) | Dtype | 2(事件0/1) | `svn0*svk0*sizeof(Dtype)` | 32768 |
-| **SV 相位小计** | | | | | | **32768** |
+| `svl0bBuf` | SV | `(svn0, svk0)`=(256,64) | Dtype | 2(事件0/1) | `svn0*svk0*sizeof(Dtype)` | 65536 |
+| **SV 相位小计** | | | | | | **65536** |
 | **合计(峰值 = max(两相位))** | | | | | | **65536** |
 
 **AIC L0C(CO1 区,容量 128KB;两相位复用)**
@@ -245,4 +245,4 @@ flash 的 max/sum workspace 非空(saveMaxSum=true),`maxOut`/`sumOut` 各 2 份�
 
 - **L0 三级峰值全部顶满(100%)**:BF16 下 `qkk0=128`、`XLITE_MAX_M0=MAX_N0=128` 使 QK 相位 L0A/L0B 各恰 64KB、两相位 L0C(CO1)各恰 128KB——M/N/K 任一维度增大都会先撞 L0;host 侧 `nHeads <= XLITE_MAX_M0` 校验(`csrc/op.cpp` 的 `XliteOpFlashMLAV2`,关键字 `nHeads > XLITE_MAX_M0`)保证单 token 全部头落进一个 M0 tile;
 - AIV UB 峰值在 tile softmax 布局(154368 B,78.5%),大头是随 len 缩放的 in/out/cal/temp 四类(合计 114688 B);online update 布局仅 17152 B,与 tile softmax 串行复用同一 UB,不叠加;
-- 容量来源是 host 校验 `tileSizeOfCachedKV <= MAX_SOFTMAX_PINGPONG_LEN`(10496 @C220 / 14592 @C310,issue #47)与 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN) <= MAX_TOPK_RUN_NUM=2176`(`csrc/op.cpp` 的 `XliteOpFlashMLAV2`/`XliteOpMLAV2`),并用 `SoftmaxPingPongUbNeed(max(len, topkStride), topkStride)` 按运行期形状复核。按 C220 上限组合(len=10496、topkStride=2048)代入 tile softmax 布局为 186624 B ≤ `UB_SIZE`(余 9984 B;旧上限 11776 的同组合实占 204544 B 越界,旧 static_assert 公式漏计 `indicesFp32` 槽位 8192 B 而误判通过——已随上限收紧到 10496 并补全断言公式一并修复);kpool 行距补齐到 topkStride=2176 时 `topkMask0`/`topkMask1` 各 512 B,同组合峰值为 189696 B,仍余 6912 B;典型 tileSizeOfCachedKV=8192 时余量 42240 B。
+- 容量来源是 host 校验 `tileSizeOfCachedKV <= SoftmaxPingPongLenCap(...)`(10496 @C220 / 14592 @C310,issue #47)与 `topkStride = ROUND_UP(topK, TOPK_RUN_ALIGN) <= MAX_TOPK_RUN_NUM=2176`(`csrc/op.cpp` 的 `XliteOpFlashMLAV2`/`XliteOpMLAV2`),并用 `SoftmaxPingPongUbNeed(max(len, topkStride), topkStride)` 按运行期形状复核。按 C220 上限组合(len=10496、topkStride=2048)代入 tile softmax 布局为 186624 B ≤ `UB_SIZE`(余 9984 B;旧上限 11776 的同组合实占 204544 B 越界,旧 static_assert 公式漏计 `indicesFp32` 槽位 8192 B 而误判通过——已随上限收紧到 10496 并补全断言公式一并修复);kpool 行距补齐到 topkStride=2176 时 `topkMask0`/`topkMask1` 各 512 B,同组合峰值为 189440 B,仍余 7168 B;典型 tileSizeOfCachedKV=8192 时余量 42240 B。

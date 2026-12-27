@@ -56,7 +56,7 @@ GM(fp16 行块) --MTE2: DataCopy(2D burst)--> UB(inUbBuf) --V: Cast--> UB(tmpUbB
 | outUbBuf[2] | bf16 | nPad×2 | 舍入后的 bf16 输出（双缓冲） |
 | scaleValue | fp32 | 1 标量 | 当前行的 scale 标量（Scalar 流水从 GM 直接读） |
 
-注意布局按各缓冲区自身 dtype 的元素计数排布（inUbBuf/outUbBuf 步进 nPad 个 2 字节元素，fp32 缓冲各占 nPad*4 字节），三对 nPad 缓冲总占用约 `16 * nPad + 4` 字节，需不超过 UB_SIZE（192KB）。各段为 `__ubuf__` 裸指针数组成员（0 起累进字节偏移绑定），使用点经 `UbView(指针, nTile)` 重绑常量 position 视图（kernel_macro.h）——运行期下标的 LocalTensor 数组会把 tensor position 洗成运行期值、激活 DataCopy/转换包装的 auto-sync（135c06df），UB 包络与迁移前逐字节一致。
+注意布局按各缓冲区自身 dtype 的元素计数排布（inUbBuf/outUbBuf 步进 nPad 个 2 字节元素，fp32 缓冲各占 nPad*4 字节），三对 nPad 缓冲总占用 `16 * nPad` 字节，需不超过 UB_SIZE（192KB）。各段为 `__ubuf__` 裸指针数组成员（0 起累进字节偏移绑定），使用点经 `UbView(指针, nTile)` 重绑常量 position 视图（kernel_macro.h）——运行期下标的 LocalTensor 数组会把 tensor position 洗成运行期值、激活 DataCopy/转换包装的 auto-sync（135c06df），UB 包络与迁移前逐字节一致。
 
 ### 计算步骤（`csrc/kernels/dequant.h` 的 `Dequant::RunTile`）
 
@@ -108,7 +108,7 @@ GM(fp16 行块) --MTE2: DataCopy(2D burst)--> UB(inUbBuf) --V: Cast--> UB(tmpUbB
 
 - **UB 是唯一也是恰好顶满的一级**：每套乒乓 in（fp16，2B）+ tmp（fp32，4B）+ out（bf16，2B）= 8B/元素，两套共 16B/元素 × `nPad=12288` = 196608 B，恰等于 `UB_SIZE`——这正是 `csrc/kernels/dequant.h` 的 `DEQUANT_N_TILE=12288` 的取值来源（其注释「exactly fill the 192KB UB」），也是该常量的硬上限约束：调大即溢出，且无运行期 `assert` 与 host 容量校验兜底；
 - `tmpUbBuf`（fp32 中转双缓冲，98304 B）独占 50%，是绝对大头；两份 2B 缓冲（inUbBuf/outUbBuf）各占 25%；
-- 行 scale 由 Scalar 流水直接从 GM 读入 `Muls` 立即数（`scaleValue` 标量），不占 UB 槽位——上文「+4 字节」为近似口径，精确合计即 `16*nPad` = 196608 B；
+- 行 scale 由 Scalar 流水直接从 GM 读入 `Muls` 立即数（`scaleValue` 标量），不占 UB 槽位——合计即 `16*nPad` = 196608 B；
 - 占用与 m/n 无关，n 的实际约束只有 `RunTile` 的 2D DMA 契约（列宽与行间 gap 须 32B 可表达），与 UB 容量无关。
 
 ## AscendC 迁移说明（路线 A，保结构换 API）
