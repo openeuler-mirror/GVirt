@@ -70,8 +70,10 @@ WORK = [
 # reference the two implementations are statistically indistinguishable, so elementwise
 # bit-agreement is not well-posed; size the tolerance to the score-rounding noise
 # (measured mutual diffs stay below ~0.12 bf16 / ~0.002 fp16; decode matches bitwise).
+# fp16 additionally covers the CANN-8.3/910B4 build (20/40 cores): deterministic per-instance
+# accumulation-order outliers up to ~0.026 on long-prefill, vs ~0.002 on the 9.3/910_9382 stack.
 ATTENTION_TOLERANCE = {
-    torch.float16: (1e-2, 1e-2),
+    torch.float16: (3e-2, 3e-2),
     torch.bfloat16: (0.25, 0.25),
 }
 
