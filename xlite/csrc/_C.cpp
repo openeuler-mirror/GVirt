@@ -4705,6 +4705,40 @@ static at::Tensor GatherMlaLargePrefillWalkMaxBind(const at::Tensor &lens,
     return out;
 }
 
+// Host probe adapter for PlanIndexerQueryRows: exposes the GLM Indexer TP
+// query-row planner to its pure-host tests without duplicating the cost model.
+static at::Tensor PlanIndexerQueryRowsBind(const at::Tensor &lens, const at::Tensor &cached,
+                                           int64_t ranks, int64_t pool)
+{
+    TORCH_CHECK(lens.is_cpu() && cached.is_cpu(), "lens/cached must be CPU tensors");
+    TORCH_CHECK(lens.scalar_type() == at::kLong && cached.scalar_type() == at::kLong,
+                "lens/cached must be int64");
+    TORCH_CHECK(lens.dim() == 1 && cached.dim() == 1, "lens/cached must be 1-D");
+    TORCH_CHECK(ranks >= 0 && ranks <= UINT32_MAX && pool >= 0 && pool <= UINT32_MAX,
+                "ranks/pool must fit uint32");
+    std::vector<uint32_t> lensV, cachedV;
+    lensV.reserve(lens.numel());
+    cachedV.reserve(cached.numel());
+    for (int64_t i = 0; i < lens.numel(); i++) {
+        int64_t value = lens[i].item<int64_t>();
+        TORCH_CHECK(value >= 0 && value <= UINT32_MAX, "lens value must fit uint32");
+        lensV.push_back(static_cast<uint32_t>(value));
+    }
+    for (int64_t i = 0; i < cached.numel(); i++) {
+        int64_t value = cached[i].item<int64_t>();
+        TORCH_CHECK(value >= 0 && value <= UINT32_MAX, "cached value must fit uint32");
+        cachedV.push_back(static_cast<uint32_t>(value));
+    }
+    const std::vector<uint32_t> bounds = PlanIndexerQueryRows(
+        lensV, cachedV, static_cast<uint32_t>(ranks), static_cast<uint32_t>(pool));
+    auto out = at::empty({static_cast<int64_t>(bounds.size())}, lens.options());
+    auto outAcc = out.accessor<int64_t, 1>();
+    for (size_t i = 0; i < bounds.size(); i++) {
+        outAcc[static_cast<int64_t>(i)] = static_cast<int64_t>(bounds[i]);
+    }
+    return out;
+}
+
 // ===========================================================================
 // Op call bridge: call_op<&Fn> adapts dispatcher-level types (RuntimeHolder,
 // int64_t, double) to the ops' types via OpWrap; opreg adapters and the
@@ -5991,6 +6025,8 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("gather_mla_large_prefill_walk_max", op<&GatherMlaLargePrefillWalkMaxBind>,
              {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("batch"),
               torch::arg("small_prefill_threshold")})
+        .def("plan_indexer_query_rows", op<&PlanIndexerQueryRowsBind>,
+             {torch::arg("lens"), torch::arg("cached"), torch::arg("ranks"), torch::arg("pool")})
         .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
              {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
               torch::arg("rope_head_dim"), torch::arg("block_size")})

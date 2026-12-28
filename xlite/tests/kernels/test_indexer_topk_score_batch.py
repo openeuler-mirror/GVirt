@@ -4,7 +4,9 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import indexer_topk
+from xlite._C import indexer_topk, plan_indexer_query_rows
+
+XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_topk_",)
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25])
@@ -170,3 +172,56 @@ def test_glm_score_batch_mixed_requests(runtime):
             )
             assert torch.equal(actual[row], ref.cpu()[0])
         offset += length
+
+
+class TestPlanIndexerQueryRows:
+    """Host cost-balanced query-row boundaries for GLM Indexer TP sharding."""
+
+    @staticmethod
+    def plan(lens, cached, ranks, pool=4):
+        bounds = plan_indexer_query_rows(
+            torch.tensor(lens, dtype=torch.int64, device="cpu"),
+            torch.tensor(cached, dtype=torch.int64, device="cpu"),
+            ranks,
+            pool,
+        )
+        assert isinstance(bounds, torch.Tensor)
+        assert bounds.device.type == "cpu" and bounds.dtype == torch.int64
+        return bounds.tolist()
+
+    def test_invalid_geometry_and_row_bounds(self):
+        lens, cached = [1024, 1024], [40000, 40000]
+        assert self.plan(lens, cached, 1) == []
+        assert self.plan(lens, cached, 9) == []
+        assert self.plan(lens, cached, 2, pool=0) == []
+        assert self.plan(lens, [40000], 2) == []
+        # Fewer than 1024 rows per rank on average.
+        assert self.plan([1023, 1024], cached, 2) == []
+        # The uint64 row total must fit the uint32 boundary representation.
+        assert self.plan([0xFFFFFFFF, 1], [0, 0], 2) == []
+
+    def test_pooled_work_threshold(self):
+        # Both cases meet the row threshold; only the second reaches 16 Mi
+        # accumulated pooled-candidate work.
+        assert self.plan([1024, 1024], [30000, 30000], 2) == []
+        assert self.plan([1024, 1024], [40000, 40000], 2) == [0, 1023, 2048]
+
+    def test_uniform_requests_balance_cumulative_cost(self):
+        # Later tokens see more causal history, so equal row counts are not
+        # equal cost; boundaries follow the cumulative cost quantiles.
+        assert self.plan([1024] * 4, [16384] * 4, 4) == [0, 1023, 2047, 3071, 4096]
+
+    def test_single_request_and_zero_length_requests(self):
+        assert self.plan([4096], [16384], 2) == [0, 2161, 4096]
+        assert self.plan([0, 2048, 0, 2048], [0, 16384, 0, 16384], 2) == [0, 2047, 4096]
+        assert self.plan([2048, 0], [40000, 0], 2) == [0, 1036, 2048]
+
+    def test_skewed_cost_split_is_used_within_cap(self):
+        # The expensive first request gets fewer rows (1070), while the cheap
+        # remainder still fits the 2x equal-row capacity cap.
+        assert self.plan([2048, 2048], [32768, 0], 2) == [0, 1070, 4096]
+
+    def test_extreme_skew_falls_back_to_uniform_rows(self):
+        # Cost balancing would give the last rank more than cap=2*1024 rows;
+        # the planner must fall back to uniform row boundaries.
+        assert self.plan([1000, 3096], [100000, 0], 4) == [0, 1024, 2048, 3072, 4096]
