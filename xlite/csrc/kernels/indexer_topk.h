@@ -385,16 +385,18 @@ public:
                 wnBlockNum = wnBlockPad / NBLOCKSIZE;
             }
 
-            // copy the chunk's index pages (blockSize rows each) as one
-            // (mSize, headDim) Nz matrix; page p lands at m-fractal 2p, i.e.
-            // p*blockSize*16 elements into the first k-fractal group.
+            // Copy the chunk's index pages (blockSize rows each) as one
+            // (mSize, headDim) Nz matrix. Each k-fractal group holds
+            // kBlockSize = 32/sizeof(Dtype) columns, so page p starts
+            // p*blockSize*kBlockSize elements into the group (32 for int8,
+            // 16 for bf16/fp16).
             int pageBase = mIdxStart + mIdx * pagesPerChunk;
             int nPages = DIV_ROUND_UP(mSize, (int)blockSize);
             WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0 + kPingpong);
             for (int p = 0; p < nPages; p++) {
                 uint32_t block = blockTable.GetValue((uint32_t)(pageBase + p));
                 int rows = MIN((int)blockSize, mSize - p * (int)blockSize);
-                CopyGmToL1Nd2Nz(kl1Buf[kPingpong][(uint32_t)p * blockSize * 16],
+                CopyGmToL1Nd2Nz(kl1Buf[kPingpong][(uint32_t)p * blockSize * kBlockSize],
                                 kCache[(uint64_t)block * kCacheStride], rows, headDim, headDim,
                                 mBlockPad);
             }
