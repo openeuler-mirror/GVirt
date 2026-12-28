@@ -27,7 +27,22 @@ CASES = [
     pytest.param(20, 64, id="m20-n64"),
     pytest.param(100, 6144, id="m100-n6144"),
     pytest.param(20000, 2048, id="m20000-n2048"),
+    pytest.param(33, 512, id="m33-n512-chunk-tail"),
+    pytest.param(7, 1024, id="m7-n1024-chunk-tail"),
+    pytest.param(5, 256, id="m5-n256-chunk-tail"),
+    pytest.param(8, 8192, id="m8-n8192-chunk-r2"),
+    pytest.param(64, 192, id="m64-n192-legacy"),
+    pytest.param(9, 768, id="m9-n768-legacy"),
+    pytest.param(9, 100, id="m9-n100-legacy-khalf50"),
 ]
+
+
+def test_unpack_activation_k_ub_reject(runtime):
+    """k beyond the UB layout bound fails fast at the host (arch-independent bound)."""
+    x = torch.randint(-128, 128, (4, 24576), dtype=torch.int8)
+    z = torch.empty(8, 12288, dtype=torch.int8)
+    with pytest.raises(RuntimeError, match="UB layout bound"):
+        unpack_activation(runtime, x, z)
 
 
 def pack_int4_to_int8(x):

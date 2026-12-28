@@ -200,6 +200,36 @@ inline uint32_t MSD_MERGE_DEQUANT_MAX_N(uint64_t ubSize)
      (((shape1_) - (calcNum_)) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&  \
      ((shape1_) - (calcNum_)) * (elemBytes_) / UB_BLOCK_SIZE <= UINT16_MAX)
 
+// unpack_activation chunked fast path: rows batch into flat R-row chunks, UB
+// footprint 11 x rows x k bytes; caps 16KB C220 / 20KB C310 fit the usable UBs
+// (188416 / 253952) below.
+#if __NPU_ARCH__ != 3510
+#define UNPACK_CHUNK_BYTES 16384
+#else
+#define UNPACK_CHUNK_BYTES 20480
+#endif
+// Host mirror of the arch branch.
+inline uint64_t UnpackChunkBytes(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 20480 : 16384;
+}
+// Host guard: the largest k whose R=1 layout (the widest legacy chunk) fits the
+// usable UB — C220 usable 188416 (TMP_UB_OFFSET, 184 KiB), C310 253952.
+inline uint64_t UnpackMaxRowBytes(uint64_t ubSize)
+{
+    const uint64_t usable = ubSize >= 253952 ? 253952 : 188416;
+    return usable / 11 / 256 * 256;
+}
+// Rows per chunk (host/device derive identically): 4 for narrow k, shrinking
+// to 1 as the row width grows.
+#define UNPACK_ROWS_PER_CHUNK(bytes_, k_) \
+    ((k_) * 4 <= (bytes_) ? 4 : ((k_) * 2 <= (bytes_) ? 2 : 1))
+// Expression macro (host/device): flat R-row bursts need k % 512 == 0 (kh_pad
+// == k_pad/2 keeps every repeat envelope exact, no envelope slop) within the
+// uint8 repeat ceiling.
+#define UNPACK_CHUNK_ELIGIBLE(bytes_, k_) \
+    ((k_) > 0 && (k_) % 512 == 0 && UNPACK_ROWS_PER_CHUNK(bytes_, k_) * ((k_) / 128) <= 255)
+
 // add
 // Row width (in elements) of the elementwise kernel's 64-lane fp32 repeat
 // envelope: the Level-0 repeat count is a uint8 field, so a wider row wraps

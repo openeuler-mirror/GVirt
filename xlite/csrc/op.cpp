@@ -4049,7 +4049,22 @@ void XliteOpUnpackActivation(XRuntime &rt, XTensor &input, XTensor &output)
         return;
     }
     if (input.dtype == INT8 && input.shape.size() == 2 && input.shape[1] % 2 == 0) {
-        aclrtlaunch_unpack_activation_int8_t(PickMinBlockNum(rt.aivNum, input.shape[0]), rt.stream,
+        // The k_pad-scaled UB layout (11 x rows x k_pad bytes at rows=1) must
+        // fit the usable UB for every k the launch accepts; wider rows would
+        // silently overflow (the device assert is compiled out under NDEBUG).
+        const uint64_t kPad = ROUND_UP(input.shape[1], 256);
+        if (kPad > UnpackMaxRowBytes(rt.hw.ubSize)) {
+            throw std::runtime_error(
+                std::string(__func__) + ": k (=shape[1]) " + std::to_string(input.shape[1]) +
+                " exceeds the UB layout bound " + std::to_string(UnpackMaxRowBytes(rt.hw.ubSize)));
+        }
+        // Task count mirrors the kernel's packing; the core cap is left to PickMinBlockNum.
+        const uint64_t chunkBytes = UnpackChunkBytes(rt.hw.ubSize);
+        const uint64_t tasks =
+            UNPACK_CHUNK_ELIGIBLE(chunkBytes, input.shape[1])
+                ? DIV_ROUND_UP(input.shape[0], UNPACK_ROWS_PER_CHUNK(chunkBytes, input.shape[1]))
+                : input.shape[0];
+        aclrtlaunch_unpack_activation_int8_t(PickMinBlockNum(rt.aivNum, tasks), rt.stream,
                                              input.ptr, output.ptr, input.shape[0], input.shape[1]);
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(input) + XT_STR(output);
