@@ -18,13 +18,14 @@ XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_topk_", "indexer_expand_pool_topk")
 
 
 def _worker(rank, world_size):
-    rows, cached_total, pool = 4096, 40000, 4
+    cached_total, pool = 40000, 4
+    rows = max(4096, 1024 * world_size)
     heads, dim, block_size, topk, q_tile = 32, 128, 32, 512, 17
     bounds = plan_indexer_query_rows(
-        torch.tensor([rows], dtype=torch.int64, device="cpu"),
-        torch.tensor([cached_total], dtype=torch.int64, device="cpu"),
-        world_size,
-        pool,
+        lens=torch.tensor([rows], dtype=torch.int64, device="cpu"),
+        cached_lens=torch.tensor([cached_total], dtype=torch.int64, device="cpu"),
+        ranks=world_size,
+        pool=pool,
     )
     assert bounds.dtype == torch.int64 and bounds.device.type == "cpu"
     assert bounds.tolist()[0] == 0 and bounds.tolist()[-1] == rows

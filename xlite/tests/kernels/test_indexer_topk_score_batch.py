@@ -178,12 +178,12 @@ class TestPlanIndexerQueryRows:
     """Host cost-balanced query-row boundaries for GLM Indexer TP sharding."""
 
     @staticmethod
-    def plan(lens, cached, ranks, pool=4):
+    def plan(lens, cached_lens, ranks, pool=4):
         bounds = plan_indexer_query_rows(
-            torch.tensor(lens, dtype=torch.int64, device="cpu"),
-            torch.tensor(cached, dtype=torch.int64, device="cpu"),
-            ranks,
-            pool,
+            lens=torch.tensor(lens, dtype=torch.int64, device="cpu"),
+            cached_lens=torch.tensor(cached_lens, dtype=torch.int64, device="cpu"),
+            ranks=ranks,
+            pool=pool,
         )
         assert isinstance(bounds, torch.Tensor)
         assert bounds.device.type == "cpu" and bounds.dtype == torch.int64
@@ -199,6 +199,13 @@ class TestPlanIndexerQueryRows:
         assert self.plan([1023, 1024], cached, 2) == []
         # The uint64 row total must fit the uint32 boundary representation.
         assert self.plan([0xFFFFFFFF, 1], [0, 0], 2) == []
+
+    @pytest.mark.parametrize("ranks", [2, 3, 4, 5, 6, 7, 8])
+    def test_rank_scaled_tp_rows(self, ranks):
+        rows = max(4096, 1024 * ranks)
+        bounds = self.plan([rows], [40000], ranks)
+        assert len(bounds) == ranks + 1 and bounds[0] == 0 and bounds[-1] == rows
+        assert all(right > left for left, right in zip(bounds, bounds[1:]))
 
     def test_pooled_work_threshold(self):
         # Both cases meet the row threshold; only the second reaches 16 Mi
