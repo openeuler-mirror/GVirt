@@ -2,7 +2,7 @@
 
 本文档介绍 xlite 使用的环境变量及其配置方法。
 
-> 除特别说明外，运行期环境变量在 `XRuntime` 初始化（`runtime.cpp` 的构造函数）时统一读取一次并固化为成员字段，后续前向不再重复读取 `getenv`；因此须在进程启动前设置，运行期修改不会生效。
+> 除特别说明外，运行期环境变量在 `XRuntime` 初始化（`runtime.cpp` 的构造函数）时统一读取一次并固化为成员字段，后续前向不再重复读取 `getenv`；因此须在进程启动前设置，运行期修改不会生效。`XLITE_INDEXER_TP_SHARD` 和 `XLITE_INDEXER_QB_BF16` 例外：前者在首次 `PrepareAttn` 和首次 `ForwardAttnIndexerKpool`（调用 `BuildIndexerKpoolShardPlan` 时）分别读取，后者在 `Model.init` 绑定权重时读取，均须在对应调用前设置。
 
 ## 核心环境变量
 
@@ -20,6 +20,8 @@
 | `XLITE_ACTIVE_TOKENS_RATIO_PER_EP` | double | `1.0f` | 影响开启EP后单卡按专家排序后激活Tensor的内存占用。该环境变量有效配置范围为[1/ep_size ... 1.0f]。默认1.0f含义为单卡极端情况需要处理所有激活的Token，因此专家排序后激活Tensor的shape为[token个数 * num_experts_per_tok, hidden_size]; 配置为1/ep_size含义为单卡只需要处理所有激活的Token的1/ep_size，因此专家排序后激活Tensor的shape为[token个数 * num_experts_per_tok /ep_size, hidden_size]。该值越小代表EP负载越均衡，排序后激活Tensor预占内存越小，配置过小可能导致算子报错，建议按照实际负载均衡度评估合理值。注意：该配置仅当输入token个数（所有DP的batched token总和）>= 1024个时才生效，小于1024的情况使用默认1.0f进行计算。 |
 | `XLITE_DISABLE_MOE_QUANT_HOIST` | 布尔 | `false` | 是否禁用 w8a8 MoE dispatch 的量化前置（quant-hoist）。默认关闭（即启用 hoist）：在 `XliteOpPermutation` 之前完成 per-token `QuantDyn`，使 permutation kernel 收集 INT8 行而非收集 BF16 行。收益：`expertsSorted` 缓冲 BF16→INT8 约减半；DP>1 时 AllGather 载荷也约减半（载 INT8+scale 而非 BF16）；量化 M 行而非 M×nActExperts 行。仅当没有开启XLITE_MOE_ALLTOALL、没有开启XLITE_ENABLE_GRAPH_COMM时生效。设为 `true`/`1`/`yes`/`on`（不区分大小写）时强制走 legacy BF16 路径。 |
 | `XLITE_ENABLE_MOE_SWIGLU_FUSION` | 布尔 | `false` | 启用 W8A8 MoE 路由专家的 SwiGLU 后处理融合（单核完成逐行反量化、BF16 SwiGLU 与动态 INT8 量化）。默认关闭：融合门控仅按 dtype/维度判断，decode 小 m 场景无 shape 回避；26.12.22 daily 中 512/512 decode-only 场景较 rc7 回退 ~5-7% TPOT/吞吐（910B4 GLM-5.2-w8a8），910B4 同构建 A/B 关闭融合后 decode TPOT 回到 rc7 水位。待融合按 shape 回避后再评估恢复默认。该开关替代已移除的 `XLITE_DISABLE_MOE_SWIGLU_FUSION`。 |
+| `XLITE_INDEXER_TP_SHARD` | 布尔 | `false` | 是否启用实验性 GLM 长 prefill Indexer TP query 分片。仅在纯 TP（DP=1、TP=2–8、未启用 DSA-CP）、非全 decode、非 ACL Graph 捕获、pool 压缩且 `indexKpool=4/indexTopK=2048`，同时满足以下条件时生效：至少一个请求的 cached+query 总长超过 `indexTopK`；平均每 rank 至少 1024 个 query 行；按可见池数累计的候选访问代价不少于 `16×1024×1024`。不满足时保持复制路径。该变量在首次 `PrepareAttn` 和首次 `ForwardAttnIndexerKpool`（调用 `BuildIndexerKpoolShardPlan` 时）分别由函数内静态变量读取，须在推理开始前设置。详见 [indexer_topk 文档](../developer_guide/kernels/indexer_topk.md)。 |
+| `XLITE_INDEXER_QB_BF16` | 布尔 | `false` | 是否在 `Model.init` 绑定 Indexer 的 `wq_b` 权重时，将可无损还原的 FP32 权重恢复为 BF16。仅当权重为连续、ND、二维 FP32 张量，形状为 `[indexNHeads*indexHeadDim, qLoraRank]`，且 FP32→BF16→FP32 与原始值逐元素相等时替换当前绑定；量化权重、已经 NZ 的权重、非无损 FP32 或未启用时保持原路径。不会原地修改调用方 tensor；当前实现不按 SoC 名称额外门控，需在模型初始化前设置。详见 [indexer_topk 文档](../developer_guide/kernels/indexer_topk.md)。 |
 
 ## 布尔值解析规则
 
