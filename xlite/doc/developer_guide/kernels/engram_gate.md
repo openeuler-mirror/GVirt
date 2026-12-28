@@ -32,7 +32,7 @@ gate 数学(rstd/dot)活在 **original(未旋转)基**,残差 inject 活在 **ro
 | resid(inject 基) | rotated | `hiddenResidual` 参数 = residual(rotated 基) |
 | value | rotated | kv 尾段,直接加到 rotated resid |
 
-caller 负责在 kernel 之外把 hidden 派生到 original 基(对 rotated checkpoint 先 `@ R.T`)、把 residual 留在 rotated 基,再把两者喂给本 op。模型侧如何派生(rotate 总开关 `value_projection_rotated`、`engramRotation` 哨兵、HF config 的 `engram_rotation_config` 字段)属模型集成范畴,待对应 PR 落地时补充链路文档。
+caller 负责在 kernel 之外把 hidden 派生到 original 基(对 rotated checkpoint 先 `@ R.T`)、把 residual 留在 rotated 基,再把两者喂给本 op。模型侧派生已在 `csrc/model.cpp` 落地:engram 层内,rotated checkpoint(成员 `csrc/model.h` 的 `XModel::engramRotation` 非空,经 `csrc/_C.cpp` 的 `engram_rotation` 绑定由 python 侧传入 32×32 fp32 块对角旋转阵)先以 `XliteOpMatmul` 对 residual 做块对角反旋转得到 gate-math 基的 hidden,再调 `XliteOpEngramGate` 且输出原位写回 residual。是否旋转由模型 config 决定(HF config 的 `engram_rotation_config` 字段,如 `tests/models/deepseek_v4_1.py` 的 `value_projection_rotated`)。
 
 当调用方对两个 hidden 传同一张量(unrotated 路径,`hiddenResidual == nullptr`),kernel 退化为仅 AIV 的单 hidden 参考实现:`hiddenResidual` 置空 → `resid` 三目别名 `hidden`(见 `engram_gate` 内 `(hiddenResidual != nullptr) ? hiddenResidual : hidden`)→ `resIn` 槽从 `hidden` 搬运(内容 == `hIn`),FMA 注入基即 `hIn` 内容。
 
@@ -76,7 +76,31 @@ kv[t] = key[t,0:DIM] | key[t,1:DIM] | ... | key[t,HC-1:DIM] | value[t,:DIM]
 
 对应 triton kernel(`vllm_ascend/ops/triton/engram_gate.py` kernel 主体的 `value = load(kv + token*stride + HC*DIM + col)`),以及测试 oracle(`tests/kernels/test_engram_gate.py` 的 `torch_engram_gate`)的 `kv[:, HC*DIM:]` 取 `[T, DIM]`。
 
-## 每个 work item 的量
+## 支持的数据类型
+
+| dtype 变体 | 源文件 | 说明 |
+|---|---|---|
+| `engram_gate_bfloat16_t` | `csrc/kernels/engram_gate_bfloat16_t.cpp` | 唯一实例化：全部 GM 张量 bf16（2B），fp32 仅用于 UB 内 scratch/标量槽；host 侧（`csrc/op.cpp` 的 `XliteOpEngramGate`，关键字 `EachXDtype(BF16, ...)`）对其它 dtype 直接抛错 |
+
+## 实现原理
+
+纯 AIV 向量核 kernel（`csrc/kernels/engram_gate.h` 的 `engram_gate` 模板函数），不使用 L1/L0A/L0B/L0C，片上缓冲全部为自偏移 0 顺序累进的手工 UB 布局（见下文「UB 预算」与「片上缓冲分配与占用汇总」）。入口 `SetAtomicNone()` + `set_mask_norm()` + `set_vector_mask(-1,-1)` 钉满全窗，为后续全部 Level-0 `isSetMask=false` 调用提供文档掩码值。
+
+**数据流**（单 work item = 一个 (token, branch) pair，单趟完成 载入 → gate 数学 → FMA → 写出，work item 之间以 UB ping-pong 重叠；membase/C220 形态，3510 的 VF 改写见下文专节）：
+
+1. **载入**（MTE2）：h（`hidden + rowOff`）与 key（`kv + token*(HC+1)*DIM + branch*DIM`）经 `EVENT_ID0+curr` 搬入 `hIn[curr]`/`keyIn[curr]`；value（`kv + token*(HC+1)*DIM + HC*DIM`，所有 branch 共用同一行）与 res（`resid + rowOff`，`resid = (hiddenResidual != nullptr) ? hiddenResidual : hidden`）经 `EVENT_ID5+curr` 搬入 `valIn[curr]`/`resIn[curr]`；qw/kw（per-branch 常量）每个 work item 经共享槽 `EVENT_ID4` 重新载入，`Cast` 加宽后预乘进 fp32 的 `qwF`（kw 的 fp32 副本折叠进 `calcKey`，见 `engram_gate` 内 UB 布局注释 "kwF folds into calcKey"）；
+2. **gate 数学**（V 管算向量、S 管读标量）：h/key 各自 `Cast` 加宽、`Mul` 平方，经裸指针版 `ReduceSum`（`csrc/kernels/kernel_macro.h` 的 `ReduceSum`）树归约得 hh/kk；`V_S` 事件对后裸解引用读回标量、`S_V` ack，随后 h·(qw·kw)·key 归约得 hk；rstdH/rstdK/mag/gate 走 lane-0 pin 窗口（`SetMask(1)`）的标量链（`Duplicate`/`Sqrt`/`Exp`/`Adds`），sigmoid 倒数为标量除法 `1.0f / *scalarGate`（AIV 无标量 sqrtf，`invSqrtDim = dim^-0.5` 同样经 `Sqrt` 在主循环外预计算一次）；mask 以 GM 裸指针 `mask[token]` 标量读，为 0 则 gate 置 0；
+3. **FMA + 写出**：res/value 经 reconvert 对转入 `calcH`/`calcKey`（3510 路径退役——VF 直接从 bf16 槽加宽），`Muls`(value·gate) + `Add`(res + ·) 保持独立两条指令（不收缩为单条 FMA，镜像 `vllm_ascend/ops/triton/engram_gate.py` 的 `enable_fp_fusion=False`），`Cast`（bf16 走 `CAST_RINT`）转回 bf16 写 `outIn[curr]`，`V_MTE3`/`MTE3_V` 事件对后计数 `DataCopy` 写 `out + rowOff`。
+
+**tiling/并行**：无跨核同步，各 block 完全解耦。`totalWork = numTokens * hcMult`，`for (work = block_idx; work < totalWork; work += block_num)` grid-stride 轮转（`token = work / hcMult`、`branch = work % hcMult`）；block 数由 host 取 `PickMinBlockNum(rt.aivNum, totalWork)`。DIM 整行装 UB 不切块：`repeat = DIV_ROUND_UP(dim, VECTOR_MAX_NUM_OF_FP32=64)` 个 fp32 repeat 恰好覆盖整行（`csrc/kernels/kernel_macro.h` 的 `VECTOR_MAX_NUM_OF_FP32`）。
+
+**流水线同步**：7 组事件编排（kernel 头注释 flag protocol）——V↔MTE2 的 ID0/1（h/key 载入族）与 ID5/6（val/res 载入族）按 `curr` 乒乓，V↔MTE3 的 ID2/3（out 写出族）按 `curr` 乒乓，V↔MTE2 的 ID4 为 qw/kw 共享槽（计数信号量语义）；标量读回统一走 `V_S`/`S_V` 的 `EVENT_ID0` 逐对握手——S 管裸解引用读回后必须 ack 才允许 V 复用落点词（`calcH`/`calcKey` 首字与各 `scalar*` 槽），防止 S 的待读与 V 的下一次写 race。入口先置 7 个初始 flag 把各槽 prime 成空闲，收尾按 `MTE3_V`(ID3/ID2) → `V_MTE2`(ID1/ID0/ID6/ID5/ID4) 顺序 drain 全部挂起 flag；V 管线内部的 RAW 顺序只靠 `PipeBarrier<PIPE_V>()`，不引入额外事件。
+
+**关键指令**：行搬运为计数形态 `DataCopy`（host 校验 `dim%64==0` ⇒ 每行字节恒 32B 整倍数，单 burst，非对齐 helper 分支不可达）；向量段全部为 Level-0 `isSetMask=false` 形态（`Cast`/`Mul`/`Muls`/`Add`，读入口钉住的全窗）；标量链每链头 `SetMask(1)` pin lane-0、链尾恢复全窗（`set_vector_mask(-1,-1)` / `ResetMask()`）；标量读回为 UB 裸指针解引用（绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式管道处理）。
+
+**边界处理**：`dim % 64 == 0` 与 UB 预算均由 host fail-closed 校验（`csrc/op.cpp` 的 `XliteOpEngramGate`：非 64 倍数抛错；`EngramGateUbNeed(dim, 2) + 512 > rt.hw.ubSize` 抛错，含 512B 余量），kernel 侧另有 `assert(off <= UB_SIZE)` 防溢出；前者保证 Cast 的 repeat 包络 `repeat×64 == dim` 精确、无尾 lane 语义、行拷贝恰满 burst。`hiddenResidual == nullptr`（host 默认，unrotated 路径）时 `resid` 三目别名 `hidden`、`resIn` 从 `hidden` 搬运，见上文「双基分离」。
+
+### 每个 work item 的量
 
 一个 work item = 一个 (token, branch) pair。kernel 内同时只活一个 work item。
 
@@ -100,7 +124,7 @@ hh=Σh²  kk=Σkey²  hk=Σ(h·(qw·kw)·key)  rstdH rstdK rstd dot mag gate
 
 每个标量落到独立的 32B UB word(`scalarRstdH`/`scalarRstdK`/`scalarMag`/`scalarGate`),使 V 的下一次写不会与 S 的待读 race。sigmoid 用标量除法 `1.0f / *scalarGate`(UB 裸指针标量解引用,见 `engram_gate` 内 gate 推导段),无需 ones 向量缓存。
 
-## UB 预算
+### UB 预算
 
 C220(`__DAV_C220_VEC__`,2201/A3,`__NPU_ARCH__ != 3510`)下 `UB_SIZE = 196608`(192KB,`csrc/kernels/kernel_param.h`;NpuArch 3510 侧为 253952 = 248KB 可用,256KB bank 总量预留 8KB)。取 `Dtype=bf16`(2B)、`DIM=5120`(V4.1 hidden_size):`dtypeLen = ROUND_UP(5120×2, 32) = 10240` B (10KB);`f32Len = ROUND_UP(5120×4, 32) = 20480` B (20KB);标量槽 = `ROUND_UP(4, 32) = 32` B。
 
@@ -141,7 +165,7 @@ C220(`__DAV_C220_VEC__`,2201/A3,`__NPU_ARCH__ != 3510`)下 `UB_SIZE = 196608`(19
 
 ## rotate / model-layer 集成链路
 
-本 PR 只含 standalone op(kernel + host op + 绑定 + 测试),不含 `xlite.py`/`_C.cpp`/`model.cpp` 的模型侧集成。kernel 无 `rotated` 分支:`hiddenResidual == nullptr` 时 `resid` 裸指针三目别名 `hidden`、`resIn` 从 `hidden` 搬运(见上文 UB 预算与 kernel 注释),非空时按 `hiddenResidual` 取址。模型侧如何派生 un-rotated hidden / rotated residual 并调用本 op(rotate 总开关 `value_projection_rotated`、`engramRotation` 哨兵、`XliteOpEngramGate` 在 `model.cpp` 的调用点)属模型集成范畴,待对应 PR 落地时补充链路文档。
+kernel 无 `rotated` 分支:`hiddenResidual == nullptr` 时 `resid` 裸指针三目别名 `hidden`、`resIn` 从 `hidden` 搬运(见上文 UB 预算与 kernel 注释),非空时按 `hiddenResidual` 取址。模型侧派生与调用已落地(见上文「功能概述」):engram 层内 rotated checkpoint 先以 `XliteOpMatmul` 对 residual 做块对角反旋转(`csrc/model.h` 的 `XModel::engramRotation` 成员,经 `csrc/_C.cpp` 的 `engram_rotation` 绑定传入),得到 gate-math 基 hidden 后以 `hiddenResidual` 参数调 `XliteOpEngramGate`(调用点在 `csrc/model.cpp` 的 engram 层循环),输出原位写回 residual;是否旋转由模型 config 的 `engram_rotation_config` 决定(如 `tests/models/deepseek_v4_1.py` 的 `value_projection_rotated`)。
 
 ## 测试
 
@@ -170,4 +194,41 @@ C220(`__DAV_C220_VEC__`,2201/A3,`__NPU_ARCH__ != 3510`)下 `UB_SIZE = 196608`(19
 | `set_atomic_none` + `set_mask_norm` + `set_vector_mask` | `SetAtomicNone()` + 恢复 `set_mask_norm`/`set_vector_mask` 入口两行(r11 补恢复,紧跟 `SetAtomicNone()`) | 入口两行升级为全窗 pin:向量段 `Cast`/`Mul`/`Muls`/`Add` 均以 Level-0 `isSetMask=false` 读 `fullMask` 文档值;标量链各自 pin lane-0 窗口并在链尾恢复全窗(`set_vector_mask(-1,-1)`/`ResetMask()`) |
 | `block_idx` / `block_num` | 现为裸块几何 `block_idx` / `block_num`(`GetBlockIdx()` / `GetBlockNum()` 的等值原始形态,6e342119 恢复) | (token,branch) grid-stride 轮转不变 |
 
-验证:`tests/kernels/test_engram_gate.py` 迁移前后 46 项(unrotated 30 + rotated 12 + negative 4)PASS 日志逐行一致。另做位级 A/B:同 seed 输入下基线(81de42ea CCE)与迁移后二进制在 9 个代表场景(unrotated alias/nullopt × T=1/8/41 × D=128/5120、rotated all/none/partial)输出 `torch.equal` 逐位一致,迁移后二进制两次独立构建的输出亦逐位一致。注意 A/B dump 脚本必须在 launch 前后 `torch.npu.synchronize()`(与测试文件一致):kernel 跑在 xlite `rt.stream` 上,漏掉同步会读到 torch 流上尚未落地的输入(如 mask 未清零),得到随会话时序漂移的假性"不一致",与内核无关。
+验证（迁移时点）:`tests/kernels/test_engram_gate.py` 迁移前后 46 项(unrotated 30 + rotated 12 + negative 4)PASS 日志逐行一致。另做位级 A/B:同 seed 输入下基线(81de42ea CCE)与迁移后二进制在 9 个代表场景(unrotated alias/nullopt × T=1/8/41 × D=128/5120、rotated all/none/partial)输出 `torch.equal` 逐位一致,迁移后二进制两次独立构建的输出亦逐位一致。注意 A/B dump 脚本必须在 launch 前后 `torch.npu.synchronize()`(与测试文件一致):kernel 跑在 xlite `rt.stream` 上,漏掉同步会读到 torch 流上尚未落地的输入(如 mask 未清零),得到随会话时序漂移的假性"不一致",与内核无关。
+
+## dav_c310（A5）Reg-base VF 计算路径
+
+issue #47 T4 的第三个落地内核（先例:`silu_and_mul`，范式见 `doc/developer_guide/reg_vector_compute.md`）。C220(2201) 逐字保留，全部新代码 `#if __NPU_ARCH__ == 3510` 守卫。
+
+### 站点宽度勘察（改写依据）
+
+membase 链的计算站点按宽度分两带：
+
+| 带 | 站点 | 宽度（repeat×lane） | 每工作项数据量（D=5120） |
+|---|---|---|---|
+| **宽向量带** | 8 处 bf16→f32 Cast-in、2 处 Squares、3 处链式 Mul、FMA 的 Muls+Add、1 处 f32→bf16 Cast-out | repeat×64 f32 lane（repeat=D/64=80） | 每行 10KB bf16 / 20KB f32，5 行 + 输出行 |
+| **标量槽小窗** | Sqrt（invSqrtDim 预计算 + rstdH/rstdK + mag）、sigmoid 的 Duplicate/Exp/Adds、倒数 `1.0f/x` | 1 lane（SetMask(1) pin 窗口） | 每 (t,b) 单标量 |
+
+宽向量带占比：membase 形态下每 op 一次 UB 往返（读 2 VL/写 1 VL）+ RAW 邻居间 PipeBarrier，D=5120 时 hh/kk/hk 三段共 8 次 Cast + 5 次 Mul + 2 次 ReduceSum + FMA 段 3 op，是 veccore 忙时的主体；标量槽的数据量可忽略但跨管线（V→S 读回 + S→V ack）成本固定。结论：**宽向量段占比可观 → VF 候选成立**，改写收益集中在减少 UB 往返；标量槽保持原样（理由见下）。
+
+### 改写结构（3 个 `__simd_vf__` free 模板函数 + 调用点）
+
+```text
+EngramSquaresVF   : bf16 行 → UNPACK_B16 载入 → Reg::Cast 加宽 → Reg::Mul 平方
+                    → Reg::Reduce（per-64-lane 寄存器归约）→ StoreUnAlign 每寄存器 1 个 f32 部分和
+EngramTripleDotVF : h/key 双 bf16 行 + qwF(fp32) 行 → 加宽 → h*(qw·kw) → *key → Reduce → 部分和
+EngramFmaVF       : res/val 双 bf16 行 → 加宽 → Muls(gate) + Add（独立 vmul+vadd,不收缩 FMA）
+                    → Cast<RINT> 收窄 → DIST_PACK_B32 存出
+```
+
+- **归约形态**:dav_3510 的 memory 形态 `WholeReduceSum` 内部即 `LoadAlign + Reg::ReduceSum(vcadd) + StoreUnAlign`（CANN impl 头实证），所以 VF 的 per-64-lane 寄存器归约与 membase 的 per-repeat 归约**同条 vcadd 指令、同树形**；部分和落 `calcH[0..repeat)` 后由共用 `ReduceSum(calcH, calcH, repeat)` 尾折叠（repeat==1 时无需折叠——单部分和即行和）。**坑**：混 dtype 行的 `AddrReg` 必须按各自元素类型建——`EngramTripleDotVF` 里 qwF 是 fp32,用 bf16 元素步进的 addr 会在 repeat≥2 时错位 32 个 f32 槽（D=128 时 camodel 指纹 failed=33/512、max_diff=0.015625;修后 0/512）。
+- **数值 parity**：Reg::Mul/Reg::Muls/Reg::Add/Reg::Cast 与 membase 同条 VMUL/VMULS/VADD/VCVT;Sqrt/Sigmoid/倒数沿标量槽原路径（`Reg::Sqrt` 同 hw,倒数仍是宿主标量 `1.0f/x`,无 vdiv 引入）。
+- **标量槽不改写**：每工作项 gate 数学只有 3 个标量经 V→S 读回，1-lane VF 省不掉这对 flag,收益为零、还引入 `__simd_vf__` 调用开销；lane-0 pin 窗口链保持 CCE 原形态（1-ulp 语义零变化）。
+- **事件编排变化（仅 3510 路径）**:`EngramTripleDotVF` 的载入完成后才 `SetFlag<V_MTE2>(ID0+curr)` 释放 h/key 槽（membase 在 Cast-in 对后即可释放,copy-in 重叠窗口缩小,与 silu VF 的已知代价同型）;`EngramFmaVF` 之后才释放 val/res 槽（同型）。FMA 段的 reconvert 对（res/value → calcH/calcKey）在 3510 路径退役——VF 直接从 bf16 槽加宽。`SetFlag<V_MTE3>` 仍紧跟 VF 之后（asc_vf_call 同步直调,V 管线程序序保证 VF 存先于 copy-out）。
+- **UB 布局不变**：所有槽位偏移逐字节保留（`off` 累积顺序未动），单变量 A/B 成立;布局收缩（calcH/calcKey 在 3510 下用量减半）待 A5 实测定案后另做。
+
+### 验证
+
+- 2201 零变化：迁移时点同路径 A/B 构建两轮,318/318 设备符号 .text md5 全等。
+- 910B（迁移时点）：`pytest tests/kernels/test_engram_gate.py` 31/31 全绿（C220 走原路径）。
+- 950 交叉编译 exit 0;camodel（Ascend950PR_9599,CANN sim shim）:D128 全子集 + D5120 单例通过（迁移时点）。测试的 `randn*0.1`/`@ rot` 构造链要求 shim 支持 CPU 参考张量的设备回迁,否则 CPU 张量被喂给 kernel,在 camodel 上 SIGABRT 于 task 派发——属 shim 缺口非内核缺陷（shim 用法同 `doc/developer_guide/reg_vector_compute.md`）。

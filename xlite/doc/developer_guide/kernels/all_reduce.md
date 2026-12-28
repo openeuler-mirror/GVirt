@@ -27,7 +27,7 @@ allreduce_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpAllReduceSum` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/test_all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
+测试 shape 约定(`tests/kernels/test_all_reduce.py` 中 shape 循环,关键字 `for dim1, dim2 in SHAPES`,`SHAPES = [(1, 1), (1, 37), (2, 4), (4, 16), (8, 16), (32, 32), (512, 7168)]`):`x`/`z` 均为 `[dim1, dim2]`(从 `[1,1]` 到 `[512,7168]`,含非对齐 37),`count = dim1*dim2`。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 
@@ -63,7 +63,7 @@ host 侧 dispatch FP16/BF16/INT8/INT32/FP32(`csrc/op.cpp` 的 `XliteOpAllReduceS
 
 ### 阶段 1:自身块预写 + 原子累加
 
-`Run`(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run`)先做自身块搬运:非 in-place 时(skipMyRank == false),每核取 `countCurrRank / coreNum` 的一片中经 UB ping-pong(`CopyGMtoUbuf` → `CopyUbufToGM`,非 32B 对齐尾巴走 `DataCopyPad`)从本地 input 拷到本地 output,随后 `CrossCoreSetFlag/CrossCoreWaitFlag` 确保全核完成(`AllReduce::Run` 中 `if (!skipMyRank)` 自身块预写段)。
+`Run`(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run`)先做自身块搬运:非 in-place 时(skipMyRank == false),每核取 `DIV_ROUND_UP(countCurrRank, coreNum)` 的一片中经 UB ping-pong(`CopyGMtoUbuf` → `CopyUbufToGM`,非 32B 对齐尾巴走 `DataCopyPad`)从本地 input 拷到本地 output,随后 `CrossCoreSetFlag/CrossCoreWaitFlag` 确保全核完成(`AllReduce::Run` 中 `if (!skipMyRank)` 自身块预写段)。
 
 接着 `SetAtomicAdd<Dtype>()` 开启 GM 原子加(`csrc/kernels/all_reduce.cpp` 的 `AllReduce::Run` 中 `SetAtomicAdd<Dtype>()` 段),遍历对端 rank:每核映射到某个 `(processRankIdx, taskIdx)` 组合——rankSize > coreNum 时一核串多个 rank 段,否则 `corePerRank` 个核分摊一个 rank 段(`AllReduce::Run` 中 `rankPerCore` / `corePerRank` 分工段)。从对端 `inputBuf[processRankIdx]` 的第 `myRankId*countPerRank + taskOffset` 起、按 `copyCount` 一块读入 UB,再原子加写到本地 output 同位置(`AllReduce::Run` 中对端 rank 原子加搬运循环)。由于各核只写自己 output 的第 r 块、且是原子加,无需额外锁;ping-pong 双缓冲用 `SetFlag/WaitFlag<MTE2_MTE3/MTE3_MTE2>(EVENT_ID0+i)` 流水(`AllReduce::Run` 中同一搬运循环的 ping-pong flag,关键字 `MTE2_MTE3`(EVENT_ID0 + curr)`)。
 

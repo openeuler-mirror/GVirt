@@ -27,7 +27,7 @@ allgather_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768),host 侧按 `MAX_TOTAL_COPY_SIZE / corePerRank` 向下调整(`csrc/op.cpp` 的 `XliteOpAllGather` 中 `copySize` 调整段) |
 | fetchOffset | 标量 | - | bool | 为 true 时 kernel 先把自己的 input/output 相对 `ipcXTensorMems` 的偏移发布到 IPC 内存再互相同步;host 侧在 DP 域或上层显式要求时置 true(`csrc/op.cpp` 的 `XliteOpAllGather` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试中的 shape 约定(`tests/kernels/test_all_gather.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):输入 `[dim1, dim2]`(如 `[1,1]`、`[1,37]`、`[512,7168]`,含非 32B 对齐的 37),输出 `[dim1*world_size, dim2]`,`count = dim1*dim2`,按行展开后逐 rank 拼接。
+测试中的 shape 约定(`tests/kernels/test_all_gather.py` 中 shape 循环,关键字 `for dim1, dim2 in SHAPES`,`SHAPES = [(1, 1), (1, 37), (2, 4), (4, 16), (8, 16), (32, 32), (512, 7168)]`):输入 `[dim1, dim2]`(如 `[1,1]`、`[1,37]`、`[512,7168]`,含非 32B 对齐的 37),输出 `[dim1*world_size, dim2]`,`count = dim1*dim2`,按行展开后逐 rank 拼接。
 
 ## 支持的数据类型
 
@@ -51,7 +51,7 @@ host 侧实际 dispatch 的是 FP16/BF16/INT8/BIT1(复用 int8 变体)/INT32/FP3
 通信建立在 host 侧 `XcclComm::Init`(`csrc/ccl.cpp` 的 `XcclComm::Init`)准备好的两组 IPC 内存上:
 
 1. **ipcXTensorMems**:每个 rank 通过 TCP socket(`XSock::AllGather`)交换大块共享内存(权重/激活池)的 `aclrtIpcMemGetExportKey` 导出 key,再用 `aclrtIpcMemImportByKey`(开启 `ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS`)互相导入,得到跨 rank 可直接寻址的基地址数组(`csrc/ccl.cpp` 的 `XcclComm::Init` 中 `aclrtIpcMemImportByKey` 段)。通信的张量落在这块内存里,各 rank 只需交换"张量相对基址的偏移"即可互访。
-2. **ipcMems**:每 rank 另外分配 2MB(`XLITE_CCL_IPC_MEM_SIZE`,定义于 `csrc/ccl.cpp` 顶部 `#define XLITE_CCL_IPC_MEM_SIZE`)的小块 IPC 内存。布局约定:`[0,16)` 字节为 `XcclIpcMemData{inputOffset, outputOffset}`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`),`XLITE_IPC_MEM_FLAG_OFFSET`(4096)处开始是同步 flag 数组。per-rank IPC flag 槽的统一语义(flag 0 = kernel 已启动/偏移已发布;flag 1 = 本 rank 数据拉取完成,all_gather 在 kernel 退出前置位,兼作退出 barrier;flag 2 = 尾部 consumers-done barrier,all_gather/all_reduce/reduce_scatter 三算子中仅后两者使用)集中注释于 `csrc/kernels/kernel_param.h` 的 per-rank IPC flag 段。
+2. **ipcMems**:每 rank 另外分配一块同步小内存(`XLITE_CCL_IPC_MEM_SIZE` = 2465792 B ≈ 2.4MB,定义于 `csrc/ccl.cpp` 顶部)。布局约定:`[0,16)` 字节为 `XcclIpcMemData{inputOffset, outputOffset}`(`csrc/kernels/kernel_param.h` 的 `struct XcclIpcMemData`),`XLITE_IPC_MEM_FLAG_OFFSET`(4096)处开始是同步 flag 数组。per-rank IPC flag 槽的统一语义(flag 0 = kernel 已启动/偏移已发布;flag 1 = 本 rank 数据拉取完成,all_gather 在 kernel 退出前置位,兼作退出 barrier;flag 2 = 尾部 consumers-done barrier,all_gather/all_reduce/reduce_scatter 三算子中仅后两者使用)集中注释于 `csrc/kernels/kernel_param.h` 的 per-rank IPC flag 段。
 3. 两组基址被打包成 `struct XcclParam` 拷贝到设备,通信 kernel 通过 `param` 入参读到(`csrc/kernels/all_gather.cpp` 的 `AllGather::Init` 中读 `XcclParam` 段)。
 
 ### offset 发布与 rank 间同步
@@ -69,7 +69,7 @@ host 侧实际 dispatch 的是 FP16/BF16/INT8/BIT1(复用 int8 变体)/INT32/FP3
 - **rankSize > coreNum**:每个核串行处理多个 rank 段(`rankPerCore = DIV_ROUND_UP(rankSize, coreNum)`);
 - **rankSize <= coreNum**:每个 rank 段由 `corePerRank = coreNum / rankSize` 个核分摊,核 `coreIdx` 负责 `taskIdx = coreIdx % corePerRank` 号子任务,处理该段中 `[taskOffset, taskOffset+countPerTask)` 的元素(`csrc/kernels/all_gather.cpp` 的 `AllGather::Run` 中 `corePerRank` 分工段)。
 
-host 侧对应地把 launch 核数限制为 `max(rank, rank*2)`,并 `ROUND_DOWN(coreNum, rank)` 保证整除(`csrc/op.cpp` 的 `XliteOpAllGather` 中核数选择段);每 rank 数据量超过 `DOUBLE_AIVNUM_SIZE_BOUND`(327680 字节)时允许翻倍核数。
+host 侧对应地把 launch 核数钳到上限 `rank`(每 rank 数据量 ≥ `DOUBLE_AIVNUM_SIZE_BOUND`(327680 字节)时放宽到 `2*rank`),并 `ROUND_DOWN(coreNum, rank)` 保证整除(`csrc/op.cpp` 的 `XliteOpAllGather` 中核数选择段)。
 
 段内数据按 `copyCount = ROUND_DOWN(copySize, 32) / sizeof(Dtype)` 个元素一块,经 UB 中转:`CopyGMtoUbuf` → `CopyUbufToGM`。非 32B 对齐的尾巴(如测试中 dim2=37 的行)走 `DataCopyPad` 分支(`csrc/kernels/all_gather.cpp` 的 `AllGather::CopyGMtoUbuf` / `AllGather::CopyUbufToGM`)。UB 使用 `PINGPONG_BUF_NUM`(2)个 `COPY_SIZE`(32KB)缓冲做双缓冲,搬运与写出通过 `SetFlag/WaitFlag<HardEvent::MTE2_MTE3 / MTE3_MTE2>(EVENT_ID0+i)` 交替流水(`csrc/kernels/all_gather.cpp` 的 `AllGather::Run` 中 ping-pong 双缓冲段)。
 

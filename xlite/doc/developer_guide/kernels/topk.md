@@ -23,7 +23,7 @@ topk_<dtype>(GM_ADDR scores, GM_ADDR indices, GM_ADDR outIndices, GM_ADDR queryL
 |---|---|---|---|---|
 | scores | 输入 | `[numBatches, maxSeqLen]`(每 batch 一行,padded) | bf16 / fp32 | 得分矩阵;行内前 `queryLens[i]+cachedLens[i]` 个有效,其余为 padding(测试用 0 填充,`tests/kernels/test_topk.py` 的 `build_xlite_input`) |
 | indices | 输入 | `[maxSeqLen]` | int32 | `arange(maxSeqLen)` 恒等索引表 |
-| outIndices | 输出 | `[numBatches, topK]`(扁平 `sum*topK`?) | int32 | 注意:kernel 按 `mIdx`(全局 query 计数)× topK 写出,host 侧分配 `sum(query_lens) × K`(`tests/kernels/test_topk.py` 的 `check_topk` 中 `torch.empty(sum(query_lens), K, ...)`) |
+| outIndices | 输出 | `[sum(query_lens), topK]` | int32 | 每 query token 一行,由全局计数 `mIdx × topK` 写出(host/测试按 `sum(query_lens) × K` 分配,见 `xlite/_C.pyi` 的 `topk` docstring 与 `tests/kernels/test_topk.py` 的 `check_topk` 中 `torch.empty(sum(query_lens), K, ...)`;仅当每 batch query 长度均为 1 时才等于 `[numBatches, topK]`) |
 | queryLens | 输入 | `[numBatches]` | int32 | 各 batch query 长度(行数) |
 | cachedLens | 输入 | `[numBatches]` | int32 | 各 batch 已缓存长度;有效序列长 = queryLen + cachedLen |
 | maxSeqLen / numBatches / topK | — | 标量 | uint32 | maxSeqLen 来自 scores 第二维;topK 固定 2048 |
@@ -49,7 +49,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 1. **`initTopk()`**(`XliteTopK::initTopk`):把当前全局候选缓冲 `topkBufF32[0]` 初始化为 topK 个 `(-inf, 0)`(值+索引)对 —— 用偶/奇 lane 掩码的两次 `Duplicate`(Level-0 `mask[]` 形态,`mask[0]`/`mask[1]` 为低/高 64 位掩码,内部落同一条 `vector_dup`)分别填充 2048 个 float 的 `-inf` 与 0;
 2. **chunk 循环**:`for (processed = 0; processed < len;)` 每次取 `length = min(len - processed, CHUNK_SIZE=2048)`(`XliteTopK::Run` 内 chunk 循环,常量定义 `csrc/kernels/topk.h` 的 `CHUNK_SIZE`);
-   - `CopyInIndices/CopyInScores`:该 chunk 的索引与得分 GM→UB(`DataCopyPad` + `DataCopyExtParams` 按 sizeof(dtype) 编译期落 b16/b32 align 原语,乒乓交替);
+   - `CopyInIndices/CopyInScores`:该 chunk 的索引与得分 GM→UB(`DataCopyPad` + `DataCopyExtParams` 按 sizeof(dtype) 编译期落 b16/b32 align 原语,写入固定的 `indicesInUb`/`scoresDtypeUb` 槽,逐 chunk 复用);
    - `PadInputs`(`XliteTopK::PadInputs`):不足 2048 时尾块填 `-inf`(float)或 `-3.4e38`(bf16,避免 bf16 的 inf 表示问题)—— 尾段用 Level-0 `mask[]` 形态的 `Duplicate`(基址对齐 vbatch 边界,掩码精确 gate 尾 lanes)后 `set_vector_mask(-1,-1)` 恢复全窗,整段用 Level-0 `isSetMask=false` 全窗 `Duplicate` 按 repeat 计数填充(读恢复后的全窗 mask,不再逐调用发 count 掩码);
    - `ConvertInput`(共享 helper,`csrc/kernels/kernel_macro.h`):bf16 时升精度 `Cast`(`CAST_NONE`)统一转 fp32(全掩码 repeat 包络 == 原 count 包络,len 恒为 CHUNK_SIZE,fp32 路径为 no-op);
    - `Sort(CHUNK_SIZE, current)`(`XliteTopK::Sort`):
@@ -82,7 +82,7 @@ dtype 分派见 `csrc/op.cpp` 的 `XliteOpTopK`(dtype 分派分支,要求 indice
 
 **迁移陷阱(设备实证)**:PadInputs 的尾部填充不能折叠成 `Duplicate(buf[len], …)` 的元素粒度基址形式——非 32B 对齐基址直接 507035(len=1 的 bf16 用例复现);掩码写法必须把基址对齐在 vbatch(64/128 元素,256B)边界,越界尾 lanes 用 `mask[]` gate,即保持原两条指令的结构(尾段 Level-0 位掩码 + 整段 Level-0 全窗,后者基址 256B 对齐故 count 包络可折为全窗形态)。
 
-当 `len < topK` 时,参考实现用最后一个索引补齐(`tests/kernels/test_topk.py` 的 `generate_sequences` padding 分支),kernel 输出中 padding 部分为候选集残余(值 `-inf`,索引 0)。
+当 `len < topK` 时,参考实现用索引 0 补齐(`tests/kernels/test_topk.py` 的 `generate_sequences` padding 分支,`torch.zeros(K - n_tokens)` 填充),kernel 输出中 padding 部分为候选集残余(值 `-inf`,索引 0),两侧一致。
 
 ### UB 内存布局
 

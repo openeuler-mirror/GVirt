@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import mla_cache_c8, mla_prepare, rmsnorm_with_bias
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("mla_cache_c8_", "mla_prepare_", "norm_")
@@ -251,14 +252,13 @@ def test_prepare_rope144(runtime):
 # ---- UB capacity envelope (issue #46) ----
 # The kernels' ping-pong UB layout asserts (mla_prepare_c8.h / mla_cache_c8.h) are
 # no-ops in NDEBUG builds, so supported shapes are pinned in kernel_param.h —
-# MLA_PREPARE_C8_MAX_LATENT_DIM 6784 / MLA_CACHE_C8_MAX_LATENT_DIM 10624 /
-# MLA_C8_MAX_ROPE_DIM 256 — with static_asserts verifying each corner (prepare
-# 190208B of 192512B; cache 195584B of 196608B); the host guards (csrc/op.cpp)
-# enforce them as per-dimension bounds.
-CACHE_C8_MAX_LATENT_DIM = 10624
-CACHE_C8_OVER_LATENT_DIM = 10752
-PREPARE_C8_MAX_LATENT_DIM = 6784
-PREPARE_C8_OVER_LATENT_DIM = 6912
+# MLA_PREPARE_C8_MAX_LATENT_DIM / MLA_CACHE_C8_MAX_LATENT_DIM / MLA_C8_MAX_ROPE_DIM 256
+# — latent maxima re-derive per arch against the UB (issue #47): 6784/10624 C220, 8960/13824 C310.
+_C8_3510 = (npu_soc_name() or "").startswith("Ascend950")
+CACHE_C8_MAX_LATENT_DIM = 13824 if _C8_3510 else 10624
+CACHE_C8_OVER_LATENT_DIM = CACHE_C8_MAX_LATENT_DIM + 128
+PREPARE_C8_MAX_LATENT_DIM = 8960 if _C8_3510 else 6784
+PREPARE_C8_OVER_LATENT_DIM = PREPARE_C8_MAX_LATENT_DIM + 128
 MLA_C8_MAX_ROPE_DIM = 256
 
 
@@ -273,9 +273,8 @@ def test_write_rejects_unpacked_width(runtime):
 
 
 def test_write_ub_boundary(runtime):
-    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at
-    # 195584B of the 196608B UB. The kernel runs and the output must still
-    # match the reference.
+    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at the arch
+    # UB budget; the kernel runs and the output must still match the reference.
     latent = torch.randn(3, CACHE_C8_MAX_LATENT_DIM, dtype=torch.bfloat16)
     pe = torch.randn(3, MLA_C8_MAX_ROPE_DIM, dtype=torch.bfloat16)
     check_write(runtime, latent, pe, "ub-boundary")
@@ -284,10 +283,10 @@ def test_write_ub_boundary(runtime):
 @pytest.mark.parametrize(
     "latent_dim,rope_dim",
     [(CACHE_C8_OVER_LATENT_DIM, 64), (128, 65536)],
-    ids=["latent10752", "rope65536"],
+    ids=["latent-over", "rope65536"],
 )
 def test_write_ub_rejected(runtime, latent_dim, rope_dim):
-    # 10752 exceeds MLA_CACHE_C8_MAX_LATENT_DIM 10624; 65536 exceeds MLA_C8_MAX_ROPE_DIM.
+    # One 128-multiple past MLA_CACHE_C8_MAX_LATENT_DIM; 65536 exceeds MLA_C8_MAX_ROPE_DIM.
     # Rejected at the host before any launch; the tensors below satisfy every shape/dtype
     # check so only the capacity guard fires.
     latent = torch.randn(1, latent_dim, dtype=torch.bfloat16)
@@ -300,21 +299,19 @@ def test_write_ub_rejected(runtime, latent_dim, rope_dim):
 
 
 def test_prepare_ub_boundary(runtime):
-    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at 190208B of
-    # the 192512B budget. The manual reference avoids the non-C8 mla_prepare kernel,
-    # whose whole-row norm staging at this width is a separate, un-guarded budget.
+    # Envelope corner (latentDim, ropeDim): the ping-pong layout lands at the arch guarded
+    # budget; the manual reference avoids the non-C8 mla_prepare kernel (un-guarded budget).
     check_prepare(runtime, 17, latent_dim=PREPARE_C8_MAX_LATENT_DIM, rope_dim=MLA_C8_MAX_ROPE_DIM)
 
 
 @pytest.mark.parametrize(
     "latent_dim,rope_dim",
     [(PREPARE_C8_OVER_LATENT_DIM, 64), (512, 16384)],
-    ids=["latent6912", "rope16384"],
+    ids=["latent-over", "rope16384"],
 )
 def test_prepare_ub_rejected(runtime, latent_dim, rope_dim):
-    # 6912 exceeds MLA_PREPARE_C8_MAX_LATENT_DIM 6784; 16384 exceeds
-    # MLA_C8_MAX_ROPE_DIM — even a production latentDim is rejected with an
-    # oversized rope. Rejected at the host before any launch.
+    # One 128-multiple past MLA_PREPARE_C8_MAX_LATENT_DIM; 16384 exceeds MLA_C8_MAX_ROPE_DIM
+    # — even a production latentDim is rejected (host, before any launch).
     count, q_rank, block_size = 1, 2048, 128
     x = torch.randn(count, q_rank + latent_dim + rope_dim, dtype=torch.bfloat16)
     qw = torch.randn(q_rank, dtype=torch.bfloat16)

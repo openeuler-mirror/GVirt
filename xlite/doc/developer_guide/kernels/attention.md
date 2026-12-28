@@ -74,7 +74,7 @@ host 侧要求 qkv/qk/kCache/vCache/output 五者 dtype 一致(`csrc/op.cpp` 的
 
 ### CCE→AscendC 迁移面与保留面
 
-本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/test_attention.py` 170 参数化场景(10 模型 × 17 工作负载)零误差、`tests/kernels/test_attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
+本 wrapper 已完成**路线 A**收尾迁移(`csrc/kernels/attention.h`):迁移前协作者均已是 AscendC——AIC 侧 `AicHelper`(`csrc/kernels/attention_aic_helper.h`,与 flash_attention 共用)与 AIV 侧 `RunAivSoftmax`(`csrc/kernels/softmax_attn_aiv.h`,R12)——本文件自身仅剩少量 CCE 残留,本轮补齐;函数骨架、调用关系、入口签名与迁移前一致(四个 device flavor 的 `.text` 字节级与迁移前完全一致;`tests/kernels/test_attention.py` 340 参数化场景(flash 两模式 × 10 模型 × 17 工作负载)零误差、`tests/kernels/test_attention_native_tail.py` 12 场景逐场景 max_abs_error 与基线 md5 级一致,两轮对拍相同):
 
 | 原 CCE 调用 | AscendC 替换 | 备注 |
 |---|---|---|
@@ -115,14 +115,14 @@ AIV 等 QK 完成后调用 `RunAivSoftmax`(`csrc/kernels/attention.h` 的 `RunAi
 
 ### AIC/AIV 跨核同步
 
-AIC 在 QK 写完后 `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_cross_core_sync(PIPE_FIX, config)`,inner-group 模式 2)通知 AIV;AIV softmax 完成后 `CrossCoreSetFlag<2, PIPE_MTE3>(1)` 通知 AIC,AIC 用 `CrossCoreWaitFlag(1)`(原 `wait_flag_dev(1)`)等 softmax 完成才启动对应 SV(`csrc/kernels/attention.h` 的 `RunAic`,关键字 `CrossCoreSetFlag`)。任务队列上相邻任务错峰:AIC 发起第 i+1 个任务的 QK 后,才回头做第 i 个任务的 SV,使 Cube 与 Vector 始终有活干;最后一个任务的 SV 在循环尾部补做(`csrc/kernels/attention.h` 的 `RunAic`,关键字 `do last softmax * V`)。
+AIC 在 QK 写完后 `CrossCoreSetFlag<2, PIPE_FIX>(0)`(R15-2 换出,原 `ffts_cross_core_sync(PIPE_FIX, config)`,inner-group 模式 2)通知 AIV;AIV softmax 完成后 `CrossCoreSetFlag<2, PIPE_MTE3>(1)` 通知 AIC,AIC 用 `CrossCoreWaitFlag(1)`(原 `wait_flag_dev(1)`)等 softmax 完成才启动对应 SV(`csrc/kernels/attention.h` 的 `RunAic`,关键字 `CrossCoreSetFlag`)。任务队列上相邻任务错峰:AIC 发起第 i+1 个任务的 QK 后,才回头做第 i 个任务的 SV,使 Cube 与 Vector 始终有活干;最后一个任务的 SV 在循环尾部补做(`csrc/kernels/attention.h` 的 `RunAic`,关键字 `SV of the final tile`)。
 
 ### 关键代码位置
 
 - 主类与任务调度:`csrc/kernels/attention.h` 的 `Attention::RunAic` / `Attention::RunAiv`
 - QK/SV GEMM 与 L1/L0 布局:`csrc/kernels/attention_aic_helper.h` 的 `AicHelper::Init` / `AicHelper::RunAicQK` / `AicHelper::RunAicSV`
 - softmax:`csrc/kernels/softmax_attn_aiv.h` 的 `RunAivSoftmaxLong`
-- M0 分档:`csrc/kernels/kernel_macro.h` 的 `GetOptimalM0`;常量 `XLITE_MAX_M0=128`、`MAX_SOFTMAX_PINGPONG_LEN=10496`(`csrc/kernels/kernel_param.h`)
+- M0 分档:`csrc/kernels/kernel_macro.h` 的 `GetOptimalM0`;常量 `XLITE_MAX_M0=128`、`MAX_SOFTMAX_PINGPONG_LEN`(10496 @C220 / 14592 @C310,`csrc/kernels/kernel_param.h`)
 - host launch:`csrc/op.cpp` 的 `XliteOpAttention`、路由 `csrc/model.cpp` 的 `ForwardAttnMHA`
 
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)

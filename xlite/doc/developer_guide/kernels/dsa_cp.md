@@ -58,7 +58,7 @@ host 校验(`csrc/op.cpp` 的 `XliteOpDsaCpWriteKVCacheBySlot`):input 与 cache 
 
 标量参数由张量 shape 推导(`csrc/_C.cpp` 的 `DsaCpGatherMLA`):`nHeads = q_absorb.shape[1]`、`ropeHeadDim = qr.shape[2]`、`kvLoraRank = q_absorb.shape[2]`、`blockSize = k_cache.shape[1]`、`batch = query_lens.numel`、`topK = topk_indices.shape[1]`。
 
-host 约束(`csrc/op.cpp` 的 `XliteOpDsaCpGatherMLA`):全 BF16 张量、INT32 元数据;`0 < topK <= MAX_TOPK_NUM=2048` 且 **topK 为 128 的倍数**;`blockSize` 为 `GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32` 的倍数;`nHeads <= XLITE_MAX_M0=128`(MLA tile 须容纳一个 query token 的全部 heads);`block_tables` 至少 batch 行。
+host 约束(`csrc/op.cpp` 的 `XliteOpDsaCpGatherMLA`):全 BF16 张量、INT32 元数据;`0 < topK <= MAX_TOPK_NUM=2048` 且 **topK 为 128 的倍数**;`blockSize` 为 `GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32` 的倍数;`nHeads <= XLITE_MAX_M0=128`(MLA tile 须容纳一个 query token 的全部 heads);`block_tables` 至少 batch 行;更宽通道(`kvLoraRank`/`ropeHeadDim` 的较大者)`<= MAX_GATHER_PER_QUERY_RANK=1020`(kernel 的尾块清零 `Duplicate` 为 uint8 repeat 受限,host 前置拒绝)。
 
 ## 支持的数据类型
 
@@ -110,8 +110,8 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `buffer` | `tokenBytes`(单行字节,latent K 行 = 512×2B) | uint8 | 1(事件0 单事件握手) | `MIN(UB_SIZE, 剩余行字节)` | 1024 |
-| **合计** | | | | | **1024** |
+| `buffer` | 整段 UB 一次性声明(`LocalTensor<uint8_t>(TPosition::VECCALC, 0, UB_SIZE)`);每行段实际只触碰 `MIN(UB_SIZE, 剩余行字节)`,典型 latent K 行 = 512×2B = 1024B | uint8 | 1(事件0 单事件握手) | `UB_SIZE` | 196608 |
+| **合计** | | | | | **196608** |
 
 **UB——`dsa_cp_reorder_wo`(GM→UB→GM 双半乒乓中转)**
 
@@ -119,8 +119,8 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 
 | 变量 | shape(每份) | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
-| `buffer[2]` | `MIN(bufBytes, blockBytes)` 的分段(示例代入:W^O 每 rank K 分片 1024 行、hiddenSize=7168 → rowBlocks=64 → blockBytes=32768,单段即足) | uint8 | 2(事件0/1) | `MIN(bufBytes, 剩余段字节)` | 65536(两半交替各 32768) |
-| **合计** | | | | | **65536** |
+| `buffer[2]` | 两半各 `bufBytes = ROUND_DOWN(UB_SIZE/2, BLOCK_SIZE)` = 96KB;单段实际触碰 `MIN(bufBytes, 剩余段字节)`(示例代入:W^O 每 rank K 分片 1024 行、hiddenSize=7168 → rowBlocks=64 → blockBytes=32768,单段即足) | uint8 | 2(事件0/1) | `bufBytes` | 196608(两半 96KB) |
+| **合计** | | | | | **196608** |
 
 **UB——`gather_sparse_kv_cache_per_query`(双份 chunk 乒乓 + 查询窗口)**
 
@@ -139,8 +139,8 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 | kernel | 硬件容量 | 典型占用 | 占比 |
 |---|---|---|---|
 | `gather_sparse_kv_cache_per_query` UB | 192 KB | 196608 B(查询窗口吃满剩余 UB) | 100% |
-| `dsa_cp_write_kv_cache_by_slot` UB | 192 KB | 1024 B(latent K 行) | 0.5% |
-| `dsa_cp_reorder_wo` UB | 192 KB | MIN(196608, 2*blockBytes) B | ≤100% |
+| `dsa_cp_write_kv_cache_by_slot` UB | 192 KB | 196608 B(整段 UB 单缓冲声明) | 100% |
+| `dsa_cp_reorder_wo` UB | 192 KB | 196608 B(两半 96KB 乒乓) | 100% |
 | `dsa_cp_metadata` / `dsa_cp_gather_metadata` | — | 0(纯标量,无片上缓冲) | — |
 
 要点:
@@ -148,7 +148,7 @@ host 侧按组流水,workspace 一次性按容量分配、逐组 `View` 复用:
 - **查询窗口设计把 UB 恰好吃满**:`gather_sparse_kv_cache_per_query` 把双份 chunk 缓冲之外的剩余 UB 全部用作 `groupCachedLens` 查询窗口(典型 30656 个 int32),窗口越大、跨查询重载越少;窗口非空的下限由 kernel 断言 `off + BLOCK_SIZE <= UB_SIZE` 保证(至少 8 个 int32),host 侧还按任务数收缩 launch grid(`PickMinBlockNum`,任务 = groupLen×topkChunks);
 - **host 校验与 kernel 断言的容量来源**:host(`csrc/op.cpp` 的 `XliteOpDsaCpGatherMLA`)校验 `0 < topK <= MAX_TOPK_NUM=2048` 且 128 倍数、`blockSize` 为 `GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP=32` 的倍数、`nHeads <= XLITE_MAX_M0=128`(MLA tile 须容纳单 token 全部头);kernel(`csrc/kernels/gather_sparse_kv_cache_per_query.h`)断言 `topK > 0`、`blockSize % CNT_ONE_LOOP == 0`、`kvLoraRank >= ropeHeadDim` 且 `perKBytes/perPeBytes % BLOCK_SIZE == 0`——保证 chunk 缓冲的 `ROUND_UP` 垫片恰为零、无对齐损耗;
 - **两个 metadata kernel 无片上缓冲的原因**:元数据只做标量 GM 读写且可能刚被上一层 DMA 更新,读前写后均以 `DataCacheCleanAndInvalid` 维护标量一致性,launch grid=1 单核串行,不排布任何 UB/L1/L0;
-- 两个纯搬运 kernel 中,`dsa_cp_write_kv_cache_by_slot` 仍为 UB 单缓冲:按 `UB_SIZE` 分段,行字节超过 192KB 的通道自动多段循环,同核多通道串行复用同一缓冲,MTE2 搬入与 MTE3 写出以单 `EVENT_ID0` 轮转握手;`dsa_cp_reorder_wo` 则如上表所述按 96KB 半区乒乓,双事件握手、写回跨任务边界延迟。
+- 两个纯搬运 kernel 都把整个 UB 划归自身声明(`dsa_cp_write_kv_cache_by_slot` 为单缓冲 `LocalTensor(VECCALC, 0, UB_SIZE)`、`dsa_cp_reorder_wo` 两半各 `bufBytes`),实际触碰量由行/段字节数决定:`dsa_cp_write_kv_cache_by_slot` 按 `UB_SIZE` 分段,行字节超过 192KB 的通道自动多段循环,同核多通道串行复用同一缓冲,MTE2 搬入与 MTE3 写出以单 `EVENT_ID0` 轮转握手;`dsa_cp_reorder_wo` 则按 96KB 半区乒乓,双事件握手、写回跨任务边界延迟。
 
 ## 边界处理
 

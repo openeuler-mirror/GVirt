@@ -45,7 +45,7 @@ host 侧 SFA-C8 校验（`csrc/op.cpp` 的 `XliteOpMlaPrepare`，关键字 `unsu
 
 ## 实现原理
 
-Q 阶段直接调用 `norm<Dtype>`（与浮点路径共用，norm_dim=qLoraRank、inStep=totalDim）；其 `nextCoreOffset` 回填 `coreOffset`，后续任务分配自 `first = (block_idx + block_num - coreOffset) % block_num` 起按 grid-stride 错开（核偏移接力，见 [mla_prepare](mla_prepare.md)）。
+Q 阶段直接调用 `norm<Dtype>`（与浮点路径共用，norm_dim=qLoraRank、in_step=totalDim）；其 `nextCoreOffset` 回填 `coreOffset`，后续任务分配自 `first = (block_idx + block_num - coreOffset) % block_num` 起按 grid-stride 错开（核偏移接力，见 [mla_prepare](mla_prepare.md)）。
 
 KV/RoPE/量化主体为双缓冲流水：每核循环 `row = first + task * block_num`，计算当前 token 时预取下一 token 的输入行与 freqs 行（事件 `EVENT_ID2 + next`），MTE3 写回完成后才允许 MTE2 复用对应缓冲（事件 `EVENT_ID4 + curr`，入口先对各缓冲预置 MTE3 完成旗标）。单 token 计算流程：
 
@@ -94,14 +94,14 @@ Q 阶段复用 `norm` 布局（见 [mla_prepare](mla_prepare.md) 的阶段 1 表
 | `set_mask_count` + `set_vector_mask(0, ropeDim/2)` 包裹的 repeat-1 `vmul`/`vsub`/`vadd` | `ropeDim/2 ≤ 64`（单个低位寄存器可表达）时 `SetMask(ropeDim/2)` 钉位窗 + Level-0 `isSetMask=false` 的 `Mul`/`Sub`/`Add`（仅 [0, ropeDim/2) lane 参与）；更宽窗口位掩码无法表达，保留 Level-2 count 形态 |
 | `vmul`/`vdiv`/`vadds`/`vsqrt`/`vconv_f322f16o`/`vconv_f162s8r` | `Mul`/`Div`/`Adds`/`Sqrt`/`Cast(ODD)`/`Cast(RINT)` 改 Level-0 `isSetMask=false`（读入口钉住的全位掩码），repeat 包络不变（f162s8 用 `groupSize`，包络=精确） |
 | 输入搬运和整行写回 | 对齐的输入使用 `DataCopy`，打包缓存由 `CopyUbufToGmAligned` 按行宽选择 `DataCopy` 或 `DataCopyPad` |
-| GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | 保持 `__gm__` 裸指针成员 + 下标直读 `slotsGm[i]` / `positionGm[i]`（免 `GetValue` 的隐式 pipe 处理；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
-| UB 裸指针与 AscendC 视图双绑定 | 乒乓段 `inputs`/`normalized`/`packed`/`pe`/`scale`/`trig` 及 `rope[8]`、`x`、`tmp` 全部为 `__ubuf__` 裸指针成员（供 dav_c220 GatherMask 的 `UbView` 同址绑定、dav_c310 DINTLV 解交织的裸指针实参与 norm.h 裸指针 helper），使用点经 `UbView` 钉常量 position 视图（27c112ff auto-sync 修复；KmUbView 已更名 UbView）；`weightUb`/`biasUb`/`amaxUb`/`factorUb`/`halfUb` 仍为 `LocalTensor` 三参构造；GatherMask 的 4 个目的视图与 `x` 源视图在任务循环外一次构造（UbView 不进热循环）；打包行内部 `pe`（+latentDim）与 `scale`（+scaleOffset）按槽位偏移绑定 |
+| GM 标量读 `((__gm__ int32_t *)slots)[i]` / `((__gm__ int64_t *)position)[i]` | 保持 `__gm__` 裸指针 + 下标直读 `slotsGm[first]` / `positionGm[nextRow]` 等（免 `GetValue` 的隐式 pipe 处理；空指针 GM 仅绑定不解引用，读取受 `if` 守卫） |
+| UB 裸指针与 AscendC 视图双绑定 | 乒乓段 `inputs`/`normalized`/`packed`/`pe`/`scale`/`trig` 及 `rope[8]`、`x`、`tmp` 全部为函数局部的 `__ubuf__` 裸指针（供 dav_c220 GatherMask 的 `UbView` 同址绑定、dav_c310 squeeze 解交织的裸指针实参与 norm.h 裸指针 helper），使用点经 `UbView` 钉常量 position 视图（27c112ff auto-sync 修复；KmUbView 已更名 UbView）；`weightUb`/`biasUb`/`amaxUb`/`factorUb`/`halfUb` 仍为 `LocalTensor` 三参构造；GatherMask 的 4 个目的视图与 `x` 源视图在任务循环外一次构造（UbView 不进热循环）；打包行内部 `pe`（+latentDim）与 `scale`（+scaleOffset）按槽位偏移绑定 |
 | `GetBlockIdx()` / `GetBlockNum()` | CANN 内建 `block_idx` / `block_num`（int64_t，语义不变） |
 | `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::...>`（MTE2_V/V_MTE2/MTE3_MTE2/V_MTE3/V_S，设置侧-等待侧与 CCE 参数序一致）/ `PipeBarrier<PIPE_V>()`，编排逐条平移 |
 
 计数语义：全位掩码 repeat 包络保持原值（KV 侧包络=精确，RoPE 升精度侧包络可能大于 ropeDim——与迁移前的 repeat 取整行为一致，超出部分被后续 lane 窗口截断，不产生可见差异）；窗口类调用（标量链、RoPE 乘加、PE 落 BF16）在位掩码可表达时改为 pin 一次窗口的 Level-0 `isSetMask=false` 形态，其余保留 Level-2 count 形态；写回路径恒为字节精确。迁移前后 GM 字节逐位一致。
 
-验证：`tests/kernels/test_mla_cache_c8.py` 的 `check_prepare` 10 个场景（tokens∈{1,17,129}×dims{512/64、128/32、256/64、384/64、512/128、128/144}、eps/bias 变体 + UB 包络角落 `(6784, 256)` 契约用例；rope_dim=64 时以非 C8 `mla_prepare` 作参考（1 次浮点调用）、其余 dims 用 rmsnorm_with_bias + 手工 RoPE 作参考（2 次 `rmsnorm_with_bias`），每场景 2 次 C8 launch（q/k 对照与清零 cache 复写各一次，两次均传 int8 的 `cache[0]` 走 C8 分支），q/k norm 输出逐位对照）+ `tests/kernels/test_mla_prepare.py` 6 个场景（浮点路径回归，验证共享 norm 子函数无扰动）迁移前基线与迁移后均 PASS（NPU 实测；cache 断言 `rtol=0, atol=0` 逐位比对；日志 `agent_log_scripts/ascendc_migration/mla_prepare_c8/test_baseline_*.log` / `test_after_*.log`，测试结果行逐行一致）；d93a39cf arch35 公式对齐后 A5（dav_c310）与 910B 均全场景 PASS。
+验证：`tests/kernels/test_mla_cache_c8.py` 的 `check_prepare` 10 个场景（tokens∈{1,17,129}×dims{512/64、128/32、256/64、384/64、512/128、128/144}、eps/bias 变体 + UB 包络角落 `(6784, 256)` 契约用例；rope_dim=64 时以非 C8 `mla_prepare` 作参考（1 次浮点调用）、其余 dims 用 rmsnorm_with_bias + 手工 RoPE 作参考（2 次 `rmsnorm_with_bias`），每场景 2 次 C8 launch（q/k 对照与清零 cache 复写各一次，两次均传 int8 的 `cache[0]` 走 C8 分支），q/k norm 输出逐位对照）+ `tests/kernels/test_mla_prepare.py` 6 个场景（浮点路径回归，验证共享 norm 子函数无扰动）迁移前基线与迁移后均 PASS（NPU 实测；cache 断言 `rtol=0, atol=0` 逐位比对，基线与迁移后日志结果行逐行一致）；d93a39cf arch35 公式对齐后 A5（dav_c310）与 910B 均全场景 PASS。
 
 ### 预存在特性（迁移前后行为一致，未顺手修，备案）
 

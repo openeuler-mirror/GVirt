@@ -734,16 +734,13 @@ void XliteOpEmbed(XRuntime &rt, XTensor &in, XTensor &embed, uint32_t start, uin
         throw std::runtime_error(DBG_PREFIX + XT_STR(in) + " embed ids must be INT32 (got dtype " +
                                  std::to_string(static_cast<int>(in.dtype)) + ")");
     }
-    // Kernel UB layout is [zero template | ping | pong], dim elements each, with per-row bursts
-    // of dim/16 32B blocks: dim % 16 == 0 and 3 rows <= EMBED_UB_BUDGET (kernel_param.h). The
-    // in-kernel assert compiles out under NDEBUG, so this host check is the only real guard.
+    // Kernel UB layout is [zero template | ping | pong], dim elements each; the in-kernel
+    // assert compiles out under NDEBUG, so this host check is the only real guard.
     const uint32_t dim = embed.shape[1];
-    // 64-bit arithmetic: a huge dim would wrap a 32-bit dim * 6 and slip past
-    // the check.
-    if (dim % 16 != 0 || static_cast<uint64_t>(dim) * 3 * 2 > EMBED_UB_BUDGET) {
+    if (dim % 16 != 0 || static_cast<uint64_t>(dim) * 3 * 2 > rt.hw.ubSize) {
         throw std::runtime_error(DBG_PREFIX + XT_STR(in) + XT_STR(embed) + " embed dim " +
                                  std::to_string(dim) + " must be a multiple of 16 and at most " +
-                                 std::to_string(EMBED_UB_BUDGET / 6) + " rows-worth of UB");
+                                 std::to_string(rt.hw.ubSize / 6) + " rows-worth of UB");
     }
     KERNEL_PTR_TYPE(embed_kernel) * launchKernel;
     if (EachXDtype(FP16, embed, out)) {
@@ -887,7 +884,8 @@ void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor 
 }
 
 void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, const XTensor &bias,
-                   const XTensor &deqScale, bool transpose, uint64_t m0, uint64_t n0, uint64_t k0)
+                   const XTensor &scaleB, bool transpose, uint64_t m0, uint64_t n0, uint64_t k0,
+                   const XTensor &scaleA)
 {
     if (IsDummyRuntime(rt)) {
         if (EachXDtype(BF16, in, weight, out) && bias.ptr != nullptr) {
@@ -904,6 +902,9 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         }
         return;
     }
+    if (in.numel == 0) {
+        return;
+    }
 
     const bool weightNZ = weight.nz;
     uint64_t m = in.shape[0];
@@ -916,7 +917,8 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         XlitePickSwizzle(n, k, &swizzle);
     }
 
-    KERNEL_PTR_TYPE(matmul) * launchKernel;
+    KERNEL_PTR_TYPE(matmul) *launchKernel = nullptr;
+    bool mxKernel = false;
     XTensor *castedIn = nullptr;
     XTensor *castedBias = nullptr;
     XTensor *castedOut = nullptr;
@@ -942,6 +944,40 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         launchKernel = aclrtlaunch_matmul_float;
     } else if (EachXDtype(INT8, in, weight) && out.dtype == FP16) {
         launchKernel = aclrtlaunch_matmul_int8_t;
+#ifndef XLITE_DISABLE_FP8_MATMUL
+        // fp8 on dav_3510: no transposed-B load; bias must be FP32 or absent. scaleA +
+        // scaleB (e8m0 codes) select the in-cube MmadMx path; neither = plain fp8.
+    } else if (EachXDtype(FP8_E4M3, in, weight) && out.dtype == FP16 && !transpose &&
+               (bias.ptr == nullptr || bias.dtype == FP32)) {
+        if (scaleA.ptr != nullptr || scaleB.ptr != nullptr) {
+            if (scaleA.ptr == nullptr || scaleB.ptr == nullptr) {
+                std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(err_str +
+                                         "mx matmul requires both scaleA and scaleB (or neither)!");
+            }
+            if ((scaleA.dtype != E8M0 && scaleA.dtype != UINT8) ||
+                (scaleB.dtype != E8M0 && scaleB.dtype != UINT8)) {
+                std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(err_str + "mx scales must be 1-byte e8m0 codes!");
+            }
+            if (scaleA.shape.size() != 2 || scaleA.shape[0] != m || scaleA.shape[1] != k / 32 ||
+                scaleB.shape.size() != 2 || scaleB.shape[0] != n || scaleB.shape[1] != k / 32) {
+                std::string err_str =
+                    DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(scaleA) + XT_STR(scaleB);
+                throw std::runtime_error(
+                    err_str + "mx scale shape mismatch (expected [m, k/32] / [n, k/32])!");
+            }
+            if (k % 64 != 0) {
+                // Pair-packed e8m0 scales need an even group count per row.
+                std::string err_str = DBG_PREFIX + XT_STR(in);
+                throw std::runtime_error(err_str +
+                                         "k (=shape[1]) must be a multiple of 64 for the mx path!");
+            }
+            mxKernel = true;
+        } else {
+            launchKernel = aclrtlaunch_matmul_fp8_e4m3fn_t;
+        }
+#endif
 #ifndef XLITE_DISABLE_INT4_MATMUL
         // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
         // the aclrtlaunch symbol does not exist. Leave the branch out; INT4 requests hit the
@@ -951,6 +987,7 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
 #endif
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(out) +
+                              XT_STR(scaleA) + XT_STR(scaleB) +
                               " transpose=" + std::to_string(transpose);
         throw std::runtime_error(err_str + "not supported!");
     }
@@ -971,6 +1008,12 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         mmName = "matmul_float";
     } else if (launchKernel == aclrtlaunch_matmul_int8_t) {
         mmName = "matmul_int8_t";
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    } else if (launchKernel == aclrtlaunch_matmul_fp8_e4m3fn_t) {
+        mmName = "matmul_fp8_e4m3fn_t";
+    } else if (mxKernel) {
+        mmName = "matmul_mx_fp8_e4m3fn_t";
+#endif
     }
     const msprofshape::TensorDesc mmInputs[] = {{inPtr, inDtype, in.shape},
                                                 {weight.ptr, weight.dtype, weight.shape}};
@@ -978,11 +1021,25 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         {outPtr, castedOut ? castedOut->dtype : out.dtype, out.shape}};
     msprofshape::StageLaunchShapes(mmName, mmInputs, 2, mmOutputs, 1);
 #endif
+    // The mx path has no fixpipe dequant (scaleB is the e8m0 companion there), so the
+    // deq staging clamp does not apply to it.
+    const bool hasDeqScale = !mxKernel && scaleB.ptr != nullptr;
     PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
-                     XDtypeBit(weight.dtype), biasPtr != nullptr, deqScale.ptr != nullptr, m0, n0,
-                     k0, aicNum);
-    launchKernel(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k, weightNZ, transpose, m0, n0,
-                 k0, swizzle, biasPtr, deqScale.ptr);
+                     XDtypeBit(weight.dtype), biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum,
+                     mxKernel);
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    if (mxKernel) {
+        // The mx entry takes one more GM pointer than KERNEL_PTR_TYPE(matmul), so it
+        // cannot ride the shared launchKernel pointer.
+        aclrtlaunch_matmul_mx_fp8_e4m3fn_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k,
+                                           weightNZ, transpose, m0, n0, k0, swizzle, biasPtr,
+                                           scaleA.ptr, scaleB.ptr);
+    } else
+#endif
+    {
+        launchKernel(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k, weightNZ, transpose, m0,
+                     n0, k0, swizzle, biasPtr, scaleB.ptr);
+    }
 
     if (castedOut) {
         aclrtlaunch_cast_float_bfloat16_t(rt.aivNum, rt.stream, castedOut->ptr, out.ptr, out.numel);
@@ -1017,16 +1074,16 @@ void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &n
     }
     // The templated fp16/fp32 kernels stage a whole hidden slice (dim * sizeof(CalType) bytes)
     // in one UB piece; a wider slice zeroes tokens_per_tile and hangs the tile loop (issue #40).
-    // The bf16 variant splits wide rows and is exempt.
+    const uint32_t siluHiddenBytes = SiluAndMulMaxHiddenBytes(rt.hw.ubSize);
     if ((in.dtype == FP16 || in.dtype == FP32) &&
-        out.shape[1] * (XDtypeBit(in.dtype) / 8) > SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) {
+        out.shape[1] * (XDtypeBit(in.dtype) / 8) > siluHiddenBytes) {
         throw std::runtime_error(
             std::string(__func__) + ": hidden size (out.shape[1]=" + std::to_string(out.shape[1]) +
             ") * sizeof(" + XDtypeStr(in.dtype) +
-            ") must be <= " + std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES) +
+            ") must be <= " + std::to_string(siluHiddenBytes) +
             " bytes for the fp16/fp32 silu_and_mul "
             "kernel (dim <= " +
-            std::to_string(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / (XDtypeBit(in.dtype) / 8)) +
+            std::to_string(siluHiddenBytes / (XDtypeBit(in.dtype) / 8)) +
             "); a wider hidden slice hangs the tile loop (tokens_per_tile == 0, issue #40)");
     }
     // fp16/fp32 rows must be 32B multiples, else the multi-burst MTE block
@@ -1423,14 +1480,14 @@ void XliteOpCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &compressK
         }
     }
     // RunAivSoftmaxLong capacity, sink path (issue #36): topK==0 rows run the long softmax
-    // path, whose sink slot leaves no UB room at 127 sub-blocks (SOFTMAX_LONG_SINK_MAX_N).
-    // Per-tile outN is lens-dependent but never exceeds the scores row width, so guard on that.
+    // path, whose sink slot leaves no UB room at 127 sub-blocks (SoftmaxLongSinkMaxN).
+    const uint64_t sinkMaxN = SoftmaxLongSinkMaxN(rt.hw.ubSize);
     if (sink.ptr != nullptr && (dense || indexTopK == 0 || topkIndices.ptr == nullptr) &&
-        swaSegWidth + kvSize > SOFTMAX_LONG_SINK_MAX_N) {
+        swaSegWidth + kvSize > sinkMaxN) {
         throw std::runtime_error(
             std::string(__func__) + ": attnSink long-softmax row width (swaSegWidth + kvSize = " +
-            std::to_string(swaSegWidth + kvSize) + ") > SOFTMAX_LONG_SINK_MAX_N (" +
-            std::to_string(SOFTMAX_LONG_SINK_MAX_N) +
+            std::to_string(swaSegWidth + kvSize) + ") > SoftmaxLongSinkMaxN (" +
+            std::to_string(sinkMaxN) +
             "): the sink slot leaves no UB room at 127 sub-blocks; shrink the row or drop "
             "attnSink");
     }
@@ -1474,10 +1531,11 @@ void XliteOpMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, 
     }
     uint32_t topkStride = topK == 0 ? 0 : ROUND_UP(topK, TOPK_RUN_ALIGN);
     if (!dense || (topK != 0 && topkIndices.ptr != nullptr)) {
-        if (topK != 0 && maxSeqLen > MAX_SOFTMAX_PINGPONG_LEN) {
-            throw std::runtime_error(
-                std::string(__func__) + ": topK > 0 is not supported when maxSeqLen (" +
-                std::to_string(maxSeqLen) + ") > " + std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+        if (topK != 0 && maxSeqLen > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
+            throw std::runtime_error(std::string(__func__) +
+                                     ": topK > 0 is not supported when maxSeqLen (" +
+                                     std::to_string(maxSeqLen) + ") > " +
+                                     std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
         }
         // The GLM5 kpool path widens the row past MAX_TOPK_NUM (PKI causal tail
         // + 128-slot padding); the kernel derives the same stride from topK.
@@ -1493,7 +1551,8 @@ void XliteOpMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCache, 
         }
     }
     // topK-gated: topK == 0 runs RunAivSoftmax without the pingpong carve.
-    if (topK != 0 && SoftmaxPingPongUbNeed(std::max(maxSeqLen, topkStride), topkStride) > UB_SIZE) {
+    if (topK != 0 &&
+        SoftmaxPingPongUbNeed(std::max(maxSeqLen, topkStride), topkStride) > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": softmax pingpong UB budget exceeded");
     }
     // The cube tiles the query dimension as mSize = queryTaskLen * nHeads rows into an
@@ -1532,10 +1591,10 @@ void XliteOpFlashMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCa
     if (IsDummyRuntime(rt)) {
         return;
     }
-    if (tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+    if (tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
         throw std::runtime_error(std::string(__func__) + ": tile size of kv " +
                                  std::to_string(tileSizeOfCachedKV) + " > " +
-                                 std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+                                 std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
     }
     uint32_t topkStride = topK == 0 ? 0 : ROUND_UP(topK, TOPK_RUN_ALIGN);
     if (topkStride > MAX_TOPK_RUN_NUM) {
@@ -1549,7 +1608,8 @@ void XliteOpFlashMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &kCa
                                  std::to_string(topkStride) + "] when topK > 0");
     }
     // RunAivSoftmaxPingPong carve mirror fail-closed.
-    if (SoftmaxPingPongUbNeed(std::max(tileSizeOfCachedKV, topkStride), topkStride) > UB_SIZE) {
+    if (SoftmaxPingPongUbNeed(std::max(tileSizeOfCachedKV, topkStride), topkStride) >
+        rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": softmax pingpong UB budget exceeded");
     }
     // See XliteOpMLAV2: one query token's heads must fit a single XLITE_MAX_M0-row tile.
@@ -1598,10 +1658,10 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
     }
     // Sink numel contract (issue #52): normalize before the launch below.
     XTensor sink = NormalizeAttnSink(attnSink, nHeads, __func__);
-    if (tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+    if (tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
         throw std::runtime_error(std::string(__func__) + ": tile size of kv " +
                                  std::to_string(tileSizeOfCachedKV) + " > " +
-                                 std::to_string(MAX_SOFTMAX_PINGPONG_LEN));
+                                 std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)));
     }
     if (windowSize != 0) {
         // Tile 0 runs RunAivSoftmaxPingPong over the full [SWA | compress] row (outN =
@@ -1614,10 +1674,10 @@ void XliteOpFlashCXA(XRuntime &rt, XTensor &q, XTensor &swaKCache, XTensor &comp
                                      std::to_string(swaSegWidth) + ") > MAX_SWA_SEG_WIDTH (" +
                                      std::to_string(MAX_SWA_SEG_WIDTH) + ")");
         }
-        if (swaSegWidth + tileSizeOfCachedKV > MAX_SOFTMAX_PINGPONG_LEN) {
+        if (swaSegWidth + tileSizeOfCachedKV > SoftmaxPingPongLenCap(rt.hw.ubSize)) {
             throw std::runtime_error(std::string(__func__) + ": qk row width (swaSegWidth + tile " +
                                      std::to_string(swaSegWidth + tileSizeOfCachedKV) + ") > " +
-                                     std::to_string(MAX_SOFTMAX_PINGPONG_LEN) +
+                                     std::to_string(SoftmaxPingPongLenCap(rt.hw.ubSize)) +
                                      ": shrink tile_size_of_cached_kv");
         }
     }
@@ -1887,9 +1947,14 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     if (IsDummyRuntime(rt)) {
         return;
     }
-    // The fused kernel binds K/PE positionally (no host-side channel swap):
-    // a single-sided call would hand it nullptr pointers and default strides.
-    if (!useK || !usePe) {
+    const bool c8 = pagedKCache.dtype == INT8;
+    if (c8) {
+        if (!useK || pagedKCache.numel == 0 ||
+            !IsPackedMlaC8Cache(pagedKCache, kvLoraRank, ropeHeadDim) || pagedPeCache.numel != 0 ||
+            kvLoraRank > GATHER_MLA_C8_MAX_LATENT_DIM || ropeHeadDim > GATHER_MLA_C8_MAX_ROPE_DIM) {
+            throw std::invalid_argument("gather_mla_v2: unsupported SFA-C8 layout");
+        }
+    } else if (!useK || !usePe) {
         throw std::runtime_error(std::string(__func__) +
                                  ": requires both pagedKCache and pagedPeCache (fused kernel "
                                  "binds K/PE positionally)");
@@ -1930,10 +1995,12 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  "dense gather), got " +
                                  std::to_string(compressRatio));
     }
-    if (blockSize % GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP != 0) {
+    const uint32_t chunkTokens =
+        c8 ? GATHER_SPARSE_KV_CACHE_C8_CNT_ONE_LOOP : GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP;
+    if (blockSize == 0 || blockSize % chunkTokens != 0) {
         throw std::runtime_error(std::string(__func__) + ": blockSize (" +
-                                 std::to_string(blockSize) + ") must be a multiple of " +
-                                 std::to_string(GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP));
+                                 std::to_string(blockSize) + ") must be a positive multiple of " +
+                                 std::to_string(chunkTokens));
     }
     // The fused kernel binds K/PE positionally (no host-side channel swap), so
     // kvLoraRank >= ropeHeadDim (a device assert, compiled out under NDEBUG) is enforced
@@ -1969,10 +2036,8 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
                                  "serial two-op path");
     }
     blockTables.AtLeast2D();
-    // useK/usePe are both true past the single-sided throw above, so the
-    // dtype check folds the two paged channels and the caller-allocated
-    // workspaces in directly.
-    if (!EachXDtype(BF16, qAbsorb, qr, oAbsorb, pagedKCache, pagedPeCache, kDense, peDense, qk)) {
+    if (!EachXDtype(BF16, qAbsorb, qr, oAbsorb, kDense, peDense, qk) ||
+        (!c8 && !EachXDtype(BF16, pagedKCache, pagedPeCache))) {
         std::string err_str = DBG_PREFIX + XT_STR(qAbsorb) + XT_STR(qr) + XT_STR(oAbsorb) +
                               XT_STR(pagedKCache) + XT_STR(pagedPeCache) + XT_STR(kDense) +
                               XT_STR(peDense) + XT_STR(qk);
@@ -1982,13 +2047,14 @@ void XliteOpGatherMLAV2(XRuntime &rt, XTensor &qAbsorb, XTensor &qr, XTensor &pa
     // Fused tile path only (no serial fallback; routing contract in op.h).
     // maxSeqLen for the cube dense view == indexTopK (dense cache tokens per query);
     // topK arg == indexTopK feeds gather's output width (gatherTopK).
-    aclrtlaunch_gather_mla_v2_bfloat16_t(
-        rt.aicNum, rt.stream, qAbsorb.ptr, qr.ptr, kDense.ptr, peDense.ptr, pagedKCache.ptr,
-        pagedPeCache.ptr, topkIndices.ptr, qk.ptr, oAbsorb.ptr, queryStartLoc.ptr, queryLens.ptr,
-        cachedLens.ptr, blockTables.ptr, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
-        static_cast<uint32_t>(blockTables.stride[0]), indexTopK, scale, indexTopK,
-        static_cast<uint32_t>(pagedKCache.stride[0]), static_cast<uint32_t>(pagedPeCache.stride[0]),
-        compressRatio, burstCopySize, rt._attnZeroBuffer.ptr);
+    auto launch = c8 ? aclrtlaunch_gather_mla_v2_int8_t : aclrtlaunch_gather_mla_v2_bfloat16_t;
+    launch(rt.aicNum, rt.stream, qAbsorb.ptr, qr.ptr, kDense.ptr, peDense.ptr, pagedKCache.ptr,
+           pagedPeCache.ptr, topkIndices.ptr, qk.ptr, oAbsorb.ptr, queryStartLoc.ptr, queryLens.ptr,
+           cachedLens.ptr, blockTables.ptr, nHeads, ropeHeadDim, kvLoraRank, blockSize, batch,
+           static_cast<uint32_t>(blockTables.stride[0]), indexTopK, scale, indexTopK,
+           static_cast<uint32_t>(pagedKCache.stride[0]),
+           c8 ? 0u : static_cast<uint32_t>(pagedPeCache.stride[0]), compressRatio, burstCopySize,
+           rt._attnZeroBuffer.ptr);
 }
 
 // DSA sparse-gather attention, one call (see op.h). Large prefill fuses whenever eligible;
@@ -2197,11 +2263,11 @@ void XliteOpMlaPrepare(XRuntime &rt, XTensor &attnQkvc, const XTensor &qNorm,
         // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
         // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
         // shape is pinned in kernel_param.h and rejected here before the launch.
-        if (kvLoraRank > MLA_PREPARE_C8_MAX_LATENT_DIM || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
+        if (kvLoraRank > MlaPrepareC8MaxLatent(rt.hw.ubSize) || ropeHeadDim > MLA_C8_MAX_ROPE_DIM) {
             throw std::runtime_error(
                 "mla_prepare_c8: latentDim (" + std::to_string(kvLoraRank) + ") / ropeDim (" +
                 std::to_string(ropeHeadDim) + ") exceeds the supported envelope (latentDim <= " +
-                std::to_string(MLA_PREPARE_C8_MAX_LATENT_DIM) +
+                std::to_string(MlaPrepareC8MaxLatent(rt.hw.ubSize)) +
                 ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
         }
         aclrtlaunch_mla_prepare_c8_bfloat16_t(
@@ -2250,11 +2316,11 @@ void XliteOpMlaCacheC8(XRuntime &rt, XTensor &latent, XTensor &pe, const XTensor
     // UB capacity envelope (issue #46): the kernel sizes its ping-pong layout from
     // (latentDim, ropeDim) and only asserts the fit in debug builds, so the supported
     // shape is pinned in kernel_param.h and rejected here before the launch.
-    if (latentDim > MLA_CACHE_C8_MAX_LATENT_DIM || ropeDim > MLA_C8_MAX_ROPE_DIM) {
+    if (latentDim > MlaCacheC8MaxLatent(rt.hw.ubSize) || ropeDim > MLA_C8_MAX_ROPE_DIM) {
         throw std::runtime_error(
             "mla_cache_c8: latentDim (" + std::to_string(latentDim) + ") / ropeDim (" +
             std::to_string(ropeDim) + ") exceeds the supported envelope (latentDim <= " +
-            std::to_string(MLA_CACHE_C8_MAX_LATENT_DIM) +
+            std::to_string(MlaCacheC8MaxLatent(rt.hw.ubSize)) +
             ", ropeDim <= " + std::to_string(MLA_C8_MAX_ROPE_DIM) + "); see issue #46");
     }
     aclrtlaunch_mla_cache_c8_bfloat16_t(PickMinBlockNum(rt.aivNum, latent.shape[0]), rt.stream,
@@ -2873,6 +2939,48 @@ void XliteOpQuantDyn(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out, con
     }
 }
 
+// MXFP8 dynamic activation quant (issue #47 T5 Phase B1, dav_3510): CEIL scale,
+// one e8m0 byte per (row, 32-element group); k%64 keeps the scale rows pair-even.
+void XliteOpQuantDynMx(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out)
+{
+    if (IsDummyRuntime(rt) || x.numel == 0) {
+        return;
+    }
+    if (x.ptr == nullptr || scale.ptr == nullptr || out.ptr == nullptr) {
+        std::string err_str = DBG_PREFIX + XT_STR(x) + XT_STR(scale) + XT_STR(out);
+        throw std::runtime_error(err_str + " null pointer!");
+    }
+    if (scale.dtype != E8M0 && scale.dtype != UINT8) {
+        std::string err_str = DBG_PREFIX + XT_STR(x) + XT_STR(scale);
+        throw std::runtime_error(err_str + "scale must be 1-byte e8m0 codes!");
+    }
+    size_t m = x.shape[0];
+    size_t n = x.shape[1];
+    if (n % 64 != 0) {
+        // Pair-packed e8m0 scales need an even group count per row.
+        std::string err_str = DBG_PREFIX + XT_STR(x);
+        throw std::runtime_error(err_str +
+                                 " k (=shape[1]) must be a multiple of 64 for the mx path!");
+    }
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    if (x.dtype == BF16) {
+        aclrtlaunch_quant_dynamic_mx_bfloat16_t(PickMinBlockNum(rt.aivNum, x.shape[0]), rt.stream,
+                                                x.ptr, scale.ptr, out.ptr, m, n);
+    } else if (x.dtype == FP16) {
+        aclrtlaunch_quant_dynamic_mx_float16_t(PickMinBlockNum(rt.aivNum, x.shape[0]), rt.stream,
+                                               x.ptr, scale.ptr, out.ptr, m, n);
+    } else {
+        std::string err_str = DBG_PREFIX + XT_STR(x);
+        throw std::runtime_error(err_str + "not supported!");
+    }
+#else
+    (void)m;
+    (void)scale;
+    (void)out;
+    throw std::runtime_error("mx quant not supported on this SoC!");
+#endif
+}
+
 void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPtrs, XTensor &counts,
                             uint32_t start, uint32_t end, XTensor &perTokenScale, XTensor &out)
 {
@@ -2889,12 +2997,11 @@ void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPt
         }
         uint32_t m = yMerged.shape[0] / 2;
         uint32_t n = yMerged.shape[1];
-        if (n > MSD_MERGE_DEQUANT_MAX_N) {
-            // Single-row UB layout is 24B/elem on n_pad + a 32B counts slice;
-            // beyond this the kernel would write past UB.
+        if (n > MSD_MERGE_DEQUANT_MAX_N(rt.hw.ubSize)) {
+            // Single-row UB layout is 24B/elem on n_pad + a 32B counts slice.
             throw std::runtime_error(err_str + " n (=shape[1]) " + std::to_string(n) +
                                      " exceeds the single-row UB budget " +
-                                     std::to_string(MSD_MERGE_DEQUANT_MAX_N));
+                                     std::to_string(MSD_MERGE_DEQUANT_MAX_N(rt.hw.ubSize)));
         }
         aclrtlaunch_msd_merge_dequant_int8_t(
             PickMinBlockNum(rt.aivNum, yMerged.shape[0] / 2), rt.stream, yMerged.ptr,
@@ -3026,6 +3133,30 @@ void XliteOpFusedQuantMatmulDequant(XRuntime &rt, XTensor &x, const XTensor &qua
         throw std::runtime_error(err_str + "not supported!");
     }
 }
+void XliteOpDequantSwiGLUQuant(XRuntime &rt, const XTensor &in, const XTensor &inScale,
+                               XTensor &out, XTensor &outScale, const XTensor &num,
+                               float swigluLimit)
+{
+    if (IsDummyRuntime(rt) || in.numel == 0) {
+        return;
+    }
+    if (in.nz || inScale.nz || out.nz || outScale.nz || num.nz) {
+        throw std::invalid_argument(std::string(__func__) + ": requires ND storage");
+    }
+    if (in.dtype != FP16 || out.dtype != INT8 || inScale.dtype != FP32 || outScale.dtype != FP32 ||
+        in.shape.size() != 2 || out.shape.size() != 2 || in.shape[0] != out.shape[0] ||
+        in.shape[1] != 2 * out.shape[1] || inScale.numel != in.shape[0] ||
+        outScale.numel != in.shape[0] || out.shape[1] > DEQUANT_SWIGLU_QUANT_MAX_DIM ||
+        out.shape[1] % UB_BLOCK_SIZE != 0 ||
+        (num.ptr != nullptr && (num.dtype != INT32 || num.numel != 1))) {
+        throw std::invalid_argument(std::string(__func__) + ": invalid input or output");
+    }
+    const uint32_t rows = in.shape[0];
+    aclrtlaunch_dequant_swiglu_quant_bfloat16_t(PickMinBlockNum(rt.aivNum, rows), rt.stream, in.ptr,
+                                                inScale.ptr, out.ptr, outScale.ptr, num.ptr, rows,
+                                                out.shape[1], swigluLimit);
+}
+
 void XliteOpFusedGroupMatmulDequant(XRuntime &rt, XTensor &in, XTensor &weights, XTensor &deqScales,
                                     XTensor &counts, uint32_t start, uint32_t end,
                                     XDtype weightDtype, long outDim, long inDim, XTensor &output,
@@ -3550,8 +3681,13 @@ void XliteOpMuls(XRuntime &rt, XTensor &input, float scale, XTensor &output, uin
         throw std::runtime_error(std::string(__func__) +
                                  ": calcNum should be <= " + std::to_string(MAX_MULS_CALC_NUM));
     }
-    launchKernel(PickMinBlockNum(rt.aivNum, shape0), rt.stream, input.ptr, scale, output.ptr,
-                 shape0, shape1, calcOffset, calcNum);
+    // Task count mirrors the kernel's packing; the core cap is left to PickMinBlockNum.
+    const uint64_t elemBytes = XDtypeBit(input.dtype) / 8;
+    const uint64_t tasks = MULS_CHUNK_ELIGIBLE(shape1, calcOffset, calcNum, elemBytes)
+                               ? DIV_ROUND_UP(shape0, MULS_ROWS_PER_CHUNK(calcNum))
+                               : shape0;
+    launchKernel(PickMinBlockNum(rt.aivNum, tasks), rt.stream, input.ptr, scale, output.ptr, shape0,
+                 shape1, calcOffset, calcNum);
 }
 
 void XliteOpExpertsCountsSum(XRuntime &rt, XTensor &expertsCountsInput, XTensor &tokensPerEpgroup,
@@ -3771,6 +3907,54 @@ void XliteOpBetaDecay(XRuntime &rt, XTensor &b, XTensor &a, XTensor &A_log, XTen
                  seqlen, num_v_heads);
 }
 
+void XliteOpRmsNormSigmoidGate(XRuntime &rt, XTensor &in, XTensor &gate, const XTensor &norm,
+                               XTensor &out, uint32_t headDim, float normEps)
+{
+    if (IsDummyRuntime(rt)) {
+        return;
+    }
+    if ((headDim != 64 && headDim != 128 && headDim != 256) ||
+        headDim > RMS_NORM_SIGMOID_GATE_MAX_HEAD_DIM) {
+        throw std::runtime_error("rms norm sigmoid gate: head_dim must be 64, 128 or 256");
+    }
+    if (in.shape.size() != 2 || in.shape[1] == 0 || in.shape[1] % headDim != 0 ||
+        gate.shape != in.shape || out.shape != in.shape ||
+        norm.shape != std::vector<size_t>{headDim}) {
+        throw std::runtime_error(
+            "rms norm sigmoid gate: expected matching [T, H*D] tensors and [D] weight");
+    }
+    if (!std::isfinite(normEps) || normEps <= 0.0f) {
+        throw std::runtime_error("rms norm sigmoid gate: norm_eps must be finite and positive");
+    }
+    RequireContiguous(in, "rms norm sigmoid gate input");
+    RequireContiguous(gate, "rms norm sigmoid gate gate");
+    RequireContiguous(norm, "rms norm sigmoid gate weight");
+    RequireContiguous(out, "rms norm sigmoid gate output");
+    KERNEL_PTR_TYPE(rms_norm_sigmoid_gate) * launchKernel;
+    if (EachXDtype(BF16, in, gate, norm, out)) {
+        launchKernel = aclrtlaunch_rms_norm_sigmoid_gate_bfloat16_t;
+    } else if (EachXDtype(FP16, in, gate, norm, out)) {
+        launchKernel = aclrtlaunch_rms_norm_sigmoid_gate_float16_t;
+    } else {
+        throw std::runtime_error(
+            "rms norm sigmoid gate: input/gate/weight/output must share BF16 or FP16 dtype");
+    }
+    const uint64_t rows = static_cast<uint64_t>(in.shape[0]) * (in.shape[1] / headDim);
+    if (rows == 0) {
+        return;
+    }
+    const uint32_t tileRows = std::min<uint32_t>(RMS_NORM_SIGMOID_GATE_TILE_ROWS, 4096 / headDim);
+    uint32_t rowsPerTile = tileRows;
+    if (rows <= 256) {
+        rowsPerTile = 1;
+    } else if (rows <= 768) {
+        rowsPerTile = 8;
+    }
+    const uint32_t blocks =
+        static_cast<uint32_t>(std::min<uint64_t>(rt.aivNum, DIV_ROUND_UP(rows, rowsPerTile)));
+    launchKernel(blocks, rt.stream, in.ptr, gate.ptr, norm.ptr, out.ptr, rows, headDim, normEps);
+}
+
 void XliteOpSigmoidGateMul(XRuntime &rt, XTensor &attn, XTensor &gate, XTensor &out, XTensor *add)
 {
     if (IsDummyRuntime(rt)) {
@@ -3982,7 +4166,22 @@ void XliteOpUnpackActivation(XRuntime &rt, XTensor &input, XTensor &output)
         return;
     }
     if (input.dtype == INT8 && input.shape.size() == 2 && input.shape[1] % 2 == 0) {
-        aclrtlaunch_unpack_activation_int8_t(PickMinBlockNum(rt.aivNum, input.shape[0]), rt.stream,
+        // The k_pad-scaled UB layout (11 x rows x k_pad bytes at rows=1) must
+        // fit the usable UB for every k the launch accepts; wider rows would
+        // silently overflow (the device assert is compiled out under NDEBUG).
+        const uint64_t kPad = ROUND_UP(input.shape[1], 256);
+        if (kPad > UnpackMaxRowBytes(rt.hw.ubSize)) {
+            throw std::runtime_error(
+                std::string(__func__) + ": k (=shape[1]) " + std::to_string(input.shape[1]) +
+                " exceeds the UB layout bound " + std::to_string(UnpackMaxRowBytes(rt.hw.ubSize)));
+        }
+        // Task count mirrors the kernel's packing; the core cap is left to PickMinBlockNum.
+        const uint64_t chunkBytes = UnpackChunkBytes(rt.hw.ubSize);
+        const uint64_t tasks =
+            UNPACK_CHUNK_ELIGIBLE(chunkBytes, input.shape[1])
+                ? DIV_ROUND_UP(input.shape[0], UNPACK_ROWS_PER_CHUNK(chunkBytes, input.shape[1]))
+                : input.shape[0];
+        aclrtlaunch_unpack_activation_int8_t(PickMinBlockNum(rt.aivNum, tasks), rt.stream,
                                              input.ptr, output.ptr, input.shape[0], input.shape[1]);
     } else {
         std::string err_str = DBG_PREFIX + XT_STR(input) + XT_STR(output);
@@ -4103,6 +4302,171 @@ void XliteOpHcPre(XRuntime &rt, XTensor &xResid, const XTensor &pre, XTensor &ou
     }
     aclrtlaunch_hc_pre_bfloat16_t(PickMinBlockNum(rt.aivNum, m), rt.stream, pre.ptr, xResid.ptr,
                                   output.ptr, m, hcMult, hidden);
+}
+
+void XliteOpHcPreFused(XRuntime &rt, XTensor &x, const XTensor &hcFn, const XTensor &hcScale,
+                       const XTensor &hcBase, XTensor &post, XTensor &comb, XTensor &output,
+                       uint32_t hcMult, float normEps, float hcEps, uint32_t sinkhornIters,
+                       uint32_t mergeMode, const XTensor *pre, const XTensor &preMix)
+{
+    if (x.numel == 0) {
+        return;
+    }
+    if (hcMult == 0 || x.shape.size() != 2) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) +
+                                 " must be 2-D [m, hcMult*hidden] with hcMult > 0!");
+    }
+    const uint32_t m = x.shape[0];
+    const uint32_t hcDim = x.shape[1];
+    // hc_act's gather Level-2 masks lower to AscendCUtils::SetMask<float>(hcMult);
+    // hcMult == 8 hits the len == typeLen special case and becomes a full mask, so the
+    // gathers would collect 64 lanes instead of 8. Routed configs use hcMult == 4.
+    if (hcMult > 7) {
+        throw std::runtime_error(DBG_PREFIX + "hcMult must be in [1, 7] (hcMult == 8 hits the "
+                                              "SetMask full-mask special case)");
+    }
+    if (hcDim % hcMult != 0) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) +
+                                 " shape[1] must be a multiple of hcMult!");
+    }
+    if (mergeMode > 2) {
+        throw std::runtime_error(DBG_PREFIX + "mergeMode must be 0 (split pre out), 1 (in-kernel "
+                                              "pre merge) or 2 (external preMix merge)");
+    }
+    // head mode: hcFn is [hcMult, hcDim] (hc_head weight); attn/ffn is
+    // [(2 + hcMult) * hcMult, hcDim]. Same derivation as the hc_act model path.
+    const uint32_t mixHc = hcFn.shape[0];
+    const bool headOnly = mixHc == hcMult;
+    const bool doMerge = mergeMode != 0;
+    const bool writePre = mergeMode != 1;
+
+    // Dtype path (matches the composed chain): x bf16 (norm in / merge I/O); hcFn /
+    // hcScale / hcBase / post / comb / pre / preMix fp32; output bf16 (merge).
+    if (x.dtype != BF16) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(x) + " must be BF16!");
+    }
+    if (!EachXDtype(FP32, hcFn, hcScale, hcBase)) {
+        std::string err_str = DBG_PREFIX + XT_STR(hcFn) + XT_STR(hcScale) + XT_STR(hcBase);
+        throw std::runtime_error(err_str + " must all be FP32!");
+    }
+    if (!headOnly &&
+        (post.ptr == nullptr || comb.ptr == nullptr || !EachXDtype(FP32, post, comb))) {
+        std::string err_str = DBG_PREFIX + XT_STR(post) + XT_STR(comb);
+        throw std::runtime_error(err_str + " must all be non-empty FP32!");
+    }
+    if (mergeMode == 0 && (pre == nullptr || pre->ptr == nullptr)) {
+        throw std::runtime_error(DBG_PREFIX + "mergeMode 0 needs an FP32 pre output tensor");
+    }
+    if (pre != nullptr && pre->ptr != nullptr && pre->dtype != FP32) {
+        throw std::runtime_error(DBG_PREFIX + "pre (mergeMode 0/2) must be FP32");
+    }
+    if (mergeMode == 2 && (preMix.ptr == nullptr || preMix.dtype != FP32)) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(preMix) +
+                                 " (mergeMode 2) must be FP32 routing weights");
+    }
+    if (doMerge && (output.ptr == nullptr || output.dtype != BF16)) {
+        throw std::runtime_error(DBG_PREFIX + XT_STR(output) + " (merge) must be BF16!");
+    }
+
+    // Keep the AIC matmul tiling identical to XliteOpMatmul so the fused kernel never
+    // changes matmul's tiling policy (and the mixes stay bitwise-equal to the chain:
+    // same k0 -> same L0C accumulation order). nLoop == 1 is required by the per-tile
+    // pipeline: one tile must cover a whole mixes row (PickMatmulTiling's n0 floors at
+    // 64 >= mixHc for every hcMult <= 7 shape, so this never triggers in practice).
+    uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE;
+    uint32_t aicLaunch;
+    PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, mixHc,
+                     hcDim, XDtypeBit(hcFn.dtype), false, false, m0, n0, k0, aicLaunch);
+    // m > 32 keeps PickMatmulTiling's tiling verbatim (bitwise vs the chain: same
+    // k0 -> same L0C accumulation order); the m <= 32 path below overrides m0/n0 and
+    // split-K re-associates the k-sum (tolerance vs bitwise, see the UT). The launch
+    // is the FULL AIC/AIV grid regardless of the tile count: the kernel's two SyncAll
+    // barriers count the whole core array (a partial-grid launch hangs the barrier),
+    // and the norm/act phases spread rows across every AIV instead of scaling with
+    // mTiles.
+    aicLaunch = rt.aicNum;
+    // Decode split-K: for a single m-tile (m <= 32) the GEMM is bound by the per-AIC
+    // B-matrix DMA + k-loop pipeline latency (~50us at hcDim=16384 for ANY k0).
+    // Split the K range across splitK AICs (one slice each; the AIV act sums the
+    // per-slice partials): the per-AIC B traffic and k-step count shrink
+    // proportionally. Changes the fp32 k-accumulation order vs the single-slice GEMM
+    // -> tolerance vs bitwise for these shapes (see the UT). Large m keeps the
+    // single-slice path (throughput-bound, bitwise vs the chain).
+    uint32_t splitK = 1;
+    if (m <= 32) {
+        // n0 stays >= 64: the B Nd2Nz fractal footprint is
+        // ceil(n/16) * nActualBlockPad * kRem * 4B (= 32KB at n=24/kRem=128), so the
+        // l1BTile (n0 * k4Tile * 4B) underflows at n0=32. L1 at m0=32/n0=64/k0=32:
+        // A 2*32KB + B 2*32KB (ping-pong), within the default tiling budget.
+        m0 = 32;
+        n0 = 64;
+        // k0 stays 32 (deep-k tilings trip 507057 in the hand-rolled Matmul); the
+        // split-K latency win comes from the per-AIC kLoop shrinking to kSlice/32.
+        // Cap the slices so each keeps a multi-tile k range (per-slice pipeline
+        // amortization) and fits the AIC array; the re-derivation normalizes splitK
+        // so every slice is non-empty (the kernel relies on that host contract).
+        splitK = static_cast<uint32_t>(
+            std::min<uint64_t>(rt.aicNum, std::max<uint64_t>(2ULL, hcDim / 1024)));
+        const uint64_t kSlice = DIV_ROUND_UP(hcDim, (uint64_t)splitK);
+        splitK = static_cast<uint32_t>(DIV_ROUND_UP(hcDim, kSlice));
+        // AICs beyond splitK join the barriers without slicing.
+    }
+    if (DIV_ROUND_UP(mixHc, n0) != 1) {
+        throw std::runtime_error(DBG_PREFIX + "hc_pre_fused requires n0 (" + std::to_string(n0) +
+                                 ") >= mixHc (" + std::to_string(mixHc) +
+                                 ") so one matmul tile covers a whole mixes row");
+    }
+
+    // Inter-stage workspaces (same fp32 xNorm/mixes footprint the composed chain
+    // materializes): AIV norm -> fp32 ws -> AIC GEMM -> fp32 ws -> AIV act. In split-K
+    // mode the kernel ABI budget is fixed, so the per-slice fp32 partials are carved
+    // from the tail of mixesWs (final mixes rows [0, m), partials rows
+    // [m, (1+splitK)*m)) -- the kernel derives the partials base from the encoded
+    // splitK.
+    XTensor &xNormWs = rt.GetTensor({m, hcDim}, FP32, DBG_LOC);
+    XTensor &mixesWs = rt.GetTensor({(splitK > 1 ? splitK + 1 : 1) * m, mixHc}, FP32, DBG_LOC);
+    // mergeMode 2 scratch for the sinkhorn pre when the caller doesn't keep it
+    // (mirrors ForwardHcPre's throwaway preSink).
+    const bool preGiven = pre != nullptr && pre->ptr != nullptr;
+    const bool preScratch = writePre && !preGiven;
+    XTensor *preSink = nullptr;
+    if (preScratch) {
+        preSink = &rt.GetTensor({m, hcMult}, FP32, DBG_LOC);
+    }
+    if (IsDummyRuntime(rt)) {
+        // Accounted, not launched: the pool-sizing dummy pass only measures
+        // maxUsedSize (InitTensorPoolFor sizes the fixed arena from it), so these
+        // workspaces must be measured here — dropping them under-sizes the HC
+        // model pool (xNorm alone is m*hcDim*4B) and real prefill peaks would
+        // throw "no free tensor". PutTensor order mirrors the launch path.
+        if (preSink != nullptr) {
+            rt.PutTensor(*preSink);
+        }
+        rt.PutTensor(mixesWs);
+        rt.PutTensor(xNormWs);
+        return;
+    }
+    // De-nested for clang-tidy (readability-avoid-nested-conditional-operator).
+    XTensor const *preSel = preGiven ? pre : preSink;
+    const XTensor *preOut = writePre ? preSel : nullptr;
+
+    // splitK rides m0's high bits (the kernel ABI delivers a fixed arg budget; see the
+    // kernel Init comment). The kernel decodes m0 &= 0xffff.
+    const uint64_t m0Enc = m0 | (static_cast<uint64_t>(splitK) << 16);
+    aclrtlaunch_hc_pre_fused_bfloat16_t(
+        aicLaunch, rt.stream, x.ptr, hcFn.ptr, hcScale.ptr, hcBase.ptr, xNormWs.ptr, mixesWs.ptr,
+        headOnly ? nullptr : post.ptr, headOnly ? nullptr : comb.ptr,
+        writePre ? preOut->ptr : nullptr, mergeMode == 2 ? preMix.ptr : nullptr,
+        doMerge ? output.ptr : nullptr, m, mixHc, hcDim, hcMult, normEps, hcEps, sinkhornIters,
+        mergeMode, m0Enc, n0, k0);
+
+    if (preSink != nullptr) {
+        rt.PutTensor(*preSink);
+    }
+    rt.PutTensor(mixesWs);
+    rt.PutTensor(xNormWs);
 }
 
 // Empty-kernel launch-overhead probes
@@ -4519,7 +4883,9 @@ void XliteOpSiluGateMul(XRuntime &rt, XTensor &normed, XTensor &gate, XTensor &o
     } else {
         throw std::runtime_error("GDN output gate: unsupported activation dtype");
     }
-    kernel(PickMinBlockNum(rt.aivNum, normed.shape[0]), rt.stream, normed.ptr, gate.ptr, out.ptr,
+    // Grid rows mirror the kernel's arch-branched chunking, keyed on the runtime UB size.
+    const uint64_t gateRows = SiluGateMulGridRows(rt.hw.ubSize, normed.shape[0], normed.shape[1]);
+    kernel(PickMinBlockNum(rt.aivNum, gateRows), rt.stream, normed.ptr, gate.ptr, out.ptr,
            normed.shape[0], normed.shape[1]);
 }
 
@@ -4791,7 +5157,7 @@ void XliteOpHcMeanCollapse(XRuntime &rt, XTensor &input, XTensor &output, uint32
     }
     // Host mirror of the kernel's InitUB budget.
     const uint64_t dSize = input.dtype == FP32 ? 4 : 2;
-    if (HcMeanUbNeed(hcMult, hidden, dSize) + 512 > UB_SIZE) {
+    if (HcMeanUbNeed(hcMult, hidden, dSize) + 512 > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": exceeds kernel UB budget");
     }
     if (input.shape.size() < 2 || input.shape[0] != m || input.shape[1] != hcMult * hidden ||
@@ -4964,7 +5330,7 @@ void XliteOpEngramGate(XRuntime &rt, XTensor &hidden, XTensor &hiddenResidual, X
         throw std::runtime_error(std::string(__func__) + ": dim must be a multiple of 64, got " +
                                  std::to_string(dim));
     }
-    if (EngramGateUbNeed(dim, 2) + 512 > UB_SIZE) {
+    if (EngramGateUbNeed(dim, 2) + 512 > rt.hw.ubSize) {
         throw std::runtime_error(std::string(__func__) + ": exceeds kernel UB budget");
     }
     if (!EachXDtype(BF16, hidden, kv, qWeight, kWeight, out)) {

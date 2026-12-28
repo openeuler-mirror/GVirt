@@ -22,6 +22,8 @@ from xlite._C import dequant
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("dequant_",)
 
+_STD_CHUNK_ROWS = 4096
+
 cases = [
     [8192, 768],
     [16, 2048],
@@ -46,11 +48,16 @@ def test_dequant(runtime, case, has_scale):
     inout = torch.randn(m, n, dtype=torch.float16)
     scales = torch.randn(m, dtype=torch.float)
 
-    # torch rounds to nearest, ties to even.
-    if has_scale:
-        standard = (inout.to(torch.float) * scales.unsqueeze(-1)).to(torch.bfloat16)
-    else:
-        standard = inout.to(torch.float).to(torch.bfloat16)
+    # torch rounds to nearest, ties to even. Row-chunked: the one-shot form
+    # upcasts the full [m, n] to fp32 twice (dominating the case peak); the
+    # math is elementwise, so chunking is bit-identical.
+    standard = torch.empty(m, n, dtype=torch.bfloat16)
+    for rs in range(0, m, _STD_CHUNK_ROWS):
+        re_ = min(rs + _STD_CHUNK_ROWS, m)
+        if has_scale:
+            standard[rs:re_] = (inout[rs:re_].to(torch.float) * scales[rs:re_].unsqueeze(-1)).to(torch.bfloat16)
+        else:
+            standard[rs:re_] = inout[rs:re_].to(torch.float).to(torch.bfloat16)
 
     torch.npu.synchronize()
     dequant(runtime, inout, scales, inout, has_scale)

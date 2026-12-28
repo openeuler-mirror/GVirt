@@ -27,7 +27,7 @@ reduce_scatter_<dtype>(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t r
 | copySize | 标量 | - | uint32 | 每次 UB 搬运的目标字节数,默认 `COPY_SIZE`(32768);Python 侧经 `copy_size` 关键字可显式传入(HCCL 回退路径忽略),host 侧再按核数钳制(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `copySize` 调整段;测试 stress 用例故意用小 `copy_size` 拉长对端搬运窗口制造竞争) |
 | fetchOffset | 标量 | - | bool | true 时通过 IPC 内存发布/获取各 rank 张量偏移;DP 域恒为 true(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `launchKernel` 调用,关键字 `fetchOffset \|\| type == DP`) |
 
-测试 shape 约定(`tests/kernels/test_reduce_scatter.py` 中 shape 循环,关键字 `for dim1, dim2 in zip([1, 1, 2, 4, 8, 32, 512]`):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
+测试 shape 约定(`tests/kernels/test_reduce_scatter.py` 的 `SHAPES = [(1, 1), (1, 37), (2, 4), (4, 16), (8, 16), (32, 32), (512, 7168)]` 逐对循环):每 rank 输入 `y = cat(x_list, dim=0)` 形状 `[dim1*world_size, dim2]`,输出 `[dim1, dim2]`,`count = dim1*world_size*dim2`。注意 kernel 把 `count` 向上取整分块,故 `count` 最好能被 rankSize 整除;否则最后一块较短(`countCurrRank` 钳位,`csrc/kernels/reduce_scatter.cpp` 的 `ReduceScatter::Init` 中 `countCurrRank` 钳位段)。测试尾部的 consecutive-collective stress 段(`CCL_STRESS_ITERS` 轮,每轮 payload 取不同值)以非 0 rank 传 `copy_size=32` 慢速搬运复现池化地址跨调用复用的竞争——无尾部退出 barrier 时每轮必错,有则必过(见下文)。
 
 ## 支持的数据类型
 
@@ -68,7 +68,7 @@ host 侧核数选择:launch 核数上限 `rank`(每 rank 数据 ≥ `DOUBLE_AIVN
 
 ### 回退路径
 
-单卡退化为 `aclrtMemcpyAsync`(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `rankSize <= 1` 分支);无 XcclComm、INT64 或张量不在共享池时走 HCCL `HcclReduceScatter`(`csrc/op.cpp` 的 `XliteOpReduceScatter` 末尾 HCCL 回退,关键字 `HcclReduceScatter`)。
+单卡退化为 `aclrtMemcpyAsync`(`csrc/op.cpp` 的 `XliteOpReduceScatter` 中 `rankSize <= 1` 分支);无 XcclComm 或 dtype 为 INT64 时走 HCCL `HcclReduceScatter`(`csrc/op.cpp` 的 `XliteOpReduceScatter` 末尾 HCCL 回退,关键字 `HcclReduceScatter`);张量不在共享池时 XCCL 路径先经池内临时张量 D2D 中转(`needCopy` 段)再跑 kernel,不回退 HCCL。
 
 ### 片上缓冲分配与占用汇总(AIV UB)
 

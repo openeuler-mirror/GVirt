@@ -21,7 +21,7 @@ Python 侧入口:`rmsnorm / rmsnorm_with_bias / rmsnorm_variance_only / layernor
 | weight | 输入 | `[norm_dim]` | 同 input | 仿射缩放(γ),Rms/Layer 可选,L2 恒为空 |
 | bias | 输入 | `[norm_dim]` | 同 input | 仿射偏置(β),可选 |
 | output | 输出 | `[token_num, out_step]` | 同输入 或 float32 | 归一化结果;`outFp32=true` 时为 fp32 |
-| variance | 输入/输出 | `[token_num, 1]` | float32 | 双向:为空时内部算方差;非空时读入已 AllReduce 的方差(按 `1/tpSize` 缩放后使用);useNorm=false 时作为输出写出每 token 方差 |
+| variance | 输入(可选) | `[token_num, 1]` | float32 | 为空时内部算方差;非空时读入已 AllReduce 的方差(按 `1/tpSize` 缩放后使用)。variance-only(useNorm=false)模式下每段方差以 fp32 写出到 output,本参数恒只读 |
 | token_num | 标量 | - | uint32_t | token(行)数,host 传 `in.shape[0]` |
 | norm_dim | 标量 | - | uint32_t | 单次归一化的维度(每 head 维度或整行维度) |
 | norm_eps | 标量 | - | float | ε,加在方差上防除零 |
@@ -89,13 +89,13 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 6. **输出**:useNorm 时降精度 `Cast` 转 Dtype 写 GM(outFp32 时 fp32 直写);variance-only(useNorm=false)时只把每段方差(fp32)写出(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中输出写出段)。
 7. **(可选)写 KV cache**:kcache/slot_mapping/block_size 非空时,归一化结果按 `slot_mapping` 的平坦 `slot_idx` 以 `block_size` 分解为块号/块内偏移,按 `block * MAX(kcacheStride, block_size*total_dim) + block_offset * total_dim` 定位,额外写一份到 paged cache(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 need_cache 写 KV cache 段);`kcacheStride` 为 kcache 的 dim-0 跨度(元素数),连续 cache 时等于 `block_size * total_dim`,非连续时由宿主传入(mla_prepare 传 `MAX(kCache.stride[0], blockSize*kvLoraRank)`,kernel 内层再做一次 `MAX(kcacheStride, block_size*total_dim)` 钳制)。该路径目前由 mla_prepare 等调用方使用,`norm_*` 导出符号固定传 nullptr(`csrc/kernels/norm.h` 的 `NORM_FUNC_DEFINE` 宏,关键字 `nullptr, nullptr, 0, 0, 0, nullptr`)。
 
-`reduce_sum`(`csrc/kernels/norm.h` 的 `reduce_sum`)对 `norm_dim == 128` 走快速路径:先一条 Level-0 `Add<..., false>`(读调用方 ambient 全窗)折半,再逐段 `WholeReduceSum<..., false>`(底层即单条 `vcadd`,结果落在段首);其他维度调用通用 `ReduceSum`(`csrc/kernels/kernel_macro.h` 的 `ReduceSum`,二分折叠;单条层 `WholeReduceSum`、逐层 Level-0 `Add`;有 LocalTensor 与裸 `__ubuf__ Dtype*` 两个重载,裸指针重载内部经 `UbView` 绑视图,`reduce_sum` 的非 128 维度分支即以裸指针调用)。`duplicate_item`(`csrc/kernels/norm.h` 的 `duplicate_item`)经 S 管线以 `GetPhyAddr` 裸解引用读段首标量(次序由相邻 `V_S` 事件对保证)后 Level-0 `Duplicate<..., false>` 广播整段。
+`reduce_sum`(`csrc/kernels/norm.h` 的 `reduce_sum`)对 `norm_dim == 128` 走快速路径:先一条 Level-0 `Add<..., false>`(读调用方 ambient 全窗)折半,再逐段 `WholeReduceSum<..., false>`(底层即单条 `vcadd`,结果落在段首);其他维度调用通用 `ReduceSum`(`csrc/kernels/kernel_macro.h` 的 `ReduceSum`,逐层树归约:每层一条 `WholeReduceSum` 把各 64 lane 段折到段首,尾部非整段 lane 经 `Duplicate` 补零后再折;有 LocalTensor 与裸 `__ubuf__ Dtype*` 两个重载,裸指针重载内部经 `UbView` 绑视图,`reduce_sum` 的非 128 维度分支即以裸指针调用)。`duplicate_item`(`csrc/kernels/norm.h` 的 `duplicate_item`)经 S 管线以 `GetPhyAddr` 裸解引用读段首标量(次序由相邻 `V_S` 事件对保证)后 Level-0 `Duplicate<..., false>` 广播整段。
 
 ### 边界处理
 
 - 尾部 token 数不是 block_num 整数倍时,循环条件自然让部分 AIV 空转;`token_num < block_num` 时通过 coreOffset 相关的进入条件(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 `token_num >= block_num` 进入条件)保证只有持有有效行的核参与。
 - `rmsnorm_noaffine_tiled` 中尾 tile(`dCur < tileDim`)按实际长度搬算(`csrc/kernels/norm.h` 的 `rmsnorm_noaffine_tiled` 尾 tile 段);`outFp32` 时输出按 float 类型的 `__gm__` 裸指针(同基址、fp32 元素偏移)经 `GmView` 寻址,避免 dtype 指针按 sizeof(Dtype) 缩放导致错位(`csrc/kernels/norm.h` 的 `rmsnorm_noaffine_tiled` 中 outFp32 寻址说明)。
-- L2Norm 无 weight/bias,断言保证不会误传(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 `assert(useNorm || (!weight && !bias))`);addInOut 与 outFp32 互斥(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 `assert(!(addInOut && outFp32))`)。
+- L2Norm 无 weight/bias(host 侧 `XliteOpL2Norm` 固定传空);variance-only(useNorm=false)模式要求无仿射参数,由断言保证(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 `assert(useNorm || (!weight && !bias))`);addInOut 与 outFp32 互斥(`csrc/kernels/norm.h` 的 `norm<Dtype>` 中 `assert(!(addInOut && outFp32))`)。
 
 ### Host 侧调用
 
@@ -153,7 +153,7 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 | 迁移点 | AscendC 处理 |
 |---|---|
 | `reduce_sum` / `duplicate_item` 共享 helper | **签名保留 `__ubuf__ float*`**(indexer_prepare/indexer_prepare_c8/mla_prepare_c8 以裸指针调用,归 norm 轮次迁移的"CCE 签名壳 + AscendC 内芯"形态):内部经 `reinterpret_cast<uint64_t>` 取窗口偏移后按 3 参构造绑 `LocalTensor` 视图 |
-| `reduce_sum` 的 `norm_dim==128` 快速路径 | 折半 `vadd` → Level-0 `Add(..., mask[2] 全 1, cnt_per_token, BinaryRepeatParams{1,1,1,16,16,16})`(非连续 repStride 不可折叠 count;`isSetMask=false` 读调用方 ambient 全窗);逐段单条 `vcadd` → `WholeReduceSum<..., false>(..., fullMask, 1, 1, 1, 8)`(张量化形态,impl 直落同一条 `vcadd(dst, src, 1, 1, 1, 8, 0)`);其他维度的 kernel_macro.h `ReduceSum` 树归约原样保留(签名与分治结构保留;内部张量化:单条层 `WholeReduceSum`、逐层 Level-0 `Add`、尾部补齐 `Duplicate`/`DataCopy`) |
+| `reduce_sum` 的 `norm_dim==128` 快速路径 | 折半 `vadd` → Level-0 `Add(..., mask[2] 全 1, cnt_per_token, BinaryRepeatParams{1,1,1,16,16,16})`(非连续 repStride 不可折叠 count;`isSetMask=false` 读调用方 ambient 全窗);逐段单条 `vcadd` → `WholeReduceSum<..., false>(..., fullMask, 1, 1, 1, 8)`(张量化形态,impl 直落同一条 `vcadd(dst, src, 1, 1, 1, 8, 0)`);其他维度的 kernel_macro.h `ReduceSum` 树归约原样保留(签名与分治结构保留;内部张量化:逐层 `WholeReduceSum`、尾部补齐 `Duplicate`) |
 | `duplicate_item` 的 `vector_dup` | Level-0 `Duplicate<..., false>(dst, val, fullMask, repeat, ...)`(`isSetMask=false` 读调用方 ambient 全窗;repeat × 64 lane 包络);S→V 标量事件对平移为 `SetFlag/WaitFlag<HardEvent::S_V>` |
 | `convert_input`(升精度) | 直调共享 helper `ConvertInput`(f16/bf16 均为无舍入升精度 `CAST_NONE`,repeat 包络);weight 的 `Dtype=float` 特例保留 UB→UB `DataCopy` |
 | `convert_output`(降精度) | 直调共享 helper `ConvertOutput`(内部 `constexpr` 按 dtype 选 RoundMode:f16 `CAST_NONE`/bf16 `CAST_RINT`——两 mode 数值同为就近舍入,CANN RoundMode 文档语义;拼写分派仅因 dav_c220 无 f32→bf16 `CAST_NONE` 实现);写入 repeat 包络 |
@@ -173,7 +173,7 @@ MTE2(搬入)/ V(计算)/ MTE3(搬出)三管线,事件标志协议:
 
 计数语义:Level-0 `isSetMask=false` 调用(Add/Mul/Muls/Sub/Div/Duplicate/Sqrt 等)mask 实参加入口 pin 的全窗值、repeat 取原包络(repeat×64,可达维度上包络=精确;超出精确长度的包络 lane 刷新的是与迁移前相同的陈旧 UB lane,GM 写回恒为字节精确);dtype 转换经 `ConvertInput`/`ConvertOutput` 走 repeat 形态,写入范围与包络一致(repeat 上界受 `assert(off <= UB_SIZE)` 的 UB 布局约束,2B dtype 下 total_dim≤8192 即 repeat≤128)。GM 侧双类型指针:同一 output 基址按实际写出 dtype 持 `__gm__ Dtype*`(cast 路径)与 `__gm__ float*`(outFp32/variance-only)两个裸指针,使用点经 `GmView` 构造视图。
 
-验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`test_layernorm.py`(2)、`test_l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`test_rmsnorm_full.py`(2:variance-only + apply,`pytest -m multi_npu`)、下游组合 `test_mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `test_compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(日志 `agent_log_scripts/ascendc_migration/norm/test_baseline_*.log` / `test_after_*.log`;clang-format 定稿后又全量重跑一遍 `test_final_*.log`,全过)。
+验证:`tests/kernels/test_rmsnorm.py`(8 场景:8192 tiled±bias ×2dtype、128×cnt8±bias ×2dtype 含 in/out_start_offset)、`test_layernorm.py`(2)、`test_l2norm.py`(4:8192/128 ×2dtype)、`test_add_and_rmsnorm.py`(2:6144 残差路径)、`test_rmsnorm_full.py`(2:variance-only + apply,`pytest -m multi_npu`)、下游组合 `test_mla_prepare.py`(6 场景 ALL PASS,norm+rope_complex_and_cache[已迁])、`test_indexer_prepare.py`(104 场景全 match,norm+muls[已迁]+rope_complex[已迁] 组合)、加测 `test_compressor.py`(18 PASS,compressor.h[已迁] 调用 norm 的组合;仅迁移后跑,对 torch 参照自校验)——迁移前基线与迁移后均 PASS 且场景行逐行一致(迁移前后日志场景行逐行一致;clang-format 定稿后又全量重跑一遍,全过)。
 
 ## 多组 FP32 输出
 

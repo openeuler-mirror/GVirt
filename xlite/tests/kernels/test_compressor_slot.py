@@ -32,6 +32,8 @@ import torch_npu  # noqa: F401
 
 from xlite._C import compressor_slot
 
+XLITE_COVERAGE_KERNEL_PREFIXES = ("compressor_slot_",)
+
 STORAGE_BS = 128
 OUT_FILL = -999  # sentinel: rows beyond `total` must stay untouched
 

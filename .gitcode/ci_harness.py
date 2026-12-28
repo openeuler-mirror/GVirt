@@ -40,7 +40,7 @@ from pathlib import Path
 from ci_client import log
 
 HARNESS_RELATIVE_PATH = ".gitcode/run_ci_checks.py"
-HARNESS_TIMEOUT = 7200  # static + mypy + build + accuracy, with slack
+HARNESS_TIMEOUT = 10800  # static + mypy + build + accuracy + pytest, with slack
 
 
 def env_int(name: str, default: int) -> int:
@@ -338,7 +338,9 @@ def ensure_master_worktree(repo_dir: Path, worktree_root: Path, sha: str) -> Pat
     return wt
 
 
-def run_harness(script: Path, wt: Path, args: argparse.Namespace) -> list[Check]:
+def run_harness(
+    script: Path, wt: Path, args: argparse.Namespace, with_pytest: bool = False
+) -> list[Check]:
     # Bot-side results path, never inside the PR-controlled worktree: a PR
     # could pre-plant a forged all-passed file that a harness run dying
     # before its own write would then leave behind. Unlinked first, so the
@@ -348,13 +350,18 @@ def run_harness(script: Path, wt: Path, args: argparse.Namespace) -> list[Check]
     json_out.unlink(missing_ok=True)
     # Runner-local vllm paths live in the harness's ci.toml [integration]
     # section; explicit flags (or CI-machine CLI overrides) win over it.
+    # The pytest phase joins the default set only for a /pytest-requested
+    # run, so a default verdict's table lists only the checks that ran.
+    checks = ["static", "integration", "accuracy"]
+    if with_pytest:
+        checks.append("pytest")
     cmd = [
         sys.executable,
         str(script),
         "--worktree",
         str(wt),
         "--checks",
-        "static,integration,accuracy",
+        ",".join(checks),
     ]
     if args.vllm_ascend_dir:
         cmd += ["--vllm-ascend-dir", args.vllm_ascend_dir]

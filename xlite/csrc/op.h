@@ -51,6 +51,8 @@ void XliteOpRmsNorm(XRuntime &rt, XTensor &in, const XTensor &norm, XTensor &out
                     uint32_t normDim, bool useNorm = true, const XTensor &normBias = XTensor(),
                     uint32_t cntPerToken = 1, uint32_t inStartOffset = 0,
                     uint32_t outStartOffset = 0, const XTensor &variance = XTensor());
+void XliteOpRmsNormSigmoidGate(XRuntime &rt, XTensor &in, XTensor &gate, const XTensor &norm,
+                               XTensor &out, uint32_t headDim, float normEps);
 void XliteOpLayerNorm(XRuntime &rt, XTensor &in, XTensor &norm, XTensor &normBias, XTensor &out,
                       float normEps, uint32_t normDim, uint32_t cntPerToken = 1,
                       uint32_t inStartOffset = 0, uint32_t outStartOffset = 0);
@@ -58,11 +60,13 @@ void XliteOpL2Norm(XRuntime &rt, XTensor &in, XTensor &out, float normEps, uint3
                    uint32_t cntPerToken = 1, uint32_t inStartOffset = 0,
                    uint32_t outStartOffset = 0);
 void XliteOpAdd(XRuntime &rt, XTensor &in1, XTensor &in2, XTensor &out);
+// out = (A * B + bias) * scaleB (W8A8: per-column dequant scale); MXFP8 on dav_3510
+// (issue #47 T5): fp8 + per-32-group e8m0 scaleB [n,k/32] + scaleA [m,k/32] in-cube.
 void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out,
-                   const XTensor &bias = XTensor(), const XTensor &deqScale = XTensor(),
+                   const XTensor &bias = XTensor(), const XTensor &scaleB = XTensor(),
                    bool transpose = false, uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                    uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
-                   uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE);
+                   uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE, const XTensor &scaleA = XTensor());
 
 void XliteOpSiluAndMul(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &num = XTensor(),
                        float swigluLimit = 0.0f);
@@ -184,7 +188,7 @@ inline bool GatherMlaV2FusedEligible(uint32_t indexTopK, uint32_t nHeads, uint32
 // gather DMA (MTE2/MTE3) overlaps per-row softmax V-compute on the AIV. Geometry
 // preconditions (GatherMlaV2FusedEligible) throw inside the op as the fail-loud
 // backstop; the model call site routes to the serial two-op path instead. K/PE are
-// bound positionally, so BOTH paged caches are required; kDense/peDense is the
+// bound positionally for BF16; packed SFA-C8 takes an empty pagedPeCache. kDense/peDense is the
 // caller-allocated tile-local triple buffer ([3*ROW_TILE*aicNum, topK, dim], O(1) in
 // m). QK/softmax/SV math matches XliteOpMLAV2(dense=true) per query row, so outputs
 // are bit-identical to the serial reference. indexTopK is both gather's output width
@@ -311,6 +315,9 @@ void XliteOpQuant(XRuntime &rt, XTensor &x, XTensor &scale_reciprocal, XTensor &
                   XTensor &out);
 void XliteOpQuantDyn(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out,
                      const XTensor &num = XTensor());
+// MXFP8 dynamic activation quant (dav_3510): fp8_e4m3(x/2^e) + e8m0 byte per
+// (row, 32-element group); k % 64.
+void XliteOpQuantDynMx(XRuntime &rt, XTensor &x, XTensor &scale, XTensor &out);
 void XliteOpDeQuant(XRuntime &rt, XTensor &in, XTensor &out, const XTensor &scale = XTensor(),
                     const XTensor &num = XTensor());
 void XliteOpMSDMergeDequant(XRuntime &rt, XTensor &yMerged, XTensor &scaleBiasPtrs, XTensor &counts,
@@ -337,6 +344,10 @@ void XliteOpFusedQuantMatmulDequant(XRuntime &rt, XTensor &x, const XTensor &qua
                                     uint64_t m0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                                     uint64_t n0 = MATMUL_M0_N0_K0_DEFAULT_VALUE,
                                     uint64_t k0 = MATMUL_M0_N0_K0_DEFAULT_VALUE);
+constexpr uint32_t DEQUANT_SWIGLU_QUANT_MAX_DIM = 8192;
+void XliteOpDequantSwiGLUQuant(XRuntime &rt, const XTensor &in, const XTensor &inScale,
+                               XTensor &out, XTensor &outScale, const XTensor &num,
+                               float swigluLimit);
 // Routed-expert W8A8 remainder: in is already-quantized INT8 (QuantDyn or the MoE
 // dispatch permutation-quant); dispatches between the fused (group_matmul + dequant)
 // MIX kernel and the serial 2-launch chain. expectedRows: host-side estimate of
@@ -447,6 +458,17 @@ void XliteOpHcSplitSinkhorn(XRuntime &rt, XTensor &mixes, const XTensor &hcScale
                             uint32_t hcMult, float eps, uint32_t sinkhornIters, bool headOnly);
 void XliteOpHcPre(XRuntime &rt, XTensor &xResid, const XTensor &pre, XTensor &output, uint32_t m,
                   uint32_t hcMult, uint32_t hidden);
+// Whole ForwardHcPre pipeline in one mixed-core launch (rmsnorm -> matmul -> hc_act
+// gates -> merge): see kernels/hc_pre_fused.h. mergeMode: 0 = write pre/post/comb only
+// (hc_split_sinkhorn equivalent, pre is the output); 1 = merge with the in-kernel pre
+// (hc_act V4 equivalent, pre unused); 2 = write the sinkhorn pre and merge with the
+// external preMix routing weights (V4.1, replaces the trailing hc_pre launch; a null
+// pre is absorbed by an internal pooled scratch). headOnly is derived from
+// hcFn.shape[0] == hcMult. xNorm/mixes workspaces are pooled internally.
+void XliteOpHcPreFused(XRuntime &rt, XTensor &x, const XTensor &hcFn, const XTensor &hcScale,
+                       const XTensor &hcBase, XTensor &post, XTensor &comb, XTensor &output,
+                       uint32_t hcMult, float normEps, float hcEps, uint32_t sinkhornIters,
+                       uint32_t mergeMode, const XTensor *pre, const XTensor &preMix);
 // Benchmarks
 uint32_t XliteOpBenchEmpty(XRuntime &rt, const std::string &variant, uint32_t blockNum = 0);
 uint32_t XliteOpBenchScalar(XRuntime &rt, const std::string &variant, XTensor &out, double seed,

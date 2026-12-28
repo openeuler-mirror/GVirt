@@ -22,7 +22,7 @@ Python 侧调用(`tests/kernels/test_sqrtsoftplus_hash_topk.py` 中 `sqrtsoftplu
 sqrtsoftplus_hash_topk(
     rt,
     scores,
-    indices_helper,
+    indices,
     bias,
     input_ids,
     tid2eid,
@@ -30,7 +30,7 @@ sqrtsoftplus_hash_topk(
     routing_map,
     scale,
     top_k,
-    use_hash,
+    hash,
     expert_replica_routing_table=None,
 )
 ```

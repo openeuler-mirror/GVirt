@@ -8,7 +8,7 @@ MoE token 重排（permutation）：按路由位图 `routing_map` 将每个 toke
 
 | 参数 | 方向 | Shape | Dtype | 说明 |
 | ------ | ------ | ------- | ------- | ------ |
-| input (in) | 输入 | [num_tokens, dim] | bfloat16 / int8 | 原始 token hidden。元素大小由 dtype 推断（`elem_bytes = XDtypeBit(in.dtype)/8`）：bfloat16=2B（legacy），int8=1B（w8a8 dispatch 量化前置路径，行已预先量化）。int8 时 `dim` 须为 32 的倍数（32B MTE 行对齐） |
+| input (in) | 输入 | [num_tokens, dim] | bfloat16 / int8 | 原始 token hidden。元素大小由 dtype 推断（`elem_bytes = XDtypeBit(in.dtype)/8`）：bfloat16=2B（legacy），int8=1B（w8a8 dispatch 量化前置路径，行已预先量化）。host 要求 `dim*elem_bytes` 为 32B 的倍数（`dim*elemBytes must be a multiple of 32`，32B MTE 行对齐）：bfloat16 即 `dim` 为 16 的倍数、int8 即 `dim` 为 32 的倍数 |
 | routing_map (routing) | 输入 | [num_tokens, n_routed_experts] 位图（BIT1，每行 n_routed_experts/8 字节） | uint8 位图 | token→专家路由结果，bit(t*n_routed_experts+e)=1 表示 token t 路由到专家 e（测试中由 int32 张量按位拼出，`tests/kernels/test_permutation.py` 的 `_routing_bitmap` helper，关键字 `routing[batch, k // 32] \|= torch.tensor`） |
 | output (out) | 输出 | [max_expert_sorted, dim] | 同 input | 按专家分组排序后的 token；第 e 个专家的段起始偏移由 unp_idx 的 starts 列给出 |
 | unp_idx | 输出 | [n_routed_experts, num_tokens+1] | int32 | 布局见下文：`[e, t]` = token t 在专家 e 段内的行号；最后一列为各专家段起始偏移；`[0,0]` 被复用存放总 token 数 |
@@ -29,7 +29,7 @@ Python 调用方式（`tests/kernels/test_permutation.py` 中 `permutation(runti
 |------|--------|-------------|
 | 纯 cpp（无模板实例化） | `csrc/kernels/permutation.cpp` | `permutation` |
 
-kernel 内部按 `elem_bytes`（由 `in.dtype` 推断：bfloat16=2、int8=1）参数化行搬运粒度（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `rowParams`、`dim * elem_bytes`）；元数据（counts/unp_idx）固定 int32；支持 `__DAV_C220_VEC__` 与 `__DAV_C310_VEC__` 两个向量核通道（C220 与 C310/A5 均有实现），其余架构空桩。
+kernel 内部按 `elem_bytes`（由 `in.dtype` 推断：bfloat16=2、int8=1）参数化行搬运粒度（`csrc/kernels/permutation.cpp` 的 `permutation3`，关键字 `rowParams`、`dim * elem_bytes`）；元数据（counts/unp_idx）固定 int32；支持 `__DAV_C220_VEC__` 与 `__DAV_C310_VEC__` 两个向量核通道（C220 与 C310/A5 均有实现），文件以该宏对整体门控、非向量核平台编译为空（无 #else 空桩）。
 
 ## 实现原理
 
@@ -38,7 +38,7 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 ### 阶段 1：permutation1 —— 计数与组内序号（`csrc/kernels/permutation.cpp` 的 `permutation1`）
 
 - 专家区间按 block 切分：`experts_local / experts_remain` 均分 [start, end)，边界 block（block 0 与最后一个 block）被强制扩展到 [0, n_routed_experts)，但循环内跳过区间外的专家（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `experts_local`、`local_start = 0`、`local_end = n_routed_experts`）。
-- token 按动态适配的 tile 分块（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `max_token_tile`）：`per_token_bytes = n_routed_experts/8 + 4`，`max_token_tile = (UB_SIZE - 2*n_routed_experts*4) / per_token_bytes`（EPLB load 暂存段 `load` 另占一份 E×4，源码注释明言「budget for both」）再留 32B 取整余量，最后封顶 `TOKEN_TILE = 4096`（关键字 `#define TOKEN_TILE 4096`）。固定 4096 的 tile 在 384 专家时仅位图就占满整个 UB（192KB，向量核 507035），适配后大专家数自动缩小 tile；小专家模型（如 E=256）仍取满 4096。每块把 routing 位图 tile 从 GM 搬到 UB（`routing`，`ROUND_UP(max_token_tile * n_routed_experts / 8, BLOCK_SIZE)` 字节）。
+- token 按动态适配的 tile 分块（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `max_token_tile`）：`per_token_bytes = n_routed_experts/8 + 4`，`max_token_tile = (UB_SIZE - 2*n_routed_experts*4) / per_token_bytes`（`2*E*4` 同时预算 `c` 与 EPLB load 暂存段 `load` 各一份 E×4，源码注释明言须 "budget the EPLB load staging ... too"）再减 32B 取整余量，最后封顶 `TOKEN_TILE = 4096`（关键字 `#define TOKEN_TILE 4096`）。固定 4096 的 tile 在 384 专家时仅位图就占满整个 UB（192KB，向量核 507035），适配后大专家数自动缩小 tile；小专家模型（如 E=256）仍取满 4096。每块把 routing 位图 tile 从 GM 搬到 UB（`routing`，`ROUND_UP(max_token_tile * n_routed_experts / 8, BLOCK_SIZE)` 字节）。
 - 对本 block 负责的每个专家 e：标量扫描 tile 内所有 token，若位图命中则 `routing_count[i] = c[e]；c[e]++`（c 为该专家的 UB 计数器），随后把整段 `routing_count` 写到 `unp_idx[e, token_start : token_start+token_tile]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `routing_count[i] = c[curr_expert - local_start]`）。即 `[e, t]` 记录 token t 在专家 e 段内的相对行号。
 - 结束后把每个本地专家的计数 c 写到 GM 的 `counts[e]`（`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `countsGm`、`DataCopyPad(GmView(countsGm + local_start)`）。
 - **EPLB 负载录制（融合进本阶段）**：提供 `expert_load` 时，紧随 counts 写出之后，本 block 把 `expert_load[local_start..local_end)` 切片经 `DataCopyPad` 读入 UB（MTE2→S EVENT_ID1 配对），S 管线按单字节读一次 device 端 `record_flag`（0/1；int8/bool 原生，int32 0/1 走小端低字节），就地累加 `load[i] += c[i] * flag` 后写回（S→MTE3 EVENT_ID1 配对，`csrc/kernels/permutation.cpp` 的 `permutation1`，关键字 `expert_load != nullptr`）。因为 counts 本就驻留 UB，录制不增加 kernel launch、也不重读 counts；累加走 S 管线标量循环——切片仅 n/block_num（~2-40）个元素，低于向量化固定开销（掩码/跨管线可见性栅栏），且与 MTE3 搬出重叠；各块专家切片互不相交，就地读改写无竞争；末尾 `PipeBarrier<PIPE_ALL>` 在跨核同步前保证写回可见。DP>1 语义（有意为之，勿"修复"）：`ForwardMoEDispatch` 先 all-gather 门控输出，各 rank 对全量 DP token 做 permutation 但只录制本卡专家切片 —— EP all-reduce 使每个（token, expert）激活恰被求和一次，比上游文档中 naive all-to-all 的 dp_size 倍增语义更严格（精确）。
@@ -70,9 +70,10 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 | 变量 | shape（每份） | dtype | 乒乓个数 | 单份大小 | 占用(B) |
 |---|---|---|---|---|---|
 | `c` | `n_routed_experts` 个专家计数器 | uint32 | 1 | `n_routed_experts*4` | 1024 |
+| `load`（EPLB 负载暂存，仅提供 `expert_load` 时读写，槽位恒保留） | `n_routed_experts` 个计数 | uint32 | 1 | `n_routed_experts*4` | 1024 |
 | `routing` | `max_token_tile × n_routed_experts` 位图 tile | uint8 位图 | 1 | `ROUND_UP(max_token_tile*n_routed_experts/8, BLOCK_SIZE)` | 131072 |
 | `routing_count` | `max_token_tile` 个组内序号 | uint32 | 1 | `max_token_tile*4` | 16384 |
-| **合计** | | | | | **148480** |
+| **合计** | | | | | **149504** |
 
 **AIV UB——阶段 2：permutation2（前缀和，仅 block 0；与 dtype 无关）**
 
@@ -97,15 +98,15 @@ kernel 分三个阶段（`csrc/kernels/permutation.cpp` 的 `permutation` 入口
 
 | 存储级 | 硬件容量 | 阶段 | 占用 | 占比 |
 |---|---|---|---|---|
-| UB | 192 KB | 阶段 1（峰值，与 dtype 无关） | 148480 B | 75.5% |
+| UB | 192 KB | 阶段 1（峰值，与 dtype 无关） | 149504 B | 76.0% |
 | UB | 192 KB | 阶段 2（仅 block 0，与 dtype 无关） | 2052 B | 1.0% |
 | UB | 192 KB | 阶段 3（BF16） | 29824 B | 15.2% |
 | UB | 192 KB | 阶段 3（INT8） | 15488 B | 7.9% |
 
 要点：
 
-- **UB 峰值在阶段 1**：E=256 下 tile 封顶 4096，路由位图 tile（131072 B）占阶段 1 的 88%，是整个 kernel 的绝对大头；阶段 1 与 dtype 无关，两条路径峰值同为 148480 B（75.5%）；
-- 阶段 1 占用 = `2*n_routed_experts*4 + ROUND_UP(max_token_tile*n_routed_experts/8, BLOCK_SIZE) + max_token_tile*4`（含 EPLB load 暂存段的 E×4），tile 由 UB 预算推导（`(UB_SIZE - 2*E*4) / (E/8+4)` 再留取整余量、封顶 4096）：E ≤ 约 346 时 tile 保持 4096（E 为 8 的倍数时最大 336，已计入 `headroom for ROUND_UP` 的 BLOCK_SIZE 扣减）（占用随 E 线性增长，E=256 时约 516E+16384 B 尚余 1/4 容量），更大专家数下 tile 自动缩小、布局不再越界（修复 384 专家时位图独占 192KB 致 507035 的问题）；
+- **UB 峰值在阶段 1**：E=256 下 tile 封顶 4096，路由位图 tile（131072 B）占阶段 1 的 88%，是整个 kernel 的绝对大头；阶段 1 与 dtype 无关，两条路径峰值同为 149504 B（76.0%）；
+- 阶段 1 占用 = `2*n_routed_experts*4 + ROUND_UP(max_token_tile*n_routed_experts/8, BLOCK_SIZE) + max_token_tile*4`（`2*E*4` 为 `c` + EPLB load 暂存段两份 E×4），tile 由 UB 预算推导（`(UB_SIZE - 2*E*4) / (E/8+4)` 再减 `BLOCK_SIZE` 取整余量、封顶 4096）：E ≤ 343 时 tile 保持 4096（E 为 8 的倍数时最大 336，已计入 `headroom for ROUND_UP` 的 BLOCK_SIZE 扣减）（占用随 E 线性增长，E=256 时约 520E+16384 B 尚余 1/4 容量），更大专家数下 tile 自动缩小、布局不再越界（修复 384 专家时位图独占 192KB 致 507035 的问题）；
 - 阶段 3 的 `row[ping]` 双缓冲按 `dim*elem_bytes` 分档：BF16 每槽 14336 B、INT8 每槽 7168 B；`scaleSlot[ping]` 是 1 个 FP32 scale 的 32B 对齐搭带槽（`BLOCK_SIZE`），仅提供 `scale_in` 时使用；
 - kernel 内 `assert(sum <= max_expert_sorted)`（`csrc/kernels/permutation.cpp` 的 `permutation2`）校验的是 GM 排序缓冲区容量而非 UB；UB 布局无显式断言，容量约束隐含在 TOKEN_TILE 与专家数的取值中。
 

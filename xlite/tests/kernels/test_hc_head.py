@@ -8,7 +8,7 @@
 # ===============================================================================
 """End-to-end test for ForwardHcPre in head mode (DeepSeek-V4 hc_head).
 
-hc_head is the final Hyper-Connection head (deepseek_v4.py:725-732). Unlike the attn/ffn
+hc_head is the final Hyper-Connection head in deepseek_v4.py. Unlike the attn/ffn
 hc_pre, it has no post/comb and no Sinkhorn — only a single pre gate:
 
     mixes = F.linear(x, hc_fn) * rsqrt              # [b, s, hc_mult]
@@ -41,32 +41,10 @@ from xlite._C import hc_act, matmul, rmsnorm
 XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_", "matmul_", "norm_")
 
 
-def hc_head_ref(x_3d, hc_fn, hc_scale, hc_base, hc_mult, norm_eps, hc_eps):
-    """Pure-PyTorch reference — verbatim deepseek_v4.hc_head (deepseek_v4.py:725-732).
-
-    x_3d     [b, s, hc_mult, hidden] bf16  (the residual, expanded to hc_mult copies)
-    hc_fn    [hc_mult, hc_mult*hidden] fp32
-    hc_scale [1] fp32
-    hc_base  [hc_mult] fp32
-    returns (x_norm [n, hc_dim] fp32, mixes [n, hc_mult] fp32, pre [n, hc_mult] fp32,
-             y [n, hidden] fp32)
-    """
-    b, s, _, hidden = x_3d.shape
-    n = b * s
-    hc_dim = hc_mult * hidden
-    shape = x_3d.size()
-    x = x_3d.flatten(2).float()
-    rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x, hc_fn) * rsqrt  # [b, s, hc_mult]
-    pre = torch.sigmoid(mixes * hc_scale[0] + hc_base) + hc_eps
-    y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=2)  # [b, s, hidden]
-    x_norm = (x * rsqrt).reshape(n, hc_dim)
-    return x_norm, mixes.reshape(n, hc_mult), pre.reshape(n, hc_mult), y.reshape(n, hidden)
-
-
 HC_MULT = 4
 NORM_EPS = 1e-6
 HC_EPS = 1e-6
+_REF_CHUNK_ROWS = 4096
 
 # (b, s, hidden).
 CASES = [
@@ -87,12 +65,6 @@ def run_case(runtime, b, s, hidden):
     hc_scale = torch.randn(1, dtype=torch.float32)  # [1] scalar for pre
     hc_base = torch.randn(HC_MULT, dtype=torch.float32)  # [hc_mult] pre bias
 
-    # ---- PyTorch reference (fp32 throughout; the ground truth) ----
-    x_norm_ref, mixes_ref, _, y_ref = hc_head_ref(
-        x_3d, hc_fn, hc_scale, hc_base, hc_mult=HC_MULT, norm_eps=NORM_EPS, hc_eps=HC_EPS
-    )
-    y_ref = y_ref.to(torch.bfloat16).float()
-
     # ---- xlite host-op chain (same order as ForwardHcPre, head path) ----
     x_flat = x_3d.reshape(n, hc_dim).contiguous()  # bf16
     x_norm = torch.empty(n, hc_dim, dtype=torch.float32)  # bf16, as in model.cpp
@@ -109,7 +81,14 @@ def run_case(runtime, b, s, hidden):
     hc_act(runtime, mixes, hc_scale, hc_base, post, comb, HC_MULT, HC_EPS, 20, x_resid=x_residual, output=y_merge)
     torch.npu.synchronize()
 
-    # ---- compare ----
+    # ---- chunked fp32 reference + compare ----
+    # The reference is verbatim deepseek_v4.hc_head:
+    #   x = x_3d.flatten(2).float(); rsqrt = rsqrt(mean(x^2) + eps)
+    #   mixes = F.linear(x, hc_fn) * rsqrt; pre = sigmoid(mixes*scale0 + base) + eps
+    #   y = sum(pre.unsqueeze(-1) * x.view(shape), dim=2); x_norm = (x * rsqrt)
+    # Every step is row-local, so computing it in row chunks and comparing each
+    # chunk against the op outputs is bit-identical to the one-shot version while
+    # avoiding full-size fp32 upcasts/products that dominated the case peak.
     tag = f"b={b} s={s} hidden={hidden}"
     # x_norm is elementwise on identical inputs, so it stays tight (1e-5).
     # mixes = two independent fp32 GEMMs; the measured cross-GEMM noise hits ~2.3e-3 (910B, K=16384) and
@@ -120,10 +99,28 @@ def run_case(runtime, b, s, hidden):
     # fed identical mixes, see tests/kernels/test_hc_act.py). (1e-2, 1e-2)
     # covers any 1-ulp bf16 flip (ulp/|y| <= 2^-8 < 1e-2) with wide margin.
     tol = {"x_norm": (1e-5, 1e-3), "mixes": (5e-3, 1e-3), "y": (1e-2, 1e-2)}
-    got_pairs = [("x_norm", x_norm.float(), x_norm_ref), ("mixes", mixes, mixes_ref), ("y", y_merge.float(), y_ref)]
-    for name, got, want in got_pairs:
-        atol, rtol = tol.get(name, (1e-5, 1e-3))
-        torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_head {tag} {name}")
+    rows = x_3d.reshape(n, HC_MULT, hidden)
+    for rs in range(0, n, _REF_CHUNK_ROWS):
+        re = min(rs + _REF_CHUNK_ROWS, n)
+        # x_flat_c mirrors the reference's flatten(2): the rms is computed over
+        # the whole flattened hc_dim (= HC_MULT * hidden), not per hidden copy
+        x_flat_c = rows[rs:re].reshape(re - rs, hc_dim).float()  # [c, hc_dim] fp32
+        rsqrt_c = torch.rsqrt(x_flat_c.square().mean(-1, keepdim=True) + NORM_EPS)
+        x_norm_ref_c = x_flat_c * rsqrt_c
+        mixes_c = F.linear(x_flat_c, hc_fn) * rsqrt_c
+        pre_c = torch.sigmoid(mixes_c * hc_scale[0] + hc_base) + HC_EPS
+        x_c = x_flat_c.view(re - rs, HC_MULT, hidden)
+        y_ref_c = torch.sum(pre_c.unsqueeze(-1) * x_c, dim=1).to(torch.bfloat16).float()
+        got_pairs = [
+            ("x_norm", x_norm[rs:re].float(), x_norm_ref_c),
+            ("mixes", mixes[rs:re], mixes_c.reshape(re - rs, HC_MULT)),
+            ("y", y_merge[rs:re].float(), y_ref_c),
+        ]
+        for name, got, want in got_pairs:
+            atol, rtol = tol.get(name, (1e-5, 1e-3))
+            torch.testing.assert_close(
+                want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_head {tag} {name} rows[{rs}:{re}]"
+            )
 
 
 @pytest.mark.parametrize("b,s,hidden", CASES, ids=[f"b{b}-s{s}-h{hidden}" for b, s, hidden in CASES])

@@ -33,6 +33,7 @@ from xlite._C import hc_pre, hc_split_sinkhorn
 XLITE_COVERAGE_KERNEL_PREFIXES = ("hc_act_", "hc_pre_")
 
 HC_MULT = 4
+_YREF_CHUNK_ROWS = 4096
 # Small (256), V4 real (4096, near the UB boundary), V4.1 real (5120). 5120 is the
 # tightest for the xFp32 single-row ping-pong staging (an [hcMult*hidden] fp32 row
 # is 80KB there).
@@ -83,8 +84,16 @@ def run_case(runtime, b, s, hidden):
 
     # ---- PyTorch reference — verbatim inference/model.py:hc_pre ----
     # y = torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=2)
-    y_ref = torch.sum(pre.unsqueeze(-1) * x_3d.float(), dim=2)  # [b, s, hidden]
-    y_ref = y_ref.to(torch.bfloat16).reshape(n, hidden)
+    # row-chunked: the one-shot form upcasts the whole residual and
+    # materializes the broadcast product at full size; the per-row sum over
+    # HC_MULT is row-local, so chunking is bit-identical
+    y_ref = torch.empty(n, hidden, dtype=torch.bfloat16)
+    rows = x_3d.reshape(n, HC_MULT, hidden)
+    for rs in range(0, n, _YREF_CHUNK_ROWS):
+        re_ = min(rs + _YREF_CHUNK_ROWS, n)
+        pre_c = pre.reshape(n, HC_MULT)[rs:re_].unsqueeze(-1)
+        x_c = rows[rs:re_].float()
+        y_ref[rs:re_] = torch.sum(pre_c * x_c, dim=1).to(torch.bfloat16)
 
     # ---- xlite kernel (2D flat inputs) ----
     x_flat = x_3d.reshape(n, HC_MULT, hidden).contiguous()  # bf16 [n, hcMult, hidden]
@@ -133,7 +142,12 @@ def run_premix_path_case(runtime, b, s, hidden):
     ref_post = ref_post.reshape(n, HC_MULT)
     ref_comb = ref_comb.reshape(n, HC_MULT * HC_MULT)
     x_flat = x_3d.reshape(n, HC_MULT, hidden).contiguous()
-    y_ref = torch.sum(ref_pre.unsqueeze(-1) * x_flat.float(), dim=1).to(torch.bfloat16)
+    y_ref = torch.empty(n, hidden, dtype=torch.bfloat16)
+    for rs in range(0, n, _YREF_CHUNK_ROWS):
+        re_ = min(rs + _YREF_CHUNK_ROWS, n)
+        pre_c = ref_pre[rs:re_].unsqueeze(-1)
+        x_c = x_flat[rs:re_].float()
+        y_ref[rs:re_] = torch.sum(pre_c * x_c, dim=1).to(torch.bfloat16)
 
     # ---- xlite preMix path: hc_split_sinkhorn (post/comb + pre) + hc_pre (merge). ----
     mixes_flat = mixes.reshape(n, mix_hc).contiguous()

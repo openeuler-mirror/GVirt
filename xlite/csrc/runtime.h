@@ -32,13 +32,8 @@ typedef void *aclrtEvent;
 typedef void *aclmdlRI;
 typedef void *HcclComm;
 
-// Host-side matmul data-path capacities of the visible device, set once in
-// XRuntime::Init: the conservative C220/2201 column by default, the widened
-// C310/3510 one for "Ascend950*" SoC names — one host binary serves both
-// generations (replaces the compile-time XLITE_SOC_3510 gate). L1/L0A/L0B are
-// identical across the generations and carried for the capacity contract's
-// documentation; PickMatmulTiling keys on aicNum, l0cBytes and the two
-// staging windows.
+// Host-side capacities of the visible device, set once in XRuntime::Init: the C220/2201
+// column by default, the widened C310/3510 one for "Ascend950*" SoC names.
 struct hwCap {
     uint32_t aicNum;        // AIC block count (aclGetDeviceCapability)
     uint64_t l1Bytes;       // L1 staging budget (512KB both generations)
@@ -47,6 +42,8 @@ struct hwCap {
     uint64_t l0cBytes;      // L0C accumulate budget (2201: 128KB; 3510: 256KB)
     uint64_t biasBufBytes;  // C2 BiasTable window (1KB; 4KB)
     uint64_t deqBufBytes;   // fixpipe FB deqTensor window (2KB; 4KB, A5-measured)
+    uint64_t ubSize;  // unified-buffer budget (2201: 192KB; 3510: 248KB) — host UB guards' mirror
+                      // of the device UB_SIZE
 };
 
 class XTensorPool;
@@ -331,6 +328,15 @@ public:
     bool disableSwizzleTable = false;
     bool enableMoEAllToAll = false;
     bool disableMoeQuantHoist = false;
+    // MoE routed-expert SwiGLU fusion defaults OFF: the dtype-only gate (w8a8
+    // + bf16 hidden) and the groupmatmul-dequant exclusion (m >= 4096) leave
+    // small-m decode steps on the fused chain with no shape-based avoidance.
+    // The 26.12.22 daily regressed 512/512 decode-only TPOT/thr ~5-7% vs rc7
+    // (910B4 GLM-5.2-w8a8) right after the fusion landed, while on-box A/B on
+    // the same build with the fusion disabled sat back at the rc7 water level.
+    // Opt back in via XLITE_ENABLE_MOE_SWIGLU_FUSION until the fusion is
+    // shape-gated for decode.
+    bool disableMoeSwiGLUFusion = true;
     double activeTokensRatioPerEp = 1.0f;
 
     // cross-layer buffer
@@ -378,6 +384,12 @@ public:
     uint32_t _maxTotalLens;
     uint32_t _maxQueryLen;   // max query length across the batch this step (1 = pure decode)
     uint32_t _maxCachedLen;  // max cached KV length across the batch this step
+    // Large-prefill fused-vs-flash verdict for this step, computed in PrepareAttn from
+    // the per-entry walk (GatherMlaLargePrefillWalkMax) and the part/context split
+    // ratio (GatherMlaFusedWalkEquiv). Consumed by ForwardAttnMLAV2's family gate --
+    // only read for DSA steps whose per-layer topk rows exist, so a stale verdict
+    // from a step without topk is never consulted.
+    bool _fusedPays = false;
     uint32_t _tileSizeOfCachedKV;
     // indexer_topk partitioning mode for this step (PickIndexerKvSplit):
     // 0 = serial (batch, query tile) tasks, 1 = (tile, chunk) with cross-core relay.

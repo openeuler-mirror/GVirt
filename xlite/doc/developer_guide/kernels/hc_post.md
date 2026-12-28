@@ -32,9 +32,9 @@ hc_post_<dtype>(GM_ADDR x, GM_ADDR post, GM_ADDR comb, GM_ADDR residual, GM_ADDR
 | y | 输出 | `[m, K, D]` | BF16 | 展开后的 K 条残差流;in-place 时覆写 residual |
 | m | 标量 | - | uint32 | token 数(host 校验 `m == x.shape[0]` 隐含,`x.numel == 0` 时直接返回,`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.numel == 0`) |
 | hcMult | 标量 | - | uint32 | 流数 K |
-| hidden | 标量 | - | uint32 | 每流特征维 D(测试覆盖 256 ~ 4096) |
+| hidden | 标量 | - | uint32 | 每流特征维 D(测试覆盖 96 ~ 4096) |
 
-host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`);launch 前另有 32B 行契约守卫:`hidden * sizeof(dtype) % 32 != 0`(BF16 即 hidden % 16 != 0)抛 RuntimeError,报错含 dtype 所需元素倍数、UB staging 对齐说明与 507035/issue #53 指引(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `multiple of`)。测试 shape 约定(`tests/kernels/test_hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
+host 侧 dtype 校验:x/residual/y 必须为 BF16、post/comb 必须为 FP32,否则抛错(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `x.dtype == BF16 && post.dtype == FP32`);launch 前另有 32B 行契约守卫:`hidden * sizeof(dtype) % 32 != 0`(BF16 即 hidden % 16 != 0)抛 RuntimeError,报错含 dtype 所需元素倍数、UB staging 对齐说明与 507035/issue #53 指引(`csrc/op.cpp` 的 `XliteOpHcPost`,关键字 `multiple of`)。测试 shape 约定(`tests/kernels/test_hc_post.py` 的 `run_case`):`[b, s, ...]` 展平为 `[n=b*s, ...]`,case 从 `(2,2,{96,160,224})` 行宽 32B 对齐但 hidden%64!=0 的边角与 `(1,1,256)` decode 单 token 到 `(8,1024,4096)` 真实 prefill 规模。
 
 ## 支持的数据类型
 
@@ -121,7 +121,7 @@ dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `h
 | `vmuls(dst, src, scalar, repeat, 1, 1, 8, 8)` | `Muls(dst, src, scalar, (int32_t)dCur)` | Level-2 count 形态 |
 | `vaxpy(dst, src, scalar, repeat, 1, 1, 8, 8)` | `Axpy(dst, src, scalar, (int32_t)dCur)` | `kernel_operator_vec_ternary_scalar_intf.h` 的 Level-2,dav_c220 实现即同一条 vaxpy 指令 |
 | `postU[k]` / `combU[h*K+k]` 标量读 | 裸 `__ubuf__` 指针直接解引用 `postU[k]` / `combU[h*hcMult + k]` | 绕开 `GetValue` 的 `__inout_pipe__(S)` 隐式按读管道处理;读序由 MTE2_S 事件编排保证(期间曾走 GetValue/GetPhyAddr,现随裸指针迁移回到直接解引用) |
-| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::A_B>`/`PipeBarrier<PIPE_V>` | 事件 ID、顺序、`EVENT_ID0 + curr` 动态算术全部原样;用到 `HardEvent::MTE2_S` |
+| `set_flag`/`wait_flag`/`pipe_barrier` | `SetFlag`/`WaitFlag<HardEvent::…>`(V_MTE2/MTE2_V/MTE3_V/V_MTE3/MTE2_S)、`PipeBarrier<PIPE_V>` | 事件 ID、顺序、`EVENT_ID0 + curr` 动态算术全部原样 |
 | `block_idx`/`block_num`、`set_atomic_none()` | `block_idx`/`block_num`(CANN 现名,期间曾用 `GetBlockIdx()`/`GetBlockNum()` 后回退)、`SetAtomicNone()` | |
 | `set_mask_norm` + `set_vector_mask(-1, -1)` | 恢复 legacy 两行(紧跟 `SetAtomicNone()`) | r11 检视要求:不能假设前序 kernel 的掩码状态统一,入口钉死 norm 模式防偶发异常 |
 
@@ -129,8 +129,8 @@ dtype 记法(模板实参 `Dtype`,为 x/residual/y 的类型):唯一实例化 `h
 
 ### 验证(NPU 实测,Ascend910B3 / CANN 9.1.0)
 
-- `tests/kernels/test_hc_post.py` 官方 5 场景迁移前、后均全 PASS(基线二进制与迁移后二进制分别实测)。
-- 追加非对齐 shape 探针(`agent_log_scripts/ascendc_migration/hc_post/probe_unaligned.py`,不属于 tests/):`m=1 hidden=2052`(tile 尾块 dCur=4,dBytes=8 走 pad 路径)、`m=5 hidden=192` 迁移前后均 PASS;`m=3 hidden=300`、`m=2 hidden=1032` 迁移前后均以同样的 507035("MTE 指令地址未按数据类型位宽对齐")崩溃——行为逐位一致。
+- `tests/kernels/test_hc_post.py` 官方场景迁移前、后均全 PASS(基线二进制与迁移后二进制分别实测;迁移当时套件为 5 场景,现行 pytest 套件共 8 个 case,新增 `(2,2,{96,160,224})` 三个行宽 32B 对齐但 hidden%64!=0 的边角场景在迁移后内核上同样通过)。
+- 追加非对齐 shape 探针(迁移期一次性脚本,不属于 tests/):`m=1 hidden=2052`(tile 尾块 dCur=4,dBytes=8 走 pad 路径)、`m=5 hidden=192` 迁移前后均 PASS;`m=3 hidden=300`、`m=2 hidden=1032` 迁移前后均以同样的 507035("MTE 指令地址未按数据类型位宽对齐")崩溃——行为逐位一致。
 
 ### 预存在缺陷(迁移前后行为一致,已由 host 守卫拦截)
 

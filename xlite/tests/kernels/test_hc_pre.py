@@ -63,6 +63,7 @@ def hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult=4, sinkhorn_iters=20, ep
 
 
 HC_MULT = 4
+_REF_CHUNK_ROWS = 4096
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
 NORM_EPS = 1e-6
 HC_EPS = 1e-6
@@ -86,24 +87,6 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
     hc_scale = torch.randn(3, dtype=torch.float32)
     hc_base = torch.randn(MIX_HC, dtype=torch.float32)
 
-    # ---- PyTorch reference — verbatim deepseek_v4.hc_pre ----
-    shape = x_3d.size()
-    x_ref = x_3d.flatten(2).float()
-    rsqrt = torch.rsqrt(x_ref.square().mean(-1, keepdim=True) + NORM_EPS)
-    mixes_ref = F.linear(x_ref, hc_fn) * rsqrt
-    pre_ref, post_ref, comb_ref = hc_split_sinkhorn(
-        mixes_ref, hc_scale, hc_base, hc_mult=HC_MULT, sinkhorn_iters=sinkhorn_iters, eps=HC_EPS
-    )
-    y_ref = torch.sum(pre_ref.unsqueeze(-1) * x_ref.view(shape), dim=2)
-
-    # Flatten the 3D model-shape refs to 2D to match the xlite op outputs.
-    x_norm_ref = (x_ref * rsqrt).reshape(n, hc_dim)
-    pre_ref = pre_ref.reshape(n, HC_MULT)
-    post_ref = post_ref.reshape(n, HC_MULT)
-    comb_ref = comb_ref.reshape(n, HC_MULT * HC_MULT)
-    mixes_ref = mixes_ref.reshape(n, MIX_HC)
-    y_ref = y_ref.reshape(n, hidden).to(torch.bfloat16)
-
     # ---- xlite host-op chain (same order as ForwardHcPre) ----
     x_flat = x_3d.reshape(n, hc_dim).contiguous()  # bf16
     x_norm = torch.empty(n, hc_dim, dtype=torch.float32)  # fp32 (rmsnorm bf16-in -> fp32-out)
@@ -120,7 +103,18 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
     hc_act(runtime, mixes, hc_scale, hc_base, post, comb, HC_MULT, HC_EPS, sinkhorn_iters, x_resid=x_residual, output=y)
     torch.npu.synchronize()
 
-    # ---- compare ----
+    # ---- chunked fp32 reference + per-chunk compare ----
+    # verbatim deepseek_v4.hc_pre: x_ref = flatten(2).float(); rsqrt over the
+    # flattened hc_dim; mixes = F.linear(x_ref, hc_fn) * rsqrt; Sinkhorn per
+    # token row; y = sum(pre.unsqueeze(-1) * x.view(shape), dim=2). Every step
+    # is row-local, so chunking is bit-identical to the one-shot form. The op
+    # chain has already run, so each chunk's reference is asserted and
+    # released immediately: the peak then holds one chunk's upcast/product
+    # pair (~2 x _REF_CHUNK_ROWS x hc_dim fp32) instead of a full-size fp32
+    # copy of the input plus full-size reference tensors. The A2 phase probe
+    # showed loop locals pin the previous chunk's storage until reassignment
+    # (the +256MB in r16), hence the explicit del.
+    rows = x_3d.reshape(n, HC_MULT, hidden)
     tag = f"b={b} s={s} hidden={hidden} iters={sinkhorn_iters}"
     # x_norm stays tight; mixes = two independent fp32 GEMMs whose cross-GEMM noise is ~4.4e-4 abs at
     # K=16384 on 910B (cf. test_matmul.py); the sigmoid damping still leaves ~5e-4 abs (dav_c310-measured)
@@ -129,16 +123,39 @@ def run_case(runtime, b, s, hidden, sinkhorn_iters):
     # occasionally flips the final fp32->bf16 rounding by 1 ulp; (1e-2, 1e-2)
     # covers any 1-ulp bf16 flip (ulp/|y| <= 2^-8 < 1e-2) with wide margin.
     tol = {"x_norm": (1e-5, 1e-3), "mixes": (1e-3, 1e-3), "post": (1e-3, 1e-3), "comb": (1e-5, 1e-3), "y": (1e-2, 1e-2)}
-    got_pairs = [
-        ("x_norm", x_norm, x_norm_ref),
-        ("mixes", mixes, mixes_ref),
-        ("post", post, post_ref),
-        ("comb", comb, comb_ref),
-        ("y", y, y_ref),
-    ]
-    for name, got, want in got_pairs:
-        atol, rtol = tol[name]
-        torch.testing.assert_close(want.cpu(), got.cpu(), atol=atol, rtol=rtol, msg=f"hc_pre {tag} {name}")
+    for rs in range(0, n, _REF_CHUNK_ROWS):
+        re_ = min(rs + _REF_CHUNK_ROWS, n)
+        label = f"hc_pre {tag} rows[{rs}:{re_}]"
+        x_flat_c = rows[rs:re_].reshape(re_ - rs, hc_dim).float()
+        rsqrt_c = torch.rsqrt(x_flat_c.square().mean(-1, keepdim=True) + NORM_EPS)
+        mixes_c = F.linear(x_flat_c, hc_fn) * rsqrt_c
+        pre_c, post_c, comb_c = hc_split_sinkhorn(
+            mixes_c.view(re_ - rs, 1, MIX_HC),
+            hc_scale,
+            hc_base,
+            hc_mult=HC_MULT,
+            sinkhorn_iters=sinkhorn_iters,
+            eps=HC_EPS,
+        )
+        pre_c = pre_c.reshape(re_ - rs, HC_MULT)
+        y_c = torch.sum(pre_c.unsqueeze(-1) * x_flat_c.view(re_ - rs, HC_MULT, hidden), dim=1).to(torch.bfloat16)
+        x_norm_c = x_flat_c * rsqrt_c
+        post_c = post_c.reshape(re_ - rs, HC_MULT)
+        comb_c = comb_c.reshape(re_ - rs, HC_MULT * HC_MULT)
+        torch.testing.assert_close(
+            x_norm_c.cpu(), x_norm[rs:re_].cpu(), atol=tol["x_norm"][0], rtol=tol["x_norm"][1], msg=f"{label} x_norm"
+        )
+        torch.testing.assert_close(
+            mixes_c.cpu(), mixes[rs:re_].cpu(), atol=tol["mixes"][0], rtol=tol["mixes"][1], msg=f"{label} mixes"
+        )
+        torch.testing.assert_close(
+            post_c.cpu(), post[rs:re_].cpu(), atol=tol["post"][0], rtol=tol["post"][1], msg=f"{label} post"
+        )
+        torch.testing.assert_close(
+            comb_c.cpu(), comb[rs:re_].cpu(), atol=tol["comb"][0], rtol=tol["comb"][1], msg=f"{label} comb"
+        )
+        torch.testing.assert_close(y_c.cpu(), y[rs:re_].cpu(), atol=tol["y"][0], rtol=tol["y"][1], msg=f"{label} y")
+        del x_flat_c, rsqrt_c, mixes_c, pre_c, post_c, comb_c, y_c, x_norm_c
 
 
 @pytest.mark.parametrize(

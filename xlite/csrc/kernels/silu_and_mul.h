@@ -7,10 +7,7 @@
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
 
-// ~= UB_SIZE(196608) / buffer_num(5); aliases the host-checked
-// SILU_AND_MUL_MAX_HIDDENSIZE_BYTES (kernel_param.h).
-#define MAX_HIDDENSIZE_PER_PIECE SILU_AND_MUL_MAX_HIDDENSIZE_BYTES
-
+static_assert(5 * SILU_AND_MUL_MAX_HIDDENSIZE_BYTES <= UB_SIZE);
 #if __NPU_ARCH__ == 3510
 // SwiGLU activation chain as one Reg-base Vector Function (dav_c310 only, issue
 // #47 T4): the membase form pays one UB read+write per chain op plus a
@@ -99,30 +96,23 @@ __aicore__ void silu_and_mul(GM_ADDR x, GM_ADDR y, GM_ADDR pnum_tokens, uint32_t
     int32_t x_offset = tokens_copied * dim * 2;
     int32_t y_offset = tokens_copied * dim;
 
-    // Double buffer, each needs 2 sub-buffers — 5 segments in total. UB
-    // five-segment layout at byte offsets 0..4x MAX_HIDDENSIZE_PER_PIECE;
-    // segments stay raw __ubuf__ pointers with UbView bindings at each use site
-    // (GM operands keep raw __gm__ pointers with GmView addressing). The fifth
-    // (cal) segment holds the membase chain's -exp staging on C220 only; the
-    // dav_c310 VF keeps the whole chain in registers and leaves the segment
-    // unallocated — the offsets stay pinned so the two paths remain a
-    // single-variable A/B (the layout shrink is a follow-up once the VF win is
-    // field-confirmed).
-    uint32_t slot_elems = MAX_HIDDENSIZE_PER_PIECE / sizeof(CalType);
+    // Five-segment double-buffered UB layout at byte offsets 0..4x the piece size; the
+    // fifth (cal) segment is C220-only staging, offsets pinned so the VF path matches.
+    uint32_t slot_elems = SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / sizeof(CalType);
     __ubuf__ CalType *ubuf0 = reinterpret_cast<__ubuf__ CalType *>((uintptr_t)0);
     __ubuf__ CalType *ubuf1 =
-        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)MAX_HIDDENSIZE_PER_PIECE);
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)SILU_AND_MUL_MAX_HIDDENSIZE_BYTES);
     __ubuf__ CalType *ubuf2 =
-        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 2));
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES * 2));
     __ubuf__ CalType *ubuf3 =
-        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 3));
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES * 3));
 #if !(__NPU_ARCH__ == 3510)
     __ubuf__ CalType *cal_ubuf =
-        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(MAX_HIDDENSIZE_PER_PIECE * 4));
+        reinterpret_cast<__ubuf__ CalType *>((uintptr_t)(SILU_AND_MUL_MAX_HIDDENSIZE_BYTES * 4));
 #endif
 
     int32_t token_len = dim * sizeof(CalType);
-    int32_t tokens_per_tile = MAX_HIDDENSIZE_PER_PIECE / token_len;
+    int32_t tokens_per_tile = SILU_AND_MUL_MAX_HIDDENSIZE_BYTES / token_len;
 
 #if !(__NPU_ARCH__ == 3510)
     // The tile-loop vector ops run repeat_dtype full repeats, not the exact tile

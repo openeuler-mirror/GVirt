@@ -168,9 +168,11 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
 
-        // cast(Y_low, Y_high), fp16 -> fp32: one shot fills [low_fp32_buf | merged]
+        // cast(Y_low, Y_high) one row per ConvertInput — the Cast repeat is a uint8
+        // field and the merged two-row repeat (fp32_rep * 2) wraps to zero once n_pad/32 > 255.
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
-        ConvertInput(low_fp32_buf, UbView(low_bufs[event_id], 2 * n_pad), fp32_rep * 2);
+        ConvertInput(low_fp32_buf, UbView(low_bufs[event_id], n_pad), fp32_rep);
+        ConvertInput(merged_fp32, UbView(high_bufs[event_id], n_pad), fp32_rep);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + event_id);
         PipeBarrier<PIPE_V>();
 

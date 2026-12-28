@@ -95,6 +95,20 @@ using namespace AscendC;
 
 #define GetDTypeBits(Dtype) (std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS))
 
+// fp8 device dtypes (dav_3510-only cube operands, issue #47 T5); specializations 3510-gated — fp8
+// type names are only visible in dav-c310 compilation.
+template <typename T>
+struct IsFp8Type : std::false_type {
+};
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+template <>
+struct IsFp8Type<fp8_e4m3fn_t> : std::true_type {
+};
+template <>
+struct IsFp8Type<fp8_e5m2_t> : std::true_type {
+};
+#endif
+
 // PipeBarrier for cube-core-only pipes (M/MTE1/FIX): A5's vec channel rejects them
 // (pipe_barrier accepts only MTE2/MTE3/ALL), so gate to the AIC where Mmad/fixpipe
 // code actually runs; the vec-channel compilation drops the call (g_coreType is
@@ -194,14 +208,33 @@ __aicore__ inline void CopyToL0BCol(const LocalTensor<Dtype> &dst, const LocalTe
 {
     int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
     int cubeSize = 512 * 8 / dtypeBits;
-    if (srcNzC0Stride == 0) {
-        LoadData2dParams params(0, kBlockNum * nBlockNum, 1, 0, 0, 0, inc);
-        LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+    if constexpr (IsFp8Type<Dtype>::value) {
+#if __NPU_ARCH__ == 3510
+        // fp8: the legacy LoadData2dParams dtype list rejects fp8 — the V2 form feeds the same
+        // load_cbuf_to_cb intrinsic with identical arguments (mStep=1, kStep=repeatTimes,
+        // dstStride=dstGap+1).
+        if (srcNzC0Stride == 0) {
+            LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(kBlockNum * nBlockNum), 1, 1,
+                                      false, 0);
+            LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+        } else {
+            LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(nBlockNum), 1, 1, false, 0);
+            for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
+                LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
+                         src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+            }
+        }
+#endif
     } else {
-        LoadData2dParams params(0, nBlockNum, 1, 0, 0, 0, inc);
-        for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
-            LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
-                     src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+        if (srcNzC0Stride == 0) {
+            LoadData2dParams params(0, kBlockNum * nBlockNum, 1, 0, 0, 0, inc);
+            LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], params);
+        } else {
+            LoadData2dParams params(0, nBlockNum, 1, 0, 0, 0, inc);
+            for (int k = kBlockStart; k < kBlockStart + kBlockNum; k++) {
+                LoadData(dst[(k - kBlockStart) * nBlockNum * cubeSize],
+                         src[k * srcNzC0Stride * (32 / sizeof(Dtype))], params);
+            }
         }
     }
 }
@@ -210,7 +243,7 @@ template <typename Dtype>
 __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
                                      int nBlockNum, int kBlockStart, int kBlockNum, int srcStride)
 {
-    int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
+    constexpr int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
     if constexpr (std::is_same<Dtype, int8_t>::value || std::is_same<Dtype, int4b_t>::value) {
         int cubeSize = 32 * 8 / dtypeBits;
         cubeSize = cubeSize * cubeSize;
@@ -220,6 +253,10 @@ __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalT
             LoadDataWithTranspose(dst[(k - kBlockStart) * nBlockNum * cubeSize], src[k * cubeSize],
                                   params);
         }
+    } else if constexpr (IsFp8Type<Dtype>::value) {
+        // Unreachable: dav_3510 has no fp8 transposed L1->L0B load and the host rejects fp8
+        // transpose; the empty branch keeps legacy LoadData static_asserts out of the fp8
+        // instantiation.
     } else {
         int cubeSize = 512 * 8 / dtypeBits;
         LoadData2dParams params(0, nBlockNum, srcStride, 0, 0, 1, inc);
@@ -229,7 +266,69 @@ __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalT
     }
 }
 
-template <typename Dtype, typename MatDtype>
+// ---- Mx (MXFP8) E8M0-scale companions, dav_3510 only ----
+// One LoadData moves fp8 data to L0A/L0B and its e8m0 scale to the L0A_MX/L0B_MX
+// companions (4KB, address = L0A/L0B / 16, hardware-derived). Scale fractal = 16
+// rows x 2 e8m0 = one 64-element k pair; Mx x units are 16-row fractals, y units
+// 32B pair fractals, L1 start = (xStart*srcStride + yStart)*32B. Scales stage GM -> L1
+// by the dn2nz DataCopy (dValue=rows, nValue=pairs) — inline at the matmul.h call sites.
+
+// Mx LoadData A: data geometry = CopyToL0ACol; the e8m0 companion rides the same
+// call into L0A_MX. kBlockStart/kBlockNum are 32-element blocks; pair units /2.
+template <typename Dtype>
+__aicore__ inline void CopyToL0AColMx(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                      const LocalTensor<fp8_e8m0_t> &srcScale, int mBlockNum,
+                                      int kBlockStart, int kBlockNum, int stagedPairs,
+                                      int srcNzC0Stride = 0)
+{
+#if __NPU_ARCH__ == 3510
+    int srcPitch = srcNzC0Stride == 0 ? mBlockNum : srcNzC0Stride / 16;
+    LoadData2DParamsV2 params;
+    params.mStartPosition = 0;
+    params.kStartPosition = static_cast<uint32_t>(kBlockStart);
+    params.mStep = static_cast<uint16_t>(mBlockNum);
+    params.kStep = static_cast<uint16_t>(kBlockNum);
+    params.srcStride = srcPitch;
+    params.dstStride = static_cast<uint16_t>(mBlockNum);
+    params.ifTranspose = false;
+    params.sid = 0;
+    LoadData2DMxParams mxParams;
+    mxParams.xStartPosition = 0;
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    mxParams.xStep = static_cast<uint8_t>(mBlockNum);
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
+    mxParams.dstStride = mxParams.yStep;
+    LoadData(dst, src, srcScale, params, mxParams);
+#endif
+}
+
+// Mx LoadData B: data geometry = the CopyToL0BCol fp8 ==0 branch (k-major L1);
+// the e8m0 companion rides the same call into L0B_MX (scale L1 layout is its own
+// X-major [n1][pairs], addressed by the Mx params).
+template <typename Dtype>
+__aicore__ inline void CopyToL0BColMx(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
+                                      const LocalTensor<fp8_e8m0_t> &srcScale, int nBlockNum,
+                                      int kBlockStart, int kBlockNum, int stagedPairs)
+{
+#if __NPU_ARCH__ == 3510
+    constexpr int cubeSize = 512 * 8 / (sizeof(Dtype) * BYTE_BITS);
+    LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(kBlockNum * nBlockNum), 1, 1, false,
+                              0);
+    LoadData2DMxParams mxParams;
+    mxParams.xStartPosition = 0;
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    mxParams.xStep = static_cast<uint8_t>(nBlockNum);
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
+    mxParams.dstStride = mxParams.yStep;
+    LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], srcScale, params, mxParams);
+#endif
+}
+
+// Mx=true: microscaling Mmad — e8m0 scales ride the L0A_MX/L0B_MX companions
+// (CopyToL0AColMx/CopyToL0BColMx); only Mx instantiations reference MmadMx.
+template <bool Mx = false, typename Dtype, typename MatDtype>
 __aicore__ inline void CalMmad(const LocalTensor<MatDtype> &c, const LocalTensor<Dtype> &a,
                                const LocalTensor<Dtype> &b, int m, int n, int k, bool init,
                                int unit = 0)
@@ -240,10 +339,14 @@ __aicore__ inline void CalMmad(const LocalTensor<MatDtype> &c, const LocalTensor
     params.k = k;
     params.cmatrixInitVal = init;
     params.unitFlag = unit;
-    Mmad(c, a, b, params);
+    if constexpr (Mx) {
+        MmadMx(c, a, b, params);
+    } else {
+        Mmad(c, a, b, params);
+    }
 }
 
-template <typename Dtype, typename MatDtype>
+template <bool Mx = false, typename Dtype, typename MatDtype>
 __aicore__ inline void CalMmadWithBias(const LocalTensor<MatDtype> &c, const LocalTensor<Dtype> &a,
                                        const LocalTensor<Dtype> &b,
                                        const LocalTensor<MatDtype> &bias, int m, int n, int k)
@@ -253,7 +356,11 @@ __aicore__ inline void CalMmadWithBias(const LocalTensor<MatDtype> &c, const Loc
     params.n = n;
     params.k = k;
     params.cmatrixInitVal = false;
-    Mmad(c, a, b, bias, params);
+    if constexpr (Mx) {
+        MmadMx(c, a, b, bias, params);
+    } else {
+        Mmad(c, a, b, bias, params);
+    }
 }
 
 template <typename Dtype>
@@ -476,6 +583,111 @@ inline __aicore__ void SetMaskRange(int32_t lo, int32_t hi)
     uint64_t mask = hiMask ^ (((uint64_t)1 << lo) - 1);
     SetVectorMask<uint8_t>(0, mask);
 }
+
+#if __NPU_ARCH__ == 3510
+// Fast Exp trait for Reg::Exp: one hardware vexp, subnormal results (< FLT_MIN)
+// flushed to zero; skips the INTRINSIC-mode 8-op subnormal fixup chain per repeat.
+static constexpr AscendC::Reg::ExpSpecificMode EXP_FAST_MODE = {
+    AscendC::Reg::MaskMergeMode::ZEROING, AscendC::ExpAlgo::PRECISION_1ULP_FTZ_TRUE};
+
+// Rank-1 state update state[r][c] += delta[r] * k[c], register-resident:
+// separate Mul/Add matches the Level-0 op order bit-for-bit.
+template <typename T>
+__simd_vf__ inline void OuterProductAccVF(__ubuf__ T *stateAddr, __ubuf__ T *deltaAddr,
+                                          __ubuf__ T *kAddr, uint32_t count, uint32_t rowElems,
+                                          uint16_t rows)
+{
+    AscendC::Reg::RegTensor<T> kReg;
+    AscendC::Reg::RegTensor<T> dReg;
+    AscendC::Reg::RegTensor<T> sReg;
+    AscendC::Reg::RegTensor<T> prodReg;
+    AscendC::Reg::MaskReg mask;
+    __ubuf__ T *stateRow = stateAddr;
+    __ubuf__ T *deltaRow = deltaAddr;
+    for (uint16_t r = 0; r < rows; ++r) {
+        uint32_t remain = count;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_BRC_B32>(dReg, deltaRow);
+        AscendC::Reg::LoadAlign(kReg, kAddr);
+        AscendC::Reg::LoadAlign(sReg, stateRow);
+        AscendC::Reg::Mul(prodReg, dReg, kReg, mask);
+        AscendC::Reg::Add(sReg, sReg, prodReg, mask);
+        AscendC::Reg::StoreAlign(stateRow, sReg, mask);
+        stateRow += rowElems;
+        deltaRow += 1;
+    }
+}
+
+// Row dot products dst[r] = sum_c state[r][c] * vec[c] over one 64-row x kDim
+// tile (dav_c310 only): the Level-0 chain is the broadcast Mul (src1 repeat
+// stride 0) + half-fold Add + WholeReduceSum, which round-trips the product
+// tile through UB between every op. Per row the products stay
+// register-resident and the row sum comes from the same vcadd tree the
+// memory WholeReduceSum lowers to on 3510 (LoadAlign + Reg::Reduce +
+// StoreUnAlign), so the reduction order is identical. Separate Mul/Add keeps
+// the Level-0 op order, so active lanes match it bit-for-bit. FOLD mirrors
+// the kDim == 128 fold-into-upper-half: the register Add folds the two
+// 64-column chunks before the single tree, exactly the membase op order.
+// !FOLD && TAIL mirrors the double WholeReduceSum + repeat=1 Add path for
+// other kDim: each chunk reduces to a scalar and the scalars are added
+// (vcadd leaves each row sum in lane 0; the one-lane Add window matches the
+// per-row scalar add). !FOLD && !TAIL is the single-chunk kDim <= 64 path.
+// The vec row is re-read per row, the register equivalent of the Level-0
+// Rep0 broadcast re-read of the same UB window. Per-row fresh counts feed
+// UpdateMask's POST_UPDATE state; plain pointers instead of CreateAddrReg
+// because the vag drops the loop index on 3510.
+template <typename T, bool FOLD, bool TAIL>
+__simd_vf__ inline void MatVecRowReduceVF(__ubuf__ T *stateAddr, __ubuf__ T *vecAddr,
+                                          __ubuf__ T *dstAddr, uint32_t headCount,
+                                          uint32_t tailCount, uint32_t rowElems, uint16_t rows)
+{
+    AscendC::Reg::RegTensor<T> s0Reg;
+    AscendC::Reg::RegTensor<T> s1Reg;
+    AscendC::Reg::RegTensor<T> v0Reg;
+    AscendC::Reg::RegTensor<T> v1Reg;
+    AscendC::Reg::RegTensor<T> p0Reg;
+    AscendC::Reg::RegTensor<T> p1Reg;
+    AscendC::Reg::RegTensor<T> sum0Reg;
+    AscendC::Reg::RegTensor<T> sum1Reg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::MaskReg tailMask;
+    AscendC::Reg::UnalignReg ureg;
+    __ubuf__ T *stateRow = stateAddr;
+    __ubuf__ T *dstRow = dstAddr;
+    for (uint16_t r = 0; r < rows; ++r) {
+        // Fresh per-row copies: UpdateMask's POST_UPDATE countdown consumes the
+        // scalar it is handed, so the row-invariant counts must be re-armed.
+        uint32_t head = headCount;
+        uint32_t tail = tailCount;
+        uint32_t oneLane = 1;
+        mask = AscendC::Reg::UpdateMask<T>(head);
+        AscendC::Reg::LoadAlign(s0Reg, stateRow);
+        AscendC::Reg::LoadAlign(v0Reg, vecAddr);
+        AscendC::Reg::Mul(p0Reg, s0Reg, v0Reg, mask);
+        if constexpr (FOLD) {
+            AscendC::Reg::LoadAlign(s1Reg, stateRow + 64);
+            AscendC::Reg::LoadAlign(v1Reg, vecAddr + 64);
+            AscendC::Reg::Mul(p1Reg, s1Reg, v1Reg, mask);
+            AscendC::Reg::Add(p1Reg, p0Reg, p1Reg, mask);
+            AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum0Reg, p1Reg, mask);
+        } else {
+            AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum0Reg, p0Reg, mask);
+            if constexpr (TAIL) {
+                tailMask = AscendC::Reg::UpdateMask<T>(tail);
+                AscendC::Reg::LoadAlign(s1Reg, stateRow + 64);
+                AscendC::Reg::LoadAlign(v1Reg, vecAddr + 64);
+                AscendC::Reg::Mul(p1Reg, s1Reg, v1Reg, tailMask);
+                AscendC::Reg::Reduce<AscendC::ReduceType::SUM, T>(sum1Reg, p1Reg, tailMask);
+                mask = AscendC::Reg::UpdateMask<T>(oneLane);
+                AscendC::Reg::Add(sum0Reg, sum0Reg, sum1Reg, mask);
+            }
+        }
+        AscendC::Reg::StoreUnAlign<T>(dstRow, sum0Reg, ureg, 1);
+        stateRow += rowElems;
+    }
+    AscendC::Reg::StoreUnAlignPost<T>(dstRow, ureg, 0);
+}
+#endif
 
 // Tree-reduction helpers exist in two signatures per entry point: raw __ubuf__
 // pointer overloads (build entry views per call) and LocalTensor overloads (take

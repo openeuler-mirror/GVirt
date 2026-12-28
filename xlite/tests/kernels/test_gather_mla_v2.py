@@ -33,11 +33,12 @@ from collections.abc import Iterable
 
 import pytest
 import torch
-import torch_npu  # noqa: F401  # torch.npu backend
+import torch_npu
 
 from tests.models.weight_utils import nd2nz_or_skip
 from xlite._C import (
     gather_mla_fused_pays,
+    gather_mla_large_prefill_walk_max,
     gather_mla_v2,
     gather_mla_v2_fused_eligible,
     mla_v2,
@@ -116,11 +117,11 @@ LARGE_WORK = [
 ]
 
 
-def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int]) -> int:
+def max_blocks(query_lens: Iterable[int], cached_lens: Iterable[int], block_size: int) -> int:
     query_lens = list(query_lens)
     cached_lens = list(cached_lens)
     max_sum = max(a + b for a, b in zip(query_lens, cached_lens))
-    return (max_sum + BLOCK_SIZE - 1) // BLOCK_SIZE
+    return (max_sum + block_size - 1) // block_size
 
 
 def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -128,7 +129,7 @@ def rms_norm_last_dim(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x / rms
 
 
-def build_ab_inputs(model_cfg, work_cfg, topk):
+def build_ab_inputs(model_cfg, work_cfg, topk, block_size=BLOCK_SIZE):
     """Shared fixture for golden (mla_v2 dense) vs fused (gather_mla_v2) A/B.
 
     Both arms consume the exact same tensors (returned in the dict), so any
@@ -143,7 +144,7 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
     batch, cached_lens_list, query_len_list = work_cfg[:3]
     pitched = len(work_cfg) > 3 and bool(work_cfg[3])
     total_query_len = sum(query_len_list)
-    max_num_blocks = max_blocks(query_len_list, cached_lens_list)
+    max_num_blocks = max_blocks(query_len_list, cached_lens_list, block_size)
     label = (
         f"gather_mla_v2 {name} (batch={batch}, cached={cached_lens_list}, "
         f"query={query_len_list}, pitched={pitched}) topk={topk}"
@@ -154,9 +155,9 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
 
     q_with_qr = torch.randn(total_query_len, n_heads, nope_head_dim + rope_head_dim, dtype=test_dtype)
     q_with_qr = rms_norm_last_dim(q_with_qr)
-    k_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
+    k_cache = torch.randn(batch, max_num_blocks * block_size, kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
     k_cache = rms_norm_last_dim(k_cache)
-    pe_cache = torch.randn(batch, max_num_blocks * BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+    pe_cache = torch.randn(batch, max_num_blocks * block_size, rope_head_dim, dtype=test_dtype)
     pe_cache = rms_norm_last_dim(pe_cache)
     wkvb = torch.randn(n_heads * (nope_head_dim + v_head_dim), kv_lora_rank, dtype=test_dtype).clamp(0.2, 1)
     wkvb = wkvb.view(n_heads, nope_head_dim + v_head_dim, kv_lora_rank)
@@ -168,11 +169,13 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
 
     kvcache_block_num = batch * max_num_blocks
     if pitched:
-        k_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)[::2]
-        pe_cache_xlite = torch.zeros(kvcache_block_num * 2, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)[::2]
+        k_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, kv_lora_rank, dtype=test_dtype)[::2]
+        pe_cache_xlite = torch.zeros(kvcache_block_num * 2, block_size, rope_head_dim, dtype=test_dtype)[::2]
     else:
-        k_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, kv_lora_rank, dtype=test_dtype)
-        pe_cache_xlite = torch.randn(kvcache_block_num, BLOCK_SIZE, rope_head_dim, dtype=test_dtype)
+        # identity block tables: the paged layout is a pure reshape of the
+        # standard cache, so share its storage instead of a second copy
+        k_cache_xlite = k_cache.view(kvcache_block_num, block_size, kv_lora_rank)
+        pe_cache_xlite = pe_cache.view(kvcache_block_num, block_size, rope_head_dim)
 
     wukT_xlite = wkvb[:, :nope_head_dim].reshape(n_heads, nope_head_dim, kv_lora_rank).contiguous()
     wuv_xlite = wkvb[:, -v_head_dim:].transpose(1, 2).contiguous()
@@ -185,20 +188,24 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
     # qr split shared by both arms (the bindings do the absorb einsum internally)
     qr_xlite = q_with_qr[..., nope_head_dim:].contiguous()
 
-    for i in range(batch):
-        qlen = int(query_lens[i].item())
-        clen = int(cached_lens[i].item())
-        current_k = k_cache[i : i + 1, : qlen + clen]
-        current_pe = pe_cache[i : i + 1, : qlen + clen]
-        sample_cache_start = i * max_num_blocks
-        total_len = clen + qlen
-        num_blocks_needed = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-        for block_idx in range(num_blocks_needed):
-            seq_start = block_idx * BLOCK_SIZE
-            seq_end = min((block_idx + 1) * BLOCK_SIZE, total_len)
-            current_seq_len = seq_end - seq_start
-            k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
-            pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
+    # pitched caches need the block-wise copy; non-pitched caches share storage
+    # with the standard cache under the identity block tables (pure self-copy,
+    # skipped)
+    if pitched:
+        for i in range(batch):
+            qlen = int(query_lens[i].item())
+            clen = int(cached_lens[i].item())
+            current_k = k_cache[i : i + 1, : qlen + clen]
+            current_pe = pe_cache[i : i + 1, : qlen + clen]
+            sample_cache_start = i * max_num_blocks
+            total_len = clen + qlen
+            num_blocks_needed = (total_len + block_size - 1) // block_size
+            for block_idx in range(num_blocks_needed):
+                seq_start = block_idx * block_size
+                seq_end = min((block_idx + 1) * block_size, total_len)
+                current_seq_len = seq_end - seq_start
+                k_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_k[:, seq_start:seq_end]
+                pe_cache_xlite[sample_cache_start + block_idx, :current_seq_len] = current_pe[:, seq_start:seq_end]
 
     # generate topk_indices per query position (causal: valid_len = clen + q_idx + 1)
     topk_rows = []
@@ -233,6 +240,7 @@ def build_ab_inputs(model_cfg, work_cfg, topk):
         "query_lens": query_lens,
         "cached_lens": cached_lens,
         "block_tables": block_tables,
+        "block_size": block_size,
         "topk_indices": topk_indices,
         "label": label,
         "scale": scale,
@@ -290,7 +298,7 @@ def call_golden(rt, inp, output, *, batch=0, rows=None):
         inp["nope_head_dim"],
         inp["v_head_dim"],
         inp["kv_lora_rank"],
-        BLOCK_SIZE,
+        inp["block_size"],
         1 if rows is not None else inp["batch"],
         inp["scale"],
         ti,
@@ -322,7 +330,7 @@ def call_fused(rt, inp, output):
         inp["nope_head_dim"],
         inp["v_head_dim"],
         inp["kv_lora_rank"],
-        BLOCK_SIZE,
+        inp["block_size"],
         inp["batch"],
         inp["scale"],
         inp["topk"],
@@ -356,7 +364,24 @@ def test_gather_mla_v2_dense_ab(runtime_large, model, work_cfg, topk):
             f"golden dense workspace {ws_bytes >> 20}MiB exceeds the direct-golden budget "
             f"({GOLDEN_DIRECT_BYTES >> 20}MiB) -- the row-blocked large-prefill test covers this shape"
         )
-    inp = build_ab_inputs(model, work_cfg, topk)
+    check_dense_ab(runtime_large, build_ab_inputs(model, work_cfg, topk))
+
+
+@pytest.mark.parametrize("block_size", [16, BLOCK_SIZE])
+def test_gather_mla_v2_c8(runtime_large, block_size):
+    # A partial dense chunk and enough sparse rows to wrap the three workspace phases.
+    inp = build_ab_inputs(MODELS[1], (2, [14, 4096], [3, 97]), 2048, block_size)
+    k, pe = inp["k_cache"], inp["pe_cache"]
+    q, scale = torch_npu.npu_dynamic_block_quant(
+        torch.randn_like(k).view(-1, 1, k.shape[-1]), dst_type=torch.int8, row_block_size=1, col_block_size=128
+    )
+    scale = scale.reshape(*k.shape[:-1], -1).float()
+    inp["k_cache"] = torch.cat((q.view_as(k), pe.view(torch.int8), scale.view(torch.int8)), dim=-1)
+    inp["pe_cache"] = pe.new_empty(0)
+    check_dense_ab(runtime_large, inp)
+
+
+def check_dense_ab(runtime_large, inp):
     if not inp["nz"]:
         pytest.skip("FRACTAL_NZ tag unavailable (wukT)")
     if inp["wuv"] is None:
@@ -684,18 +709,19 @@ class TestGatherMlaFusedPaysPinning:
     """Pin the large-prefill cost-model flip points (host predicate, no NPU work).
 
     The cost model (GatherMlaLargePrefillFusedPays) gates the fused routing via the
-    part-specific WALK_EQUIV (soc_name: only 910B4 = 78, everything else = 40; the 910B4
-    flip is spot-checked in test_part_flip). These cases pin the calibrated boundary --
-    L* = 10240 at the GLM calibration point (topk 2048 / 8 local heads) -- so any change
-    to the model shows up here instead of as a serving regression. Derivation and the
-    full calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
+    part-specific WALK_EQUIV (soc_name: only 910B4 splits by step composition --
+    pure large-prefill steps = 78, mixed decode+chunk steps = 200; every other part
+    = 40 for both). These cases pin the calibrated boundaries -- L* = 10240 at the
+    GLM calibration point (topk 2048 / 8 local heads) -- so any change to the model
+    shows up here instead of as a serving regression. Derivation and the full
+    calibration grids: doc/developer_guide/kernels/gather_mla_v2.md.
     """
 
     # GLM per-card geometry, default part: L* = WALK_EQUIV(40) * 2048 / 8 = 10240.
     TOPK, HEADS = 2048, 8
 
-    def pay(self, q, c, topk=TOPK, heads=HEADS, soc="Ascend910_9382"):
-        return gather_mla_fused_pays(soc, q, c, topk, heads)
+    def pay(self, q, c, topk=TOPK, heads=HEADS, soc="Ascend910_9382", mixed=False):
+        return gather_mla_fused_pays(soc, q, c, topk, heads, mixed)
 
     def test_boundary_strict_inequality(self):
         # walk = c + q//2 must EXCEED L* (strict >): equality stays flash.
@@ -724,31 +750,110 @@ class TestGatherMlaFusedPaysPinning:
         assert self.pay(q=8192, c=2048, heads=16)  # L* = 5120 < walk 6144
 
     def test_part_flip(self):
-        # 910B4 ("Ascend910B4", the ~0.8T part) resolves to WALK_EQUIV = 78
-        # (L* = 19968): 32k single-step stays flash (the daily -29% shape
-        # excluded), 49k+ is fused; chunk-2 stays flash, chunk-3 is fused.
-        assert not self.pay(q=32768, c=0, soc="Ascend910B4")
-        assert self.pay(q=49152, c=0, soc="Ascend910B4")
-        assert not self.pay(q=8192, c=8192, soc="Ascend910B4")
-        assert self.pay(q=8192, c=16384, soc="Ascend910B4")
+        # 910B4 ("Ascend910B4", the ~0.8T part) splits by step composition.
+        # PURE large-prefill steps resolve to WALK_EQUIV = 78 (L* = 19968): the
+        # offline 32k prefill anchor (fused chunk-3 won 1.57x there) -- 8k/16k/32k
+        # single-step flash (the -29% shape stays excluded), chunk-3+ fused.
+        assert not self.pay(q=16384, c=0, soc="Ascend910B4")
+        assert not self.pay(q=32768, c=0, soc="Ascend910B4")  # walk 16384 < L* (the daily -29% shape stays excluded)
+        assert not self.pay(q=8192, c=8192, soc="Ascend910B4")  # walk 12288 < L*
+        assert self.pay(q=8192, c=16384, soc="Ascend910B4")  # walk 20480 > L*
+        # MIXED decode+chunk steps resolve to WALK_EQUIV = 200 (L* = 51200,
+        # recalibrated 26.12.18 on per-entry walks): the fused route also serves
+        # the co-batched decode entries and measured slower than flash across the
+        # chunk-3/4 band (walks 20480/28672), while the 60k chunk-7 design win
+        # (walk 53248) stays fused.
+        assert not self.pay(q=32768, c=0, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=49152, c=0, soc="Ascend910B4", mixed=True)  # walk 24576 < L*
+        assert not self.pay(q=8192, c=8192, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=8192, c=16384, soc="Ascend910B4", mixed=True)
+        assert not self.pay(q=8192, c=24576, soc="Ascend910B4", mixed=True)  # walk 28672 < L*
+        assert self.pay(q=8192, c=49152, soc="Ascend910B4", mixed=True)  # walk 53248 > L*
         # Every other part -- 910B3 (same 20 cores, 1.6T), the 93xx
-        # generation, an unknown name -- keeps the default 40.
+        # generation, an unknown name -- keeps the default 40 for both contexts.
         assert self.pay(q=32768, c=0, soc="Ascend910B3")
         assert self.pay(q=32768, c=0, soc="Ascend910_9382")
         assert self.pay(q=32768, c=0, soc="")
+        assert self.pay(q=32768, c=0, soc="Ascend910B3", mixed=True)
+        assert self.pay(q=32768, c=0, soc="Ascend910_9382", mixed=True)
+        assert self.pay(q=32768, c=0, soc="", mixed=True)
 
     def test_910b4_boundary_strict_inequality(self):
-        # The 910B4 mirror of test_boundary_strict_inequality: L*(910B4) =
-        # 78 * 2048 / 8 = 19968 must be EXACT, so equality stays flash and
-        # +1 flips -- any W in [64, 80) other than 78 fails one of these.
+        # The 910B4 mirrors of test_boundary_strict_inequality: both L* values
+        # must be EXACT -- pure 78 * 2048 / 8 = 19968 and mixed 200 * 2048 / 8
+        # = 51200 -- so equality stays flash and +1 flips; any W other than
+        # 78/200 fails one of these.
         assert not self.pay(q=32768, c=3584, soc="Ascend910B4")  # 16384+3584 = 19968 == L*
         assert self.pay(q=32768, c=3585, soc="Ascend910B4")  # 19969 > L*
         assert not self.pay(q=32768, c=3583, soc="Ascend910B4")  # 19967 < L*
+        assert not self.pay(q=8192, c=47104, soc="Ascend910B4", mixed=True)  # +4096 = 51200
+        assert self.pay(q=8192, c=47105, soc="Ascend910B4", mixed=True)  # 51201 > L*
+        assert not self.pay(q=8192, c=47103, soc="Ascend910B4", mixed=True)  # 51199 < L*
 
     def test_invalid_head_config_fails_safe(self):
         # nLocalHeads == 0 (defTpSize > nHeads / non-divisible TP) must not
         # SIGFPE the host; it fails safe to the flash baseline.
         assert not self.pay(q=32768, c=49152, heads=0)
+
+
+class TestGatherMlaLargePrefillWalkMaxPinning:
+    """Pin the per-entry walk aggregation (host probe, no NPU work).
+
+    The large-prefill cost model consumes the PER-ENTRY walk argmax, not the
+    batch maxima: in mixed decode+chunk steps the old batch-maxima pairing
+    (a decoder's cached + a chunker's query) forms a fictional walk that
+    over-fused chunks whose real walk is tiny -- the 16k/32k regression root
+    cause (26.12.18). These pins hold the aggregation contract: decode rows
+    (q <= 6) are excluded, the argmax large-prefill entry wins, single-entry
+    pure prefill steps match the old batch maxima exactly, and pure-decode
+    steps return (0, 0) (the family gate's small branch decides without the
+    cost model). The mixed/pure WALK_EQUIV split itself is pinned in
+    TestGatherMlaFusedPaysPinning above via mixed=True/False.
+    """
+
+    def walk(self, lens, cached, threshold=6):
+        # explicit device="cpu": torch_npu's import retargets the default device,
+        # and this probe is a pure host predicate (see the pyi docstring).
+        out = gather_mla_large_prefill_walk_max(
+            torch.tensor(lens, dtype=torch.int64, device="cpu"),
+            torch.tensor(cached, dtype=torch.int64, device="cpu"),
+            len(lens),
+            threshold,
+        )
+        return int(out[0]), int(out[1])
+
+    def test_decode_entry_excluded(self):
+        # The 26.12.18 diag2 mixed step: the q=1 decode entry's cached (16469)
+        # must not leak into the walk -- the chunk's own geometry decides.
+        assert self.walk([1, 1411, 6780], [16469, 0, 8107]) == (6780, 8107)
+
+    def test_mtp_entry_counts_as_large_prefill_today(self):
+        # q=85 MTP entries pass the q > 6 filter, so their walk participates.
+        # Known residual: harmless while cached + q/2 stays below L*; if a
+        # long-context MTP entry ever over-fuses a low-walk chunk, the planned
+        # extension excludes decode-style entries by a cached/q ratio test.
+        assert self.walk([85, 8107], [16384, 0]) == (85, 16384)
+
+    def test_single_entry_pure_prefill(self):
+        # Single geometry: per-entry == the old batch maxima (offline parity).
+        assert self.walk([32768], [0]) == (32768, 0)
+        assert self.walk([8192], [16384]) == (8192, 16384)
+
+    def test_multi_entry_takes_argmax(self):
+        # Two chunks: the larger walk (cached + q/2) wins, not the first entry.
+        assert self.walk([6780, 1411], [8107, 0]) == (6780, 8107)
+
+    def test_no_large_entry_returns_zero(self):
+        # Pure decode step: no large-prefill entry -> (0, 0); the family gate's
+        # small branch decides without consulting the cost model.
+        assert self.walk([1, 1], [5000, 6000]) == (0, 0)
+
+    def test_threshold_respected(self):
+        # small_prefill_threshold flips inclusion: q=50 counts as large at the
+        # production threshold (6) but is skipped at 100, demoting the argmax
+        # to the remaining chunk.
+        assert self.walk([50, 8107], [20000, 0]) == (50, 20000)
+        assert self.walk([50, 8107], [20000, 0], threshold=100) == (8107, 0)
 
 
 class TestGatherMlaV2FusedEligiblePinning:

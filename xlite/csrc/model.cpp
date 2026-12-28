@@ -826,7 +826,7 @@ void XModel::ForwardAttnMLAV2DsaCp(XRuntime &rt, uint32_t layer,
         oAbsorb = &rt.GetTensor({shardLen, _c.nHeads * _c.kvLoraRank}, dtype, DBG_LOC);
         ForwardLinear(rt, layer, attnNormQc, mlaQB, q);
         const size_t headsPerTile =
-            std::max<size_t>(1, ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN / _c.ropeHeadDim);
+            std::max<size_t>(1, ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN(rt.hw.ubSize) / _c.ropeHeadDim);
         if (_c.nHeads <= headsPerTile) {
             XliteOpRopeComplex(rt, _c.nHeads, _c.nopeHeadDim + _c.ropeHeadDim, _c.ropeHeadDim,
                                _c.ropeHeadDim, _c.nopeHeadDim, 0, q, freqsCis, position, qPe);
@@ -1059,11 +1059,12 @@ void XModel::ForwardAttnMLAV2(XRuntime &rt, uint32_t layer,
     // violations into degradation, not throws.
     bool fusedTopkOk = !c8 && GatherMlaV2FusedEligible(topkWidth, nLocalHeads, _c.kvLoraRank,
                                                        _c.ropeHeadDim, _c.blockSizes[0]);
-    // Fused-route economics for large prefill (auto_tuner): the cost model and
-    // the WALK_EQUIV calibration live in auto_tuner.h/.cpp
-    // (GatherMlaLargePrefillFusedPays; per-part ratio from rt.socName, read in XRuntime::Init).
-    const bool fusedPays = GatherMlaLargePrefillFusedPays(rt.socName, rt._maxQueryLen,
-                                                          rt._maxCachedLen, topkWidth, nLocalHeads);
+    // Fused-route economics for large prefill: the verdict is computed per step in
+    // XRuntime::PrepareAttn (per-entry walk inputs via GatherMlaLargePrefillWalkMax +
+    // the part/context split ratio -- see GatherMlaLargePrefillFusedPays), read
+    // straight from the runtime field. The gate below never consults it for steps
+    // without per-layer topk rows.
+    const bool fusedPays = rt._fusedPays;
     // Route DSA to dense only when it pays: dense regresses below ~280 tokens/seq, so
     // short-prompt+large-batch and in-tile chunked prefill stay paged; kvCapacity > tile is
     // the long-seq fallback (large prefill rides the fused-eligibility fold above). Decode and
@@ -1525,17 +1526,11 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
     rt.PutTensor(b);
     rt.PutTensor(g1);
 
-    // Step 4: o_norm(core) * sigmoid(g2).
+    // Step 4: keep o_norm(core) and sigmoid(g2) in one FP32 pass on chip.
     XTensor &gated = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
-    {
-        XTensor &normed = rt.GetTensor({m, localProj}, hiddenState.dtype, DBG_LOC);
-        XliteOpRmsNorm(rt, core, linearNorm[layer], normed, _c.normEps, headDim, true, XTensor(),
-                       nLocalHeads);
-        XliteOpSigmoidGateMul(rt, normed, g2, gated);
-        rt.PutTensor(normed);
-        rt.PutTensor(g2);
-        rt.PutTensor(core);
-    }
+    XliteOpRmsNormSigmoidGate(rt, core, g2, linearNorm[layer], gated, headDim, _c.normEps);
+    rt.PutTensor(g2);
+    rt.PutTensor(core);
 
     // Step 5: output projection + TP reduction. ReduceScatter only comes from the
     // MHC SP loop; the naive MHC path uses all-reduce.
@@ -2115,12 +2110,7 @@ void XModel::ForwardAttnCXA(XRuntime &rt, uint32_t layer, std::vector<XTensor> &
         StorageBlockSize(kvCache[CXA_COMPRESS_KV], _c.blockSizes[CXA_COMPRESS_KV]);
     // Route, in priority order: dense-gather → non-flash → flash.
     const uint32_t scoreRowWidth = swaSegWidth + kvsize;
-    static const uint32_t flashThreshold = [] {
-        const char *e = std::getenv("XLITE_FLASH_THRESHOLD");
-        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
-                 : static_cast<uint32_t>(MAX_SOFTMAX_PINGPONG_LEN);
-    }();
-    const bool useFlash = (ratio != 0 && scoreRowWidth > flashThreshold);
+    const bool useFlash = (ratio != 0 && scoreRowWidth > SoftmaxPingPongLenCap(rt.hw.ubSize));
     // Dense-gather: gather the compress top-k into a contiguous cache, then run
     // the dense CXA branch (no block table, no top-k mask, clamped to
     // indexTopK). Needs an indexer selection (long seq), decode/MTP-shaped
@@ -2845,49 +2835,53 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
     uint64_t expectedRows = static_cast<uint64_t>(m) * _c.defDpSize * _c.nActExperts / _c.moeEpSize;
 
     // routed experts
+    const size_t routedRows = expertsSorted.shape[0];
+    // Keep the existing Cube + dequant fusion when its dispatch selects it.
+    const bool fuseSwiGLU =
+        !rt.disableMoeSwiGLUFusion && moeReDtype == INT8 && hiddenState.dtype == BF16 &&
+        intermediateSize <= DEQUANT_SWIGLU_QUANT_MAX_DIM && intermediateSize % UB_BLOCK_SIZE == 0 &&
+        (_moeREUpGateDeqScale[layer].ptr == nullptr ||
+         !FusedGroupMatmulDequantBeneficial(expectedRows, intermediateSize * 2, _c.hiddenSize));
     XTensor *h13Ptr;
+    XTensor *upScale = nullptr;
     if (moeReDtype == INT4) {
         // MSD W4A8: QuantDyn → Unpack → INT4 group_matmul → merge_dequant
-        XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                    hiddenState.dtype, DBG_LOC);
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2}, hiddenState.dtype, DBG_LOC);
         // NOTE: expertsSorted is released inside ForwardMoEMSD
         ForwardMoEMSD(rt, layer, expertsSorted, expertsCounts, num, start, end,
                       intermediateSize * 2, _moeREUpGate, _moeREUpGateDeqScale,
                       _moeREUpGateScaleBias, h13, moeREUpGate[layer][start].nz);
         h13Ptr = &h13;
     } else if (moeReDtype == INT8) {
-        // The op dispatches fused vs serial via its benefit function. The INT8 input has
-        // exactly two producers: hoisted (quantized during permutation, scale in
-        // *expertsScalePtr) or QuantDyn on BF16 expertsSorted.
-        if (quantHoisted) {
-            XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                        hiddenState.dtype, DBG_LOC);
-            XliteOpGroupMatmulDeQuant(
-                rt, expertsSorted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
-                start, end, moeREUpGate[layer][start].dtype, intermediateSize * 2, _c.hiddenSize,
-                h13, *expertsScalePtr, num, moeREUpGate[layer][start].nz, _c.expertsWeightTrans,
-                expectedRows);
+        // When dispatch hoists quantization, it already supplies INT8 and per-token scale.
+        XTensor *xQuanted = &expertsSorted;
+        XTensor *scale = expertsScalePtr;
+        if (!quantHoisted) {
+            xQuanted = &rt.GetTensor(expertsSorted.shape, INT8, DBG_LOC);
+            scale = &rt.GetTensor({routedRows}, FP32, DBG_LOC);
+            XliteOpQuantDyn(rt, expertsSorted, *scale, *xQuanted, num);
             rt.PutTensor(expertsSorted);
-            rt.PutTensor(*expertsScalePtr);
-            h13Ptr = &h13;
-        } else {
-            XTensor &xQuanted = rt.GetTensor(expertsSorted.shape, moeReDtype, DBG_LOC);
-            XTensor &scale = rt.GetTensor({expertsSorted.shape[0]}, FP32, DBG_LOC);
-            XliteOpQuantDyn(rt, expertsSorted, scale, xQuanted, num);
-            rt.PutTensor(expertsSorted);
-            XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                        hiddenState.dtype, DBG_LOC);
-            XliteOpGroupMatmulDeQuant(
-                rt, xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
-                start, end, moeREUpGate[layer][start].dtype, intermediateSize * 2, _c.hiddenSize,
-                h13, scale, num, moeREUpGate[layer][start].nz, _c.expertsWeightTrans, expectedRows);
-            rt.PutTensor(xQuanted);
-            rt.PutTensor(scale);
-            h13Ptr = &h13;
         }
+
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2},
+                                    fuseSwiGLU ? FP16 : hiddenState.dtype, DBG_LOC);
+        if (fuseSwiGLU) {
+            XliteOpGroupMatmul(rt, *xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer],
+                               expertsCounts, start, end, moeReDtype, intermediateSize * 2,
+                               _c.hiddenSize, h13, moeREUpGate[layer][start].nz,
+                               _c.expertsWeightTrans);
+            upScale = scale;
+        } else {
+            XliteOpGroupMatmulDeQuant(
+                rt, *xQuanted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer], expertsCounts,
+                start, end, moeReDtype, intermediateSize * 2, _c.hiddenSize, h13, *scale, num,
+                moeREUpGate[layer][start].nz, _c.expertsWeightTrans, expectedRows);
+            rt.PutTensor(*scale);
+        }
+        rt.PutTensor(*xQuanted);
+        h13Ptr = &h13;
     } else {
-        XTensor &h13 = rt.GetTensor({expertsSorted.shape[0], intermediateSize * 2},
-                                    hiddenState.dtype, DBG_LOC);
+        XTensor &h13 = rt.GetTensor({routedRows, intermediateSize * 2}, hiddenState.dtype, DBG_LOC);
         XliteOpGroupMatmul(rt, expertsSorted, _moeREUpGate[layer], _moeREUpGateDeqScale[layer],
                            expertsCounts, start, end, moeREUpGate[layer][start].dtype,
                            intermediateSize * 2, _c.hiddenSize, h13, moeREUpGate[layer][start].nz,
@@ -2896,30 +2890,35 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         h13Ptr = &h13;
     }
 
-    XTensor &h2 =
-        rt.GetTensor({expertsSorted.shape[0], intermediateSize}, hiddenState.dtype, DBG_LOC);
-    XliteOpSiluAndMul(rt, *h13Ptr, h2, num, _c.swigluLimit);
-    rt.PutTensor(*h13Ptr);
+    XTensor *h2 = nullptr;
+    if (!fuseSwiGLU) {
+        h2 = &rt.GetTensor({routedRows, intermediateSize}, hiddenState.dtype, DBG_LOC);
+        XliteOpSiluAndMul(rt, *h13Ptr, *h2, num, _c.swigluLimit);
+        rt.PutTensor(*h13Ptr);
+    }
 
     XTensor *outPtr;
     if (moeReDtype == INT4) {
         // MSD W4A8: QuantDyn → Unpack → INT4 group_matmul → merge_dequant (w2/down)
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
         // NOTE: h2 is released inside ForwardMoEMSD
-        ForwardMoEMSD(rt, layer, h2, expertsCounts, num, start, end, _c.hiddenSize, _moeREDown,
+        ForwardMoEMSD(rt, layer, *h2, expertsCounts, num, start, end, _c.hiddenSize, _moeREDown,
                       _moeREDownDeqScale, _moeREDownScaleBias, out, moeREDown[layer][start].nz);
         outPtr = &out;
     } else if (moeReDtype == INT8) {
-        // quant(x) -> group_matmul(xQuanted * w2 * w2Scale) * perTokenScale -> out;
-        // h2 is always BF16 (fresh from SiluAndMul), never hoisted: QuantDyn
-        // first, then the benefit-dispatched group_matmul + dequant.
-        XTensor &xQuanted = rt.GetTensor(h2.shape, moeReDtype, DBG_LOC);
-        XTensor &scale = rt.GetTensor({h2.shape[0]}, FP32, DBG_LOC);
-        XliteOpQuantDyn(rt, h2, scale, xQuanted, num);
-        rt.PutTensor(h2);
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XTensor &xQuanted = rt.GetTensor({routedRows, intermediateSize}, INT8, DBG_LOC);
+        XTensor &scale = rt.GetTensor({routedRows}, FP32, DBG_LOC);
+        if (fuseSwiGLU) {
+            XliteOpDequantSwiGLUQuant(rt, *h13Ptr, *upScale, xQuanted, scale, num, _c.swigluLimit);
+            rt.PutTensor(*h13Ptr);
+            rt.PutTensor(*upScale);
+        } else {
+            XliteOpQuantDyn(rt, *h2, scale, xQuanted, num);
+            rt.PutTensor(*h2);
+        }
+
+        // group_matmul(xQuanted * w2 * w2Scale) * perTokenScale -> out
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
         XliteOpGroupMatmulDeQuant(rt, xQuanted, _moeREDown[layer], _moeREDownDeqScale[layer],
                                   expertsCounts, start, end, moeREDown[layer][start].dtype,
                                   _c.hiddenSize, intermediateSize, out, scale, num,
@@ -2928,13 +2927,12 @@ void XModel::ForwardMoE(XRuntime &rt, uint32_t layer, XTensor &hiddenState)
         rt.PutTensor(scale);
         outPtr = &out;
     } else {
-        XTensor &out =
-            rt.GetTensor({expertsSorted.shape[0], _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
-        XliteOpGroupMatmul(rt, h2, _moeREDown[layer], _moeREDownDeqScale[layer], expertsCounts,
+        XTensor &out = rt.GetTensor({routedRows, _c.hiddenSize}, hiddenState.dtype, DBG_LOC);
+        XliteOpGroupMatmul(rt, *h2, _moeREDown[layer], _moeREDownDeqScale[layer], expertsCounts,
                            start, end, moeREDown[layer][start].dtype, _c.hiddenSize,
                            intermediateSize, out, moeREDown[layer][start].nz,
                            _c.expertsWeightTrans);
-        rt.PutTensor(h2);
+        rt.PutTensor(*h2);
         outPtr = &out;
     }
 
@@ -3249,38 +3247,19 @@ void XModel::ForwardHcPre(XRuntime &rt, XTensor &input, XTensor &hcFn, XTensor &
                           const XTensor &preMix, XTensor *pre)
 {
     const uint32_t hcMult = _c.hcMult;
-    const uint32_t hiddenSize = _c.hiddenSize;
-    const uint32_t hcDim = hcMult * hiddenSize;
-    const uint32_t outFeatures = hcFn.shape[0];  // mix_hc for attn/ffn, hc_mult for head
-    const bool headOnly = (outFeatures == hcMult);
-
-    XTensor &mixes = rt.GetTensor({input.shape[0], outFeatures}, FP32, DBG_LOC);
+    const uint32_t hcDim = hcMult * _c.hiddenSize;
+    // One mixed-core launch for the whole pipeline (rmsnorm -> matmul -> hc_act gates
+    // -> merge): replaces the norm_bfloat16_t / matmul_float / hc_act_float (+
+    // hc_pre_bfloat16_t) chain. Bitwise-equal to it for m > 32 (same matmul class +
+    // tiling, and the norm/act row math replicates those kernels; m <= 32 split-K
+    // matches to tolerance; see kernels/hc_pre_fused.h).
+    // preMix empty (V4): merge with the in-kernel pre. preMix given (V4.1): also write
+    // the sinkhorn routing-weight `pre` (threads across layers) and merge with the
+    // external preMix.
     XTensor &xFlat = input.View({input.shape[0], hcDim});
-    XTensor &xNorm = rt.GetTensor({input.shape[0], hcDim}, FP32, DBG_LOC);
-    XliteOpRmsNorm(rt, xFlat, XTensor(), xNorm, _c.normEps, hcDim, true);
-    XliteOpMatmul(rt, xNorm, hcFn, mixes);
+    XliteOpHcPreFused(rt, xFlat, hcFn, hcScale, hcBase, post, comb, output, hcMult, _c.normEps,
+                      _c.hcEps, _c.hcSinkhornIters, preMix.ptr == nullptr ? 1u : 2u, pre, preMix);
     input.ResetView();
-    rt.PutTensor(xNorm);
-    // preMix empty (V4): the fused hc_act computes pre internally and merges in
-    // the same kernel. preMix given (V4.1): the merge weight is external, so
-    // split sinkhorn (post/comb) + merge with the external preMix.
-    if (preMix.ptr == nullptr) {
-        XliteOpHcAct(rt, mixes, hcScale, hcBase, post, comb, hcMult, _c.hcEps, _c.hcSinkhornIters,
-                     headOnly, input, output);
-        // V4's fused hc_act never writes a separate pre; callers pass pre==nullptr.
-    } else {
-        // sinkhorn also writes the routing-weight `pre` (threads across layers);
-        // a throwaway scratch absorbs it when the caller doesn't need pre.
-        XTensor &preSink =
-            (pre != nullptr) ? *pre : rt.GetTensor({input.shape[0], hcMult}, FP32, DBG_LOC);
-        XliteOpHcSplitSinkhorn(rt, mixes, hcScale, hcBase, preSink, post, comb, hcMult, _c.hcEps,
-                               _c.hcSinkhornIters, headOnly);
-        XliteOpHcPre(rt, input, preMix, output, input.shape[0], hcMult, hiddenSize);
-        if (pre == nullptr) {
-            rt.PutTensor(preSink);
-        }
-    }
-    rt.PutTensor(mixes);
 }
 
 void XModel::ForwardHcPost(XRuntime &rt, XTensor &input, XTensor &post, XTensor &comb,
@@ -4585,13 +4564,15 @@ size_t XModel::DummyRun(int dbg)
         uint64_t tokenBudget;       // 0 -> _c.maxBatchedTokens
         uint32_t minFirstQueryLen;  // 0 -> none (sfaC8 long-query uses THRESHOLD+1)
         const char *tag;
+        uint64_t totalLen = 0;  // 0 -> _c.maxSeqLen; set by the non-flash boundary probe
     };
 
     // maxUsedSize is monotonic, so aggregation is one final read. indices takes the
     // post-clamp batch: XliteOpEmbed dummy-gates before any shape read.
     auto runProbe = [&](const DummyProbeSpec &p) {
+        const uint64_t totalLen = p.totalLen > 0 ? p.totalLen : _c.maxSeqLen;
         uint32_t cachedLen =
-            _c.maxSeqLen > p.queryLen ? static_cast<uint32_t>(_c.maxSeqLen - p.queryLen) : 0;
+            totalLen > p.queryLen ? static_cast<uint32_t>(totalLen - p.queryLen) : 0;
         auto attnMeta =
             buildV2AttnMeta(p.batchSize, p.queryLen, cachedLen, p.tokenBudget, p.minFirstQueryLen);
         uint32_t batchedTokens = static_cast<uint32_t>(attnMeta.position.shape[0]);
@@ -4630,6 +4611,24 @@ size_t XModel::DummyRun(int dbg)
               << ToSizeStr(rt.maxUsedSize()) << std::endl;
         }
     };
+
+    // CXA non-flash score-row geometry, shared by the boundary probe and the
+    // analytic floor: rows past MAX_SOFTMAX_PINGPONG_LEN go Flash, so the widest
+    // non-flash workspace sits at a mid-range total length the T=maxSeqLen
+    // probes (flash on ratio=1) never allocate.
+    const uint32_t kvAlign = 4 * CXA_SVCK0;
+    const uint32_t swaSegWidth = _c.windowSize + XLITE_MAX_M0 + K_BLOCK_SIZE_2B;
+    uint32_t minRatio = 0;
+    for (uint32_t r : _c.compressRatios) {
+        if (r > 0 && (minRatio == 0 || r < minRatio)) {
+            minRatio = r;
+        }
+    }
+    // Widest kvsize the flash bound admits; 0 when non-flash is unreachable.
+    uint32_t kvNonFlashBound = 0;
+    if (_c.attnType == XMODEL_ATTN_CXA && minRatio > 0 && swaSegWidth < MAX_SOFTMAX_PINGPONG_LEN) {
+        kvNonFlashBound = ROUND_DOWN(MAX_SOFTMAX_PINGPONG_LEN - swaSegWidth, kvAlign);
+    }
 
     // Declarative worst-case enumeration: every forward branch owns a tagged row.
     // Order-independent (monotonic high-water), so guards preserve the probe SET.
@@ -4734,10 +4733,37 @@ size_t XModel::DummyRun(int dbg)
         specs.push_back({static_cast<uint32_t>(_c.maxBatch), 1, 0, 0, "dsacp:head-tp"});
     }
 
+    // -- CXA non-flash boundary: probe the largest total length whose kvsize
+    //    still fits the bound (maxSeqLen itself routes flash there).
+    if (kvNonFlashBound >= kvAlign) {
+        const uint32_t kvAtMax = ROUND_UP(_c.maxSeqLen / minRatio, kvAlign);
+        if (kvAtMax > kvNonFlashBound) {
+            // the guard implies minRatio*B < maxSeqLen, so this total always fits
+            const uint64_t totalLen = static_cast<uint64_t>(minRatio) * kvNonFlashBound;
+            const uint32_t queryLen =
+                static_cast<uint32_t>(std::min<uint64_t>(_c.maxBatchedTokens, totalLen));
+            if (queryLen > 0) {
+                specs.push_back({1u, queryLen, 0, 0, "prefill:nonflash-boundary", totalLen});
+            }
+        }
+    }
+
     for (const DummyProbeSpec &p : specs) {
         runProbe(p);
     }
-    return rt.maxUsedSize();
+
+    // Analytic floor: the pool must admit the worst score tensor even if no probe
+    // lands on its branch; rows cap at the bound, so the worst case is closed-form
+    // (aicNum is the dummy runtime's, same as the probes).
+    size_t peak = rt.maxUsedSize();
+    if (kvNonFlashBound >= kvAlign) {
+        const uint32_t kvAtMax = ROUND_UP(_c.maxSeqLen / minRatio, kvAlign);
+        const uint32_t kvWidest = std::min(kvNonFlashBound, kvAtMax);
+        const size_t floorBytes = static_cast<size_t>(rt.aicNum) * XLITE_MAX_M0 * 2 *
+                                  (swaSegWidth + kvWidest) * (XDtypeBit(embed.dtype) / 8);
+        peak = std::max(peak, floorBytes);
+    }
+    return peak;
 }
 
 size_t XModel::GetTensorPoolSize(int dbg)

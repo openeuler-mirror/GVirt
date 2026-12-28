@@ -6,7 +6,7 @@ This repository runs two complementary CI layers:
 
 | Layer | Runner | Scope |
 | --- | --- | --- |
-| The polling `.gitcode/pr_ci_bot.py` bot | self-hosted Ascend machine | the authoritative per-PR checks: static, integration (vllm-ascend mypy), binding contract, accuracy |
+| The polling `.gitcode/pr_ci_bot.py` bot | self-hosted Ascend machine | the authoritative per-PR checks: static, integration (vllm-ascend mypy), binding contract, accuracy — plus the kernel pytest suite (`tests/kernels`) when a `.gitcode` owner or the PR author comments `/pytest` |
 | GitCode Actions workflows under `.gitcode/workflows/` | hosted x86 pools (or self-hosted runners once registered) | the hosted subset that needs no Ascend toolchain, e.g. the `smoke` workflow |
 
 Workflow files live under `.gitcode/workflows/` (`*.yml` / `*.yaml` only) and are picked up

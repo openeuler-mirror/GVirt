@@ -72,6 +72,7 @@ def hc_head_ref(mixes, hc_scale, hc_base, hc_mult=4, eps=1e-6):
 
 HC_MULT = 4
 MIX_HC = (2 + HC_MULT) * HC_MULT  # 24 for hc_mult=4
+_YREF_CHUNK_ROWS = 4096
 # bf16 pre-merge I/O dim. Small (256) for the gate cases: vecRep=4 > 1 exercises the
 # vaxpy/convert multi-repeat path without the memory cost of 4096; the dedicated MERGE
 # cases below exercise the real hidden=4096 path (vecRep=64, convert split, UB boundary).
@@ -113,8 +114,16 @@ def run_case(runtime, b, s, sinkhorn_iters, eps, merge_hidden=MERGE_HIDDEN_SMALL
     ref_pre = ref_pre.view(n, HC_MULT)
     ref_post = ref_post.view(n, HC_MULT)
     ref_comb = ref_comb.view(n, HC_MULT * HC_MULT)
-    y_ref = torch.sum(ref_pre.unsqueeze(-1) * x_resid.view(n, HC_MULT, merge_hidden).float(), dim=1)
-    y_ref = y_ref.to(torch.bfloat16)
+    # y_ref in row chunks: the one-shot form upcasts the whole residual to fp32
+    # (and materializes the broadcast product) at full size, which dominates the
+    # case peak; the per-row sum over HC_MULT is row-local, so chunking is
+    # bit-identical.
+    y_ref = torch.empty(n, merge_hidden, dtype=torch.bfloat16)
+    for rs in range(0, n, _YREF_CHUNK_ROWS):
+        re = min(rs + _YREF_CHUNK_ROWS, n)
+        pre_c = ref_pre[rs:re].unsqueeze(-1)
+        x_c = x_resid[rs:re].reshape(re - rs, HC_MULT, merge_hidden).float()
+        y_ref[rs:re] = torch.sum(pre_c * x_c, dim=1).to(torch.bfloat16)
 
     # ---- xlite kernel (2D input) ----
     post = torch.empty(n, HC_MULT, dtype=torch.float32)

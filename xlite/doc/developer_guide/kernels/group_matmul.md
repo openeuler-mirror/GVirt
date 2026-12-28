@@ -26,7 +26,7 @@ group_matmul_##dtype(x, ws, z, deqScales, counts, n, kN, kK, m0, n0, k0,
 | kK | 标量 | - | int64 | hidden size（单专家 GEMM 的 K） |
 | m0, n0, k0 | 标量 | - | uint64 | 分块尺寸（k0 为单次 Mmad 的 K 量程，见 `matmul.md`）；host 固定传 -1（用 kernel 默认，`csrc/op.cpp` 的 `XliteOpGroupMatmul`，关键字 `MATMUL_M0_N0_K0_DEFAULT_VALUE`） |
 | startIdx, endIdx | 标量 | - | uint32 | 本次调用参与的专家索引区间 `[startIdx, endIdx)`（支持分批启动） |
-| weightNZ | 标量 | - | bool | 权重是否 NZ 格式（ws 为指针数组、不携带布局信息，host 侧由调用方从首个本 rank 专家权重的自动检测结果传入（`weights[0].nz`，源自 `InitXTensor` 对 FRACTAL_NZ 的检测）；Python `weight_nz` 参数已废弃，传入值被忽略） |
+| weightNZ | 标量 | - | bool | 权重是否 NZ 格式（ws 为指针数组、不携带布局信息，host 侧由 `csrc/_C.cpp` 的 `GroupMatmul` 对首个专家权重调 `IsNpuNzFormat(weights[0])`（`csrc/xlite.h`，经 `npu::get_npu_format` 判 FRACTAL_NZ，与 `InitXTensor` 的 nz 自动检测同源）后传入；Python `weight_nz` 参数已废弃，传入值被忽略） |
 | transpose | 标量 | - | bool | 权重是否 `[kK, kN]` 转置存储 |
 | swizzle | 标量 | - | uint64 | tile 遍历 swizzle（host 传 `rt.defaultMatmulSwizzle`，`csrc/op.cpp` 的 `XliteOpGroupMatmul`，关键字 `rt.defaultMatmulSwizzle`） |
 
@@ -48,7 +48,7 @@ group_matmul(rt, x, weights, deq_scales, counts, start, end, out_dim, in_dim, z,
 | int8_t | int32_t | half | `csrc/kernels/group_matmul_int8_t.cpp` | `group_matmul_int8_t`（W8A8，`in/weight INT8 + out FP16`） |
 | int4b_t | int32_t | half | `csrc/kernels/group_matmul_int4b_t.cpp` | `group_matmul_int4b_t`（W4A8 MSD，`in INT4(int32 容器 View) + weight INT4 + out FP16`） |
 
-dtype 分派在 `csrc/op.cpp` 的 `XliteOpGroupMatmul`（dtype 分派链）：`in.dtype == INT8 && weightDtype == INT8 && output FP16` 走 int8；`in.dtype == INT4 && weightDtype == INT4 && output FP16` 走 int4。W4A8 场景 Python 侧把 int32 容器的激活与权重 View 成 INT4（`csrc/_C.cpp` 的 `GroupMatmul`：激活关键字 `_in.View(INT4`；权重关键字 `weightDtype = INT4`）。
+dtype 分派在 `csrc/op.cpp` 的 `XliteOpGroupMatmul`（dtype 分派链）：`in.dtype == INT8 && weightDtype == INT8 && output FP16` 走 int8；`in.dtype == INT4 && weightDtype == INT4 && output FP16` 走 int4。W4A8 场景 host 侧把 int32 容器的激活 View 成 INT4、权重 dtype 记号重映射为 INT4（`csrc/_C.cpp` 的 `GroupMatmul`：激活关键字 `_in.View(INT4`；权重关键字 `weightDtype = INT4`）。
 
 int4 路径在 A5（Ascend950PR，dav-c310，`__NPU_ARCH__` 3510）上整体编译裁剪：CANN 的 LoadData 2dv2 拒绝 int4b_t（`dav_3510/kernel_operator_mm_impl.h` 把 L1→L0A/L0B 加载类型 static_assert 限定为 uint8/int8/uint16/int16/half/bf16/float/int32/uint32），故 `csrc/kernels/group_matmul_int4b_t.cpp` 的 TU 以 `__DAV_C310__` 门控编译为空、`aclrtlaunch_group_matmul_int4b_t` 符号不存在；`CMakeLists.txt` 对 `SOC_VERSION ^Ascend950` 定义 `XLITE_DISABLE_INT4_MATMUL`，`csrc/op.cpp` 的 `XliteOpGroupMatmul` 据此把 INT4 分派分支编译裁剪，A5 上 INT4 请求在运行时落入 "not supported" 报错（W4A8 MSD 流水随之整体不可用，待 A5 原生 4bit 加载路径落地后移除该门控）。910B（dav C220）不受影响。
 

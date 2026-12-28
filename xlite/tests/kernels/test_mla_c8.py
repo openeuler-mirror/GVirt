@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import mla_v2
 
 XLITE_COVERAGE_KERNEL_PREFIXES = (
@@ -30,7 +31,9 @@ XLITE_COVERAGE_KERNEL_PREFIXES = (
 
 tile_size = 8192
 
-MAX_SOFTMAX_PINGPONG_LEN = 10496
+# kernel_param.h MAX_SOFTMAX_PINGPONG_LEN: RunAivSoftmaxPingPong's row bound —
+# 10496 on the 192KB C220 UB / 14592 on the 248KB C310 one (issue #47).
+MAX_SOFTMAX_PINGPONG_LEN = 14592 if (npu_soc_name() or "").startswith("Ascend950") else 10496
 MAX_DENSE_QUERY_LEN = 6
 # The dense reference re-gathers the dequantized BF16 cache through the non-C8
 # gather kernel, whose chunk width is 32 (GATHER_SPARSE_KV_CACHE_CNT_ONE_LOOP) —
@@ -48,9 +51,26 @@ def quantize(latent, pe):
     return q.reshape(-1, latent_dim), pe, scale.reshape(-1, latent_dim // 128)
 
 
+_DQ_CHUNK_ROWS = 32768  # token rows; 32768 x 512 fp32 temps ~= 64MB per op
+
+
 def dequantize(cache):
+    # row-chunked: the one-shot form materializes three full-size fp32
+    # temporaries (upcast, scale repeat, product) at once; every op is
+    # elementwise per token row, so chunking is bit-identical. The caches
+    # arrive as 4D [blocks, block_size, 1, dim] views of the 2D quantize
+    # output, where dim-0 is BLOCKS — chunking over it would span
+    # block_size*chunk rows per step (or a single step for small block
+    # counts, i.e. no chunking at all). Flatten back to the token rows
+    # quantize produced, chunk over those, then restore the 4D layout.
     q, pe, scale = cache
-    return (q.float() * scale.repeat_interleave(128, -1)).bfloat16(), pe
+    q2 = q.reshape(-1, q.shape[-1])
+    s2 = scale.reshape(-1, scale.shape[-1])
+    k = torch.empty(q2.shape, dtype=torch.bfloat16)
+    for rs in range(0, q2.shape[0], _DQ_CHUNK_ROWS):
+        re_ = min(rs + _DQ_CHUNK_ROWS, q2.shape[0])
+        k[rs:re_] = (q2[rs:re_].float() * s2[rs:re_].repeat_interleave(128, -1)).bfloat16()
+    return k.view(q.shape), pe
 
 
 def _case_id(query_lens, cached_lens, heads, block_size, topk):

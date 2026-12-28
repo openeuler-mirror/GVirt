@@ -37,6 +37,29 @@ inline __aicore__ void KdaMask(uint32_t len, uint64_t (&maskArr)[2])
     }
 }
 
+#if __NPU_ARCH__ == 3510
+// Per-k decay state[r][k] *= gF[k], register-resident: active lanes match
+// the Level-0 form bit-for-bit.
+template <typename T>
+__simd_vf__ inline void ApplyDecayVF(__ubuf__ T *stateAddr, __ubuf__ T *gateAddr, uint32_t count,
+                                     uint32_t rowElems, uint16_t rows)
+{
+    AscendC::Reg::RegTensor<T> gReg;
+    AscendC::Reg::RegTensor<T> sReg;
+    AscendC::Reg::MaskReg mask;
+    __ubuf__ T *stateRow = stateAddr;
+    for (uint16_t r = 0; r < rows; ++r) {
+        uint32_t remain = count;
+        mask = AscendC::Reg::UpdateMask<T>(remain);
+        AscendC::Reg::LoadAlign(gReg, gateAddr);
+        AscendC::Reg::LoadAlign(sReg, stateRow);
+        AscendC::Reg::Mul(sReg, sReg, gReg, mask);
+        AscendC::Reg::StoreAlign(stateRow, sReg, mask);
+        stateRow += rowElems;
+    }
+}
+#endif
+
 template <typename Dtype>
 class RecurrentGatedDeltaRuleKdaPaged
 {
@@ -284,6 +307,13 @@ public:
     // Per-k decay on the v-first tile: state[r, k] *= gF[k] for 64 rows.
     __aicore__ inline void ApplyDecay()
     {
+#if __NPU_ARCH__ == 3510
+        for (uint32_t col = 0; col < kDim; col += 64) {
+            asc_vf_call<ApplyDecayVF<float>>(stateF + col, gF + col, MIN(64u, kDim - col), kDim,
+                                             64);
+            PipeBarrier<PIPE_V>();
+        }
+#else
         uint32_t rowStride = kDim / 8;
         for (uint32_t col = 0; col < kDim; col += 64) {
             uint64_t maskArr[2];
@@ -295,6 +325,7 @@ public:
                 BinaryRepeatParams(1, 1, 1, (uint8_t)rowStride, (uint8_t)rowStride, 0));
             PipeBarrier<PIPE_V>();
         }
+#endif
     }
 
     // In-kernel L2 norm: rstd = rsqrt(sum(x^2) + eps); q additionally scaled.
@@ -393,6 +424,29 @@ public:
 
     __aicore__ inline void MatVec(const LocalTensor<float> &vec, const LocalTensor<float> &dst)
     {
+#if __NPU_ARCH__ == 3510
+        // Register-resident broadcast-multiply + row reduction; see
+        // MatVecRowReduceVF. The kDim dispatch selects the template form whose
+        // fold/reduce structure mirrors the Level-0 branch below. The VF
+        // leaves the mask window at the last row count; the exit restore
+        // returns the full window the false-form callers read.
+        __ubuf__ float *vecAddr = reinterpret_cast<__ubuf__ float *>(vec.GetPhyAddr());
+        __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr());
+        if (kDim == 128) {
+            asc_vf_call<MatVecRowReduceVF<float, true, false>>(stateF, vecAddr, dstAddr, 64, 64,
+                                                               kDim, 64);
+        } else if (kDim > 64) {
+            asc_vf_call<MatVecRowReduceVF<float, false, true>>(stateF, vecAddr, dstAddr, 64,
+                                                               kDim - 64, kDim, 64);
+        } else {
+            asc_vf_call<MatVecRowReduceVF<float, false, false>>(stateF, vecAddr, dstAddr, kDim, 0,
+                                                                kDim, 64);
+        }
+        // Drain the VF scalar stores before the next V-pipe reader of dst;
+        // then restore the full mask window for the false-form callers.
+        PipeBarrier<PIPE_V>();
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#else
         uint32_t rowStride = kDim / 8;
         LocalTensor<float> stateUb = UbView(stateF, STATE_ELEMS);
         LocalTensor<float> productUb = UbView(product, STATE_ELEMS);
@@ -439,6 +493,7 @@ public:
         // leave the last KdaMask window, while the next consumers (false-form
         // Sub/Muls, downcasts) read the entry-pinned full mask.
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#endif
     }
 
     __aicore__ inline void ProcessHead(uint32_t b, uint32_t h)
@@ -491,6 +546,13 @@ public:
             Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+            for (uint32_t col = 0; col < kDim; col += 64) {
+                asc_vf_call<OuterProductAccVF<float>>(stateF + col, delta, kF + col,
+                                                      MIN(64u, kDim - col), kDim, 64);
+                PipeBarrier<PIPE_V>();
+            }
+#else
             // Each delta scalar becomes one 32B block, reused across K blocks;
             // the u32 LocalTensor views bind the same fp32 addresses.
             Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
@@ -511,6 +573,7 @@ public:
                                        (uint8_t)rowStride));
                 PipeBarrier<PIPE_V>();
             }
+#endif
             MatVec(qUb, outUb[row]);
             StoreState(offset);
         }
@@ -591,6 +654,13 @@ public:
                 Muls<float, false>(deltaUb, deltaUb, beta, fullMask, (uint8_t)1,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
+#if __NPU_ARCH__ == 3510
+                for (uint32_t col = 0; col < kDim; col += 64) {
+                    asc_vf_call<OuterProductAccVF<float>>(stateF + col, delta, kF + col,
+                                                          MIN(64u, kDim - col), kDim, 64);
+                    PipeBarrier<PIPE_V>();
+                }
+#else
                 Brcb(deltaBlocksU32Ub, deltaU32Ub, (uint8_t)8, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
                 uint32_t rowStride = kDim / 8;
@@ -605,6 +675,7 @@ public:
                                            (uint8_t)rowStride));
                     PipeBarrier<PIPE_V>();
                 }
+#endif
                 MatVec(qUb, outUb);
                 StoreVector(GmView(outGm + vo), outUb, 64);
                 uint64_t rowBase = (uint64_t)b * tableRowStride;

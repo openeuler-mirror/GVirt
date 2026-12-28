@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-批量头独立的矩阵乘:`mhd = torch.einsum("mht,htd->mhd", mht, htd)`,对每个头 h 做一次 `[m,t] × [t,d] = [m,d]` 的 GEMM(右操作数按 `[h, t, d]` 转置布局给出,matmul 侧走 transpose=1 路径)。主要用于 MLA 类注意力的逐头吸收投影:Q 吸收(`qAbsorb[m,h,d] = attnQWithQr[m,h,t] · W_UKᵀ[h,t,d]`)与输出吸收(`attnOutput[m,h,v] = oAbsorb[m,h,t] · W_UV[h,t,d]`),两处调用均在 `csrc/model.cpp` 的 `XModel::ForwardAttnMLACommonV2` 内(关键字 `XliteOpEinsumMhtHtdMhd`,分别对应 qAbsorb 与 attnOutput 两次调用)。
+批量头独立的矩阵乘:`mhd = torch.einsum("mht,htd->mhd", mht, htd)`,对每个头 h 做一次 `[m,t] × [t,d] = [m,d]` 的 GEMM(右操作数按 `[h, t, d]` 转置布局给出,matmul 侧走 transpose=1 路径)。主要用于 MLA 类注意力的逐头吸收投影:Q 吸收(`qAbsorb[m,h,d] = attnQWithQr[m,h,t] · W_UKᵀ[h,t,d]`)与输出吸收(`attnOutput[m,h,v] = oAbsorb[m,h,t] · W_UV[h,t,d]`),两处调用位于 `csrc/model.cpp` 的 `XModel::ForwardAttnMLAV2`(关键字 `XliteOpEinsumMhtHtdMhd`,分别对应 qAbsorb 与 attnOutput 两次调用);DSA-CP 分支 `XModel::ForwardAttnMLAV2DsaCp` 与 Python 绑定 `csrc/_C.cpp` 的 `MLAV2`/`DsaCpGatherMLA` 为同款调用。
 
 ## 输入输出参数
 
@@ -17,7 +17,7 @@ Python 接口:`einsum_mht_htd_mhd(rt, mht, htd, mhd, m, h, t, d, weight_nz=False
 | h | 标量 | - | uint32 | 头数(GEMM 批次数),MLA 中为 nLocalHeads |
 | t | 标量 | - | uint32 | 收缩维(GEMM 的 K 维),如 kvLoraRank |
 | d | 标量 | - | uint32 | 输出维(GEMM 的 N 维),如 kvLoraRank / vHeadDim |
-| T / D | 标量(可选) | - | int | mht 行宽 / mhd 行宽的对齐覆盖;缺省(`-1`)时取 t / d。Q 吸收场景传 `nopeHeadDim + ropeHeadDim`(A 行距为完整 head 宽,只取前 t 列参与计算,见 `csrc/model.cpp` 的 `XModel::ForwardAttnMLACommonV2`,关键字 `_c.nopeHeadDim + _c.ropeHeadDim`) |
+| T / D | 标量(可选) | - | int | mht 行宽 / mhd 行宽的对齐覆盖;缺省(`-1`)时取 t / d。Q 吸收场景传 `nopeHeadDim + ropeHeadDim`(A 行距为完整 head 宽,只取前 t 列参与计算,见 `csrc/model.cpp` 的 `XModel::ForwardAttnMLAV2`,关键字 `_c.nopeHeadDim + _c.ropeHeadDim`) |
 
 host 侧 swizzle 由 `XlitePickSwizzle(d, t, ...)` 依据 N/K 形状挑选(见 `csrc/op.cpp` 的 `XliteOpEinsumMhtHtdMhd`,关键字 `XlitePickSwizzle`);`m0/n0/k0` 取默认值(M0=128,N0=256,K0 按 dtype)。
 
@@ -79,7 +79,7 @@ tile 遍历顺序由 `GetMNBlockIdx` 按 host 传入的 swizzle(方向 Zn/Nz + �
 
 `Matmul::Init`(`csrc/kernels/matmul.h` 的 `Matmul::Init`)按 tile 形状静态排布,布局与 `einsum_mht_hdt_mhd` 完全一致:L1 上 `l1aBuf`(`TPosition::A1`)与 `l1bBuf`(`TPosition::B1`)同处 512KB 物理存储、`bufferAddr` 连续累进,各两份乒乓;L0A/L0B/L0C 物理独立、各从偏移 0 起排;本算子 `hasBias=hasDeqScale=false`,bias/deqScale 槽位不占。`transpose=1` 只改 B 的装载与下搬分支——GM→L1 走 `CopyGmToL1Nd2Nz` 的 NK 角色交换、L1→L0 走 `CopyToL0BTCol`(均见 `csrc/kernels/matmul.h` 的 `Matmul::RunTileBody`,关键字 `transpose == 1 && nz == 0`)——`l1bBuf`/`l0bBuf` 的槽位大小不变;`nBlockSize = 32*BYTE_BITS/dtypeBits`(transpose=1)与 `transpose=0` 的 16 在 fp16/bf16(dtypeBits=16)下同为 16,仅 int8 路径才翻倍,故两级布局公式与 hdt 变体一字不差。host 侧 launch 同样固定传 `MATMUL_M0_N0_K0_DEFAULT_VALUE`(=(uint64_t)-1,`csrc/kernels/kernel_macro.h` 的 `MATMUL_M0_N0_K0_DEFAULT_VALUE`,调用见 `csrc/op.cpp` 的 `XliteOpEinsumMhtHtdMhd`),kernel 内解析为 `m0=128、n0=256、k0=128*BYTE_BITS/dtypeBits`(单次 Mmad 的 K 量程,派生 `k8TileSize=8*k0`、`k4TileSize=4*k0`;L0A/L0B 单片 K 深度即 `k0`)。本算子 `KERNEL_TYPE_AIC_ONLY`,无 AIV/UB。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C。
 
-dtype 记法:`Dtype` 为 mht/htd/mhd 三张量的元素类型,`MatDtype` 为 mmad 累加/偏置类型(实例化 `Matmul<Dtype, float, Dtype>`,见 `csrc/kernels/einsum_mht_htd_mhd.h` 的 `EINSUM_MHT_HTD_MHD_FUNC_DEFINE`);fp16 与 bf16 均为 2B、dtypeBits=16,即 **k0=64**(`k8TileSize=512`、`k4TileSize=256`),两条路径占用相同,下表只给单占用列。缓冲大小只依赖 m0/n0/k0/dtype,与运行期 (m,h,t,d) 及 weight_nz/transpose 无关;典型配置取 MLA 输出吸收类测试形状 (m,h,t,d)=(963,8,512,128)(`tests/kernels/test_einsum_mht_mhd.py`,模型路径 `csrc/model.cpp` 的 `XModel::ForwardAttnMLACommonV2` 的 qAbsorb/attnOutput 两次调用)。
+dtype 记法:`Dtype` 为 mht/htd/mhd 三张量的元素类型,`MatDtype` 为 mmad 累加/偏置类型(实例化 `Matmul<Dtype, float, Dtype>`,见 `csrc/kernels/einsum_mht_htd_mhd.h` 的 `EINSUM_MHT_HTD_MHD_FUNC_DEFINE`);fp16 与 bf16 均为 2B、dtypeBits=16,即 **k0=64**(`k8TileSize=512`、`k4TileSize=256`),两条路径占用相同,下表只给单占用列。缓冲大小只依赖 m0/n0/k0/dtype,与运行期 (m,h,t,d) 及 weight_nz/transpose 无关;典型配置取 MLA 输出吸收类测试形状 (m,h,t,d)=(963,8,512,128)(`tests/kernels/test_einsum_mht_mhd.py`,模型路径 `csrc/model.cpp` 的 `XModel::ForwardAttnMLAV2` 的 qAbsorb/attnOutput 两次调用)。
 
 **AIC L1(A1/B1,容量 512KB)**
 

@@ -47,6 +47,130 @@
 #include "kernel_macro.h"
 
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
+
+#if __NPU_ARCH__ == 3510
+// Cast traits (cast-vf parity with the CANN arch35 reference kernels):
+// widening needs no rounding; narrowing rounds nearest-even to match the
+// membase Cast<bfloat16_t, float, CAST_RINT> exit bit for bit.
+static constexpr AscendC::Reg::CastTrait ENGRAM_VF_WIDEN_BF16_TO_F32 = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
+    AscendC::Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr AscendC::Reg::CastTrait ENGRAM_VF_NARROW_F32_TO_BF16 = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
+    AscendC::Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+// Elements per VF register repeat, counted in the widest cast-chain type
+// (float); unpacked bf16 rows take one 32-bit slot per element, so bf16 and
+// fp32 address registers step the same count.
+static constexpr uint32_t ENGRAM_VF_F32_ELEMS_PER_REPEAT = VECTOR_MAX_BYTESIZE / sizeof(float);
+
+// (A) row-squares VF: widens the bf16 row to f32, squares it, tree-reduces each 64-lane
+// register; partials in dstSumAddr are bit-identical to the membase reduce (call site folds them).
+template <typename T>
+__simd_vf__ inline void EngramSquaresVF(__ubuf__ T *srcAddr, __ubuf__ float *dstSumAddr,
+                                        uint32_t count, uint16_t repeatTimes)
+{
+    AscendC::Reg::RegTensor<T> rowBfReg;
+    AscendC::Reg::RegTensor<float> rowReg;
+    AscendC::Reg::RegTensor<float> sumReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    AscendC::Reg::UnalignReg ureg;
+    __ubuf__ float *dstSum = dstSumAddr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
+        // Widest type in the cast chain (float) sets the mask format.
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(rowBfReg, srcAddr,
+                                                                            addr);
+        AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(rowReg, rowBfReg, mask);
+        AscendC::Reg::Mul(rowReg, rowReg, rowReg, mask);
+        AscendC::Reg::Reduce<AscendC::ReduceType::SUM, float>(sumReg, rowReg, mask);
+        AscendC::Reg::StoreUnAlign<float>(dstSum, sumReg, ureg, 1);
+    }
+    AscendC::Reg::StoreUnAlignPost<float>(dstSum, ureg, 0);
+}
+
+// (B) triple-dot VF: hk = h·(qw·kw)·key, one pass over bf16 h, bf16 key, f32 qwF; per-lane Mul
+// order and rounding match the membase chain; the dstSumAddr partials are bit-identical.
+template <typename T>
+__simd_vf__ inline void EngramTripleDotVF(__ubuf__ T *hAddr, __ubuf__ T *keyAddr,
+                                          __ubuf__ float *qwFAddr, __ubuf__ float *dstSumAddr,
+                                          uint32_t count, uint16_t repeatTimes)
+{
+    AscendC::Reg::RegTensor<T> hBfReg;
+    AscendC::Reg::RegTensor<T> keyBfReg;
+    AscendC::Reg::RegTensor<float> hReg;
+    AscendC::Reg::RegTensor<float> keyReg;
+    AscendC::Reg::RegTensor<float> qwFReg;
+    AscendC::Reg::RegTensor<float> sumReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    AscendC::Reg::AddrReg addrF;
+    AscendC::Reg::UnalignReg ureg;
+    __ubuf__ float *dstSum = dstSumAddr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        // qwF is fp32: its address register must step in fp32 elements (the
+        // bf16-typed addr steps in 16-bit elements and misaligns qwF for
+        // every repeat past the first).
+        addrF = AscendC::Reg::CreateAddrReg<float>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(hBfReg, hAddr, addr);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(keyBfReg, keyAddr,
+                                                                            addr);
+        AscendC::Reg::LoadAlign(qwFReg, qwFAddr, addrF);
+        AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(hReg, hBfReg, mask);
+        AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(keyReg, keyBfReg, mask);
+        // hk = h * (qw·kw) * key: two VMULs, one rounding each, same per-lane
+        // order as the membase chain.
+        AscendC::Reg::Mul(hReg, hReg, qwFReg, mask);
+        AscendC::Reg::Mul(hReg, hReg, keyReg, mask);
+        AscendC::Reg::Reduce<AscendC::ReduceType::SUM, float>(sumReg, hReg, mask);
+        AscendC::Reg::StoreUnAlign<float>(dstSum, sumReg, ureg, 1);
+    }
+    AscendC::Reg::StoreUnAlignPost<float>(dstSum, ureg, 0);
+}
+
+// (C) FMA + narrow VF: out = res + gate*value, computed on widened registers
+// and narrowed to the bf16 output row. The membase FMA is an independent
+// vmul+vadd (doc contract: no fused FMA contraction); Reg::Muls/Reg::Add are
+// the same two instructions. Masked tail lanes never reach GM (exact-burst
+// DataCopy contract, host dim%64==0).
+template <typename T>
+__simd_vf__ inline void EngramFmaVF(__ubuf__ T *dstAddr, __ubuf__ T *resAddr, __ubuf__ T *valAddr,
+                                    float gate, uint32_t count, uint16_t repeatTimes)
+{
+    AscendC::Reg::RegTensor<T> resBfReg;
+    AscendC::Reg::RegTensor<T> valBfReg;
+    AscendC::Reg::RegTensor<T> outBfReg;
+    AscendC::Reg::RegTensor<float> resReg;
+    AscendC::Reg::RegTensor<float> valReg;
+    AscendC::Reg::RegTensor<float> prodReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<T>(i, ENGRAM_VF_F32_ELEMS_PER_REPEAT);
+        uint32_t remain = count - i * ENGRAM_VF_F32_ELEMS_PER_REPEAT;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(resBfReg, resAddr,
+                                                                            addr);
+        AscendC::Reg::LoadAlign<T, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(valBfReg, valAddr,
+                                                                            addr);
+        AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(resReg, resBfReg, mask);
+        AscendC::Reg::Cast<float, T, ENGRAM_VF_WIDEN_BF16_TO_F32>(valReg, valBfReg, mask);
+        // out = res + gate * value (independent Muls + Add, no FMA contraction)
+        AscendC::Reg::Muls(prodReg, valReg, gate, mask);
+        AscendC::Reg::Add(resReg, resReg, prodReg, mask);
+        AscendC::Reg::Cast<T, float, ENGRAM_VF_NARROW_F32_TO_BF16>(outBfReg, resReg, mask);
+        AscendC::Reg::StoreAlign<T, AscendC::Reg::StoreDist::DIST_PACK_B32>(dstAddr, outBfReg, addr,
+                                                                            mask);
+    }
+}
+#endif
+
 template <typename Dtype>
 __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, __gm__ Dtype *kv,
                             __gm__ Dtype *qw, __gm__ Dtype *kw, __gm__ int32_t *mask,
@@ -217,6 +341,21 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // hh = Σ h², kk = Σ key².
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+#if __NPU_ARCH__ == 3510
+        {
+            const uint32_t count = dim;
+            const uint16_t repeatTimes = (uint16_t)repeat;
+            asc_vf_call<EngramSquaresVF<Dtype>>(hIn[curr], calcH, count, repeatTimes);
+            asc_vf_call<EngramSquaresVF<Dtype>>(keyIn[curr], calcKey, count, repeatTimes);
+            PipeBarrier<PIPE_V>();
+            // Tail reduce over VF partials; repeat==1 needs none (lane 0 already is the row sum).
+            if (repeat > 1) {
+                ReduceSum(calcH, calcH, repeat);
+                ReduceSum(calcKey, calcKey, repeat);
+            }
+            PipeBarrier<PIPE_V>();
+        }
+#else
         Cast<float, Dtype, false>(UbView(calcH, f32Elems), UbView(hIn[curr], dtypeElems),
                                   RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
                                   UnaryRepeatParams(1, 1, 8, dtypeRepStride));
@@ -234,6 +373,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         ReduceSum(calcH, calcH, dim);
         ReduceSum(calcKey, calcKey, dim);
         PipeBarrier<PIPE_V>();
+#endif
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB derefs: the V_S pair above orders the ReduceSum results.
@@ -245,6 +385,22 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // hk = Σ (h · (qw·kw) · key). Reconvert h/key from UB (overwrite the
         // reduce scalars). h/key slot curr's last V read.
+#if __NPU_ARCH__ == 3510
+        {
+            const uint32_t count = dim;
+            const uint16_t repeatTimes = (uint16_t)repeat;
+            asc_vf_call<EngramTripleDotVF<Dtype>>(hIn[curr], keyIn[curr], qwF, calcH, count,
+                                                  repeatTimes);
+            PipeBarrier<PIPE_V>();
+            // Slot release must stay after the call: the VF's loads read the slot.
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);  // release h/key slot curr
+            // Tail reduce over VF partials; repeat==1 needs none (lane 0 already is the row sum).
+            if (repeat > 1) {
+                ReduceSum(calcH, calcH, repeat);
+            }
+            PipeBarrier<PIPE_V>();
+        }
+#else
         Cast<float, Dtype, false>(UbView(calcH, f32Elems), UbView(hIn[curr], dtypeElems),
                                   RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
                                   UnaryRepeatParams(1, 1, 8, dtypeRepStride));
@@ -262,6 +418,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         PipeBarrier<PIPE_V>();
         ReduceSum(calcH, calcH, dim);
         PipeBarrier<PIPE_V>();
+#endif
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // Raw UB deref: the V_S pair above orders the ReduceSum result.
@@ -272,6 +429,10 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
 
         // Convert res/value into calcH/calcKey (reused scratch — holding res/value).
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID5 + curr);
+#if __NPU_ARCH__ == 3510
+        // dav_c310: the reconvert pair retires — the FMA VF below widens the bf16 res/value
+        // slots in registers; the slot release below moves after the call to cover the VF's loads.
+#else
         Cast<float, Dtype, false>(UbView(calcH, f32Elems), UbView(resIn[curr], dtypeElems),
                                   RoundMode::CAST_NONE, fullMask, (uint8_t)repeat,
                                   UnaryRepeatParams(1, 1, 8, dtypeRepStride));
@@ -280,6 +441,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
                                   UnaryRepeatParams(1, 1, 8, dtypeRepStride));
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
+#endif
 
         // --- Derive gate (scalar math). ---
         // The lane-0 chain pins the lane-0 window once per work item instead of
@@ -347,6 +509,19 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
         }
 
         // --- FMA + store: out = res + gate·value. ---
+#if __NPU_ARCH__ == 3510
+        // In-order VF: the V_MTE3 SetFlag below still orders the VF stores before the copy-out.
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
+        {
+            const uint32_t count = dim;
+            const uint16_t repeatTimes = (uint16_t)repeat;
+            asc_vf_call<EngramFmaVF<Dtype>>(outIn[curr], resIn[curr], valIn[curr], gate, count,
+                                            repeatTimes);
+        }
+        // WAR release of val/res slots for the next copy-in: fires once the VF's loads are done.
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID5 + curr);  // release val/res slot curr
+        PipeBarrier<PIPE_V>();
+#else
         Muls<float, false>(UbView(calcKey, f32Elems), UbView(calcKey, f32Elems), gate, fullMask,
                            (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
@@ -365,6 +540,7 @@ __aicore__ void engram_gate(__gm__ Dtype *hidden, __gm__ Dtype *hiddenResidual, 
                                   fullMask, (uint8_t)repeat,
                                   UnaryRepeatParams(1, 1, dtypeRepStride, 8));
         PipeBarrier<PIPE_V>();
+#endif
         SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
         DataCopy(GmView(out + rowOff), UbView(outIn[curr], dtypeElems), dim);

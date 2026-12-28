@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import torch_npu  # noqa: F401
 
 from tests.kernels.distributed import hccl_context, run_ranks
+from tests.models.weight_utils import npu_soc_name
 from xlite._C import Runtime, all_reduce, embed
 
 XLITE_COVERAGE_KERNEL_PREFIXES = ("allreduce_", "embed_kernel_")
@@ -30,6 +31,9 @@ VOCAB_SIZE = 32000
 DIMS = (4096, 4112)
 # 64 rows take the small-batch path; 512 the ping-pong pipelined loop.
 BATCH_SIZES = (64, 512)
+# EMBED_UB_BUDGET corner (kernel_param.h): the widest dim % 16 == 0 fitting the
+# arch UB — 32768 on the 192KB C220 budget, 42320 on the 248KB C310 one.
+EMBED_UB_DIM = 42320 if (npu_soc_name() or "").startswith("Ascend950") else 32768
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
@@ -47,6 +51,41 @@ def test_embed_single_npu(runtime, dtype, dim, batch_size):
     torch.npu.synchronize()
 
     torch.testing.assert_close(standard, y, atol=1e-5, rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_embed_ub_boundary(runtime, dtype):
+    """dim at the EMBED_UB_BUDGET corner: 3 * dim staging rows exactly fill the arch UB.
+
+    32768 (192KB C220) / 42320 (248KB C310, issue #47); a wider dim is rejected
+    host-side, so this case fails if the budget or the kernel layout regresses.
+    Small vocab keeps the weight allocation light at this width.
+    """
+    vocab, rows = 128, 8
+    x = torch.arange(rows, dtype=torch.int32).npu()
+    weight = torch.randn(vocab, EMBED_UB_DIM, dtype=dtype)
+    y = torch.empty(rows, EMBED_UB_DIM, dtype=dtype)
+
+    standard = F.embedding(x, weight)
+
+    torch.npu.synchronize()
+    embed(runtime, weight, x, y, 0, vocab)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(standard, y, atol=1e-5, rtol=1e-3)
+
+
+def test_embed_ub_rejected(runtime):
+    """One 16-element step past the budget corner is rejected at the host."""
+    vocab, rows = 128, 8
+    dim = EMBED_UB_DIM + 16
+    x = torch.arange(rows, dtype=torch.int32).npu()
+    weight = torch.randn(vocab, dim, dtype=torch.bfloat16)
+    y = torch.empty(rows, dim, dtype=torch.bfloat16)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="rows-worth of UB"):
+        embed(runtime, weight, x, y, 0, vocab)
+    torch.npu.synchronize()
 
 
 def _worker(rank, world_size, dtype):

@@ -94,7 +94,7 @@ BF16 分支的 kernel 在 `#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_V
 
 ## 实现原理
 
-纯 AIV kernel。kernel 为 dequant.h 式类结构(`GatherSparseKVCache`):`Init` 做纯形状 setup(`SetAtomicNone` + mask 入口 pin(norm 模式 + 全窗,防同核上一 kernel 的掩码残留)+ UB 布局 + burst 常量,尾参 `isFused` 选择融合模式),`SetFlags`/`WaitFlags` 按模式预 arm/drain 管道 flag(standalone:EVENT_ID0 × 2 缓冲;融合:EVENT_ID6/7 × 2 槽),`TaskTilesInit`(单签名,按 `Init` 置位的 `isFused` 分支)绑定 GM 指针:standalone 分支另绑 lens 并扫 GM lens 数 tile,fused 分支只绑收集源/宿、跳过计数(lens/batch 形参传入但不用,见下文融合路径)。`RunTileByIdx` 解码线性 tile 索引(空 tile 早退),`Run` 串起 grid-stride 主循环。standalone 的 chunk 原子为私有 `RunChunk`(逐 tile 由 `RunTileByIdx` 调用);融合侧是独立孪生 `RunChunkRow`(`RunRow` 调用,公式与 `RunChunk` 逐项一致,但槽位缓冲/flag 通道/rowBase 相位偏移按融合路径参数化,且不支持 C8 反量化)。BF16 路径的每 tile 流水四步与轮转缓冲见下文 `### BF16`;C8(INT8 K + FP32 scale 反量化)变体见 `### SFA-C8`。
+纯 AIV kernel。kernel 为 dequant.h 式类结构(`GatherSparseKVCache`):`Init` 做纯形状 setup(`SetAtomicNone` + mask 入口 pin(norm 模式 + 全窗,防同核上一 kernel 的掩码残留)+ UB 布局 + burst 常量,尾参 `isFused=true` 时跳过独立 UB 布局，由 `LayoutAivFusedUb` 分配融合槽),`SetFlags`/`WaitFlags` 按模式预 arm/drain 管道 flag(standalone:EVENT_ID0 × 2 缓冲;融合:EVENT_ID6/7 × 2 槽),`TaskTilesInit`(单签名,按 `Init` 置位的 `isFused` 分支)绑定 GM 指针:standalone 分支另绑 lens 并扫 GM lens 数 tile,fused 分支只绑收集源/宿、跳过计数(lens/batch 形参传入但不用,见下文融合路径)。`RunTileByIdx` 解码线性 tile 索引(空 tile 早退),`Run` 串起 grid-stride 主循环。standalone 的 chunk 原子为私有 `RunChunk`(逐 tile 由 `RunTileByIdx` 调用);融合侧为 `RunChunkRow`(`RunRow` 调用,槽位缓冲/flag 通道/rowBase 相位偏移按融合路径参数化)。两者共用 `CopyChunk` 完成搬入、可选的 C8 反量化和写回。BF16 路径的每 tile 流水四步与轮转缓冲见下文 `### BF16`;C8(INT8 K + FP32 scale 反量化)变体见 `### SFA-C8`。
 
 ### SFA-C8
 
@@ -112,7 +112,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 
 **burst 计数推导**:`burstSize = MIN(MIN(burstCopySize, GM_UB_BURST_SIZE=16KB), GM_UB_BURST_SIZE_TILING=8KB)`,`burstCopyCnt = CLAMP(burstSize / perKBytes, 1, MIN(tokensPerTask, blockSize))`(`perKBytes = kvLoraRank * sizeof(Dtype)`:BF16 按 2 字节、C8 的 K 源按 INT8 1 字节计,tokensPerTask 即 BF16 32 / C8 16)。`GM_UB_BURST_SIZE_TILING`(定义于 `csrc/kernels/gather_sparse_kv_cache.h`)是拷入的编译期最优值:每次 burst 只取被选中的 token,burst 也要足够小,以便与其它轮转缓冲上正在进行的拷出交错(单次过大拷入会独占 GM 带宽、阻塞拷出)。运行时 `burstCopySize` 只能收紧:glm5(kvLoraRank=512,BF16,perKBytes=1024)默认 16KB 被 TILING 压到 8KB,即每 burst 8 token;`burstCopySize <= perKBytes`(如 512)时 `burstCopyCnt == 1`,退化为逐 token 拷入——dense 行亦然。
 
-**有效长度裁剪**:`cnt = min(32, min(numCandidates, topK) - offsetInTopk)`(`offsetInTopk` 为该 query token 在 dense cache 行内的 32-槽 chunk 偏移),`cnt <= 0` 的整 chunk(纯 dummy 槽位)是空 tile:`RunTileByIdx` 解码后早退,仍占 tile 序号以保证索引空间规整,输出尾部保持零初始化(测试按"槽位 ≥ 有效数不写"整张断言)。三批元数据(queryStartLoc/queryLens/cachedLens)经滚动窗口读取:每窗 `windowBytes = ROUND_DOWN((UB_SIZE - off - 32B) / 3, 32B)` 字节、容量 `maxBatchSize = windowBytes / 4` 个 batch(按 UB 余量自适应),窗口装满当前处理批次的长度,窗口耗尽才回 GM 续载(EVENT_ID4 同步);`TaskTilesInit` 数 tile 与 `RunTileByIdx` 定位共用 `PrefetchLensWindow` 的窗口续载,计数遍历结束后窗口停留在末段、`RunTileByIdx` 从头重扫时经 `b < batchStart` 回滚分支重载(否则 `b - batchStart` 无符号下溢会静默越界)。窗口三处 UB 标量读(`queryLensUb`/`queryStartLocUb`/`cachedLensUb`)已转裸 `__ubuf__` 下标直读(排序由 `PrefetchLensWindow` 内的 MTE2_S 事件对显式保证,去掉 `GetValue` 隐式的逐读管线处理);C8 的逐组 scale 读(`scalesUb.GetValue`)是本文件仅存的 UB 标量 `GetValue` 站点(源码注释 `R3 experiment` 保留,msprof 归因显示回退该站点 gather 平均 +26%);GM 侧 blockTables 行视图逐元素读仍走 `GlobalTensor::GetValue`,topkIndices 逐槽读为裸 `__gm__` 下标直读。
+**有效长度裁剪**:`cnt = min(32, min(numCandidates, topK) - offsetInTopk)`(`offsetInTopk` 为该 query token 在 dense cache 行内的 32-槽 chunk 偏移),`cnt <= 0` 的整 chunk(纯 dummy 槽位)是空 tile:`RunTileByIdx` 解码后早退,仍占 tile 序号以保证索引空间规整,输出尾部保持零初始化(测试按"槽位 ≥ 有效数不写"整张断言)。三批元数据(queryStartLoc/queryLens/cachedLens)经滚动窗口读取:每窗 `windowBytes = ROUND_DOWN((UB_SIZE - off - 32B) / 3, 32B)` 字节、容量 `maxBatchSize = windowBytes / 4` 个 batch(按 UB 余量自适应),窗口装满当前处理批次的长度,窗口耗尽才回 GM 续载(EVENT_ID4 同步);`TaskTilesInit` 数 tile 与 `RunTileByIdx` 定位共用 `PrefetchLensWindow` 的窗口续载,计数遍历结束后窗口停留在末段、`RunTileByIdx` 从头重扫时经 `b < batchStart` 回滚分支重载(否则 `b - batchStart` 无符号下溢会静默越界)。窗口三处 UB 标量读(`queryLensUb`/`queryStartLocUb`/`cachedLensUb`)已转裸 `__ubuf__` 下标直读(排序由 `PrefetchLensWindow` 内的 MTE2_S 事件对显式保证,去掉 `GetValue` 隐式的逐读管线处理);C8 的逐组 scale 读(`scalesUb.GetValue`)是本文件仅存的 UB 标量 `GetValue` 站点(源码注释刻意保留该标量站点,msprof 归因显示向量化它会使 gather 平均 +26%);GM 侧 blockTables 行视图逐元素读仍走 `GlobalTensor::GetValue`,topkIndices 逐槽读为裸 `__gm__` 下标直读。
 
 **UB 布局**:下标不再 UB 暂存(topk 索引 GM 标量直读),仅 2 份 `kBufs`(每份 `ROUND_UP(32*perKBytes, 32B)`)+ 2 份 `peBufs` + queryStartLoc/queryLens/cachedLens 三批元数据窗口(剩余空间三等分);glm5 双通道数据缓冲 2×(32768+4096) = 73728 B,窗口各 `ROUND_DOWN((196608 − 73728 − 32)/3, 32B) = 40928 B`(10232 个 int32;先扣 32B 头部余量再三等分)。
 
@@ -150,7 +150,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 ## 关键代码位置
 
 - 主内核类与五阶段协议:`csrc/kernels/gather_sparse_kv_cache.h` 的 `GatherSparseKVCache`(`Init` 形状 setup/UB 布局、`SetFlags`/`WaitFlags` 管道 flag 预 arm/drain、`TaskTilesInit` GM 绑定与 tile 计数、`RunTileByIdx` tile 解码、`Run` grid-stride 主循环)
-- chunk 双原子:`GatherSparseKVCache::RunChunk`(standalone 逐 tile:解析→burst 拷入→拷出)与 `GatherSparseKVCache::RunChunkRow`(融合孪生,槽位缓冲/flag 通道/rowBase 相位偏移参数化)
+- chunk 处理:`GatherSparseKVCache::RunChunk`(standalone 逐 tile)与 `GatherSparseKVCache::RunChunkRow`(融合逐行)，共用 `GatherSparseKVCache::CopyChunk` 完成搬运与可选反量化
 - 源 token 解析与 burst 合段:`GatherSparseKVCache::ResolveSourceTokens`(dense 恒等模板 / sparse 逐槽读)与 `GatherSparseKVCache::DetectSequantialBurst`(同块升降序游程检测,段长 ≤ burstCopyCnt)
 - lens 滚动窗口:`GatherSparseKVCache::PrefetchLensWindow`(EVENT_ID4 续载、`b < batchStart` 回滚分支,计数与定位共用)
 - per_query 变体:`csrc/kernels/gather_sparse_kv_cache_per_query.h` 的 `gather_sparse_kv_cache_per_query`(单函数实现,DSA-CP 每 query Top-K 内循环)
@@ -170,7 +170,7 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 | 轮转缓冲 | 轮转 chunk 缓冲与 lens 窗口为裸 `__ubuf__` 指针数组(Init 自偏移 0 累进),使用处以 `UbView(指针, 元素包络)` 绑定常量位置视图(包络由 `kBufElems`/`peBufElems`/`windowElems` 等成员记录),不引入 TPipe——auto-sync 修复把迁移期的 `LocalTensor` 成员换回裸指针:成员张量的 position 是运行期加载,DataCopy 包装器的 constexpr 位置分派无法折叠,`--cce-auto-sync` 会为每条搬运插入同步/控制字(实测 aiv_mte2 +27%) |
 | `block_idx` / `block_num` | 已回归裸内建 `block_idx` / `block_num`(grid-stride 主循环 `for (idx = block_idx; idx < tiles; idx += block_num)` 直接使用) |
 
-`assert(...)` 仅 debug 构建生效,release 由 host 检查 + 调用方保证。验证:`tests/kernels/test_gather_sparse_kv_cache.py`(主内核场景矩阵:双通道/nope 单通道/换位、变长 query、ratio 1/2、burst 512..16384、topK 1/16/100/512/2048、乱序/恒等块表、pitched cache、15697 行窗口重载、host 拒绝通道空置错配)与 `tests/kernels/test_gather_sparse_kv_cache_c8.py`(C8 入口:blockSize 16/128、latent_dim 128..512、sequential 模式、变长 query)迁移前基线与迁移后均 PASS、逐场景一致(NPU 实测)。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache/`。
+`assert(...)` 仅 debug 构建生效,release 由 host 检查 + 调用方保证。验证:`tests/kernels/test_gather_sparse_kv_cache.py`(主内核场景矩阵:双通道/nope 单通道/换位、变长 query、ratio 1/2、burst 512..16384、topK 1/16/100/512/2048、乱序/恒等块表、pitched cache、15697 行窗口重载、host 拒绝通道空置错配)与 `tests/kernels/test_gather_sparse_kv_cache_c8.py`(C8 入口:blockSize 16/128、latent_dim 128..512、sequential 模式、变长 query)迁移前基线与迁移后均 PASS、逐场景一致(NPU 实测)。
 
 ## AscendC 迁移说明(per_query 变体;路线 A:保结构换 API)
 
@@ -197,4 +197,4 @@ Decode 根据 `topkIndices` 收集所选 token，query 长度默认为 1。稀�
 - cachedLens 窗口续载分支(EVENT_ID4)需 `groupLen` 超过窗口容量(glm5 形状下 30656 行)才可达,而 `groupLen <= 2 * aicNum`,现网不可达,仅作 UB 余量自适应的防御路径平移保留;
 - `assert(off + BLOCK_SIZE <= UB_SIZE && ...)` 仅 debug 构建生效,release 由 host 形参契约保证(与主内核一致)。
 
-验证:`tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/test_gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。日志:`agent_log_scripts/ascendc_migration/gather_sparse_kv_cache_per_query/`。
+验证:`tests/kernels/test_mla.py` 的 `test_dsa_cp_gather_mla` 是唯一直接触达本变体的测试(`dsa_cp_gather_mla` 12 场景:dense 恒等模板短行、sparse 升/降序/乱序 burst 合段、`chunkLen < 32` 的 padding 清零、topK 128/2048 分块、多组轮转与请求边界、pitched cache 步距与 pitched blockTables),迁移前基线与迁移后均 PASS(NPU 实测,两份日志除时间戳告警外逐行一致);`tests/kernels/test_gather_sparse_kv_cache.py`(主内核家族 512 场景,本变体不触达)迁移前后均 PASS 作回归对照。

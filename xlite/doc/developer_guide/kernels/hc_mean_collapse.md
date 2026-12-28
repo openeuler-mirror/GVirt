@@ -35,7 +35,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 - 维度合法性:`m`/`hcMult`/`hidden` 均不得为 0;`input.shape == [m, hcMult*hidden]`、`output.shape == [m, hidden]`;
 - `hidden % 64 != 0` 直接抛错:kernel 内 Dtype→fp32 转换按 64 元素为一个 repeat 单元推进,不处理 hidden 余数,非 64 倍数的 hidden 会写越界 UB 缓冲(支持任意 hidden 需 kernel 侧尾部修复,留作后续);
-- **UB 192KB 预算校验**:host 按 kernel 的 UB 分配(inDtype + outDtype + xFp32 + yCalc,各段按 `UB_BUF_ALIGN_SIZE=32B` 向上取整)镜像计算 `ubNeed`(`HcMeanUbNeed`),`HcMeanUbNeed(...) + 512 > UB_SIZE`(留 512B 余量;`UB_SIZE` 见 `csrc/kernels/kernel_param.h`,C220/2201 下 192KB)即抛错——kernel 侧 `assert` 在 release 编译下不可靠,故 host 侧 fail-closed 兜底;
+- **UB 192KB 预算校验**:host 按 kernel 的 UB 分配(inDtype + outDtype + xFp32 + yCalc,各段按 `UB_BUF_ALIGN_SIZE=32B` 向上取整)镜像计算 `ubNeed`(`csrc/op.cpp` 的 `HcMeanUbNeed`),`HcMeanUbNeed(...) + 512 > rt.hw.ubSize`(留 512B 余量;`rt.hw.ubSize` 是 kernel 侧 `UB_SIZE`(`csrc/kernels/kernel_param.h`)的 host 镜像,C220/2201 下同为 192KB)即抛错——kernel 侧 `assert` 在 release 编译下不可靠,故 host 侧 fail-closed 兜底;
 - dtype 校验:input/output dtype 必须一致,且仅接受 BF16/FP16(fp32 hidden state 不是受支持的运行配置,kernel 的降精度舍入按 dtype 分叉,无 fp32→fp32 恒等路径);
 - dummy runtime 或空张量直接返回;block 数取 `PickMinBlockNum(rt.aivNum, m)`;binding 同步。
 
@@ -90,7 +90,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 ### 流水线同步(自排空,免尾排)
 
-采用"每轮 set 紧跟同轮 wait"的自包含同步对(镜像 `indexer_kcache_store_glm5`),无任何标志跨迭代残留,因此对任意 `m >= 1`(包括 ping-pong 尾排会死锁的 warmup 小 batch)都免挂死,不需要尾排 drain:
+采用"每轮 set 紧跟同轮 wait"的自包含同步对(单缓冲非乒乓布局,见 kernel 头注释 `self-contained per-iteration set/wait pairs`),无任何标志跨迭代残留,因此对任意 `m >= 1`(包括 ping-pong 尾排会死锁的 warmup 小 batch)都免挂死,不需要尾排 drain:
 
 - **迭代内两对**:`MTE2→V`(保护 V 读 `inDtype`,在步骤 1 末)与 `V→MTE3`(保护 MTE3 存 `outDtype`,在步骤 4 中);
 - **跨迭代两对**(每轮末尾):`MTE3→MTE2` 保护下一轮的 `inDtype` 载入、`MTE3→V` 保护下一轮的 `outDtype` 写入——均等价于"下一轮使用缓冲前等上一轮 MTE3 写出完成"。
@@ -101,7 +101,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 
 ### 迁移方式(`csrc/kernels/hc_mean_collapse.h`)
 
-保留原函数骨架、UB 四段布局(字节偏移自 0 累积、段长按 32B 向上取整)、自排空的每轮 set/wait flag 流水编排、`__DAV_C220_VEC__` 守卫与 `HC_MEAN_COLLAPSE_FUNC_DEFINE` 入口宏(导出 stub 签名不变),仅做调用替换:
+保留原函数骨架、UB 四段布局(字节偏移自 0 累积、段长按 32B 向上取整)、自排空的每轮 set/wait flag 流水编排、双架构守卫(初始 `__DAV_C220_VEC__`,后统一扩展为 `__DAV_C220_VEC__ || __DAV_C310_VEC__`)与 `HC_MEAN_COLLAPSE_FUNC_DEFINE` 入口宏(导出 stub 签名不变),仅做调用替换:
 
 | 迁移前(CCE) | 迁移后(AscendC) |
 |---|---|
@@ -126,7 +126,7 @@ host 侧约束(`csrc/op.cpp` 的 `XliteOpHcMeanCollapse`,fail-closed):
 ### 验证结果(NPU 实测,910B3)
 
 - `tests/kernels/test_hc_mean_collapse.py`:bf16/fp16 各 4 个计算场景(m∈{1,4,8}×hcMult=4×hidden=4096、m=2×hcMult=2×hidden=128)+ 2 个 host 拒绝场景,**ALL PASS**,与迁移前基线逐场景一致;
-- **逐位一致性探针**:固定 seed 下 6 个场景(m=3/hcMult=4/hidden=4096 双 dtype、m=2/hcMult=5/hidden=4096 双 dtype 覆盖 totalRep=320 的 255+65 chunk 余数、m=2/hcMult=2/hidden=128 双 dtype)在迁移前后两套二进制下的输出 **md5 完全一致**(`agent_log_scripts/ascendc_migration/hc_mean_collapse/out_baseline.bin` vs `out_after.bin`,cmp 无差异)。
+- **逐位一致性探针**:固定 seed 下 6 个场景(m=3/hcMult=4/hidden=4096 双 dtype、m=2/hcMult=5/hidden=4096 双 dtype 覆盖 totalRep=320 的 255+65 chunk 余数、m=2/hcMult=2/hidden=128 双 dtype)在迁移前后两套二进制下的输出 **md5 完全一致**(迁移前后两套二进制产物逐位 cmp 无差异)。
 
 ### 预存在缺陷
 

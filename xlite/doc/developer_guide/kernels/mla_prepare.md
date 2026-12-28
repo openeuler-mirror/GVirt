@@ -50,19 +50,19 @@ mla_prepare_<dtype>(attnQkvc, qNorm, qNormBias, attnNormQc, kvNorm, kvNormBias, 
 | attnNormKvc | 输出 | `[token_num, kvLoraRank]` | FP16/BF16 | kv_lora 段 norm 结果 |
 | freqs | 输入 | `[maxSeqLen, ropeHeadDim/2]` | FP32(complex) | 预计算 freqs_cis |
 | position | 输入 | `[token_num]` | INT64 | 每 token 的旋转位置;二维(mrope)布局时仅消费第一行,host 打印一次性警告(`csrc/op.cpp` 的 `WarnPositions2D`) |
-| kCache | 输出 | `[numBlocks, blockSize, kvLoraRank]` | FP16/BF16 | latent K cache,按 slotMapping 写 |
-| peCache | 输出 | `[numBlocks, blockSize, ropeHeadDim]` | FP16/BF16 | RoPE 后的 K cache,按 slotMapping 写 |
+| kCache | 输出 | `[numBlocks, blockSize, 1, kvLoraRank]` | FP16/BF16 | latent K cache,按 slotMapping 写 |
+| peCache | 输出 | `[numBlocks, blockSize, 1, ropeHeadDim]` | FP16/BF16 | RoPE 后的 K cache,按 slotMapping 写 |
 | slotMapping | 输入 | `[token_num]` | INT32 | 每 token 的目标 cache slot(物理块×blockSize+块内偏移) |
 | kCacheStride / peCacheStride | 标量 | - | uint32 | kCache / peCache 的 dim-0 跨度(元素数);连续时等于 blockSize×kvLoraRank / blockSize×ropeHeadDim,非连续时由宿主传入真实跨距 |
 | token_num | 标量 | - | uint32 | token 数(测试 80) |
 | qLoraRank / kvLoraRank / ropeHeadDim | 标量 | - | uint32 | 三段宽度(测试 (2048,512,64)) |
-| blockSize | 标量 | - | uint32 | cache 块大小(128) |
+| blockSize | 标量 | - | uint32 | cache 块大小(128);传 0 禁用 cache 写入(norm/rope 子函数的 need_cache 判定) |
 | normEps | 标量 | - | float | RMSNorm epsilon(1e-6) |
-| tpSize | 标量 | - | uint32 | 张量并行度(透传给 norm 子函数做输出切分) |
+| tpSize | 标量 | - | uint32 | 张量并行度(透传给 norm 子函数;norm 内仅 variance 归约路径使用,本算子 variance 传空,实际不参与计算) |
 
 ## 支持的数据类型
 
-SFA-C8 由 `kCache.dtype == INT8` 选择：`kCache` 为 [mla_cache_c8](mla_cache_c8.md) 定义的打包行，`peCache` 传空张量。此时 host 启动 `mla_prepare_c8_bfloat16_t`，融合 Q/KV RMSNorm、RoPE 和 [mla_cache_c8](mla_cache_c8.md) 的分组量化，输入、norm 参数和量化前结果使用 BF16。RMSNorm 使用传入的 `normEps`。C8 Prepare 的 `ropeHeadDim` 须为正的 16 倍数，且 `(kvLoraRank, ropeHeadDim)` 须落在钉死的 UB 容量包络内(`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM=6784` / `MLA_C8_MAX_ROPE_DIM=256`,host launch 前越界即抛错,见 [mla_prepare_c8](mla_prepare_c8.md) 的容量契约);非 C8 路径不变。
+SFA-C8 由 `kCache.dtype == INT8` 选择：`kCache` 为 [mla_cache_c8](mla_cache_c8.md) 定义的打包行，`peCache` 传空张量。此时 host 启动 `mla_prepare_c8_bfloat16_t`，融合 Q/KV RMSNorm、RoPE 和 [mla_cache_c8](mla_cache_c8.md) 的分组量化，输入、norm 参数和量化前结果使用 BF16。RMSNorm 使用传入的 `normEps`。C8 Prepare 的 `ropeHeadDim` 须为正的 16 倍数，且 `(kvLoraRank, ropeHeadDim)` 须落在钉死的 UB 容量包络内(`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM=6784`(3510 架构为 8960,host 经 `MlaPrepareC8MaxLatent(rt.hw.ubSize)` 按 UB 容量取值)/ `MLA_C8_MAX_ROPE_DIM=256`,host launch 前越界即抛错,见 [mla_prepare_c8](mla_prepare_c8.md) 的容量契约);非 C8 路径不变。
 
 可选的 `attnNormKvc` 非空时写出 KV Norm 结果；为空时仅保留 UB 中的 BF16 结果供量化使用，不申请临时 latent/PE。浮点缓存继续走原融合 kernel。
 
@@ -78,11 +78,11 @@ host 按 attnQkvc.dtype 选择(见 `csrc/op.cpp` 的 `XliteOpMlaPrepare`,关键�
 
 浮点路径为纯 AIV 向量 kernel,本身不做计算,而是把三个已有 kernel 函数按"核偏移接力"的方式串成一个 launch(见 `csrc/kernels/mla_prepare.h` 的 `mla_prepare` 模板函数,融合主体):
 
-1. **q_lora 段 norm**:`norm<Dtype>(attnQkvc, nullptr, qNorm, qNormBias, attnNormQc, token_num, qLoraRank, normEps, NormKind::Rms, cntPerToken=1, inStep=totalDim, outStep=qLoraRank, inOffset=0, ..., tpSize, ...)`——对每个 token 的前 qLoraRank 列做 RMSNorm(带 weight/bias),从 totalDim 宽的行中按 inStep 步长取样;
-2. **kv_lora 段 norm + 写 cache**:`norm<Dtype>(attnQkvc, nullptr, kvNorm, kvNormBias, attnNormKvc, ..., kvLoraRank, inOffset=qLoraRank, ..., kCache, slotMapping, blockSize, kCacheStride)`——同样的分段 RMSNorm,但子函数带 kcache/slot_mapping 参数时会把 norm 结果按 slot 直接写入 paged cache,块基址 = 物理块号 × MAX(kCacheStride, blockSize×kvLoraRank)(mla_prepare 传入 norm 的有效跨距,经 MAX 钳制 ≥ 自然步长 blockSize×kvLoraRank;norm 内层再做一次 `MAX(kcacheStride, block_size*total_dim)` 钳位);
+1. **q_lora 段 norm**:`norm<Dtype>(attnQkvc, nullptr, qNorm, qNormBias, attnNormQc, token_num, qLoraRank, normEps, NormKind::Rms, cnt_per_token=1, in_step=totalDim, out_step=qLoraRank, in_start_offset=0, ..., tpSize, ...)`——对每个 token 的前 qLoraRank 列做 RMSNorm(带 weight/bias),从 totalDim 宽的行中按 in_step 步长取样;
+2. **kv_lora 段 norm + 写 cache**:`norm<Dtype>(attnQkvc, nullptr, kvNorm, kvNormBias, attnNormKvc, ..., kvLoraRank, in_start_offset=qLoraRank, ..., kCache, slotMapping, blockSize, kCacheStride)`——同样的分段 RMSNorm,但子函数带 kcache/slot_mapping 参数时会把 norm 结果按 slot 直接写入 paged cache,块基址 = 物理块号 × MAX(kCacheStride, blockSize×kvLoraRank)(mla_prepare 传入 norm 的有效跨距,经 MAX 钳制 ≥ 自然步长 blockSize×kvLoraRank;norm 内层再做一次 `MAX(kcacheStride, block_size*total_dim)` 钳位);
 3. **pe 段 RoPE + 写 cache**:`rope_complex_and_cache<Dtype>(token_num, nLocalHeads=1, shape1=totalDim, ropeDim=ropeHeadDim, offset=qLoraRank+kvLoraRank, ..., freqs, position, blockSize, peCache, slotMapping, peCacheStride)`——对每 token 的 pe 段做 complex 形式 RoPE(fp32 精度,偶/奇分量分别乘 cos/sin 再重组),结果写入 peCache(`attnQkvc` 不写回——`output_ptr` 传 `nullptr`,跳过 `rope_complex_and_cache` 的写回分支)。
 
-**核偏移接力(coreOffset)**:三个子函数都是 grid-stride 并行(`tok = block_idx + coreOffset; tok < token_num; tok += block_num`),返回各自消耗后的 `nextCoreOffset`。mla_prepare 把上一个函数的 `nextCoreOffset` 作为下一个函数的 `coreOffset` 传入,使三个阶段在核间的任务边界连续错开,避免每个阶段都从 block 0 起算造成负载倾斜;三个阶段串行于同一 stream,天然满足写读依赖(attnQkvc 各段互不重叠,attnNormQc/Kvc 独立输出)。
+**核偏移接力(coreOffset)**:三个子函数都是 grid-stride 并行(任务自 `first = (block_idx + block_num - coreOffset) % block_num` 起、`first += block_num` 推进),返回各自消耗后的 `nextCoreOffset`。mla_prepare 把上一个函数的 `nextCoreOffset` 作为下一个函数的 `coreOffset` 传入,使三个阶段在核间的任务边界连续错开,避免每个阶段都从 block 0 起算造成负载倾斜;三个阶段串行于同一 stream,天然满足写读依赖(attnQkvc 各段互不重叠,attnNormQc/Kvc 独立输出)。
 
 RoPE 细节(子函数见 `csrc/kernels/rope_complex_and_cache.h` 的 `rope_complex_and_cache` 模板函数):UB 中 double-buffer 载入输入与 freqs,`vconv` 升 fp32 后按复数旋转(需要 `nLocalHeads == 1` 的 cache 写断言,同函数内关键字 `assert(nLocalHeads == 1)`),写回原 dtype;cache 写入按 slot 分解定位:`(slot/blockSize)*MAX(peCacheStride, blockSize×ropeHeadDim) + (slot%blockSize)*ropeHeadDim`(物理块号 × 经 MAX 钳制的 dim-0 有效跨距 + 块内偏移 × 通道宽;`peCacheStride` 由 mla_prepare 传入前已 MAX 钳制 ≥ 自然步长)。
 
@@ -160,7 +160,7 @@ dtype 记法:`Dtype∈{float16_t, bfloat16_t}`(两条实例化路径 `csrc/kerne
 
 - 峰值在阶段 1:q_lora 段 2048 维的 norm 每 norm_dim 元素占 24 B(4 条 Dtype 缓冲 8 B + 4 条 fp32 缓冲 16 B),共 49152 B,仅占 UB 25%——大头是 `calc0`/`calc1`/`weight_calc`/`bias_calc` 四条 fp32 行(32768 B,占该布局 67%);
 - 其余阶段(kv norm 12288 B、RoPE 6912 B、C8 量化 17664 B)与阶段 1 串行复用同一 UB,均远未顶满,远小于单算子 norm/mla_cache_c8 独立 launch 时的预算压力;
-- 容量来源:`csrc/kernels/norm.h` 的 `norm` 尾部的 `assert(off <= UB_SIZE)`;`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部为 `assert(off <= UB_SIZE)`(仅 debug 构建生效)。C8 路径的支持面由**编译期钉死的容量包络**兜底(issue #46):`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`(6784)/ `MLA_C8_MAX_ROPE_DIM`(256),`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局(190208B ≤ 196608B = `UB_SIZE`,C220 的 192KB UB 为约束侧),host 侧 `XliteOpMlaPrepare`(`csrc/op.cpp`)只做逐维越界判断、launch 前抛错(报错含钉住的上限与 issue #46 指引),与算子布局零耦合。host 侧 SFA-C8 校验(关键字 `unsupported SFA-C8 configuration`)另要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐。C8 布局中 `x`/`tmp`/`weightUb`/`biasUb` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源(包络即按其矩形角落钉死)。
+- 容量来源:`csrc/kernels/norm.h` 的 `norm` 尾部的 `assert(off <= UB_SIZE)`;`csrc/kernels/mla_prepare_c8.h` 的 `mla_prepare_c8` 尾部为 `assert(off <= UB_SIZE)`(仅 debug 构建生效)。C8 路径的支持面由**编译期钉死的容量包络**兜底(issue #46):`csrc/kernels/kernel_param.h` 的 `MLA_PREPARE_C8_MAX_LATENT_DIM`(6784,3510 为 8960)/ `MLA_C8_MAX_ROPE_DIM`(256),`csrc/kernels/mla_prepare_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(6784, 256)` 的布局(190208B ≤ 196608B = `UB_SIZE`,C220 的 192KB UB 为约束侧),host 侧 `XliteOpMlaPrepare`(`csrc/op.cpp`)只做逐维越界判断、launch 前抛错(报错含钉住的上限与 issue #46 指引),与算子布局零耦合。host 侧 SFA-C8 校验(关键字 `unsupported SFA-C8 configuration`)另要求 `kvLoraRank%128==0` 且 `ropeHeadDim*2` 按 32B 对齐。C8 布局中 `x`/`tmp`/`weightUb`/`biasUb` 四条 fp32 行(每条 latentDim×4 B)随 latentDim 线性增长,是「C8 Prepare 受 UB 容量限制」的具体来源(包络即按其矩形角落钉死)。
 
 ## 关键代码位置
 

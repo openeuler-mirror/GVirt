@@ -54,7 +54,7 @@ indexer_scores_<dtype>(GM_ADDR q, GM_ADDR kCache, GM_ADDR weight, GM_ADDR scores
 | cachedLens | 输入 | `[batch]` | int32 | 各 batch 已缓存 KV 长度(总 KV 长度 = cachedLen + queryLen) |
 | blockTables | 输入 | `[rows >= batch, blockTableStride]` | int32 | 逻辑块 → 物理块映射表;持久化缓冲,行跨度为分配跨度,仅每行 lens 推导的有效前缀被读取;行跨度由 host 取 `blockTables.stride[0]` |
 | maxNumBlock | 标量 | - | uint32 | scores 输出行宽对应的块数,host 取 `blockTables.shape[1]`(scores 由调用方按运行期宽度分配) |
-| kCacheStride | — | 标量 | uint32 | kCache 的 dim-0 跨度(元素数);连续时等于 blockSize×headDim,非连续时由宿主传入真实跨距 |
+| kCacheStride | — | 标量 | uint32 | kCache 的 dim-0 跨度(元素数);连续时等于 blockSize×headDim,非连续时由宿主传入真实跨距,kernel 侧再与 blockSize×headDim 取 MAX 钳制(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`) |
 | nHeads / headDim / blockSize / batch | — | 标量 | uint32 | 测试配置:nHeads=64, headDim=128, blockSize=128;约束 `blockSize <= MAX_M0=128`、`headDim <= k0`(`csrc/kernels/indexer_scores.h` 的 `IndexerScores::Init`,关键字 `assert(blockSize <= MAX_M0)` / `assert(headDim <= k0)`) |
 
 ## 支持的数据类型

@@ -124,16 +124,20 @@ def test_beta_decay_vheads_envelope_guard(runtime):
 CASES = itertools.chain(itertools.product(DTYPES, [torch.float32]), zip(DTYPES, DTYPES))
 
 
+@pytest.mark.parametrize("heads", [48, 192], ids=lambda x: f"h{x}")
 @pytest.mark.parametrize("dtype,bias_dtype", dict.fromkeys(CASES), ids=lambda x: str(x))
-def test_beta_decay_native(runtime, dtype, bias_dtype):
-    b, a = (torch.randn(67, 48, dtype=dtype) for _ in range(2))
-    log = torch.randn(48, dtype=torch.float32) * 0.5
-    bias = torch.randn(48, dtype=bias_dtype)
+def test_beta_decay_native(runtime, dtype, bias_dtype, heads):
+    # heads=192 crosses the 64-lane repeat-window boundary on the fp32-gate
+    # output arm; only this native entry reaches that arm, so the plain-dtype
+    # boundary test above does not cover it.
+    b, a = (torch.randn(67, heads, dtype=dtype) for _ in range(2))
+    log = torch.randn(heads, dtype=torch.float32) * 0.5
+    bias = torch.randn(heads, dtype=bias_dtype)
     beta, gate = torch.empty_like(b), torch.empty_like(a, dtype=torch.float32)
     expected_beta = torch.sigmoid(b.float()).to(dtype)
     expected_gate = -log.exp()[None] * torch.nn.functional.softplus(a.float() + bias.float()[None])
     torch.npu.synchronize()
-    beta_decay(runtime, b, a, log, bias, beta, gate, 67, 1, 48)
+    beta_decay(runtime, b, a, log, bias, beta, gate, 67, 1, heads)
     torch.testing.assert_close(beta.cpu(), expected_beta.cpu(), rtol=0.004, atol=0.002)
     torch.testing.assert_close(gate.cpu(), expected_gate.cpu(), rtol=1e-4, atol=1e-5)
 

@@ -93,16 +93,20 @@ def run_case(runtime, m, n, k, weight_nz, transpose, has_out_scale):
         out_scale = torch.empty(0, dtype=torch.float32)
     num = torch.empty(0, dtype=torch.int32)
 
-    # reference: serial path matmul_dequant (FP16) + dequant (BF16)
+    # reference: serial path matmul_dequant (FP16) + dequant (BF16).
+    # serial_tmp (the fp16 [m, n] scratch) is freed right after dequant, and
+    # fused_out is allocated after the serial phase, so the fp16 scratch and
+    # the fused output never co-reside with the reference output.
     serial_tmp = torch.empty(m, n, dtype=torch.float16)
     standard = torch.empty(m, n, dtype=torch.bfloat16)
-    fused_out = torch.empty(m, n, dtype=torch.bfloat16)
 
     torch.npu.synchronize()
     matmul_dequant(runtime, x, y_in, bias, scale, serial_tmp, weight_nz=weight_nz, transpose=transpose)
     dequant(runtime, serial_tmp, out_scale, standard, has_out_scale)
+    del serial_tmp
     torch.npu.synchronize()
 
+    fused_out = torch.empty(m, n, dtype=torch.bfloat16)
     fusion_operator_matmul_dequant_pipeline(
         runtime, x, y_in, fused_out, bias, scale, weight_nz=weight_nz, transpose=transpose, out_scale=out_scale, num=num
     )

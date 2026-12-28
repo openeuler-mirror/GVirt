@@ -2210,6 +2210,40 @@ def matmul_with_bias(
     """
     ...
 
+def matmul_mx(
+    rt: Runtime,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    weight_nz: bool = False,
+    transpose: bool = False,
+) -> None:
+    """MXFP8 matmul: per-32-group e8m0 scales applied in-cube (dav_3510 only).
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Left matrix, shape ``[m, k]``, fp8 e4m3.
+        y (torch.Tensor): Right matrix/weight, shape ``[n, k]`` (ND or NZ), fp8 e4m3.
+        z (torch.Tensor): Output matrix, shape ``[m, n]``, fp16.
+        scale_a (torch.Tensor): Activation e8m0 scale bytes, shape ``[m, k/32]``, uint8;
+            ``k`` must be a multiple of 64 (pair-packed scale rows).
+        scale_b (torch.Tensor): Weight e8m0 scale bytes, shape ``[n, k/32]``, uint8.
+        bias (Optional[torch.Tensor]): Per-column fp32 bias, shape ``[n]``, or None.
+        weight_nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
+        transpose (bool): Unsupported for fp8 (the transposed-B load rejects it).
+
+    Returns:
+        None: `z` is written in place.
+
+    Raises:
+        RuntimeError: If the native kernel launch fails or a guard rejects the request.
+    """
+    ...
+
 def embed(
     rt: Runtime,
     weight: torch.Tensor,
@@ -2419,9 +2453,12 @@ def silu_and_mul(
             block copies quantize the row pitch up to 32B and drift across
             row boundaries, so the host rejects misaligned rows before any
             launch (issue #38). Also fp16/fp32 ``n`` beyond the kernel's
-            hidden-size byte budget (``n * dtype_size > 38912`` bytes, i.e.
-            ``n > 19456`` fp16 / ``n > 9728`` fp32): a wider hidden slice
-            would hang the kernel (issue #40), so the host rejects it. bf16
+            hidden-size byte budget (``n * dtype_size >``
+            ``SILU_AND_MUL_MAX_HIDDENSIZE_BYTES`` — 38912 bytes on the 192KB
+            C220 UB, i.e. ``n > 19456`` fp16 / ``n > 9728`` fp32; 50176 bytes
+            on the 248KB C310 one, i.e. ``n > 25088`` fp16 / ``n > 12544``
+            fp32): a wider hidden slice would hang the kernel (issue #40), so
+            the host rejects it. bf16
             has no ``n`` width bound (wide rows split into UB-sized segments,
             issue #39), but ``n % 16 != 0`` is rejected: the tail segment's
             block-rounded copies would drift across row boundaries and past
@@ -2450,6 +2487,23 @@ def sigmoid_gate_mul(
 
     Returns:
         None: `out` is written in place.
+    """
+    ...
+
+def rms_norm_sigmoid_gate(
+    rt: Runtime,
+    in_: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    head_dim: int,
+    norm_eps: float = 1e-6,
+) -> None:
+    """Compute per-head RMSNorm(in_, weight) * sigmoid(gate) in one kernel.
+
+    Input, gate and output are contiguous [T, H*D] tensors; weight is [D].
+    All tensors share BF16 or FP16 dtype. D is 64, 128 or 256. Output may
+    alias the input exactly. Computation stays in FP32 until the final store.
     """
     ...
 
@@ -3564,6 +3618,23 @@ def quant_dynamic(rt: Runtime, x: torch.Tensor, scale: torch.Tensor, out: torch.
     """
     ...
 
+def quant_dynamic_mx(rt: Runtime, x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    """MXFP8 dynamic activation quant: one e8m0 scale byte per (row, 32-element group).
+
+    CEIL scale algorithm, ``e = ceil(log2(absmax/448))``; fp8 e4m3 output (dav_3510 only).
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Input tensor, shape ``[m, k]``, fp16 or bf16; ``k`` must be a
+            multiple of 64 (pair-packed scale rows).
+        scale (torch.Tensor): Output e8m0 scale bytes, shape ``[m, k/32]``, uint8.
+        out (torch.Tensor): Quantized output tensor, shape ``[m, k]``, fp8 e4m3.
+
+    Returns:
+        None: `scale` and `out` are written in place.
+    """
+    ...
+
 def matmul_dequant(
     rt: Runtime,
     x: torch.Tensor,
@@ -3703,8 +3774,9 @@ def msd_merge_dequant(
         RuntimeError: If dtypes/shapes are unsupported
             (requires ``y_merged`` float16, ``scale_biases``/``per_token_scale``
             float32, ``out`` bfloat16, and ``y_merged.shape[0]`` even), or if
-            ``n`` (``y_merged.shape[1]``) exceeds 8064
-            (``MSD_MERGE_DEQUANT_MAX_N``): the kernel processes a whole row in
+            ``n`` (``y_merged.shape[1]``) exceeds
+            ``MSD_MERGE_DEQUANT_MAX_N`` (8064 on the 192KB C220 UB / 10496 on
+            the 248KB C310 one): the kernel processes a whole row in
             UB at 24 bytes/element with no N-tiling, so wider rows are
             rejected by the host (``XliteOpMSDMergeDequant`` in
             ``csrc/op.cpp``).
@@ -3843,6 +3915,22 @@ def fused_group_matmul_dequant(
     """
     ...
 
+def dequant_swiglu_quant(
+    rt: Runtime,
+    in_: torch.Tensor,
+    in_scale: torch.Tensor,
+    out: torch.Tensor,
+    out_scale: torch.Tensor,
+    num: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> None:
+    """Fuse FP16 per-token dequantization, BF16 SwiGLU and dynamic INT8 quantization.
+
+    Pass contiguous ND tensors on the runtime NPU. The row count is clamped
+    to the input capacity and zero. An empty INT32 num selects all rows.
+    """
+    ...
+
 def dequant(rt: Runtime, in_: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, has_scale: bool) -> None:
     """Dequantize tensor values into output precision.
 
@@ -3951,14 +4039,16 @@ def mla_v2(
             attention in paged mode. In dense mode this is the dense cache
             length (``index_topk``) and must be > 0. In paged mode with
             ``top_k > 0``, ``max_seq_len`` (block-table width narrowed by the
-            lens) must not exceed 10496 (``MAX_SOFTMAX_PINGPONG_LEN``), and the
-            derived row width ``ceil(top_k / 128) * 128`` must be <= 2176
+            lens) must not exceed MAX_SOFTMAX_PINGPONG_LEN (10496 on the
+            192KB C220 UB / 14592 on the 248KB C310 one), and the derived row
+            width ``ceil(top_k / 128) * 128`` must be <= 2176
             (``MAX_TOPK_RUN_NUM``).
         nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
         enable_flash_attention (bool): Whether to use the flash MLA v2 kernel
             (ignored when ``dense=True``).
         tile_size_of_cached_kv (int): Tile size for cached KV in flash MLA v2;
-            must not exceed 10496 (``MAX_SOFTMAX_PINGPONG_LEN``).
+            must not exceed MAX_SOFTMAX_PINGPONG_LEN (10496 on the 192KB C220 UB /
+            14592 on the 248KB C310 one).
         dense (bool): Whether to gather a contiguous dense KV cache (via
             ``topk_indices``) instead of walking the paged block-table layout.
 
@@ -4051,25 +4141,52 @@ def dsa_cp_gather_mla(
 
 def gather_mla_fused_pays(
     soc_name: str,
-    max_query_len: int,
-    max_cached_len: int,
+    walk_query: int,
+    walk_cached: int,
     topk_width: int,
     n_local_heads: int,
+    mixed_step: bool = False,
 ) -> bool:
     """Host cost-model probe: fused-vs-flash for a large-DSA prefill.
 
     Whether the tile-pipelined fused gather_mla_v2 kernel pays over the
     flash (online-softmax) MLA family for a large prefill whose cached KV
     already exceeded the tile: the effective walk
-    ``max_cached_len + max_query_len/2`` must clear
-    ``WALK_EQUIV * topk_width / n_local_heads``. WALK_EQUIV is per
-    part, selected by ``soc_name`` (the runtime's ``aclrtGetSocName``
-    value): only 910B4 ("Ascend910B4", ~0.8T) = 78 (L* = 19968 at
-    T=2048/H=8); every other part keeps the default 40 (L* = 10240);
-    derivation and calibration grids in
+    ``walk_cached + walk_query/2`` must clear
+    ``WALK_EQUIV * topk_width / n_local_heads``. The walk inputs are
+    PER-ENTRY -- the large-prefill entry (``q > SMALL_PREFILL_THRESHOLD``)
+    with the max walk in the step (``GatherMlaLargePrefillWalkMax``);
+    batch maxima would pair a decoder's cached with a chunker's query in
+    mixed decode+chunk steps and over-fuse. WALK_EQUIV is per part and
+    per step composition, selected by ``soc_name`` (the runtime's
+    ``aclrtGetSocName`` value) and ``mixed_step``: only 910B4
+    ("Ascend910B4", ~0.8T) splits -- pure large-prefill steps = 78
+    (L* = 19968 at T=2048/H=8), mixed decode+chunk steps = 200
+    (L* = 51200); every other part keeps the default 40 (L* = 10240) for
+    both contexts; derivation and calibration grids in
     doc/developer_guide/kernels/gather_mla_v2.md.
     Pure host predicate -- no tensors involved. ``n_local_heads`` of 0
     (invalid TP/head config) returns False (fail-safe flash).
+    """
+    ...
+
+def gather_mla_large_prefill_walk_max(
+    lens: torch.Tensor,
+    cached_lens: torch.Tensor,
+    batch: int,
+    small_prefill_threshold: int,
+) -> torch.Tensor:
+    """Host probe: per-entry walk argmax for the large-prefill cost model.
+
+    Mirrors ``GatherMlaLargePrefillWalkMax`` (auto_tuner.cpp): skips entries
+    with ``q <= small_prefill_threshold`` (decode/small rows), computes each
+    remaining entry's walk ``cached_i + q_i // 2`` and returns the argmax
+    entry's ``(walk_query, walk_cached)`` as a 1-D int64 CPU tensor
+    (``[0, 0]`` when the step has no large-prefill entry). The batch maxima
+    would pair a decoder's cached with a chunker's query in mixed
+    decode+chunk steps and over-fuse -- the 16k/32k regression root cause.
+    Pure host probe -- ``lens``/``cached_lens`` are 1-D CPU int64 tensors,
+    one slot per batch entry.
     """
     ...
 
@@ -4082,7 +4199,7 @@ def gather_mla_v2_fused_eligible(
 ) -> bool:
     """Host geometry probe: eligibility for the tile-pipelined fused kernel.
 
-    Mirrors every geometry condition ``XliteOpGatherMLAV2`` throws on
+    Mirrors the BF16 geometry checks in ``XliteOpGatherMLAV2``
     (``op.h``'s ``GatherMlaV2FusedEligible``): ``index_topk <=
     MAX_TOPK_NUM`` and 16-aligned, ``ROW_TILE * n_heads + 4 <=
     XLITE_MAX_M0``, ``kv_lora_rank >= rope_head_dim``, both dims 32B
@@ -4128,9 +4245,14 @@ def gather_mla_v2(
     there is no batch routing. Host guards throw at any batch on: null
     ``topk_indices``; ``top_k`` of 0, above MAX_TOPK_NUM, or not a multiple
     of 16; ``kv_lora_rank``/``rope_head_dim`` not multiples of 16, or
-    ``kv_lora_rank < rope_head_dim``; ``block_size % 32``; head counts
-    failing the ROW_TILE*nHeads+4 <= XLITE_MAX_M0 geometry (nHeads over
-    XLITE_MAX_M0 included). The result is written in place to ``output``.
+    ``kv_lora_rank < rope_head_dim``; ``block_size`` not a positive multiple
+    of 32 (16 for SFA-C8); head counts failing the ROW_TILE*nHeads+4 <=
+    XLITE_MAX_M0 geometry (nHeads over XLITE_MAX_M0 included). The result
+    is written in place to ``output``.
+
+    For packed SFA-C8, pass a contiguous INT8 ``k_cache`` (see :func:`mla_cache_c8`)
+    and an empty ``pe_cache``. The latent rank must be a positive multiple of
+    128 up to 512 and the RoPE dimension a positive multiple of 16 up to 128.
     """
     ...
 
@@ -5223,6 +5345,73 @@ def hc_pre(
 
     Returns:
         None: `output` written in place.
+    """
+    ...
+
+def hc_pre_fused(
+    rt: Runtime,
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    output: torch.Tensor,
+    hc_mult: int,
+    norm_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    merge_mode: int,
+    pre: Optional[torch.Tensor] = None,
+    pre_mix: Optional[torch.Tensor] = None,
+) -> None:
+    """Whole ForwardHcPre pipeline in one mixed-core launch (DeepSeek-V4).
+
+    Fuses the ``rmsnorm -> matmul -> hc_act gates -> merge`` operator chain
+    (norm_bfloat16_t / matmul_float / hc_act_float / hc_pre_bfloat16_t) into a
+    single ``KERNEL_TYPE_MIX_AIC_1_2`` kernel: AIVs RMSNorm row tiles into an fp32
+    workspace, the paired AIC runs the fp32 GEMM per tile, then the AIVs run the
+    hc_act gates + Sinkhorn and the pre-sum merge on the tile's rows::
+
+        x_norm[m, hc_dim]  = rmsnorm(x[m, hc_dim])                  # bf16 -> fp32
+        mixes[m, mix_hc]   = x_norm @ hc_fn.T
+        pre[m, K]          = sigmoid(mixes[:, :K] * scale[0] + base[:K]) + eps
+        post[m, K]         = 2 * sigmoid(mixes[:, K:2K] * scale[1] + base[K:2K])
+        comb[m, K*K]       = sinkhorn(softmax(mixes[:, 2K:] * scale[2] + base[2K:]) + eps)
+        y[m, hidden]       = sum_h pre[m, h] * x[m, h, hidden]
+
+    Bitwise-equal to the composed host-op chain for m > 32 (same matmul class + tiling;
+    the norm/act row math replicates norm.h / hc_act.h). The decode split-K path at
+    m <= 32 re-associates the fp32 k-sum and matches to tolerance instead; see
+    kernels/hc_pre_fused.h.
+
+    Args:
+        rt (Runtime): Native runtime handle.
+        x (torch.Tensor): Residual ``[m, hc_mult * hidden]`` bf16 (the norm input and
+            merge source; 3-D callers flatten first, as ForwardHcPre does).
+        hc_fn (torch.Tensor): GEMM weight ``[mix_hc, hc_dim]`` fp32.
+        hc_scale (torch.Tensor): Per-segment scale ``[3]`` fp32 (``[1]`` in head mode).
+        hc_base (torch.Tensor): Per-segment bias ``[mix_hc]`` fp32.
+        post (torch.Tensor): Post gate ``[m, hc_mult]`` fp32 out (unused in head mode).
+        comb (torch.Tensor): Sinkhorn matrix ``[m, hc_mult * hc_mult]`` fp32 out
+            (unused in head mode).
+        output (torch.Tensor): Merge output ``[m, hidden]`` bf16 out (merge_mode 1/2).
+        hc_mult (int): Hyper-connection multiplier K (1..7).
+        norm_eps (float): RMSNorm epsilon.
+        hc_eps (float): Epsilon added to pre and to every Sinkhorn denominator.
+        sinkhorn_iters (int): Sinkhorn normalization iterations.
+        merge_mode (int): 0 = write pre/post/comb only (hc_split_sinkhorn equivalent,
+            ``pre`` is the output, ``output`` unused); 1 = merge with the in-kernel pre
+            (hc_act V4 equivalent, ``pre`` unused); 2 = write the sinkhorn ``pre`` AND
+            merge with the external ``pre_mix`` routing weights (V4.1, replaces the
+            trailing :func:`hc_pre` launch).
+        pre (Optional[torch.Tensor]): ``[m, hc_mult]`` fp32 pre out (merge_mode 0/2);
+            a scratch is pooled internally when omitted under merge_mode 2.
+        pre_mix (Optional[torch.Tensor]): ``[m, hc_mult]`` fp32 external merge
+            coefficients (merge_mode 2 only).
+
+    Returns:
+        None: `post`/`comb`/`pre`/`output` written in place per merge_mode.
     """
     ...
 

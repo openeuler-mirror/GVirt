@@ -3,6 +3,13 @@
  */
 #ifndef _XLITE_KERNEL_PARAM_H_
 #define _XLITE_KERNEL_PARAM_H_
+// DIV_ROUND_UP fallback for TUs that include this header without base.h /
+// kernel_macro.h; identical to both definitions.
+#ifndef DIV_ROUND_UP
+#define DIV_ROUND_UP(x, y) (((x) + ((y) - 1)) / (y))
+#endif
+
+#include <cstdint>
 
 // ccl kernel param
 #define XLITE_CCL_MAX_RANK_SIZE 32
@@ -30,6 +37,9 @@ struct XcclParam {
 };
 
 // norm
+#define RMS_NORM_SIGMOID_GATE_TILE_ROWS 32
+#define RMS_NORM_SIGMOID_GATE_MAX_HEAD_DIM 256
+
 enum class NormKind {
     Rms,
     Layer,
@@ -37,19 +47,19 @@ enum class NormKind {
 };
 
 // hardware
-#define UB_BLOCK_SIZE 32  // unified buffer block size in bytes
-// embed UB budget in bytes: [zero template | ping | pong] staging, dim elements
-// each. Equals the in-file UB_SIZE (192KB) for the C220 arch embed_kernel
-// targets; defined here as a shared constant for host op.cpp and the kernel.
-#define EMBED_UB_BUDGET 196608
+#define UB_BLOCK_SIZE 32         // unified buffer block size in bytes
 #define VECTOR_MAX_BYTESIZE 256  // The maximum byte size of one repeat in vector
 #define UB_BUF_ALIGN_SIZE 32     // The align size of UB buffer address; i.e., BLOCK_SIZE
+// Device-only arch gate (ccec __NPU_ARCH__, 2201 on A3 / 3510 on A5); host TUs
+// have no __NPU_ARCH__ and take the runtime hwCap.ubSize mirrors below instead.
 #if __NPU_ARCH__ != 3510
 #define UB_SIZE 196608  // 192KB, total size of unified buffer (UB), = UB_BANK_SIZE * UB_BANK_NUM
 #else
-// 3510 (A5/950): CANN's TOTAL_UB_SIZE (dav_3510 address-assert bound) is 248KB.
 #define UB_SIZE 253952  // 248KB usable; the 256KB bank total has 8KB reserved
 #endif
+// embed UB budget in bytes: [zero template | ping | pong] staging, dim elements
+// each, so the whole 3 * dim * sizeof(Dtype) row staging must fit one UB.
+#define EMBED_UB_BUDGET UB_SIZE
 // performance tuning
 #define GM_UB_BURST_SIZE 16384  // 16KB, recommended burst size for GM <--> UB copy bandwidth-wise
 // gather_sparse_kv_cache tiling (top-k slots per chunk task, rotating buffer count)
@@ -64,16 +74,34 @@ enum class NormKind {
 // model initialization
 #define INIT_MIN_SEQ_POS 102400ull  // for the identity table 0.1.2...maxSeqLen-1
 // attention/mla/cxa/indexer
-// Conservative BF16 Q RoPE budget for 192 KiB UB (178.5 KiB at ropeDim=64).
-#define ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN 4096
-// MLA-C8 capacity envelope (mla_prepare_c8 / mla_cache_c8): kernels size
-// ping-pong UB from (latentDim, ropeDim) but only debug-assert the fit, so the
-// shape is pinned here, host-guarded per-dimension, corner static_asserted.
-// Latent maxima = widest 128-multiples at the rope corner (prepare 190208B,
-// cache 195584B, C220 192KB UB); ropeDim 256 = 4x production (covers <= 144).
+// BF16 Q RoPE budget per token: model.cpp tiles Q rows to headsPerTile = this /
+// ropeHeadDim (44B/elem conservative corner; XliteOpRopeComplex has no host guard).
+inline uint32_t ROPE_COMPLEX_MAX_ELEMENTS_PER_TOKEN(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 5504 : 4096;
+}
+// MLA-C8 capacity envelope (mla_prepare_c8 / mla_cache_c8): the kernels only
+// debug-assert the ping-pong fit, so the shape is pinned here and host-guarded.
+#if __NPU_ARCH__ != 3510
 #define MLA_PREPARE_C8_MAX_LATENT_DIM 6784
 #define MLA_CACHE_C8_MAX_LATENT_DIM 10624
+#else
+#define MLA_PREPARE_C8_MAX_LATENT_DIM 8960
+#define MLA_CACHE_C8_MAX_LATENT_DIM 13824
+#endif
+inline uint32_t MlaPrepareC8MaxLatent(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 8960 : 6784;
+}
+inline uint32_t MlaCacheC8MaxLatent(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 13824 : 10624;
+}
 #define MLA_C8_MAX_ROPE_DIM 256
+// Fused C8: softmax + two gather slots use 174656 B at topK=2048 and the
+// dimension limits below. MlaAicHelper loads the whole RoPE head in one L0 tile.
+#define GATHER_MLA_C8_MAX_LATENT_DIM 512
+#define GATHER_MLA_C8_MAX_ROPE_DIM 128
 #define XLITE_MAX_M0 128
 // mmad k/n granularity in elements for a 2-byte dtype (BLOCK_SIZE / 2); the lead-in
 // RunAicQK/RunAicSV round windowStart down to is always less than this.
@@ -108,12 +136,17 @@ enum class NormKind {
 // slots with -1 (2051 -> 2176); MAX_TOPK_NUM stays the bound for DSA shapes.
 #define TOPK_RUN_ALIGN 128
 #define MAX_TOPK_RUN_NUM ((MAX_TOPK_NUM + 8 + TOPK_RUN_ALIGN - 1) / TOPK_RUN_ALIGN * TOPK_RUN_ALIGN)
-// RunAivSoftmaxPingPong row bound: softmax row len = MAX(outN, topK +
-// swaSegWidth) must fit UB for the worst-case feature mix (saveMaxSum + topK +
-// attnSink on); binding scenario SWA + topK = 195072B at MAX_TOPK_NUM (1536B
-// slack, static_asserts in softmax_attn_aiv.h). Enforced host-side by flash_cxa
-// and flash_mla_v2 / mla_v2 / flash_attention; cxa's row by the Python layer.
+// RunAivSoftmaxPingPong row bound: row len = MAX(outN, topK + swaSegWidth) must fit UB
+// at the worst feature mix (1792B per 128-element step + 48128B fixed; host-enforced).
+#if __NPU_ARCH__ != 3510
 #define MAX_SOFTMAX_PINGPONG_LEN 10496
+#else
+#define MAX_SOFTMAX_PINGPONG_LEN 14592
+#endif
+inline uint32_t SoftmaxPingPongLenCap(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 14592 : 10496;
+}
 // RunAivSoftmaxLong row capacity (host guard XliteOpCXA + kernel assert): the
 // layout is exactly full at 127 sub-blocks without the conditional sink slot,
 // capping the sink path at 126 (C220); 254 = VECTOR_MAX_REPEAT - 1
@@ -132,21 +165,76 @@ enum class NormKind {
     (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM_UB > SOFTMAX_LONG_MAX_SUB_BLOCK_NUM \
          ? SOFTMAX_LONG_MAX_SUB_BLOCK_NUM                                    \
          : SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM_UB)
-#define SOFTMAX_LONG_SINK_MAX_N \
-    (SOFTMAX_LONG_SINK_MAX_SUB_BLOCK_NUM * SOFTMAX_LONG_SUB_CONTEXT_SIZE)
+// Host-side runtime sink-row bound (the 3510 UB column of the device clamp above).
+inline uint64_t SoftmaxLongSinkMaxN(uint64_t ubSize)
+{
+    uint32_t numUb =
+        static_cast<uint32_t>((ubSize / VECTOR_MAX_BYTESIZE -
+                               8 * SOFTMAX_LONG_SUB_CONTEXT_SIZE / VECTOR_MAX_BYTESIZE - 7) /
+                              2);
+    uint32_t num = numUb > SOFTMAX_LONG_MAX_SUB_BLOCK_NUM ? SOFTMAX_LONG_MAX_SUB_BLOCK_NUM : numUb;
+    return static_cast<uint64_t>(num) * SOFTMAX_LONG_SUB_CONTEXT_SIZE;
+}
 // SWA segment width bound: swaSegWidth = windowSize + XLITE_MAX_M0 +
 // K_BLOCK_SIZE_2B (cxa.h / flash_cxa.h); the host rejects wider windows —
 // inTopK holds topK + swaSegWidth and must stay within the budget above.
 #define MAX_SWA_SEG_WIDTH 4096
 #define SOFTMAX_MASK_CHUNK 2048  // topkMask vand-slot granularity
-#define MSD_MERGE_DEQUANT_MAX_N 8064
+// MSD result merge row bound (msd_merge_dequant): single-row layout, 24B/elem on
+// n_pad = ROUND_UP(n, 128) + a 32B counts slice (host-side guard).
+inline uint32_t MSD_MERGE_DEQUANT_MAX_N(uint64_t ubSize)
+{
+    return static_cast<uint32_t>((ubSize - UB_BUF_ALIGN_SIZE) / 24 / 128 * 128);
+}
 
 // kpool tail
 #define KPOOL_TAIL_MAX_HEAD_DIM 256  // kpool_tail input caps
 #define KPOOL_TAIL_MAX_KPOOL 8
 
 // muls
-#define MAX_MULS_CALC_NUM 16320
+#define MAX_MULS_CALC_NUM 16320  // uint8 repeat ceiling (255*64), arch-independent
+// Chunked fast path cap: DIV_ROUND_UP packing of half the max row keeps every
+// chunk envelope <= MAX_MULS_CALC_NUM; wider rows run as single-row chunks.
+// Expression macros (host/device mirror; DIV_ROUND_UP expands only at use sites).
+#define MULS_CHUNK_ELEMS (MAX_MULS_CALC_NUM / 2)
+#define MULS_ROWS_PER_CHUNK(calcNum_) DIV_ROUND_UP(MULS_CHUNK_ELEMS, (calcNum_))
+// 2D-burst eligibility: 32B-granular blockLen/rowGap/offset and rowGap within
+// the uint16 stride field; shape0, calcNum and the calc range are host-checked.
+#define MULS_CHUNK_ELIGIBLE(shape1_, calcOffset_, calcNum_, elemBytes_) \
+    (((calcOffset_) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&             \
+     ((calcNum_) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&                \
+     (((shape1_) - (calcNum_)) * (elemBytes_)) % UB_BLOCK_SIZE == 0 &&  \
+     ((shape1_) - (calcNum_)) * (elemBytes_) / UB_BLOCK_SIZE <= UINT16_MAX)
+
+// unpack_activation chunked fast path: rows batch into flat R-row chunks, UB
+// footprint 11 x rows x k bytes; caps 16KB C220 / 20KB C310 fit the usable UBs
+// (188416 / 253952) below.
+#if __NPU_ARCH__ != 3510
+#define UNPACK_CHUNK_BYTES 16384
+#else
+#define UNPACK_CHUNK_BYTES 20480
+#endif
+// Host mirror of the arch branch.
+inline uint64_t UnpackChunkBytes(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 20480 : 16384;
+}
+// Host guard: the largest k whose R=1 layout (the widest legacy chunk) fits the
+// usable UB — C220 usable 188416 (TMP_UB_OFFSET, 184 KiB), C310 253952.
+inline uint64_t UnpackMaxRowBytes(uint64_t ubSize)
+{
+    const uint64_t usable = ubSize >= 253952 ? 253952 : 188416;
+    return usable / 11 / 256 * 256;
+}
+// Rows per chunk (host/device derive identically): 4 for narrow k, shrinking
+// to 1 as the row width grows.
+#define UNPACK_ROWS_PER_CHUNK(bytes_, k_) \
+    ((k_) * 4 <= (bytes_) ? 4 : ((k_) * 2 <= (bytes_) ? 2 : 1))
+// Expression macro (host/device): flat R-row bursts need k % 512 == 0 (kh_pad
+// == k_pad/2 keeps every repeat envelope exact, no envelope slop) within the
+// uint8 repeat ceiling.
+#define UNPACK_CHUNK_ELIGIBLE(bytes_, k_) \
+    ((k_) > 0 && (k_) % 512 == 0 && UNPACK_ROWS_PER_CHUNK(bytes_, k_) * ((k_) / 128) <= 255)
 
 // add
 // Row width (in elements) of the elementwise kernel's 64-lane fp32 repeat
@@ -154,12 +242,43 @@ enum class NormKind {
 // it to zero and silently corrupts the output. XliteOpAdd rejects wider rows.
 #define ADD_MAX_ROW_ELEMS 16320
 
+// silu_gate_mul / sigmoid_gate_mul flat-stream tile cap (elements), shared by the
+// device kernel and the host grid setup; measured 950PR_9599: 4096 beats 2048 by 2-5%.
+#if __NPU_ARCH__ != 3510
+#define SILU_GATE_MUL_MAX_TILE 2048
+#else
+#define SILU_GATE_MUL_MAX_TILE 4096
+#endif
+// Host mirror of the arch branch: hwCap.ubSize is 196608 (C220) vs 253952 (C310).
+inline uint64_t SiluGateMulTileCap(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 4096 : 2048;
+}
+
+// Outer grid rows for XliteOpSiluGateMul: with dim no wider than the tile the
+// kernel packs whole rows per chunk, else the grid stays per-row.
+inline uint64_t SiluGateMulGridRows(uint64_t ubSize, uint64_t numTokens, uint64_t dim)
+{
+    const uint64_t tile = SiluGateMulTileCap(ubSize);
+    if (dim >= 1 && dim <= tile) {
+        const uint64_t chunkTokens = tile / dim;
+        return DIV_ROUND_UP(numTokens, chunkTokens);
+    }
+    return numTokens;
+}
+
 // silu_and_mul
-// Hidden-size (dim * sizeof(CalType)) byte budget of one UB piece for the
-// templated fp16/fp32 kernel (MAX_HIDDENSIZE_PER_PIECE aliases it): a wider
-// hidden slice zeroes tokens_per_tile and hangs the tile loop (issue #40), so
-// XliteOpSiluAndMul rejects it at the host; bf16 splits wide rows, exempt.
+// Hidden-size byte budget of one UB piece for the fp16/fp32 kernel: five-segment
+// layout + 2048B tail must fit UB (5*38912 + 2048 = 196608 exact on C220; 50176 on C310).
+#if __NPU_ARCH__ != 3510
 #define SILU_AND_MUL_MAX_HIDDENSIZE_BYTES 38912
+#else
+#define SILU_AND_MUL_MAX_HIDDENSIZE_BYTES 50176
+#endif
+inline uint32_t SiluAndMulMaxHiddenBytes(uint64_t ubSize)
+{
+    return ubSize >= 253952 ? 50176 : 38912;
+}
 
 // experts_counts_sum
 // experts_counts_sum shape envelope (issue #45): the host rejects shapes

@@ -31,19 +31,17 @@
 //     EVENT_ID0-3 and the MLA softmax's EVENT_ID0-5; standalone mode uses EVENT_ID0 with
 //     all BUF_NUM chunk buffers.
 //   - TaskTilesInit (one signature, both modes): the fused branch binds the gather pointers
-//     ONLY (one GM set per launch; the operator schedules rows). The standalone UB (offset
-//     0) is the operator's softmax-region memory on a fused core; the fused path never
-//     touches it, RunRow works off operator-supplied slots/lens.
+//     ONLY (one GM set per launch; the operator schedules rows). Fused slots start after
+//     the softmax region; the operator supplies the lengths and rotates the slots.
 //   - RunRow gathers exactly one query row (chunks split across the 2 AIV subcores, rowBase
-//     via the shared MlaTileWsRowBase formula), dispatches MTE2/MTE3 and returns without
-//     blocking the scalar core; the in-flight DMA overlaps the caller's softmax on the V
-//     pipe. The operator owns the flag2 signal.
-template <typename Dtype, typename OutDtype = Dtype>
+//     via the shared MlaTileWsRowBase formula). C8 also dequantizes on the V pipe.
+//     The operator owns the flag2 signal.
+template <typename Dtype, typename OutDtype = Dtype,
+          uint32_t BUF_NUM = GATHER_SPARSE_KV_CACHE_BUF_NUM>
 class GatherSparseKVCache
 {
 public:
-    // Fused pingpong slot sizes, single-sourced for the fused operator's UB
-    // layout (gather_mla_v2.h): ROUND_UP(cnt * dim * sizeof(OutDtype), 32B).
+    // Slot sizes shared by the standalone and fused UB layouts.
     static constexpr uint32_t KSlotBytes(uint32_t kvLoraRank, uint32_t cnt)
     {
         return ROUND_UP(cnt * kvLoraRank * (uint32_t)sizeof(OutDtype), BLOCK_SIZE);
@@ -55,6 +53,11 @@ public:
     static constexpr uint32_t TopkSlotBytes(uint32_t cnt)
     {
         return ROUND_UP(cnt * (uint32_t)sizeof(uint32_t), BLOCK_SIZE);
+    }
+
+    __aicore__ inline uint32_t C8InputSlotBytes() const
+    {
+        return ROUND_UP(splitScaleOffset + tokensPerTask * scaleStride, VECTOR_REPEAT_BYTESIZE);
     }
 
     __aicore__ inline GatherSparseKVCache()
@@ -89,18 +92,13 @@ public:
         this->compressRatio = compressRatio;
         this->indexCnt = DIV_ROUND_UP(topK, this->tokensPerTask);
 
-        uint32_t perKBytes = kvLoraRank * sizeof(OutDtype);
-        uint32_t kHeadBytes = perKBytes * this->tokensPerTask;
-        uint32_t kHeadBytesPad = ROUND_UP(kHeadBytes, BLOCK_SIZE);
-        [[maybe_unused]] uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
-        [[maybe_unused]] uint32_t peHeadBytes = perPeBytes * this->tokensPerTask;
-        [[maybe_unused]] uint32_t peHeadBytesPad = ROUND_UP(peHeadBytes, BLOCK_SIZE);
+        uint32_t kHeadBytesPad = KSlotBytes(kvLoraRank, tokensPerTask);
+        [[maybe_unused]] uint32_t peHeadBytesPad = PeSlotBytes(ropeHeadDim, tokensPerTask);
 
         uint32_t groupNum = kvLoraRank / DSA_GROUP_SIZE;
         this->splitScaleOffset = this->tokensPerTask * kvLoraRank;
         this->scaleStride = ROUND_UP(groupNum * sizeof(float), BLOCK_SIZE);
-        uint32_t inputBufBytes =
-            ROUND_UP(splitScaleOffset + this->tokensPerTask * scaleStride, VECTOR_REPEAT_BYTESIZE);
+        uint32_t inputBufBytes = C8InputSlotBytes();
 
         uint32_t burstSize = MIN(MIN(burstCopySize, GM_UB_BURST_SIZE), GM_UB_BURST_SIZE_TILING);
         this->burstCopyCnt = CLAMP(burstSize / (kvLoraRank * sizeof(Dtype)), 1u,
@@ -115,8 +113,11 @@ public:
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
         this->peBufElems = peHeadBytesPad / sizeof(OutDtype);
 #endif
+        if (isFused) {
+            return;
+        }
         uint64_t off = 0;
-        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+        for (uint32_t b = 0; b < BUF_NUM; b++) {
             if (isInt8Cache) {
                 off = ROUND_UP(off, UB_BANKGROUP_ROW_SIZE);
                 inputBuf[b] = reinterpret_cast<__ubuf__ int8_t *>(off);
@@ -164,13 +165,13 @@ public:
             // EVENT_ID6/7, 2 slots: topk staging (S sets, MTE2 waits) and the
             // chunk buffers (MTE3 sets, MTE2 waits); standalone EVENT_ID0 stays
             // unused on a fused core (UB 0 = the operator's softmax memory).
-            for (uint32_t b = 0; b < 2u; b++) {
+            for (uint32_t b = 0; b < BUF_NUM; b++) {
                 SetFlag<HardEvent::S_MTE2>(EVENT_ID6 + b);
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID6 + b);
             }
             return;
         }
-        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+        for (uint32_t b = 0; b < BUF_NUM; b++) {
             // Both paths share this channel: C8 reuses the output bank until its
             // DMA completes, the other dtypes guard the chunk buffers.
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);
@@ -252,19 +253,19 @@ public:
             return;
         }
         RunChunk(curBatch, offsetInQuery, offsetInTopk, cnt, denseRow, queryStart);
-        curr = (curr + 1) % GATHER_SPARSE_KV_CACHE_BUF_NUM;
+        curr = (curr + 1) % BUF_NUM;
     }
 
     __aicore__ inline void WaitFlags()
     {
         if (this->isFused) {
-            for (uint32_t b = 0; b < 2u; b++) {
+            for (uint32_t b = 0; b < BUF_NUM; b++) {
                 WaitFlag<HardEvent::S_MTE2>(EVENT_ID6 + b);
                 WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6 + b);
             }
             return;
         }
-        for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
+        for (uint32_t b = 0; b < BUF_NUM; b++) {
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);
         }
     }
@@ -286,14 +287,23 @@ public:
     // ---- fused gather_mla_v2 path (per-row, operator-driven) ----
 
     // One query row for the fused operator: topK chunks split across the two
-    // AIV subcores by chunk parity; slot buffers (k/pe/topk) and EVENT_ID6+slot
-    // channels come from the operator's UB layout. C8 is not wired in (BF16 only).
+    // AIV subcores by chunk parity. The caller rotates the slot and its event channel.
     __aicore__ inline void RunRow(uint32_t curBatch, uint32_t offsetInQuery, int32_t queryStart,
                                   int32_t cachedLen, int32_t rowBase, __ubuf__ OutDtype *kBuf,
                                   __ubuf__ OutDtype *peBuf, __ubuf__ uint32_t *topkBuf,
-                                  uint32_t slot)
+                                  __ubuf__ int8_t *input, __ubuf__ float *x, uint32_t slot)
     {
-        assert(!isInt8Cache);  // fused path is BF16-only today
+        curr = slot;
+        kBufs[curr] = kBuf;
+#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
+        peBufs[curr] = peBuf;
+#endif
+        if constexpr (std::is_same<Dtype, int8_t>::value) {
+            inputBuf[curr] = input;
+            xBuf[curr] = x;
+            // ConvertInput finishes reading FP16 before KCacheDequant writes BF16.
+            halfBuf[curr] = reinterpret_cast<__ubuf__ half *>(kBuf);
+        }
         uint32_t subIdx = GetSubBlockIdx();
         for (uint32_t sub = 0; sub < indexCnt; sub++) {
             if (sub % 2 != subIdx) {
@@ -309,7 +319,7 @@ public:
                 continue;
             }
             RunChunkRow(curBatch, offsetInQuery, offsetInTopk, cnt, denseRow, queryStart, rowBase,
-                        kBuf, peBuf, topkBuf, EVENT_ID6 + slot);
+                        topkBuf, EVENT_ID6 + slot);
         }
     }
 
@@ -460,17 +470,21 @@ private:
     {
         uint32_t inOffset = sequential ? curBatch : queryStart + offsetInQuery;
         uint64_t outputOffset = (uint64_t)inOffset * topK + offsetInTopk;
+        ResolveSourceTokens(curBatch, offsetInTopk, outputOffset, cnt, denseRow);
+        CopyChunk(outputOffset, cnt, EVENT_ID0 + curr);
+    }
+
+    __aicore__ inline void CopyChunk(uint64_t outputOffset, int32_t cnt, uint32_t eid)
+    {
         // C8: K source rows are int8 (Dtype), the K output is OutDtype.
         const uint32_t perKBytes = kvLoraRank * sizeof(Dtype);
         const uint32_t outKBytes = kvLoraRank * sizeof(OutDtype);
         const uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
         uint32_t groupNum = kvLoraRank / DSA_GROUP_SIZE;
 
-        ResolveSourceTokens(curBatch, offsetInTopk, outputOffset, cnt, denseRow);
-
         // Unified slot acquire: C8's shared in/out bank and the other dtypes'
         // chunk buffers play the same role here.
-        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+        WaitFlag<HardEvent::MTE3_MTE2>(eid);
 
         LocalTensor<Dtype> kInput;
         // Compile-time per-Dtype selection: the dead arm's tensor type would
@@ -491,21 +505,21 @@ private:
                         groupNum);
         }
         if (isInt8Cache) {
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + curr);
+            SetFlag<HardEvent::MTE2_V>(eid);
+            WaitFlag<HardEvent::MTE2_V>(eid);
             // This scalar wait orders KCacheDequant's scalar scale-row reads
             // (rebound from the int8 input buffer) after the MTE2 copy-ins;
             // the vector side is fenced by MTE2_V above.
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
+            SetFlag<HardEvent::MTE2_S>(eid);
+            WaitFlag<HardEvent::MTE2_S>(eid);
             KCacheDequant(UbView(kBufs[curr], kBufElems), UbView(inputBuf[curr], int8BufElems),
                           UbView(halfBuf[curr], halfBufElems), UbView(xBuf[curr], xBufElems), cnt,
                           kvLoraRank, splitScaleOffset);
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + curr);
+            SetFlag<HardEvent::V_MTE3>(eid);
+            WaitFlag<HardEvent::V_MTE3>(eid);
         } else {
-            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
-            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0 + curr);
+            SetFlag<HardEvent::MTE2_MTE3>(eid);
+            WaitFlag<HardEvent::MTE2_MTE3>(eid);
         }
 
         // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst
@@ -516,7 +530,7 @@ private:
                             UbView(peBufs[curr], peBufElems), cnt * perPeBytes);
 #endif
 
-        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + curr);
+        SetFlag<HardEvent::MTE3_MTE2>(eid);
     }
 
     // Dense rows take the identity-template arm; sparse rows read topkIndices from GM.
@@ -546,22 +560,13 @@ private:
     }
 
     // ---- fused per-row chunk (RunRow's worker; see the fused contract) ----
-    // RunChunk's fused twin: slot buffers, event channel and row offset
-    // arrive as parameters (the operator owns the rotation). The topk GM
-    // source is only 4B-aligned (int32 element offset), so the 32B-block
-    // primitive cannot be used; raw __ubuf__/__gm__ pointers alias the
-    // operator's UB (no LocalTensor view) via byte-granular primitives.
+    // Stage indices in UB and write to the caller's rotating tile workspace.
     __aicore__ inline void RunChunkRow(uint32_t curBatch, uint32_t offsetInQuery,
                                        uint32_t offsetInTopk, int32_t cnt, bool denseRow,
-                                       int32_t queryStart, int32_t rowBase, __ubuf__ OutDtype *kBuf,
-                                       __ubuf__ OutDtype *peBuf, __ubuf__ uint32_t *topkBuf,
-                                       uint32_t eid)
+                                       int32_t queryStart, int32_t rowBase,
+                                       __ubuf__ uint32_t *topkBuf, uint32_t eid)
     {
         uint32_t inOffset = queryStart + offsetInQuery;
-        const uint32_t perKBytes = kvLoraRank * sizeof(Dtype);
-        const uint32_t outKBytes = kvLoraRank * sizeof(OutDtype);
-        const uint32_t perPeBytes = ropeHeadDim * sizeof(OutDtype);
-
         GlobalTensor<int32_t> blkTbGm =
             GmView(blockTablesGm + (uint64_t)(blockTableStride * curBatch));
         if (denseRow) {
@@ -588,46 +593,9 @@ private:
             SetFlag<HardEvent::S_MTE2>(eid);  // release `topkBuf`
         }
 
-        // Burst copy-in: runs are fetched in ascending order; a descending run
-        // lands reversed (set semantics, same as the standalone path).
-        WaitFlag<HardEvent::MTE3_MTE2>(eid);  // acquire chunk buffers
-        for (int i = 0, iBurst; i < cnt; i += iBurst) {
-            uint32_t srcTok;
-            iBurst = DetectSequantialBurst(i, cnt, srcTok);
-            uint32_t blk = physBlock[i];
-            CopyGmToUbufAligned(
-                UbView<OutDtype>(kBuf, tokensPerTask * kvLoraRank)[i * kvLoraRank],
-                GmView(kCacheGm +
-                       (uint64_t)blk * MAX(kCacheStride, (uint64_t)blockSize * kvLoraRank) +
-                       (uint64_t)srcTok * kvLoraRank),
-                iBurst * perKBytes);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-            CopyGmToUbufAligned(
-                UbView<OutDtype>(peBuf, tokensPerTask * ropeHeadDim)[i * ropeHeadDim],
-                GmView(peCacheGm +
-                       (uint64_t)blk * MAX(peCacheStride, (uint64_t)blockSize * ropeHeadDim) +
-                       (uint64_t)srcTok * ropeHeadDim),
-                iBurst * perPeBytes);
-#endif
-        }
-        SetFlag<HardEvent::MTE2_MTE3>(eid);
-        WaitFlag<HardEvent::MTE2_MTE3>(eid);
-
-        // Burst copy-out (UB -> GM): the whole chunk as one contiguous burst.
-        // wsRow stays int32: rowBase can be negative (tile-workspace phase
-        // offset) -- uint32_t subtraction would overflow.
+        // rowBase can be negative (tile-workspace phase offset).
         int32_t wsRow = (int32_t)inOffset - rowBase;
-        CopyUbufToGmAligned(
-            GmView(kDenseGm +
-                   (uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * kvLoraRank),
-            UbView<OutDtype>(kBuf, tokensPerTask * kvLoraRank), cnt * outKBytes);
-#ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-        CopyUbufToGmAligned(
-            GmView(peDenseGm +
-                   (uint64_t)(wsRow * (int32_t)topK + (int32_t)offsetInTopk) * ropeHeadDim),
-            UbView<OutDtype>(peBuf, tokensPerTask * ropeHeadDim), cnt * perPeBytes);
-#endif
-        SetFlag<HardEvent::MTE3_MTE2>(eid);
+        CopyChunk((uint64_t)wsRow * topK + offsetInTopk, cnt, eid);
     }
 
     // One-burst run detection over the per-chunk source-token maps: ±1 adjacency
@@ -720,12 +688,12 @@ private:
 #endif
     // Rotating chunk buffers and lens windows; views are bound at each use
     // site via UbView (kernel_macro.h) to keep positions compile-time.
-    __ubuf__ OutDtype *kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ int8_t *inputBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ half *halfBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ float *xBuf[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ OutDtype *kBufs[BUF_NUM];
+    __ubuf__ int8_t *inputBuf[BUF_NUM];
+    __ubuf__ half *halfBuf[BUF_NUM];
+    __ubuf__ float *xBuf[BUF_NUM];
 #ifndef XLITE_GATHER_SPARSE_KV_CACHE_NOPE
-    __ubuf__ OutDtype *peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
+    __ubuf__ OutDtype *peBufs[BUF_NUM];
 #endif
     __ubuf__ int32_t *queryStartLocUb;
     __ubuf__ int32_t *queryLensUb;

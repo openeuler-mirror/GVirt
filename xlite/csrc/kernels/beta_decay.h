@@ -19,6 +19,194 @@ static __aicore__ inline void DumpBufferIndex(__ubuf__ float *buf, const __gm__ 
     DumpBuffer(buf, name, size, step, 1, true);
 }
 
+#if __NPU_ARCH__ == 3510
+// Cast traits for the VF chains (cast-vf parity with the CANN arch35 reference
+// kernels, same spelling as the silu_and_mul precedent): widening is exact so
+// round/sat stay UNKNOWN; narrowing rounds nearest-even (CAST_RINT) to match
+// the membase Cast<Dtype, float> exit bit for bit (membase passes CAST_RINT
+// for bf16 and CAST_NONE for f16, which the Reg layer maps to the same RNE).
+static constexpr AscendC::Reg::CastTrait BETA_VF_WIDEN_TO_F32 = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
+    AscendC::Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr AscendC::Reg::CastTrait BETA_VF_NARROW_TO_DT = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+    RoundMode::CAST_RINT};
+
+// Sigmoid chain beta = 1 / (1 + e^-x) as a dav_c310 VF (issue #47 T4): float-wide 64 lanes,
+// count is exact; pointers step +64/repeat (CreateAddrReg's vag drops the index on 3510).
+template <typename Dtype>
+__simd_vf__ inline void BetaSigmoidVF(__ubuf__ Dtype *dstAddr, __ubuf__ Dtype *srcAddr,
+                                      uint32_t count, uint16_t repeatTimes)
+{
+    constexpr bool kNarrow = !std::is_same<Dtype, float>::value;
+    // Cast chain widest type is float -> 64 f32 lanes per VF register.
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<Dtype> srcDReg;
+    AscendC::Reg::RegTensor<Dtype> dstDReg;
+    AscendC::Reg::RegTensor<float> actReg;
+    AscendC::Reg::RegTensor<float> onesReg;
+    AscendC::Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fOneRepeatSize;
+        __ubuf__ Dtype *dst = dstAddr + i * fOneRepeatSize;
+        uint32_t remain = count - i * fOneRepeatSize;
+        // Widest type in the cast chain (float) sets the mask format.
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        if constexpr (kNarrow) {
+            AscendC::Reg::LoadAlign<Dtype, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(srcDReg, src);
+            AscendC::Reg::Cast<float, Dtype, BETA_VF_WIDEN_TO_F32>(actReg, srcDReg, mask);
+        } else {
+            AscendC::Reg::LoadAlign(actReg, reinterpret_cast<__ubuf__ float *>(src));
+        }
+        AscendC::Reg::Muls(actReg, actReg, -1.0f, mask);
+        AscendC::Reg::Exp(actReg, actReg, mask);
+        AscendC::Reg::Adds(actReg, actReg, 1.0f, mask);
+        AscendC::Reg::Duplicate(onesReg, 1.0f, mask);
+        // sigmoid(x) = 1 / (1 + e^-x); Reg::Div keeps the membase VDIV numerics.
+        AscendC::Reg::Div(actReg, onesReg, actReg, mask);
+        if constexpr (kNarrow) {
+            AscendC::Reg::Cast<Dtype, float, BETA_VF_NARROW_TO_DT>(dstDReg, actReg, mask);
+            AscendC::Reg::StoreAlign<Dtype, AscendC::Reg::StoreDist::DIST_PACK_B32>(dst, dstDReg,
+                                                                                    mask);
+        } else {
+            AscendC::Reg::StoreAlign(reinterpret_cast<__ubuf__ float *>(dst), actReg, mask);
+        }
+    }
+}
+
+// Per-head decay gate -exp(A_log) as a dav_c310 VF (issue #47 T4), cast-in fused for the
+// 16-bit dtypes; dst is always the fp32 A_log_buf slot, src A_log_buf or conv_A_log staging.
+template <typename Dtype>
+__simd_vf__ inline void DecayGateVF(__ubuf__ float *dstAddr, __ubuf__ Dtype *srcAddr,
+                                    uint32_t count, uint16_t repeatTimes)
+{
+    constexpr bool kNarrow = !std::is_same<Dtype, float>::value;
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<Dtype> srcDReg;
+    AscendC::Reg::RegTensor<float> actReg;
+    AscendC::Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fOneRepeatSize;
+        __ubuf__ float *dst = dstAddr + i * fOneRepeatSize;
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        if constexpr (kNarrow) {
+            AscendC::Reg::LoadAlign<Dtype, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(srcDReg, src);
+            AscendC::Reg::Cast<float, Dtype, BETA_VF_WIDEN_TO_F32>(actReg, srcDReg, mask);
+        } else {
+            AscendC::Reg::LoadAlign(actReg, reinterpret_cast<__ubuf__ float *>(src));
+        }
+        // e^x then -(e^x), both in-register (same op order as the membase chain).
+        AscendC::Reg::Exp(actReg, actReg, mask);
+        AscendC::Reg::Muls(actReg, actReg, -1.0f, mask);
+        AscendC::Reg::StoreAlign(dst, actReg, mask);
+    }
+}
+
+// dtype->fp32 widening alone (dt_bias staging) as one Reg-base Vector Function
+// (dav_c310 only): DIST_UNPACK_B16 load + in-register Cast, fp32 store. Only
+// the 16-bit dtypes take this path (the fp32/native-fp32 input copies straight
+// into the fp32 slot). Pointer advancement per repeat: 64 narrow elements in,
+// 64 floats out.
+template <typename Dtype>
+__simd_vf__ inline void CastWidenVF(__ubuf__ float *dstAddr, __ubuf__ Dtype *srcAddr,
+                                    uint32_t count, uint16_t repeatTimes)
+{
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<Dtype> srcDReg;
+    AscendC::Reg::RegTensor<float> dstReg;
+    AscendC::Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fOneRepeatSize;
+        __ubuf__ float *dst = dstAddr + i * fOneRepeatSize;
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign<Dtype, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(srcDReg, src);
+        AscendC::Reg::Cast<float, Dtype, BETA_VF_WIDEN_TO_F32>(dstReg, srcDReg, mask);
+        AscendC::Reg::StoreAlign(dst, dstReg, mask);
+    }
+}
+
+// Per-row decay chain g = -e^A_log * softplus(a + dt_bias) as a dav_c310 VF (issue
+// #47 T4): the fp32 result always stores to a_buf for the fp32-gate copy-out.
+template <typename Dtype>
+__simd_vf__ inline void DecayRowF32VF(__ubuf__ float *dstAddr, __ubuf__ Dtype *srcAddr,
+                                      __ubuf__ float *dtBiasAddr, __ubuf__ float *negExpALogAddr,
+                                      uint32_t count, uint16_t repeatTimes)
+{
+    constexpr bool kNarrow = !std::is_same<Dtype, float>::value;
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<Dtype> srcDReg;
+    AscendC::Reg::RegTensor<float> actReg;
+    AscendC::Reg::RegTensor<float> biasReg;
+    AscendC::Reg::RegTensor<float> gateReg;
+    AscendC::Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fOneRepeatSize;
+        __ubuf__ float *bias = dtBiasAddr + i * fOneRepeatSize;
+        __ubuf__ float *gate = negExpALogAddr + i * fOneRepeatSize;
+        __ubuf__ float *dst = dstAddr + i * fOneRepeatSize;
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        if constexpr (kNarrow) {
+            AscendC::Reg::LoadAlign<Dtype, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(srcDReg, src);
+            AscendC::Reg::Cast<float, Dtype, BETA_VF_WIDEN_TO_F32>(actReg, srcDReg, mask);
+        } else {
+            AscendC::Reg::LoadAlign(actReg, reinterpret_cast<__ubuf__ float *>(src));
+        }
+        AscendC::Reg::LoadAlign(biasReg, bias);
+        AscendC::Reg::LoadAlign(gateReg, gate);
+        // x = a + dt_bias
+        AscendC::Reg::Add(actReg, actReg, biasReg, mask);
+        AscendC::Reg::Exp(actReg, actReg, mask);
+        AscendC::Reg::Adds(actReg, actReg, 1.0f, mask);
+        // softplus(x) = ln(1 + e^x)
+        AscendC::Reg::Ln(actReg, actReg, mask);
+        // g = -e^A_log * softplus(x)
+        AscendC::Reg::Mul(actReg, actReg, gateReg, mask);
+        AscendC::Reg::StoreAlign(dst, actReg, mask);
+    }
+}
+
+// Narrow-out twin of DecayRowF32VF (16-bit dtypes only, plain dtype copy-out): the whole
+// chain — entry widen, softplus, exit narrow — stays in-place on the conv_a staging slot.
+template <typename Dtype>
+__simd_vf__ inline void DecayRowNarrowVF(__ubuf__ Dtype *dstAddr, __ubuf__ Dtype *srcAddr,
+                                         __ubuf__ float *dtBiasAddr, __ubuf__ float *negExpALogAddr,
+                                         uint32_t count, uint16_t repeatTimes)
+{
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<Dtype> srcDReg;
+    AscendC::Reg::RegTensor<Dtype> dstDReg;
+    AscendC::Reg::RegTensor<float> actReg;
+    AscendC::Reg::RegTensor<float> biasReg;
+    AscendC::Reg::RegTensor<float> gateReg;
+    AscendC::Reg::MaskReg mask;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fOneRepeatSize;
+        __ubuf__ Dtype *dst = dstAddr + i * fOneRepeatSize;
+        __ubuf__ float *bias = dtBiasAddr + i * fOneRepeatSize;
+        __ubuf__ float *gate = negExpALogAddr + i * fOneRepeatSize;
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign<Dtype, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(srcDReg, src);
+        AscendC::Reg::Cast<float, Dtype, BETA_VF_WIDEN_TO_F32>(actReg, srcDReg, mask);
+        AscendC::Reg::LoadAlign(biasReg, bias);
+        AscendC::Reg::LoadAlign(gateReg, gate);
+        // x = a + dt_bias
+        AscendC::Reg::Add(actReg, actReg, biasReg, mask);
+        AscendC::Reg::Exp(actReg, actReg, mask);
+        AscendC::Reg::Adds(actReg, actReg, 1.0f, mask);
+        // softplus(x) = ln(1 + e^x)
+        AscendC::Reg::Ln(actReg, actReg, mask);
+        // g = -e^A_log * softplus(x)
+        AscendC::Reg::Mul(actReg, actReg, gateReg, mask);
+        AscendC::Reg::Cast<Dtype, float, BETA_VF_NARROW_TO_DT>(dstDReg, actReg, mask);
+        AscendC::Reg::StoreAlign<Dtype, AscendC::Reg::StoreDist::DIST_PACK_B32>(dst, dstDReg, mask);
+    }
+}
+#endif
+
 template <typename Dtype>
 class BetaDecay
 {
@@ -92,6 +280,7 @@ public:
 
     __aicore__ inline void Beta()
     {
+#if !(__NPU_ARCH__ == 3510)
         // ones covers the full repeat envelope (DIV_ROUND_UP(num_v_heads, 64) x 64
         // lanes).
         int lanesPerRepeat = VECTOR_MAX_BYTESIZE / sizeof(float);
@@ -108,6 +297,11 @@ public:
                                 (uint8_t)(onesCount / lanesPerRepeat), (uint16_t)1, (uint8_t)8);
         PipeBarrier<PIPE_V>();
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
+#else
+        // BetaSigmoidVF duplicates its ones numerator in-register: ones_buf init retired here.
+        const uint32_t vfCount = num_v_heads;
+        const uint16_t vfRepeat = static_cast<uint16_t>(calcRepeat);
+#endif
         for (int i = 0; i < bsz * seqlen; i++) {
             if (i % block_num != block_idx)
                 continue;
@@ -128,6 +322,17 @@ public:
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            }
+
+#if __NPU_ARCH__ == 3510
+            // asc_vf_call is in-order: MTE2_V above orders copy-in, V_MTE3 below orders copy-out.
+            if constexpr (std::is_same<Dtype, float>::value) {
+                asc_vf_call<BetaSigmoidVF<float>>(b_buf, b_buf, vfCount, vfRepeat);
+            } else {
+                asc_vf_call<BetaSigmoidVF<Dtype>>(conv_b, conv_b, vfCount, vfRepeat);
+            }
+#else
+            if constexpr (!std::is_same<Dtype, float>::value) {
                 Cast<float, Dtype, false>(UbView(b_buf, bufElems), UbView(conv_b, convElems),
                                           RoundMode::CAST_NONE, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 4});
@@ -154,6 +359,7 @@ public:
                               UbView(b_buf, bufElems), fullMask, castRepeat,
                               BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             PipeBarrier<PIPE_V>();
+#endif
 
             if constexpr (std::is_same<Dtype, float>::value) {
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -162,6 +368,15 @@ public:
                          DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
             } else {
+#if __NPU_ARCH__ == 3510
+                // The dtype<->fp32 cast pair and the sigmoid chain ran inside the
+                // VF; conv_b already holds the narrowed result lanes.
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopy(GmView(beta + bOffset), UbView(conv_b, convElems),
+                         DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE3>();
+#else
                 // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for
                 // the lossy f32->f16/bf16 conversions; the per-dtype pick exists
                 // because dav_c220 implements CAST_NONE only for f32->f16.
@@ -177,14 +392,20 @@ public:
                 DataCopy(GmView(beta + bOffset), UbView(conv_b, convElems),
                          DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
+#endif
             }
         }
     }
 
     __aicore__ inline void Decay()
     {
+#if !(__NPU_ARCH__ == 3510)
         uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
         const uint8_t castRepeat = static_cast<uint8_t>(calcRepeat);
+#else
+        const uint32_t vfCount = num_v_heads;
+        const uint16_t vfRepeat = static_cast<uint16_t>(calcRepeat);
+#endif
         const uint32_t gateBytes = num_v_heads * sizeof(float);
         // load A_log
         if (logFp32 || std::is_same<Dtype, float>::value) {
@@ -193,16 +414,30 @@ public:
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+            // dav_c310: the gate chain (Exp + Muls(-1)) runs as one Reg-base VF
+            // in-place on the fp32 slot (DecayGateVF above); the MTE2_V wait
+            // above orders its loads.
+            asc_vf_call<DecayGateVF<float>>(A_log_buf, A_log_buf, vfCount, vfRepeat);
+#endif
         } else {
             DataCopy(UbView(conv_A_log, convElems), GmView(A_log), DataCopyParams(num, 1, 0, 0));
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+            // dav_c310: the entry Cast and the gate chain run fused as one
+            // Reg-base VF (DecayGateVF above): unpacked load of conv_A_log,
+            // in-register widen, Exp + Muls(-1), fp32 store to A_log_buf.
+            asc_vf_call<DecayGateVF<Dtype>>(A_log_buf, conv_A_log, vfCount, vfRepeat);
+#else
             Cast<float, Dtype, false>(UbView(A_log_buf, bufElems), UbView(conv_A_log, convElems),
                                       RoundMode::CAST_NONE, fullMask, castRepeat,
                                       UnaryRepeatParams{1, 1, 8, 4});
             PipeBarrier<PIPE_V>();
+#endif
         }
+#if !(__NPU_ARCH__ == 3510)
         // e^x; Level-0 under the ambient full window.
         Exp<float, false>(UbView(A_log_buf, bufElems), UbView(A_log_buf, bufElems), fullMask,
                           castRepeat, UnaryRepeatParams(1, 1, 8, 8));
@@ -212,7 +447,7 @@ public:
         Muls<float, false>(UbView(A_log_buf, bufElems), UbView(A_log_buf, bufElems), (float)-1.0,
                            fullMask, castRepeat, UnaryRepeatParams(1, 1, 8, 8));
         PipeBarrier<PIPE_V>();
-
+#endif
         // load dt_bias
         if (biasFp32 || std::is_same<Dtype, float>::value) {
             CopyGmToUbufAligned(UbView(dt_bias_buf, bufElems),
@@ -224,10 +459,17 @@ public:
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+#if __NPU_ARCH__ == 3510
+            // dav_c310: the entry Cast runs as one Reg-base VF (CastWidenVF
+            // above): unpacked load of conv_dt_bias, in-register widen, fp32
+            // store to dt_bias_buf.
+            asc_vf_call<CastWidenVF<Dtype>>(dt_bias_buf, conv_dt_bias, vfCount, vfRepeat);
+#else
             Cast<float, Dtype, false>(UbView(dt_bias_buf, bufElems),
                                       UbView(conv_dt_bias, convElems), RoundMode::CAST_NONE,
                                       fullMask, castRepeat, UnaryRepeatParams{1, 1, 8, 4});
             PipeBarrier<PIPE_V>();
+#endif
         }
         // load a and calc decay
         for (int i = 0; i < bsz * seqlen; i++) {
@@ -248,6 +490,35 @@ public:
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            }
+
+#if __NPU_ARCH__ == 3510
+            // The gate-output branch picks the VF arm; asc_vf_call is in-order, so the
+            // V_MTE3 flag inside each arm still orders the VF stores before the copy-out.
+            if (gFp32 || std::is_same<Dtype, float>::value) {
+                if constexpr (std::is_same<Dtype, float>::value) {
+                    asc_vf_call<DecayRowF32VF<float>>(a_buf, a_buf, dt_bias_buf, A_log_buf, vfCount,
+                                                      vfRepeat);
+                } else {
+                    asc_vf_call<DecayRowF32VF<Dtype>>(a_buf, conv_a, dt_bias_buf, A_log_buf,
+                                                      vfCount, vfRepeat);
+                }
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                CopyUbufToGmAligned(GmView(reinterpret_cast<__gm__ float *>(g) + aOffset),
+                                    UbView(a_buf, bufElems), gateBytes);
+                PipeBarrier<PIPE_MTE3>();
+            } else {
+                asc_vf_call<DecayRowNarrowVF<Dtype>>(conv_a, conv_a, dt_bias_buf, A_log_buf,
+                                                     vfCount, vfRepeat);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopy(GmView(g + aOffset), UbView(conv_a, convElems),
+                         DataCopyParams(num, 1, 0, 0));
+                PipeBarrier<PIPE_MTE3>();
+            }
+#else
+            if constexpr (!std::is_same<Dtype, float>::value) {
                 Cast<float, Dtype, false>(UbView(a_buf, bufElems), UbView(conv_a, convElems),
                                           RoundMode::CAST_NONE, fullMask, castRepeat,
                                           UnaryRepeatParams{1, 1, 8, 4});
@@ -305,6 +576,7 @@ public:
                          DataCopyParams(num, 1, 0, 0));
                 PipeBarrier<PIPE_MTE3>();
             }
+#endif
         }
     }
 

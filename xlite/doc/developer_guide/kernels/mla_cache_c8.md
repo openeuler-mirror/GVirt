@@ -80,10 +80,10 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 
 要点:
 
-- 两套乒乓各 5888 B(未对齐),加 2×256 B 行对齐垫片共 12288 B(恰 12 KiB,与上文「每核共 12 KiB」一致),仅占 UB 6.3%,非常宽裕;
+- 两套乒乓各 5888 B(未对齐),加 2×256 B 行对齐垫片共 12288 B(恰 12 KiB,与上文「每核共 12 KiB」一致),仅占 UB 6.25%,非常宽裕;
 - 大头是整行 fp32 暂存 `xBuf`(每套 2048 B)与搬入/打包行 `inputs`/`packed`(每套 1024/768 B);latentDim 增大时线性部分约 18 B/维(`inputs`/`packed`/`xBuf`/`halfBuf` 两套共 2×(2+1+4+2) B);
 - 容量来源:kernel 内 `assert(off <= UB_SIZE)`(`csrc/kernels/mla_cache_c8.h` 的 `mla_cache_c8`);host 侧 `XliteOpMlaCacheC8`(`csrc/op.cpp` 的 `XliteOpMlaCacheC8`)校验 `latentDim%128==0`、`ropeDim*sizeof(Dtype)` 按 32B 对齐,并在 launch 前按容量包络常量（`MLA_CACHE_C8_MAX_LATENT_DIM` / `MLA_C8_MAX_ROPE_DIM`，`csrc/kernels/kernel_param.h`）对 `(latentDim, ropeDim)` 做越界 fail fast(issue #46);
-- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 的 `assert(off <= UB_SIZE)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_CACHE_C8_MAX_LATENT_DIM`（10624）/ `MLA_C8_MAX_ROPE_DIM`（256）：`csrc/kernels/mla_cache_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(10624, 256)` 的布局（195584B ≤ 196608B，随架构各验一次、C220 的 192KB UB 为约束侧），host 侧 `XliteOpMlaCacheC8`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=64` 下逐字节布局最宽可到 10752（恰顶满 196608B），包络改按 `ropeDim≤256` 的角落取 10624。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
+- **UB 容量契约改为编译期钉死的矩形包络（issue #46）**：kernel 的 `assert(off <= UB_SIZE)` 在 release（NDEBUG）构建下为空操作，超大 `(latentDim, ropeDim)` 的 UB 溢出原本只能落硬件报错兜底。现支持面钉死为 `csrc/kernels/kernel_param.h` 的 `MLA_CACHE_C8_MAX_LATENT_DIM`（C220 10624 / C310 13824，issue #47 按 248KB UB 重定）/ `MLA_C8_MAX_ROPE_DIM`（256）：`csrc/kernels/mla_cache_c8.h` 的 static_assert 在编译期按上表逐段复算包络角落 `(10624, 256)`（195584B ≤ 196608B，C220）/ `(13824, 256)`（252928B ≤ 253952B，C310；其行组对齐为 256B 而非 512B）的布局（随架构各验一次），host 侧 `XliteOpMlaCacheC8`（`csrc/op.cpp`）只对两常量做简单的逐维越界判断、与算子布局零耦合，报错含钉住的上限与 issue #46 指引。两维独立设界（矩形）而非联合字节预算是解耦的代价：`ropeDim=64` 下逐字节布局最宽可到 10752（恰顶满 196608B），包络改按 `ropeDim≤256` 的角落取 10624（C310 侧 13952 一档需 255488B 越界，取 13824）。契约用例见 `tests/kernels/test_mla_cache_c8.py` 的 UB 容量段。
 
 ## AscendC 迁移说明(路线 A:保结构换 API)
 
@@ -106,7 +106,7 @@ dtype 记法:仅 BF16 单路径(`csrc/kernels/mla_cache_c8_bfloat16_t.cpp`),`Dty
 
 计数语义:本内核全部 repeat 形参被 64/128 整除(host 强制 `latentDim%128==0`,groupSize=128 常量),repeat 包络恒等于精确元素数,不存在"块取整写回依赖包络刷新尾 lane"的场景;向量调用现为 Level-0 `isSetMask=false`(读入口钉住的全位掩码,1-lane 链读钉住的 lane-0 窗口),语义与原 count 形态逐 lane 一致;写回路径恒为字节精确(块计数 `DataCopy` 或 `DataCopyPad` 精确字节),迁移前后 GM 字节逐位一致。
 
-验证:`tests/kernels/test_mla_cache_c8.py` 全部 24 个 pytest 场景(14 处直达 `mla_cache_c8` 写路径 + 10 处经 `mla_prepare` 融合内核触达共享 `mla_cache_c8_quant`,`latent/rope dim` 变体同时覆盖两路;另含 4 个 host 侧容量契约拒绝用例,`test_write_ub_rejected`×2 + `test_prepare_ub_rejected`×2)迁移前基线与迁移后均 PASS(NPU 实测,基线/迁移后二进制分别构建;日志 `agent_log_scripts/ascendc_migration/mla_cache_c8/test_baseline.log` / `test_after.log`,两份日志逐行一致);d93a39cf arch35 公式对齐后 A5(dav_c310)与 910B 均全场景 PASS。
+验证:`tests/kernels/test_mla_cache_c8.py` 全部 25 个 pytest 场景(14 处直达 `mla_cache_c8` 写路径 + 10 处经 `mla_prepare` 融合内核触达共享 `mla_cache_c8_quant`,`latent/rope dim` 变体同时覆盖两路;另含 5 个 host 侧拒绝用例:1 个 packed 宽度拒绝 `test_write_rejects_unpacked_width` + 4 个 UB 容量契约拒绝用例 `test_write_ub_rejected`×2 + `test_prepare_ub_rejected`×2)迁移前基线与迁移后均 PASS(NPU 实测,基线/迁移后二进制分别构建,当时用例集尚不含后加的 UB 容量契约与 packed 宽度拒绝段,两份日志逐行一致);d93a39cf arch35 公式对齐后 A5(dav_c310)与 910B 均全场景 PASS。
 
 ### 预存在特性(迁移前后行为一致,未顺手修,备案)
 
