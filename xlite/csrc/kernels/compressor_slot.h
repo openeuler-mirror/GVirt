@@ -17,9 +17,8 @@
 // program owns whole cache lines and never shares one with another program.
 // Scattered per-row scalar GM stores from concurrent programs LOSE updates
 // when the rows of two requests share a line; the lost slots then reach the
-// compressor op as garbage addresses. Each program walks the request list to
-// locate the request covering its line start (O(batch) scalar reads, batch
-// <= 1024) and scalar-writes only inside its own line; the tail line's
+// compressor op as garbage addresses. Each program locates the request covering
+// its line start with one monotonic cursor carried across lines; the tail line's
 // beyond-total slack stays unwritten (buffers carry headroom).
 __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, uint32_t btStride,
                                             __gm__ const int32_t *cachedLens,
@@ -42,43 +41,52 @@ __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, 
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(cachedLensGm[i]);
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(qLensGm[i]);
     }
-    uint32_t total = 0;
-    for (uint32_t b = 0; b < batch; b++) {
-        const uint32_t cl = static_cast<uint32_t>(cachedLens[b]);
-        total += ((cl + static_cast<uint32_t>(qLens[b])) / ratio) - (cl / ratio);
+    // Locating cursor: (locB, locRowStart, locCl, locNB) describes the request
+    // covering the next line start; locB == batch means lineStart >= total.
+    uint32_t locB = 0;
+    uint32_t locRowStart = 0;
+    uint32_t locCl = 0;
+    uint32_t locNB = 0;
+    if (batch > 0) {
+        locCl = static_cast<uint32_t>(cachedLens[0]);
+        locNB = ((locCl + static_cast<uint32_t>(qLens[0])) / ratio) - (locCl / ratio);
     }
-    const uint32_t nLines = (total + LINE - 1) / LINE;
-    for (uint32_t L = block_idx; L < nLines; L += uint32_t(block_num)) {
+    for (uint32_t L = block_idx;; L += uint32_t(block_num)) {
         const uint32_t lineStart = L * LINE;
-        // Locate the request whose row range covers lineStart.
-        uint32_t rowStart = 0;
-        uint32_t b = 0;
-        uint32_t cl = 0;
-        uint32_t nB = 0;
-        while (b < batch) {
-            cl = static_cast<uint32_t>(cachedLens[b]);
-            nB = ((cl + static_cast<uint32_t>(qLens[b])) / ratio) - (cl / ratio);
-            if (rowStart + nB > lineStart) {
-                break;
+        while (locB < batch && locRowStart + locNB <= lineStart) {
+            locRowStart += locNB;
+            locB++;
+            if (locB < batch) {
+                locCl = static_cast<uint32_t>(cachedLens[locB]);
+                locNB = ((locCl + static_cast<uint32_t>(qLens[locB])) / ratio) - (locCl / ratio);
             }
-            rowStart += nB;
-            b++;
         }
-        if (b >= batch) {
-            break;  // unreachable for L < nLines
+        if (locB >= batch) {
+            break;  // lineStart >= total: no further line exists
         }
+        // Per-line slot walk on local copies: advancing b inside the walk must
+        // not disturb the locating cursor (the next grid-strided line resumes from it).
+        uint32_t b = locB;
+        uint32_t cl = locCl;
+        uint32_t nB = locNB;
         uint32_t clQ = cl / ratio;
-        uint32_t j = lineStart - rowStart;
+        uint32_t j = lineStart - locRowStart;
+        // Cached block-table read: the (request, block index) pair only changes at a
+        // storage-block or request boundary; kvBlockTable is never written mid-kernel.
+        uint32_t cachedB = UINT32_MAX;
+        uint32_t cachedBi = 0;
+        int32_t blockId = 0;
         for (uint32_t k = 0; k < LINE; k++) {
             const uint32_t pos = lineStart + k;
-            if (pos >= total) {
-                break;  // tail slack: leave unwritten (buffers carry headroom)
-            }
             const uint32_t cpos = clQ + j;
             const uint32_t bIdx = cpos / storageBs;
-            DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(
-                kvBlockTableGm[static_cast<uint64_t>(b) * btStride + bIdx]);
-            const int32_t blockId = kvBlockTable[static_cast<uint64_t>(b) * btStride + bIdx];
+            if (b != cachedB || bIdx != cachedBi) {
+                DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE>(
+                    kvBlockTableGm[static_cast<uint64_t>(b) * btStride + bIdx]);
+                blockId = kvBlockTable[static_cast<uint64_t>(b) * btStride + bIdx];
+                cachedB = b;
+                cachedBi = bIdx;
+            }
             slots[pos] = (blockId <= 0)
                              ? -1
                              : static_cast<int32_t>(blockId * storageBs + (cpos % storageBs));
@@ -86,7 +94,8 @@ __aicore__ inline void compressor_slot_impl(__gm__ const int32_t *kvBlockTable, 
             if (j == nB) {
                 // Advance to the next request that OWNS rows — zero-count
                 // requests own none and must be skipped, not entered (entering
-                // one would derive slots from the wrong request's block table).
+                // one would derive slots from the wrong request's block table);
+                // walking past the last request stops the walk (tail slack).
                 do {
                     b++;
                     if (b >= batch) {
