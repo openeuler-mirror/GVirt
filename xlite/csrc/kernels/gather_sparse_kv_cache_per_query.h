@@ -123,13 +123,14 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         int32_t chunkLen =
             MAX(0, MIN(CNT_ONE_LOOP, MIN(numCandidates, (int32_t)topK) - (int32_t)offsetInTopk));
         uint32_t request = groupRequestIdsGm[query];
-        GlobalTensor<int32_t> blkTbGm =
-            GmView(blockTablesGm + uint64_t(blockTableStride) * request);
+        // Raw GM scalar reads: the table is an input-only, stream-ordered
+        // tensor, so GetValue's per-read pipe handling is pure overhead here.
+        __gm__ int32_t *btRowGm = blockTablesGm + uint64_t(blockTableStride) * request;
         if (denseRow && chunkLen > 0) {
             // Identity template: a dense row's topk result is [0, pos] + dummies, so
             // slot i maps to token offsetInTopk + i; topkIndices is not read, and
             // blockSize % CNT_ONE_LOOP keeps the whole chunk in one physical block.
-            uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
+            uint32_t blk = static_cast<uint32_t>(btRowGm[offsetInTopk / blockSize]);
             uint32_t base = offsetInTopk % blockSize;
             for (int i = 0; i < chunkLen; i++) {
                 physBlock[i] = blk;
@@ -149,10 +150,9 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
             for (int i = 0; i < chunkLen; i++) {
                 // Raw UB deref (GetValue's __inout_pipe__(S) drops out): the
                 // MTE2_S pair above orders topkIndicesUb[curr]; the block table
-                // stays on GetValue (GM-side reads keep the pipe handling).
+                // stays on raw GM reads (DCache absorbs the duplicate rows).
                 uint32_t tokPos = *(topkIndicesUb[curr] + (uint32_t)i);
-                physBlock[i] =
-                    blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
+                physBlock[i] = static_cast<uint32_t>(btRowGm[tokPos / blockSize]);
                 physInBlockOffset[i] = tokPos % blockSize;
             }
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // release `topkIndicesUb[curr]`

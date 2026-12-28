@@ -537,23 +537,23 @@ private:
     __aicore__ inline void ResolveSourceTokens(uint32_t curBatch, uint32_t offsetInTopk,
                                                uint64_t outputOffset, int32_t cnt, bool denseRow)
     {
-        GlobalTensor<int32_t> blkTbGm =
-            GmView(blockTablesGm + (uint64_t)(blockTableStride * curBatch));
+        // Raw GM scalar reads: the table is an input-only, stream-ordered
+        // tensor, so GetValue's per-read pipe handling is pure overhead here.
+        __gm__ int32_t *btRowGm = blockTablesGm + (uint64_t)blockTableStride * curBatch;
         if (denseRow) {
             // Identity template: a dense row's topk result is [0, pos] + dummies,
             // so slot i maps to token offsetInTopk + i (topkIndices not read); the
             // host checks blockSize % tokensPerTask (whole chunk in one block).
             for (int i = 0; i < cnt; i++) {
-                physBlock[i] = blkTbGm.GetValue(offsetInTopk / blockSize);
+                physBlock[i] = static_cast<uint32_t>(btRowGm[offsetInTopk / blockSize]);
                 physInBlockOffset[i] = offsetInTopk % blockSize + i;
             }
         } else {
-            // GM direct scalar reads of the topk indices, same access pattern as
-            // blkTbGm below (DCache absorbs the reuse); no UB staging.
+            // GM direct scalar reads of the topk indices and the block table
+            // (DCache absorbs the reuse); no UB staging.
             for (int i = 0; i < cnt; i++) {
                 uint32_t tokPos = topkIndicesGm[outputOffset + i];
-                physBlock[i] =
-                    blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
+                physBlock[i] = static_cast<uint32_t>(btRowGm[tokPos / blockSize]);
                 physInBlockOffset[i] = tokPos % blockSize;
             }
         }
