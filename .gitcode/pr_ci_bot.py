@@ -55,6 +55,7 @@ from ci_comments import (
     ack_commands,
     all_suite_requested,
     build_comment,
+    build_fetch_error_comment,
     build_timeout_comment,
     ci_requested,
     commit_link,
@@ -146,6 +147,49 @@ def scrub_env() -> int:
     for key in secrets:
         os.environ.pop(key, None)
     return len(secrets)
+
+
+def refresh_master(args: argparse.Namespace, master: dict) -> None:
+    """Re-resolve the trusted master before each PR: a sweep can outlast a
+    master update, and every per-PR judgment — the harness digest and
+    anchor, the owners, the stale-base nudge — reads this snapshot. A
+    failed re-fetch keeps the current snapshot; the next scan re-tries.
+    --local-test re-reads the working tree every time, since uncommitted
+    harness edits change it without moving HEAD."""
+    if args.local_test:
+        new_sha = git(Path(args.xlite_dir), ["rev-parse", "HEAD"])
+        wt = Path(args.xlite_dir)
+    else:
+        new_sha = _fetch_master_sha(args)
+        if new_sha is None or new_sha == master["sha"]:
+            return
+        wt = ensure_master_worktree(
+            Path(args.refs_repo), Path(args.worktree_root), new_sha
+        )
+    advanced = new_sha != master["sha"]
+    digest_exclude, digest_include = load_digest_config(wt)
+    master.update(
+        sha=new_sha,
+        wt=wt,
+        digest=gitcode_digest(wt, digest_exclude, digest_include),
+        harness_anchor=newest_harness_commit(wt, new_sha, digest_include),
+        digest_exclude=digest_exclude,
+        digest_include=digest_include,
+        owners=gitcode_owners(wt),
+        script=wt / HARNESS_RELATIVE_PATH,
+    )
+    if advanced:
+        log(f"master advanced to {commit_link(new_sha)} mid-sweep")
+
+
+def _fetch_master_sha(args: argparse.Namespace) -> str | None:
+    try:
+        return fetch_ref(
+            Path(args.refs_repo), args.master_url, args.master_ref, "refs/prbot/master"
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        log(f"master refresh failed ({e}); keeping {args.master_ref}")
+        return None
 
 
 def process_pr(
@@ -281,23 +325,31 @@ def _process_pr(
         )
         return
 
-    head_repo = pr["head"]["repo"] or {}
-    repo_path = head_repo.get("full_name")  # "owner/repo" on GitCode (no owner.login)
-    if not repo_path:
-        log(f"PR #{pr_number}: head repository unavailable, skipping")
-        return
-
     refs_repo = Path(args.refs_repo)
+    # The head comes from the upstream's own merge-request ref, never the
+    # contributor's fork: an anonymous fetch of a private fork's URL blocks
+    # on a credential prompt, while refs/merge-requests/<n>/head is served
+    # by the same repository the bot already fetches master from.
+    head_ref = f"refs/merge-requests/{pr_number}/head"
+    head_local = f"refs/prbot/pr-{pr_number}"
     try:
-        sha = fetch_ref(
-            refs_repo,
-            f"https://gitcode.com/{repo_path}.git",
-            pr["head"]["ref"],
-            f"refs/prbot/pr-{pr_number}",
-            shallow=True,
-        )
+        sha = fetch_ref(refs_repo, args.master_url, head_ref, head_local, shallow=True)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         log(f"PR #{pr_number}: failed to fetch head: {e}")
+        body = build_fetch_error_comment(
+            head_sha, request, suite, str(e), pytest_request
+        )
+        if args.dry_run:
+            log(f"PR #{pr_number}: dry run, fetch-error comment would be:\n{body}")
+        else:
+            post_comment(
+                client,
+                pr_number,
+                find_bot_comments(comments),
+                body,
+                args.comment_mode,
+                head_sha,
+            )
         return
 
     wt = prepare_worktree(
@@ -324,10 +376,10 @@ def _process_pr(
                 else pr_digest == master["digest"]
                 or bool(
                     ref_contains(
-                        Path(args.refs_repo),
-                        f"https://gitcode.com/{repo_path}.git",
-                        pr["head"]["ref"],
-                        f"refs/prbot/pr-{pr_number}",
+                        refs_repo,
+                        args.master_url,
+                        head_ref,
+                        head_local,
                         master["harness_anchor"],
                     )
                 )
@@ -391,11 +443,7 @@ def _process_pr(
                 "Ask a `.gitcode` owner to comment `/ci` to re-check with this PR's harness."
             )
         if any(check.status == "failed" for check in checks) and base_is_stale(
-            Path(args.refs_repo),
-            f"https://gitcode.com/{repo_path}.git",
-            pr["head"]["ref"],
-            f"refs/prbot/pr-{pr_number}",
-            master["sha"],
+            refs_repo, args.master_url, head_ref, head_local, master["sha"]
         ):
             notes.append(
                 f"This PR branched from a master older than the current tip ({master['sha'][:8]}) — "
@@ -543,6 +591,9 @@ def main() -> int:
     if not args.token:
         parser.error("--token or GITCODE_TOKEN is required")
     log(f"Scrubbed {scrub_env()} secret-shaped environment variable(s)")
+    # No fetch may ever block on an interactive credential prompt — a URL
+    # that wants authentication would ask for it on the controlling tty.
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
     if args.worktree_root is None:
         if args.local_test:
             # Local scratch next to the checkout; the neutral-root default
@@ -631,6 +682,7 @@ def main() -> int:
                 )
                 continue
             try:
+                refresh_master(args, master)
                 process_pr(client, pr, args, master)
             except Exception as e:  # noqa: BLE001 — one bad PR must not stop the rest
                 log(f"PR #{number}: unexpected error: {e}\n{traceback.format_exc()}")
@@ -642,6 +694,7 @@ def main() -> int:
     for pr in prs:
         started = time.monotonic()
         try:
+            refresh_master(args, master)
             process_pr(client, pr, args, master)
         except Exception as e:  # noqa: BLE001 — keep the loop alive for the remaining PRs
             log(

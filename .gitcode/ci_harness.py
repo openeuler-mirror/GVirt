@@ -3,9 +3,11 @@ content digest, and the bounded-run machinery.
 
 The bot never writes into a developer checkout: every fetch and worktree
 lives in a dedicated bare repository (ci-refs.git) under the worktree
-root. PR-head fetches from contributor forks are shallow (--depth 1 —
-nothing in the pipeline walks history) and their grafts stay confined to
-that throwaway repo; the trusted master ref is a full fetch.
+root. PR heads come from the upstream's refs/merge-requests/<n>/head —
+never the contributor's fork, whose URL can demand credentials an
+anonymous fetch cannot give — and are shallow (--depth 1 — nothing in the
+pipeline walks history) with their grafts confined to that throwaway
+repo; the trusted master ref is a full fetch.
 
 The harness identity is content-based: a SHA-256 over the harness file
 set's (path, content) pairs — every text file under `.gitcode`
