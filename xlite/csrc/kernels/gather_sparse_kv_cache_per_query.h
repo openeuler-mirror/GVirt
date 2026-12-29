@@ -49,7 +49,6 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
     uint32_t perKBytes = kvLoraRank * sizeof(Dtype);
     uint32_t kHeadBytes = perKBytes * CNT_ONE_LOOP;
     uint32_t kHeadBytesPad = ROUND_UP(kHeadBytes, BLOCK_SIZE);
-    uint32_t topkBytesPad = ROUND_UP(CNT_ONE_LOOP * sizeof(uint32_t), BLOCK_SIZE);
     uint32_t perPeBytes = ropeHeadDim * sizeof(Dtype);
     uint32_t peHeadBytes = perPeBytes * CNT_ONE_LOOP;
     uint32_t peHeadBytesPad = ROUND_UP(peHeadBytes, BLOCK_SIZE);
@@ -64,20 +63,16 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
     // (UbView) so the tensor positions stay compile-time.
     uint64_t off = 0;
     __ubuf__ Dtype *kBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
-    __ubuf__ uint32_t *topkIndicesUb[GATHER_SPARSE_KV_CACHE_BUF_NUM];
     __ubuf__ Dtype *peBufs[GATHER_SPARSE_KV_CACHE_BUF_NUM];
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
         kBufs[b] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += kHeadBytesPad;
         peBufs[b] = reinterpret_cast<__ubuf__ Dtype *>(off);
         off += peHeadBytesPad;
-        topkIndicesUb[b] = reinterpret_cast<__ubuf__ uint32_t *>(off);
-        off += topkBytesPad;
     }
     // Element envelopes for the UbView bindings (debug-side tensor checks).
     uint32_t kBufElems = kHeadBytesPad / sizeof(Dtype);
     uint32_t peBufElems = peHeadBytesPad / sizeof(Dtype);
-    uint32_t topkIndicesElems = topkBytesPad / sizeof(uint32_t);
     assert(off + BLOCK_SIZE <= UB_SIZE && perKBytes % BLOCK_SIZE == 0 && topK > 0 &&
            blockSize % CNT_ONE_LOOP == 0 && kvLoraRank >= ropeHeadDim &&
            perPeBytes % BLOCK_SIZE == 0);
@@ -92,7 +87,6 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
     int32_t cachedLen = 0;
     uint32_t lastQuery = groupLen;
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
-        SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topkIndicesUb[b]
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // kBufs[b]/peBufs[b]
     }
     // Assign query/KV chunks directly to vector cores, including padding chunks.
@@ -123,39 +117,27 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
         int32_t chunkLen =
             MAX(0, MIN(CNT_ONE_LOOP, MIN(numCandidates, (int32_t)topK) - (int32_t)offsetInTopk));
         uint32_t request = groupRequestIdsGm[query];
-        GlobalTensor<int32_t> blkTbGm =
-            GmView(blockTablesGm + uint64_t(blockTableStride) * request);
+        // Raw GM scalar reads: the table is an input-only, stream-ordered
+        // tensor, so GetValue's per-read pipe handling is pure overhead here.
+        __gm__ int32_t *btRowGm = blockTablesGm + uint64_t(blockTableStride) * request;
         if (denseRow && chunkLen > 0) {
             // Identity template: a dense row's topk result is [0, pos] + dummies, so
             // slot i maps to token offsetInTopk + i; topkIndices is not read, and
             // blockSize % CNT_ONE_LOOP keeps the whole chunk in one physical block.
-            uint32_t blk = blkTbGm.GetValue(offsetInTopk / blockSize);
+            uint32_t blk = static_cast<uint32_t>(btRowGm[offsetInTopk / blockSize]);
             uint32_t base = offsetInTopk % blockSize;
             for (int i = 0; i < chunkLen; i++) {
                 physBlock[i] = blk;
                 physInBlockOffset[i] = base + i;
             }
         } else if (chunkLen > 0) {
-            WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // acquire `topkIndicesUb[curr]`
-            // The GM source is only 4B-aligned in general (an int32 element offset),
-            // so keep the byte-granular DataCopyPad: the shared helper would pick the
-            // 32B-block DataCopy by size alone; the b32 primitive takes 4B alignment.
-            DataCopyPad(UbView(topkIndicesUb[curr], topkIndicesElems),
-                        GmView(topkIndicesGm + (topK * query + offsetInTopk)),
-                        DataCopyExtParams(1, chunkLen * sizeof(int32_t), 0, 0, 0),
-                        DataCopyPadExtParams<uint32_t>());
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0 + curr);
+            // Raw GM reads for both sources, the task kernel's idiom: the
+            // per-task staging handshake costs more than it saves.
             for (int i = 0; i < chunkLen; i++) {
-                // Raw UB deref (GetValue's __inout_pipe__(S) drops out): the
-                // MTE2_S pair above orders topkIndicesUb[curr]; the block table
-                // stays on GetValue (GM-side reads keep the pipe handling).
-                uint32_t tokPos = *(topkIndicesUb[curr] + (uint32_t)i);
-                physBlock[i] =
-                    blkTbGm.GetValue(tokPos / blockSize);  // DCache reduces duplicate reads
+                uint32_t tokPos = topkIndicesGm[topK * query + offsetInTopk + i];
+                physBlock[i] = static_cast<uint32_t>(btRowGm[tokPos / blockSize]);
                 physInBlockOffset[i] = tokPos % blockSize;
             }
-            SetFlag<HardEvent::S_MTE2>(EVENT_ID0 + curr);  // release `topkIndicesUb[curr]`
         }
 
         // Burst copy-in: consecutive ascending/descending indices in the same block
@@ -231,7 +213,6 @@ __aicore__ __inline__ void gather_sparse_kv_cache_per_query(
     }
 
     for (uint32_t b = 0; b < GATHER_SPARSE_KV_CACHE_BUF_NUM; b++) {
-        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0 + b);     // topkIndicesUb[b]
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + b);  // chunk buffers
     }
 }
