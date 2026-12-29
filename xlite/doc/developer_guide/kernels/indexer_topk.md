@@ -23,7 +23,7 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 `ForwardAttnIndexerKpool` 在投影 query 之前检查本步所有请求的最大实际 KV 长度。若每个请求的 cached+query 总长都不超过 `indexTopK`，则跳过 Q_B 投影以及 head weight 的投影和缩放；WK、key norm、gate 与 pooled KV/tail 写入仍处理全部输入行，保留后续步骤所需的历史。该优化自动生效，不改变 query dtype。
 
-`XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode、已捕获的 ACL Graph 和小规模步骤继续走复制路径。
+`XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode 和小规模步骤继续走复制路径。
 
 每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。AllGather 交换的是每填充行 512 个 INT32 池索引，而不是展开后的 2176 列；[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
 

@@ -1186,6 +1186,13 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
 
     _indexerQueryRowBounds.clear();
     _indexerKpoolShardPlan = IndexerKpoolShardPlan{};
+    // Replicated-path fallback: every query row is projected/scored locally.
+    // Sharding below replaces this with the rank's balanced slice when enabled.
+    _indexerKpoolShardPlan.rank = _tpSize > 0 ? _rankId % _tpSize : 0;
+    _indexerKpoolShardPlan.queryBegin = 0;
+    _indexerKpoolShardPlan.queryEnd = batchedTokens;
+    _indexerKpoolShardPlan.queryRows = batchedTokens;
+    _indexerKpoolShardPlan.capacity = batchedTokens;
     const bool hasIndexerTail = indexKpoolCompress && indexKpool > 1;
     const bool pureTpIndexer = defDpSize == 1 && !enableDsaCp && _tpSize > 1 && _tpSize <= 8 &&
                                indexKpool == 4 && indexTopK == 2048;
@@ -1201,15 +1208,7 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
                 PutTensor(send);
             }
         } else if (!_linearDecodeStep && _maxTotalLens > indexTopK) {
-            aclmdlRICaptureStatus status;
-            aclmdlRI capture = nullptr;
-            // A captured prefill would freeze the host cost split while KV lengths
-            // change on replay. Leave captured graphs on the replicated route.
-            if (aclmdlRICaptureGetInfo(stream, &status, &capture) == ACL_SUCCESS &&
-                status == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
-                _indexerQueryRowBounds =
-                    PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
-            }
+            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
         }
     }
     if (_indexerQueryRowBounds.size() == _tpSize + 1 &&

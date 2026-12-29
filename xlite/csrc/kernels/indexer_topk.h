@@ -356,8 +356,7 @@ public:
                            queryLen > 1;
         if (batchScores) {
             SetFlag<HardEvent::FIX_M>(EVENT_ID4);
-            if constexpr (ScoreGroup == 4)
-                SetFlag<HardEvent::FIX_M>(EVENT_ID5);
+            SetFlag<HardEvent::FIX_M>(EVENT_ID5);
         }
         int kPingpong = 0;
         int curr = 0;
@@ -491,8 +490,8 @@ public:
                 WaitFlag<HardEvent::MTE1_M>(EVENT_ID2 + curr);
 
                 // mmad scores (1, chunkRows)
-                int bank = ScoreGroup == 4 ? (q / 4) % 2 : 0;
-                int slot = ScoreGroup == 4 ? bank * 4 + q % 4 : q % 8;
+                int bank = (q / ScoreGroup) % 2;
+                int slot = bank * ScoreGroup + q % ScoreGroup;
                 if (batchScores) {
                     if (q % ScoreGroup == 0)
                         WaitFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
@@ -536,8 +535,7 @@ public:
         }
         if (batchScores) {
             WaitFlag<HardEvent::FIX_M>(EVENT_ID4);
-            if constexpr (ScoreGroup == 4)
-                WaitFlag<HardEvent::FIX_M>(EVENT_ID5);
+            WaitFlag<HardEvent::FIX_M>(EVENT_ID5);
         }
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID3);
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID2);
