@@ -175,7 +175,11 @@ file(GLOB KERNEL_FILES_BF16
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rms_norm_sigmoid_gate_bfloat16_t.cpp
 )
 
+# rdma_ccl.cpp lives in the f16 image, not common: its WQE/engine code pushes
+# the common AIV merged image past the linker's range-extension-thunk bound on
+# some CANN releases (clean builds fail with "InputSection too large").
 file(GLOB KERNEL_FILES_F16
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/rdma_ccl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/beta_decay_native_float16_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/recurrent_gated_delta_rule_prefill_paged_float16_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/recurrent_gated_delta_rule_kda_prefill_paged_float16_t.cpp
@@ -353,6 +357,7 @@ add_library(xlite SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/core_assigner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/ccl.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/rdma_transport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/auto_tuner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/trace/csv_sink.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/trace/matmul_tracer.cpp
@@ -566,3 +571,13 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion)
 install(FILES ${CMAKE_BINARY_DIR}/xliteConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_PATH}/xlite/lib/cmake/xlite)
+
+
+# Host-only unit tests for pure RDMA transport parsers (no NPU needed).
+# Build & run: cmake --build build --target run_rdma_env_parse_test
+add_executable(rdma_env_parse_test tests/hosts/test_rdma_env_parse.cpp)
+target_include_directories(rdma_env_parse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+add_custom_target(run_rdma_env_parse_test
+    COMMAND $<TARGET_FILE:rdma_env_parse_test>
+    DEPENDS rdma_env_parse_test
+    COMMENT "Running rdma_env_parse_test (host-only, NPU-free)")

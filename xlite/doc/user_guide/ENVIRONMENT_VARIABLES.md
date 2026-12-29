@@ -21,6 +21,18 @@
 | `XLITE_DISABLE_MOE_QUANT_HOIST` | 布尔 | `false` | 是否禁用 w8a8 MoE dispatch 的量化前置（quant-hoist）。默认关闭（即启用 hoist）：在 `XliteOpPermutation` 之前完成 per-token `QuantDyn`，使 permutation kernel 收集 INT8 行而非收集 BF16 行。收益：`expertsSorted` 缓冲 BF16→INT8 约减半；DP>1 时 AllGather 载荷也约减半（载 INT8+scale 而非 BF16）；量化 M 行而非 M×nActExperts 行。仅当没有开启XLITE_MOE_ALLTOALL、没有开启XLITE_ENABLE_GRAPH_COMM时生效。设为 `true`/`1`/`yes`/`on`（不区分大小写）时强制走 legacy BF16 路径。 |
 | `XLITE_ENABLE_MOE_SWIGLU_FUSION` | 布尔 | `false` | 启用 W8A8 MoE 路由专家的 SwiGLU 后处理融合（单核完成逐行反量化、BF16 SwiGLU 与动态 INT8 量化）。默认关闭：融合门控仅按 dtype/维度判断，decode 小 m 场景无 shape 回避；26.12.22 daily 中 512/512 decode-only 场景较 rc7 回退 ~5-7% TPOT/吞吐（910B4 GLM-5.2-w8a8），910B4 同构建 A/B 关闭融合后 decode TPOT 回到 rc7 水位。待融合按 shape 回避后再评估恢复默认。该开关替代已移除的 `XLITE_DISABLE_MOE_SWIGLU_FUSION`。 |
 
+## RDMA 通信环境变量（跨机集合通信）
+
+RDMA（RoCE/HCCP）路径为跨机通信组提供设备侧直驱的 AllGather/ReduceScatter/AllReduce 算子。默认关闭（`XLITE_RDMA_CCL` 未设置时逐位保持原有 IPC/HCCL 行为）；开启后不满足形状契约的调用自动逐次回退 HCCL。布尔开关 `XLITE_RDMA_CCL` / `XLITE_RDMA_FORCE_INTRA` 在 runtime 初始化时解析一次（`ParseRuntimeEnv`，早于 comm 创建，走下文 `isEnvironmentVariableTrue` 宽解析）；`XLITE_RDMA_PORT_BASE` / `XLITE_RDMA_SCRATCH_MB` / `XLITE_RDMA_DEV_IPS` 仍在传输层挂载（comm 创建）时读取一次。
+
+| 环境变量 | 类型 | 默认值 | 说明 |
+| --------- | ------ | -------- | ------ |
+| `XLITE_RDMA_CCL` | 布尔 | `false` | RDMA 路径总开关。开启后：跨机通信组挂载 RoCE 传输并使用 RDMA 算子；机内组仍走 XCCL IPC 内核（除非 `XLITE_RDMA_FORCE_INTRA`）。注意：`HCCL_DETERMINISTIC` 开启时 XCCL 通信不创建，RDMA 亦不可用。 |
+| `XLITE_RDMA_PORT_BASE` | 整数 | `31000` | RDMA 会合与 QP 建链的端口基（与其它占用 31xxx 段的服务冲突时改配）。上界守卫：`PORT_BASE + 4096 ≤ 65535`，越界初始化失败。 |
+| `XLITE_RDMA_SCRATCH_MB` | 整数 | `96` | 每卡注册 scratch 大小（MB）。决定单分片容量上限 `chunkCap ≈ (scratch/5)/rankSize`：96MB 下 8-rank 组 chunkCap≈2.4MB、2-rank 组≈9.6MB。不满足容量的调用回退 HCCL。decode 高并发可提至 256。 |
+| `XLITE_RDMA_DEV_IPS` | 字符串 | 自动发现 | rank→RoCE IP 表（`0=ip,1=ip,...`，key 为 rank id 且升序）。未设置时每卡经 `hccn_tool` 自发现并通过会合交换建表。 |
+| `XLITE_RDMA_FORCE_INTRA` | 布尔 | `false` | 强制机内通信组也走 RDMA 算子（单机验证用；传输挂载条件之一）。未设置时机内组走 XCCL，不挂载传输（节省 96MB/卡 scratch）。 |
+
 ## 布尔值解析规则
 
 xlite 用 `isEnvironmentVariableTrue` / `isEnvironmentVariableFalse`（`base.h`，不区分大小写）解析布尔环境变量。
@@ -39,7 +51,7 @@ xlite 用 `isEnvironmentVariableTrue` / `isEnvironmentVariableFalse`（`base.h`�
 - `no`
 - `off`
 
-> 注意：规则按变量语义分两类。`XLITE_DISABLE_XCCL`、`XLITE_MOE_ALLTOALL`、`XLITE_ENABLE_GRAPH_COMM`、`XLITE_DISABLE_MOE_QUANT_HOIST` 等”启用型”变量用 `isEnvironmentVariableTrue`——未设置或任意非真值均视为 `false`，仅当值匹配 `true`/`1`/`yes`/`on` 时才置为 `true`。
+> 注意：规则按变量语义分两类。`XLITE_DISABLE_XCCL`、`XLITE_MOE_ALLTOALL`、`XLITE_ENABLE_GRAPH_COMM`、`XLITE_DISABLE_MOE_QUANT_HOIST`、`XLITE_RDMA_CCL`、`XLITE_RDMA_FORCE_INTRA` 等”启用型”变量用 `isEnvironmentVariableTrue`——未设置或任意非真值均视为 `false`，仅当值匹配 `true`/`1`/`yes`/`on` 时才置为 `true`。
 >
 > `XLITE_FORWARD_THREAD` 是相反方向的特例：它用 `isEnvironmentVariableFalse` 解析——未设置或任意非假值均视为 `true`，仅当值匹配 `false`/`0`/`no`/`off` 时才置为 `false`（即默认开启）。
 
