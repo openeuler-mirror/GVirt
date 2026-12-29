@@ -39,6 +39,34 @@ __simd_vf__ inline void SmxWidenVF(__ubuf__ Dtype *srcAddr, __ubuf__ float *calc
     }
 }
 
+// Widen (+scale) + row max in one pass (replaces ReduceMax + Brcb); under the -inf
+// padding the maskAll fold is exact. winSize == 0 callers only (SWA fills later).
+template <typename Dtype, bool kHasScale>
+__simd_vf__ inline void SmxWidenMaxVF(__ubuf__ Dtype *srcAddr, __ubuf__ float *calcAddr,
+                                      __ubuf__ float *maxOutAddr, float scale, uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<Dtype> srcReg;
+    Reg::RegTensor<float> calcReg;
+    Reg::RegTensor<float> maxAcc;
+    Reg::MaskReg maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    Reg::Duplicate(maxAcc, -3.4028235e+38f);
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        __ubuf__ Dtype *src = srcAddr + i * fRep;
+        __ubuf__ float *calc = calcAddr + i * fRep;
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, src);
+        Reg::Cast<float, Dtype, SMX_VF_WIDEN_TO_F32>(calcReg, srcReg, maskAll);
+        if constexpr (kHasScale) {
+            Reg::Muls(calcReg, calcReg, scale, maskAll);
+        }
+        Reg::StoreAlign<float>(calc, calcReg, maskAll);
+        Reg::Max(maxAcc, maxAcc, calcReg, maskAll);
+    }
+    Reg::Reduce<ReduceType::MAX, float>(maxAcc, maxAcc, maskAll);
+    Reg::Duplicate(maxAcc, maxAcc, maskAll);
+    Reg::StoreAlign<float>(maxOutAddr, maxAcc, maskAll);
+}
+
 // exp(x - basis) fused with the running exp-sum, landing broadcast-valid in
 // sumOutAddr; the -inf-padded tail lanes contribute exp(-inf - basis) = 0.0f exactly.
 template <typename Dtype>
