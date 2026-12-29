@@ -164,7 +164,6 @@ public:
     int Init(XSock *sock);
     void Fini(void);
 
-    static bool Enabled(void);
     [[nodiscard]] uint64_t Capacity(void) const
     {
         return _capBytes;

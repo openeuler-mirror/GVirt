@@ -22,8 +22,10 @@ public:
     // myNodeIp = this process's host IP (ETH) — gathered across the group so the
     // comm knows whether it spans nodes (dispatch: intra-node -> original xccl
     // self-kernels, cross-node -> RDMA transport, per-call fallback HCCL).
+    // rdmaCclEnabled/rdmaForceIntra carry the runtime's parsed XLITE_RDMA_CCL /
+    // XLITE_RDMA_FORCE_INTRA policy; together they gate the transport mount.
     int Init(const std::string &ip, uint32_t port, void *myXTensorPtr, char *myXTensorKey,
-             const std::string &myNodeIp);
+             const std::string &myNodeIp, bool rdmaCclEnabled, bool rdmaForceIntra);
     struct XcclParam *dParam = nullptr;  // device param pointer
     uint64_t generation = 1;
     // HCCP RoCE transport (env XLITE_RDMA_CCL=1); null when disabled.

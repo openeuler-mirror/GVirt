@@ -335,6 +335,12 @@ public:
     // Opt back in via XLITE_ENABLE_MOE_SWIGLU_FUSION until the fusion is
     // shape-gated for decode.
     bool disableMoeSwiGLUFusion = true;
+    // RDMA CCL policy (env XLITE_RDMA_CCL / XLITE_RDMA_FORCE_INTRA), resolved
+    // in ParseRuntimeEnv before comm creation: cross-node groups mount the
+    // RoCE transport; rdmaForceIntra extends mount + dispatch to intra-node
+    // groups (single-host validation).
+    bool rdmaCclEnabled = false;
+    bool rdmaForceIntra = false;
     double activeTokensRatioPerEp = 1.0f;
 
     // cross-layer buffer

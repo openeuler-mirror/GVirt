@@ -123,6 +123,11 @@ void XRuntime::Init(size_t sizeMB)
     }
 
     _rankSize = _tpSize * _dpSize;
+
+    // Env config resolves before any subsystem init: comm creation consumes the
+    // RDMA mount policy parsed here.
+    ParseRuntimeEnv();
+
     if (InitHcclComm()) {
         delete _pool;
         throw std::runtime_error("XRuntime: HCCL initialization failed");
@@ -172,8 +177,6 @@ void XRuntime::Init(size_t sizeMB)
         CHECK_ACL(aclrtCreateEvent(&_inEvents[i]));
         CHECK_ACL(aclrtCreateNotify(&_outNotifies[i], 0));
     }
-
-    ParseRuntimeEnv();
 
     uint64_t zeroSize = 1ull << 20;  // 1M bytes, enough for 128*512*2=131072 bytes (bf16) or
                                      // 128*512*4=262144 bytes (fp16)
@@ -247,6 +250,9 @@ void XRuntime::ParseRuntimeEnv(void)
     // Opt-in switch (default off); see the runtime.h field for rationale.
     disableMoeSwiGLUFusion =
         !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_MOE_SWIGLU_FUSION"));
+
+    rdmaCclEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_CCL"));
+    rdmaForceIntra = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_FORCE_INTRA"));
 }
 
 XRuntime::~XRuntime(void)
@@ -467,7 +473,7 @@ int XRuntime::InitXcclComm(void)
     // before. Cross-node groups can only be served by the RDMA transport —
     // create the comm for them only when it is enabled (XLITE_RDMA_CCL=1);
     // without RDMA the old intra-node-only gates keep HCCL on the direct path.
-    const bool rdmaEnabled = XcclRdmaTransport::Enabled();
+    const bool rdmaEnabled = rdmaCclEnabled;
     bool enableTpXccl = (_tpSize > 1) && (_tpSize <= _nDevPerNode || rdmaEnabled);
     // graph-comm captures DP ag/rs into ACL graphs; xccl self-kernels can't be captured, so
     // suppress DP xccl when graph-comm is on (TP ar stays eager-xccl). XLITE_DISABLE_XCCL still
@@ -487,7 +493,8 @@ int XRuntime::InitXcclComm(void)
         ip = _ips.at(ROUND_DOWN(_rankId, _tpSize) / _nDevPerNode);
         port = _port + XLITE_CCL_PORT_OFFSET + _rankId / _tpSize + portOffset;
         _tpXcclComm = new XcclComm(_rankId % _tpSize, _tpSize);
-        if (_tpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp())) {
+        if (_tpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp(), rdmaEnabled,
+                              rdmaForceIntra)) {
             delete _tpXcclComm;
             _tpXcclComm = nullptr;
             return -EFAULT;
@@ -499,7 +506,8 @@ int XRuntime::InitXcclComm(void)
         port =
             _port + XLITE_CCL_PORT_OFFSET + XLITE_DP_PORT_OFFSET + _rankId % _tpSize + portOffset;
         _dpXcclComm = new XcclComm(_rankId / _tpSize, _dpSize);
-        if (_dpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp())) {
+        if (_dpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp(), rdmaEnabled,
+                              rdmaForceIntra)) {
             delete _dpXcclComm;
             _dpXcclComm = nullptr;
             return -EFAULT;
@@ -2049,6 +2057,10 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
     }
     _rankSize = _tpSize * _dpSize;
 
+    // Env config before comm creation: InitDummyXcclComm consumes the RDMA
+    // mount policy parsed here.
+    ParseRuntimeEnv();
+
     (void)InitDummyXcclComm();
 
     int64_t val;
@@ -2075,8 +2087,6 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
         hw.ubSize = 253952;
     }
 
-    ParseRuntimeEnv();
-
     _inited = true;
 }
 
@@ -2097,7 +2107,7 @@ int XDummyRuntime::InitDummyXcclComm(void)
     // before. Cross-node groups can only be served by the RDMA transport —
     // create the comm for them only when it is enabled (XLITE_RDMA_CCL=1);
     // without RDMA the old intra-node-only gates keep HCCL on the direct path.
-    const bool rdmaEnabled = XcclRdmaTransport::Enabled();
+    const bool rdmaEnabled = rdmaCclEnabled;
     bool enableTpXccl = (_tpSize > 1) && (_tpSize <= _nDevPerNode || rdmaEnabled);
     // graph-comm captures DP ag/rs into ACL graphs; xccl self-kernels can't be captured, so
     // suppress DP xccl when graph-comm is on (TP ar stays eager-xccl). XLITE_DISABLE_XCCL still

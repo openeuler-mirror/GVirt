@@ -37,7 +37,7 @@ XcclComm::~XcclComm(void)
 }
 
 int XcclComm::Init(const std::string &ip, uint32_t port, void *myXTensorPtr, char *myXTensorKey,
-                   const std::string &myNodeIp)
+                   const std::string &myNodeIp, bool rdmaCclEnabled, bool rdmaForceIntra)
 {
     int32_t pids[XLITE_CCL_MAX_RANK_SIZE];
 
@@ -159,11 +159,7 @@ int XcclComm::Init(const std::string &ip, uint32_t port, void *myXTensorPtr, cha
     // intra-node group without the override always policy-skips at dispatch
     // (IpcReady), so mounting it would strand 96MB of registered scratch + QP
     // resources per rank per group.
-    static const bool forceIntra = [] {
-        const char *e = std::getenv("XLITE_RDMA_FORCE_INTRA");
-        return e != nullptr && e[0] == '1';
-    }();
-    if (XcclRdmaTransport::Enabled() && (_crossNode || forceIntra)) {
+    if (rdmaCclEnabled && (_crossNode || rdmaForceIntra)) {
         if (_rankSize > XLITE_RDMA_MAX_RANKS) {
             // The stamp/forensics page carries at most XLITE_RDMA_MAX_RANKS
             // slots; dispatch would refuse every call — do not build the full

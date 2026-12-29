@@ -80,12 +80,6 @@ static std::mutex g_raMutex;
         }                                                                         \
     } while (0)
 
-bool XcclRdmaTransport::Enabled(void)
-{
-    const char *env = std::getenv("XLITE_RDMA_CCL");
-    return env != nullptr && env[0] == '1';
-}
-
 int XcclRdmaTransport::LoadLibra(void)
 {
     std::scoped_lock<std::mutex> lock(g_raMutex);

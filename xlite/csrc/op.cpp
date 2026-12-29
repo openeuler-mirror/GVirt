@@ -464,10 +464,6 @@ static bool TryRdmaCcl(XcclComm *xcclComm, XRuntime &rt, void *inPtr, void *outP
     // transport. Per-call misfits (alignment/capacity/dtype) fall to HCCL.
     // XLITE_RDMA_FORCE_INTRA=1 overrides the topology policy so intra-node
     // groups also exercise the RDMA path (model-level validation on one host).
-    static const bool forceIntra = [] {
-        const char *e = std::getenv("XLITE_RDMA_FORCE_INTRA");
-        return e != nullptr && e[0] == '1';
-    }();
     const uint32_t rsize = xcclComm != nullptr ? xcclComm->RankSize() : 0;
     const char *opName = "ar";
     if (op == RDMA_CCL_AG) {
@@ -500,7 +496,7 @@ static bool TryRdmaCcl(XcclComm *xcclComm, XRuntime &rt, void *inPtr, void *outP
         RdmaSkipLog(rt.rankId(), opName, "generation budget exhausted (2^30 calls)", bytes);
         return false;
     }
-    if (xcclComm->IpcReady() && !forceIntra) {
+    if (xcclComm->IpcReady() && !rt.rdmaForceIntra) {
         RdmaSkipLog(rt.rankId(), opName,
                     "intra-node group -> xccl kernels (policy; XLITE_RDMA_FORCE_INTRA=1 overrides)",
                     bytes);
