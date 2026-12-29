@@ -250,10 +250,18 @@ inline __aicore__ void RunAivSoftmaxLongCapped(
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
                 PipeBarrier<PIPE_V>();
             }
-            // useV2 tier: widen (+scale) as one VF; the row max comes from the
-            // post-mask membase ReduceMax below, for every tier.
+            // useV2 tier: one widen VF; winSize == 0 folds the max in and skips the
+            // ReduceMax below (winSize > 0 keeps the split: its SWA fill precedes the max).
             if (useV2) {
-                if (hasScale) {
+                if (winSize == 0) {
+                    if (hasScale) {
+                        asc_vf_call<SmxWidenMaxVF<Dtype, true>>(in, calc, calcDst, scale,
+                                                                (uint16_t)curRepeat);
+                    } else {
+                        asc_vf_call<SmxWidenMaxVF<Dtype, false>>(in, calc, calcDst, 1.0f,
+                                                                 (uint16_t)curRepeat);
+                    }
+                } else if (hasScale) {
                     asc_vf_call<SmxWidenVF<Dtype, true>>(in, calc, scale, (uint16_t)curRepeat);
                 } else {
                     asc_vf_call<SmxWidenVF<Dtype, false>>(in, calc, 1.0f, (uint16_t)curRepeat);
@@ -341,15 +349,17 @@ inline __aicore__ void RunAivSoftmaxLongCapped(
             }
 
 #if __NPU_ARCH__ == 3510
-            // The row max: post-mask membase ReduceMax for every tier (exact, valid
-            // lanes only, naturally residue-free for the SWA/causal masked columns).
+            // The row max: membase ReduceMax for every tier, except useV2 && winSize
+            // == 0 where SmxWidenMaxVF already folded it (exact over the -inf pad).
             if (hasScale && !useV2) {
                 Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
                                    UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
-            ReduceMax(calcDstLt, calcLt, curLen);
-            Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            if (!(useV2 && winSize == 0)) {
+                ReduceMax(calcDstLt, calcLt, curLen);
+                Brcb(calcDstU32, calcDstU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+            }
 #else
             if (hasScale) {
                 Muls<float, false>(calcLt, calcLt, scale, (uint64_t)-1, (uint8_t)curRepeat,
