@@ -9,7 +9,6 @@
 #include "kernel_operator.h"
 #include "kernel_macro.h"
 #include "kernel_param.h"
-#include "indexer_expand_pool_topk.h"
 
 using namespace AscendC;
 
@@ -23,7 +22,7 @@ public:
 
     __aicore__ inline void Init(GM_ADDR input, GM_ADDR output, uint64_t count, uint32_t rankId,
                                 uint32_t rankSize, uint64_t generation, GM_ADDR param,
-                                uint32_t copySize, bool fetchOffset, bool inputOnly = false)
+                                uint32_t copySize, bool fetchOffset)
     {
         __gm__ struct XcclParam *xcclParam = (__gm__ struct XcclParam *)param;
         KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
@@ -43,7 +42,7 @@ public:
         this->blockNum = rankSize;
         this->offsetCurrRank = countPerRank * myRankId;
         this->generation = generation;
-        this->skipMyRank = !inputOnly && input == (output + offsetCurrRank * sizeof(Dtype));
+        this->skipMyRank = input == (output + offsetCurrRank * sizeof(Dtype)) ? true : false;
         copySize = ROUND_DOWN(copySize, UB_BUF_ALIGN_SIZE);
         this->copyCount = copySize / sizeof(Dtype);
 
@@ -258,21 +257,6 @@ public:
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0 + i);
         }
 
-        Finish();
-    }
-
-    __aicore__ inline void RunIndexer(GM_ADDR positions, GM_ADDR output, GM_ADDR identity,
-                                      uint32_t rows, uint32_t capacity, uint32_t end0,
-                                      uint32_t end1, uint32_t end2, uint32_t end3, uint32_t end4,
-                                      uint32_t end5, uint32_t end6)
-    {
-        ExpandPoolTopk<true>(inputBuf, positions, output, identity, rows, capacity, end0, end1,
-                             end2, end3, end4, end5, end6);
-        Finish();
-    }
-
-    __aicore__ inline void Finish()
-    {
         // inter-rank sync
         CrossCoreSetFlag<0x0, PIPE_MTE3>(1);
         CrossCoreWaitFlag(1);
@@ -331,19 +315,3 @@ ALLGATHER_FUNC_DEFINE(int32_t);
 ALLGATHER_FUNC_DEFINE(float16_t);
 ALLGATHER_FUNC_DEFINE(bfloat16_t);
 ALLGATHER_FUNC_DEFINE(float);
-
-extern "C" __global__ __aicore__ void indexer_allgather_expand_pool_topk(
-    GM_ADDR input, GM_ADDR positions, GM_ADDR output, GM_ADDR identity, uint32_t rows,
-    uint32_t capacity, uint32_t end0, uint32_t end1, uint32_t end2, uint32_t end3, uint32_t end4,
-    uint32_t end5, uint32_t end6, uint32_t rankId, uint32_t rankSize, uint64_t generation,
-    GM_ADDR param)
-{
-#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-    AllGather<uint32_t> op;
-    // Only inputs are IPC mapped. The final output belongs to the receiving rank.
-    op.Init(input, input, uint64_t(capacity) * 512, rankId, rankSize, generation, param, COPY_SIZE,
-            true, true);
-    op.RunIndexer(positions, output, identity, rows, capacity, end0, end1, end2, end3, end4, end5,
-                  end6);
-#endif
-}

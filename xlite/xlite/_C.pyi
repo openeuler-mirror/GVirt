@@ -4210,16 +4210,6 @@ def gather_mla_v2_fused_eligible(
     """
     ...
 
-def indexer_exchange_pool_topk(
-    rt: Runtime,
-    local_topk: torch.Tensor,
-    positions: torch.Tensor,
-    out: torch.Tensor,
-    bounds: torch.Tensor,
-) -> None:
-    """Exchange compact GLM pool rows and restore per-query tails using CPU TP bounds."""
-    ...
-
 def plan_indexer_query_rows(
     lens: torch.Tensor,
     cached_lens: torch.Tensor,

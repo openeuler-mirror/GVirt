@@ -1533,7 +1533,7 @@ public:
     // packTail row epilogue: patch tail lanes into the template UB so each row
     // goes out in one MTE3 copy; scalar S-pipe GM stores race the next row copy
     // even across set/wait fences.
-    __aicore__ inline void BuildTail(LocalTensor<uint32_t> tmpl, int32_t pos)
+    __aicore__ inline int32_t BuildTail(LocalTensor<uint32_t> tmpl, int32_t pos)
     {
         int32_t tailStart = ((pos + 1) / (int32_t)kpool) * (int32_t)kpool;
         int32_t tailCol = MIN(tailStart, (int32_t)(topK * kpool));
@@ -1542,7 +1542,7 @@ public:
             tmpl.SetValue((uint32_t)(tailCol + toff),
                           toff < tailCount ? (uint32_t)(tailStart + toff) : 0xFFFFFFFFu);
         }
-        lastTailCol = tailCol;
+        return tailCol;
     }
 
     // Restore the template lanes clobbered by the previous BuildTail.
@@ -1569,7 +1569,7 @@ public:
             }
             if (packTail) {
                 RestorePrevTail(tmpl);
-                BuildTail(tmpl, queryPosBase + i);
+                lastTailCol = BuildTail(tmpl, queryPosBase + i);
                 SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
             }
@@ -1920,7 +1920,7 @@ private:
     // Element counts for the use-site UbView bindings (out windows cover the
     // legacy MAX_TOPK_NUM-wide contract too).
     uint32_t outElems = 0;
-    // template lanes clobbered by BuildTail, restored by RestorePrevTail
+    // Only the dense template persists across rows. Sparse output uses a separate UB.
     int32_t lastTailCol = -1;
     uint32_t sortIndicesStart = 0;
     uint32_t sortIndicesBytes = 32;

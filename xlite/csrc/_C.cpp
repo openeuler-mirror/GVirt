@@ -2160,50 +2160,6 @@ void DsaCpReorderWo(XRuntime &rt, at::Tensor &input, at::Tensor &output, uint32_
     rt.Synchronize();
 }
 
-void IndexerExchangePoolTopk(XRuntime &rt, at::Tensor &localTopk, at::Tensor &positions,
-                             at::Tensor &out, const at::Tensor &bounds)
-{
-    TORCH_CHECK(bounds.is_cpu() && bounds.dim() == 1 && bounds.scalar_type() == at::kLong &&
-                    bounds.numel() == rt.tpSize() + 1,
-                "expected TP+1 int64 CPU row bounds");
-    TORCH_CHECK(localTopk.dim() == 2 && localTopk.size(1) == 512 && localTopk.size(0) > 0 &&
-                    localTopk.size(0) <= UINT32_MAX && localTopk.scalar_type() == at::kInt,
-                "expected compact int32 pool rows");
-    for (const auto *tensor : {&localTopk, &positions, &out}) {
-        TORCH_CHECK(tensor->is_contiguous() && tensor->device() == localTopk.device() &&
-                        tensor->device().type() == at::kPrivateUse1,
-                    "expected contiguous NPU tensors");
-    }
-    std::vector<uint32_t> ends;
-    for (int64_t i = 0; i < bounds.numel(); ++i) {
-        int64_t value = bounds[i].item<int64_t>();
-        TORCH_CHECK(value >= 0 && value <= UINT32_MAX, "invalid row bound");
-        ends.push_back(static_cast<uint32_t>(value));
-    }
-    TORCH_CHECK(positions.scalar_type() == at::kLong && positions.numel() > 0,
-                "expected nonempty int64 positions");
-    auto hostPositions = positions.cpu();
-    TORCH_CHECK(
-        hostPositions.min().item<int64_t>() >= 0 && hostPositions.max().item<int64_t>() < INT32_MAX,
-        "invalid indexer position");
-    XTensor pos, dst;
-    InitXTensor(pos, positions, DBG_LOC);
-    XTensor &seq = rt.GetIndexerSeqPositions(2048);
-    InitXTensor(dst, out, DBG_LOC);
-    uint32_t capacity = localTopk.size(0);
-    auto &input = rt.GetTensor({capacity, 512}, INT32, DBG_LOC);
-    try {
-        CHECK_ACL(aclrtMemcpyAsync(input.ptr, input.bytes, localTopk.data_ptr(), input.bytes,
-                                   ACL_MEMCPY_DEVICE_TO_DEVICE, rt.stream));
-        XliteOpIndexerExchangePoolTopk(rt, input, pos, seq, dst, ends, capacity);
-    } catch (...) {
-        rt.PutTensor(input);
-        throw;
-    }
-    rt.PutTensor(input);
-    rt.Synchronize();
-}
-
 void AllGather(XRuntime &rt, at::Tensor &out, at::Tensor &in, uint32_t commType = 0)
 {
     XTensor _in, _out;
@@ -6068,9 +6024,6 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("gather_mla_large_prefill_walk_max", op<&GatherMlaLargePrefillWalkMaxBind>,
              {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("batch"),
               torch::arg("small_prefill_threshold")})
-        .def("indexer_exchange_pool_topk", op<&IndexerExchangePoolTopk>,
-             {torch::arg("rt"), torch::arg("local_topk"), torch::arg("positions"),
-              torch::arg("out"), torch::arg("bounds")})
         .def("plan_indexer_query_rows", op<&PlanIndexerQueryRowsBind>,
              {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("ranks"),
               torch::arg("pool")})

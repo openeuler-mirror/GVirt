@@ -17,7 +17,7 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 与 `indexer_scores` + `topk` 两算子组合相比,本算子把两步融合进同一 launch,并通过 `lastTopk`(KV tile 间的逐位置中转)避免中间大矩阵落盘。可选的 V4.1 candidate 两级 top-k(组粒度预筛)以 `candidate_mode=1/2` 叠加在本算子上(见下文专节)。
 
-**packTail 契约**(`packTail=1`,GLM-5.3 HYBRID_KDA kpool 压缩路径,复刻 native `glm5_next_lightning_indexer` 行布局):此时 `topK` 参数以**池数**传入(indexTopK/indexKpool 整除下取整,`csrc/model.cpp` 的 `ForwardAttnIndexerKpool`),kernel 把每个选中压缩块索引展开为 `kpool` 个连续 token 槽索引,并追加当前池未满部分的 PKI 因果尾部(`kpool-1` 列),行宽 = `topK*kpool + kpool-1`;每行按 `outStride`(行宽向上对齐到 `TOPK_RUN_ALIGN=128` 个 uint32 槽,即 512B)定距写入 `topkIndices`,`topkIndices.shape[1]` 必须等于 `outStride`(host 校验,`csrc/op.cpp` 的 `XliteOpIndexerTopK`)。逻辑行宽之后的 padding 列由 kernel 写 `0xFFFFFFFF`(读作 -1),被下游 attention softmax 的 range mask 过滤;GLM-5.3 典型为 `outWidth=2051`、`outStride=2176`。稠密默认行不再是纯模板 `0...topK-1`:每行尾部 `kpool-1` 列需 patch 当前池 tail token 位置(单模板 UB 整行复制 + `RestorePrevTail`/`BuildTail` 恢复被覆写的模板 lane,见 `csrc/kernels/indexer_topk.h` 的 `StoreDefaultTopkRows`/`BuildTail`)。`reluQk=0` 跳过 per-head ReLU——GLM-5.3 indexer scores 是线性 qbar 聚合,无 DSA 的 ReLU 截断。用例 `tests/kernels/test_indexer_topk_pack_tail.py`。
+**packTail 契约**(`packTail=1`,GLM-5.3 HYBRID_KDA kpool 压缩路径,复刻 native `glm5_next_lightning_indexer` 行布局):此时 `topK` 参数以**池数**传入(indexTopK/indexKpool 整除下取整,`csrc/model.cpp` 的 `ForwardAttnIndexerKpool`),kernel 把每个选中压缩块索引展开为 `kpool` 个连续 token 槽索引,并追加当前池未满部分的 PKI 因果尾部(`kpool-1` 列),行宽 = `topK*kpool + kpool-1`;每行按 `outStride`(行宽向上对齐到 `TOPK_RUN_ALIGN=128` 个 uint32 槽,即 512B)定距写入 `topkIndices`,`topkIndices.shape[1]` 必须等于 `outStride`(host 校验,`csrc/op.cpp` 的 `XliteOpIndexerTopK`)。逻辑行宽之后的 padding 列由 kernel 写 `0xFFFFFFFF`(读作 -1),被下游 attention softmax 的 range mask 过滤;GLM-5.3 典型为 `outWidth=2051`、`outStride=2176`。仅稠密行更新 `lastTailCol`，避免稀疏行写回覆盖稠密模板的恢复位置。稠密默认行不再是纯模板 `0...topK-1`:每行尾部 `kpool-1` 列需 patch 当前池 tail token 位置(单模板 UB 整行复制 + `RestorePrevTail`/`BuildTail` 恢复被覆写的模板 lane,见 `csrc/kernels/indexer_topk.h` 的 `StoreDefaultTopkRows`/`BuildTail`)。`reluQk=0` 跳过 per-head ReLU——GLM-5.3 indexer scores 是线性 qbar 聚合,无 DSA 的 ReLU 截断。用例 `tests/kernels/test_indexer_topk_pack_tail.py`。
 
 ### GLM 短上下文与 TP query 分片
 
@@ -25,7 +25,7 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 `XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode 和小规模步骤继续走复制路径。
 
-每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。每行只交换 512 个 INT32 池索引。XCCL 接收时直接展开有效行，HCCL 先等长收集再展开。[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
+每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。每行只交换 512 个 INT32 池索引。XCCL 和 HCCL 均使用标准 AllGather 等长收集，发送前只初始化各分片的无效尾行。[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
 
 交换缓冲的最大行容量为均分行数的两倍；历史长度高度偏斜时，若代价均衡切分超过该上限，则回退为按行均匀切分。dummy 内存规划将 send/receive 存储与投影/打分临时缓冲分开预留，后者在实际交换前释放。该路径目前为 opt-in，TP8 全模型计时尚未验证；双卡收益不能直接外推为端到端 TTFT。
 

@@ -367,9 +367,11 @@ void XliteOpFusedGroupMatmulDequant(XRuntime &rt, XTensor &in, XTensor &weights,
                                     XTensor &outScale, bool weightNZ = false,
                                     bool transpose = false);
 void XliteOpConcat(XRuntime &rt, const std::vector<XTensor> &inputs, XTensor &out);
-void XliteOpIndexerExchangePoolTopk(XRuntime &rt, XTensor &localTopk, XTensor &positions,
-                                    XTensor &identity, XTensor &out,
-                                    const std::vector<uint32_t> &bounds, uint32_t capacity);
+// Expand gathered GLM pool indices after removing rank-row padding. Only the
+// compact 512 pool ids travel over TP; causal tails are rebuilt locally.
+void XliteOpIndexerExpandPoolTopk(XRuntime &rt, XTensor &gathered, XTensor &positions,
+                                  XTensor &identity, XTensor &out,
+                                  const std::vector<uint32_t> &bounds, uint32_t capacity);
 void XliteOpConcatCol(XRuntime &rt, const std::vector<XTensor> &inputs, XTensor &out);
 void XliteOpSplitCol(XRuntime &rt, XTensor &in, const std::vector<XTensor> &outputs);
 void XliteOpSplit(XRuntime &rt, XTensor &in, const std::vector<XTensor> &outputs,
