@@ -14,12 +14,16 @@ import xlite._C  # noqa: F401
 from tests.kernels.distributed import hccl_context, run_ranks
 from xlite._C import Runtime, all_gather, indexer_topk, plan_indexer_query_rows
 
-XLITE_COVERAGE_KERNEL_PREFIXES = ("indexer_topk_", "indexer_expand_pool_topk")
+XLITE_COVERAGE_KERNEL_PREFIXES = (
+    "indexer_topk_",
+    "indexer_expand_pool_topk",
+    "indexer_allgather_expand_pool_topk",
+)
 
 
 def _worker(rank, world_size):
-    cached_total, pool = 40000, 4
-    rows = max(4096, 1024 * world_size)
+    cached_total, pool = 40001, 4
+    rows = max(4096, 1024 * world_size) + 1
     heads, dim, block_size, topk, q_tile = 32, 128, 32, 512, 17
     bounds = plan_indexer_query_rows(
         lens=torch.tensor([rows], dtype=torch.int64, device="cpu"),
@@ -130,6 +134,30 @@ def _worker(rank, world_size):
         )
         torch.npu.synchronize()
         torch.testing.assert_close(expanded.cpu(), replicated.cpu(), rtol=0, atol=0)
+
+        for _ in range(3):
+            expanded.fill_(-123)
+            torch.npu.synchronize()
+            xlite._C.indexer_exchange_pool_topk(rt, local_out, positions, expanded, bounds)
+            torch.testing.assert_close(expanded.cpu(), replicated.cpu(), rtol=0, atol=0)
+
+        with pytest.raises(RuntimeError, match="invalid indexer position"):
+            xlite._C.indexer_exchange_pool_topk(rt, local_out, -positions, expanded, bounds)
+
+        # A request can restart at any global row, including a TP boundary.
+        positions = (torch.arange(rows, device="npu") % 2053).long()
+        local_out[:local_rows] = identity[:512]
+        torch.npu.synchronize()
+        xlite._C.indexer_exchange_pool_topk(rt, local_out, positions, expanded, bounds)
+        expected = torch.full((rows, 2176), -1, dtype=torch.int32, device="cpu")
+        expected[:, :2048] = torch.arange(2048, device="cpu")
+        length = positions.cpu() + 1
+        start = length // 4 * 4
+        for lane in range(3):
+            expected[torch.arange(rows, device="cpu"), start.clamp(max=2048) + lane] = torch.where(
+                start + lane < length, start + lane, -1
+            ).int()
+        torch.testing.assert_close(expanded.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.multi_npu

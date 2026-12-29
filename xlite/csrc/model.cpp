@@ -1654,7 +1654,13 @@ void XModel::ForwardIndexerKpoolTopk(XRuntime &rt, const XTensor &hiddenState, X
         XliteOpDsaCpMetadata(rt, rt._attnQueryStartLoc, rt._attnLens, rt._attnCachedLens, *starts,
                              *lens, *cached, *mapping, rt._batch, queryBegin, queryEnd);
         output = &rt.GetTensor({cap, poolTopK}, INT32, DBG_LOC);
-        CHECK_ACL(aclrtMemsetAsync(output->ptr, output->bytes, 0xff, output->bytes, rt.stream));
+        if (!rt.IsDummyRuntime() && !rt._tpXcclComm && cap > queryRows) {
+            // HCCL exchanges equal capacities, including the unused suffix.
+            size_t bytes = static_cast<size_t>(cap - queryRows) * poolTopK * sizeof(int32_t);
+            CHECK_ACL(aclrtMemsetAsync(
+                static_cast<int32_t *>(output->ptr) + static_cast<size_t>(queryRows) * poolTopK,
+                bytes, 0xff, bytes, rt.stream));
+        }
     }
     auto &scores = rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
                                 hiddenState.dtype, DBG_LOC);
@@ -1674,11 +1680,8 @@ void XModel::ForwardIndexerKpoolTopk(XRuntime &rt, const XTensor &hiddenState, X
         rt.PutTensor(*cached);
         rt.PutTensor(*lens);
         rt.PutTensor(*starts);
-        auto &gathered = rt.GetTensor({cap * _c.defTpSize, poolTopK}, INT32, DBG_LOC);
-        XliteOpAllGather(rt, *output, gathered, TP, true, DBG_LOC);
-        XliteOpIndexerExpandPoolTopk(rt, gathered, rt._attnPosition, _dsaSeqPositions,
-                                     rt._dsaTopkBuffer, bounds, cap);
-        rt.PutTensor(gathered);
+        XliteOpIndexerExchangePoolTopk(rt, *output, rt._attnPosition, _dsaSeqPositions,
+                                       rt._dsaTopkBuffer, bounds, cap);
         rt.PutTensor(*output);
     }
 }

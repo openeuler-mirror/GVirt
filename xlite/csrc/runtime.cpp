@@ -1186,41 +1186,44 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
 
     _indexerQueryRowBounds.clear();
     _indexerKpoolShardPlan = IndexerKpoolShardPlan{};
+    const uint32_t tpRanks = _tpSize;
     // Replicated-path fallback: every query row is projected/scored locally.
     // Sharding below replaces this with the rank's balanced slice when enabled.
-    _indexerKpoolShardPlan.rank = _tpSize > 0 ? _rankId % _tpSize : 0;
+    if (tpRanks == 0) {
+        throw std::invalid_argument("PrepareAttn requires a positive TP size");
+    }
+    _indexerKpoolShardPlan.rank = _rankId % tpRanks;
     _indexerKpoolShardPlan.queryBegin = 0;
     _indexerKpoolShardPlan.queryEnd = batchedTokens;
     _indexerKpoolShardPlan.queryRows = batchedTokens;
     _indexerKpoolShardPlan.capacity = batchedTokens;
     const bool hasIndexerTail = indexKpoolCompress && indexKpool > 1;
-    const bool pureTpIndexer = defDpSize == 1 && !enableDsaCp && _tpSize > 1 && _tpSize <= 8 &&
+    const bool pureTpIndexer = defDpSize == 1 && !enableDsaCp && tpRanks > 1 && tpRanks <= 8 &&
                                indexKpool == 4 && indexTopK == 2048;
     if (XRuntime::IndexerTpShardEnabled() && pureTpIndexer && hasIndexerTail) {
         if (IsDummyRuntime()) {
             // Reserve the future long-context exchange in the allocator dry run.
-            if (batchedTokens >= 1024ull * _tpSize) {
+            if (batchedTokens >= 1024ull * tpRanks) {
                 uint32_t cap =
-                    std::min(batchedTokens, 2 * ((batchedTokens + _tpSize - 1) / _tpSize));
+                    std::min(batchedTokens, 2 * ((batchedTokens + tpRanks - 1) / tpRanks));
                 auto &send = GetTensor({cap, 512}, INT32, DBG_LOC);
-                auto &gathered = GetTensor({cap * _tpSize, 512}, INT32, DBG_LOC);
+                auto &gathered = GetTensor({cap * tpRanks, 512}, INT32, DBG_LOC);
                 PutTensor(gathered);
                 PutTensor(send);
             }
         } else if (!_linearDecodeStep && _maxTotalLens > indexTopK) {
-            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
+            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, tpRanks, indexKpool);
         }
     }
-    if (_indexerQueryRowBounds.size() == _tpSize + 1 &&
+    if (_indexerQueryRowBounds.size() == tpRanks + 1 &&
         _indexerQueryRowBounds.back() == batchedTokens) {
         auto &plan = _indexerKpoolShardPlan;
         plan.shardQueries = true;
-        plan.rank = _rankId % _tpSize;
         plan.queryBegin = _indexerQueryRowBounds[plan.rank];
         plan.queryEnd = _indexerQueryRowBounds[plan.rank + 1];
         plan.queryRows = plan.queryEnd - plan.queryBegin;
         plan.capacity = plan.queryRows;
-        for (uint32_t r = 0; r < _tpSize; ++r) {
+        for (uint32_t r = 0; r < tpRanks; ++r) {
             plan.capacity =
                 std::max(plan.capacity, _indexerQueryRowBounds[r + 1] - _indexerQueryRowBounds[r]);
         }
@@ -1252,7 +1255,7 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
         const auto [walkQuery, walkCached] =
             GatherMlaLargePrefillWalkMax(lens, cachedLens, batch, XLITE_SMALL_PREFILL_THRESHOLD);
         _fusedPays = GatherMlaLargePrefillFusedPays(socName, walkQuery, walkCached, _dsaTopkWidth,
-                                                    nHeads / _tpSize, mixedStep);
+                                                    nHeads / tpRanks, mixedStep);
 #ifdef XLITE_DEBUG_ON
         if (walkQuery > 0) {
             XDebugStream s(_rankId, "PrepareAttn");
@@ -1272,8 +1275,8 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     if (IsDummyRuntime() || _maxTotalLens <= MAX_KV_TILE_SIZE) {
         _tileSizeOfCachedKV = MAX_KV_TILE_SIZE;
     } else {
-        uint32_t localHeads = std::max(nHeads / _tpSize, static_cast<uint32_t>(1));
-        uint32_t localKvHeads = std::max(nKVHeads / _tpSize, static_cast<uint32_t>(1));
+        uint32_t localHeads = std::max(nHeads / tpRanks, static_cast<uint32_t>(1));
+        uint32_t localKvHeads = std::max(nKVHeads / tpRanks, static_cast<uint32_t>(1));
         _tileSizeOfCachedKV = GetTileSizeOfCachedKV(
             cachedLens, lens, localHeads / localKvHeads, localKvHeads,
             attnMeta.attnType == XMODEL_ATTN_CXA ? blockSizes[CXA_COMPRESS_KV] : blockSizes[0],

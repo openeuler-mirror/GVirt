@@ -352,7 +352,8 @@ public:
                                          8 * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS);
         constexpr int ScoreGroup = 4;
         bool batchScores = std::is_same<Dtype, bfloat16_t>::value && nHeads == 32 &&
-                           headDim == 128 && compressRatio == 4 && packTail && candidateMode == 0 &&
+                           headDim == 128 && compressRatio == 4 &&
+                           (packTail || (topK == 512 && !reluQk)) && candidateMode == 0 &&
                            queryLen > 1;
         if (batchScores) {
             SetFlag<HardEvent::FIX_M>(EVENT_ID4);

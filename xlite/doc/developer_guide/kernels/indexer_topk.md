@@ -25,7 +25,7 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 `XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode 和小规模步骤继续走复制路径。
 
-每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。AllGather 交换的是每填充行 512 个 INT32 池索引，而不是展开后的 2176 列；[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
+每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。每行只交换 512 个 INT32 池索引。XCCL 接收时直接展开有效行，HCCL 先等长收集再展开。[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
 
 交换缓冲的最大行容量为均分行数的两倍；历史长度高度偏斜时，若代价均衡切分超过该上限，则回退为按行均匀切分。dummy 内存规划将 send/receive 存储与投影/打分临时缓冲分开预留，后者在实际交换前释放。该路径目前为 opt-in，TP8 全模型计时尚未验证；双卡收益不能直接外推为端到端 TTFT。
 
@@ -173,7 +173,7 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 
 #### GLM prefill 得分批量搬出
 
-当输入为 BF16、32 heads、head_dim=128、compress_ratio=4、开启 packTail、candidateMode=0，且当前 query 任务多于一行时，得分使用四行一组的批量 NZ→ND 搬出。每个 query 仍按原顺序完成 QK、BF16 转换和 head 加权 GEMM；每行的有效得分保存在独立的物理 `16×128` FP32 L0C 槽位中，仅首行有效。凑满四行或到达 query 任务尾部后，由一次 Fixpipe 按原 GM 行距写出这些独立矩阵，不合并不同请求或任务。
+当输入为 BF16、32 heads、head_dim=128、compress_ratio=4、开启 packTail 或满足紧凑输出条件（topK=512 且 reluQk=0）、candidateMode=0，且当前 query 任务多于一行时，得分使用四行一组的批量 NZ→ND 搬出。每个 query 仍按原顺序完成 QK、BF16 转换和 head 加权 GEMM；每行的有效得分保存在独立的物理 `16×128` FP32 L0C 槽位中，仅首行有效。凑满四行或到达 query 任务尾部后，由一次 Fixpipe 按原 GM 行距写出这些独立矩阵，不合并不同请求或任务。
 
 两组得分缓冲交替使用，共占 64 KiB L0C；QK 双缓冲占 32 KiB，合计 96 KiB。`FIX_M` 事件 4/5 保护得分缓冲从搬出到复用的整个过程，既有 QK/得分事件 0..3 继续服务原逐行路径。最后一个不足四行的组仅搬出有效矩阵；批量搬出后恢复单矩阵 NZ2ND 配置，所有得分完成后才发出原有 AIC→AIV 通知。GM 得分布局、workspace 和公开参数保持不变。
 
