@@ -457,8 +457,52 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             __ubuf__ Dtype *softmaxIn = (topK > 0) ? inTopK : in[curr];
             const uint32_t softmaxCap = topK > 0 ? inTopKCap : dtypeCap;
 
+#if __NPU_ARCH__ == 3510
+            // Pad the row tail with min so the maskAll VF chain below is residue-free
+            // (exp(min - max) = 0 keeps it inert); mirrors the Long-path pad.
+            LocalTensor<Dtype> softmaxInLt = UbView<Dtype>(softmaxIn, softmaxCap);
+            if (uint32_t tailLen = uint32_t(repeat) * calPad - actualCalcLen) {
+                uint64_t lo = actualCalcLen % pad;
+                uint64_t hiRaw = (actualCalcLen + tailLen) % pad;
+                uint64_t hi = hiRaw == 0 ? uint64_t(pad) : hiRaw;
+                uint64_t padMaskArr[2] = {0, 0};
+                for (uint64_t b = lo; b < hi; ++b) {
+                    if (b < 64) {
+                        padMaskArr[0] |= (uint64_t)1 << b;
+                    } else {
+                        padMaskArr[1] |= (uint64_t)1 << (b - 64);
+                    }
+                }
+                Duplicate(softmaxInLt[actualCalcLen - lo], minDtype, padMaskArr, (uint8_t)1,
+                          (uint16_t)1, (uint8_t)8);
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                PipeBarrier<PIPE_V>();
+            }
+            if (swaSegWidth > 0 && winSize > 0) {
+                // Split form: the SWA fill below must precede the row max, so the
+                // max cannot fold into the widen pass here.
+                if (hasScale) {
+                    asc_vf_call<SmxWidenVF<Dtype, true>>(softmaxIn, cal, scale, (uint16_t)repeat);
+                } else {
+                    asc_vf_call<SmxWidenVF<Dtype, false>>(softmaxIn, cal, 1.0f, (uint16_t)repeat);
+                }
+                PipeBarrier<PIPE_V>();
+            } else {
+                // Fused form: widen + scale + row max in one pass (broadcast max over
+                // temp); the min-padded tail never wins the fold.
+                if (hasScale) {
+                    asc_vf_call<SmxWidenMaxVF<Dtype, true>>(softmaxIn, cal, temp, scale,
+                                                            (uint16_t)repeat);
+                } else {
+                    asc_vf_call<SmxWidenMaxVF<Dtype, false>>(softmaxIn, cal, temp, 1.0f,
+                                                             (uint16_t)repeat);
+                }
+                PipeBarrier<PIPE_V>();
+            }
+#else
             ConvertInput(calLt, UbView<Dtype>(softmaxIn, softmaxCap), (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
+#endif
             if (topK == 0) {
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID2 + curr);
             }
@@ -469,9 +513,8 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                     actualWinLen = swaSegWidth;
                 }
                 if (actualWinLen < (int)swaSegWidth) {
-                    // right mask: pad [actualWinLen, swaSegWidth) with min (dst at the
-                    // repeat-aligned base, lanes via the Level-0 bit mask). The full-mask
-                    // restore after each dup is required (CCE reduce helpers read it).
+                    // right mask: pad [actualWinLen, swaSegWidth) with min via the Level-0
+                    // bit mask; restore full mask after each dup (CCE reduce helpers read it).
                     int wstart = actualWinLen / calPad;
                     int wend = DIV_ROUND_UP(swaSegWidth, calPad);
                     int wtail = swaSegWidth % calPad;
@@ -529,8 +572,15 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 if (lEnd > 0) {
                     PipeBarrier<PIPE_V>();
                 }
+#if __NPU_ARCH__ == 3510
+                // max
+                ReduceMaxV2(tempLt, calLt, actualCalcLen);
+                PipeBarrier<PIPE_V>();
+                Brcb(tempU32, tempU32, (uint8_t)1, BrcbRepeatParams(0, 0));
+                PipeBarrier<PIPE_V>();
+#endif
             }
-
+#if __NPU_ARCH__ != 3510
             if (hasScale) {
                 Muls<float, false>(calLt, calLt, scale, (uint64_t)-1, (uint8_t)repeat,
                                    UnaryRepeatParams(1, 1, 8, 8));
@@ -544,6 +594,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             // Broadcast the max scalar into a full block via vbrcb instead of scalar ops.
             Brcb(tempU32, tempU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
+#endif
 
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             if (saveMaxSum) {
@@ -562,6 +613,22 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                 WaitFlag<HardEvent::S_V>(EVENT_ID0);
             }
 
+#if __NPU_ARCH__ == 3510
+            if (attnSink != nullptr) {
+                // Fold sink by the max broadcast (temp still holds it here).
+                Sub<float, false>(sinkLt, sinkLt, tempLt, maskFull, (uint8_t)1,
+                                  BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+                PipeBarrier<PIPE_V>();
+                Exp<float, false>(sinkLt, sinkLt, (uint64_t)-1, (uint8_t)1,
+                                  UnaryRepeatParams(1, 1, 8, 8));
+                PipeBarrier<PIPE_V>();
+            }
+
+            // exp(x - max) store-only: the sum goes through the membase V2 tree
+            // (exact original rounding) and lands in temp lane 0.
+            asc_vf_call<SmxSubExpVF<Dtype>>(cal, temp, (uint16_t)repeat);
+            PipeBarrier<PIPE_V>();
+#else
             // QK - max (temp is a vbrcb-broadcast block: src1Blk=0/src1Rep=0
             // repeat broadcast stays Level-0; isSetMask=false reads the pinned
             // full-window register instead of re-emitting maskFull per call)
@@ -581,6 +648,7 @@ inline __aicore__ void RunAivSoftmaxPingPong(
                                   UnaryRepeatParams(1, 1, 8, 8));
             }
             PipeBarrier<PIPE_V>();
+#endif
 
             // s = Reduce_sum(EXP)
             ReduceSumV2(tempLt, calLt, actualCalcLen);
@@ -601,11 +669,20 @@ inline __aicore__ void RunAivSoftmaxPingPong(
             // Broadcast the sum scalar into a full block via vbrcb instead of scalar ops.
             Brcb(tempU32, tempU32, (uint8_t)1, BrcbRepeatParams(0, 0));
             PipeBarrier<PIPE_V>();
-
+#if __NPU_ARCH__ == 3510
+            // Normalize (post sum-save): in-place 1-ULP Reciprocal of the broadcast sum +
+            // per-repeat Mul replaces the Div chain; Brcb required (blk-stride-0 reads blocks).
+            Reciprocal<float, false>(tempLt, tempLt, (uint64_t)-1, (uint8_t)1,
+                                     UnaryRepeatParams(1, 1, 8, 8));
+            PipeBarrier<PIPE_V>();
+            Mul<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
+                              BinaryRepeatParams(1, 1, 0, 8, 8, 0));
+            PipeBarrier<PIPE_V>();
+#else
             Div<float, false>(calLt, calLt, tempLt, maskFull, (uint8_t)repeat,
                               BinaryRepeatParams(1, 1, 0, 8, 8, 0));
             PipeBarrier<PIPE_V>();
-
+#endif
             ConvertOutput(UbView<Dtype>(softmaxOut, softmaxCap), calLt, (uint16_t)repeat);
             PipeBarrier<PIPE_V>();
 
