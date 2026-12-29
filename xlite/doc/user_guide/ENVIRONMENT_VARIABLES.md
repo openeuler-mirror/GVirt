@@ -23,7 +23,7 @@
 
 ## RDMA 通信环境变量（跨机集合通信）
 
-RDMA（RoCE/HCCP）路径为跨机通信组提供设备侧直驱的 AllGather/ReduceScatter/AllReduce 算子。默认关闭（`XLITE_RDMA_CCL` 未设置时逐位保持原有 IPC/HCCL 行为）；开启后不满足形状契约的调用自动逐次回退 HCCL。以下变量在传输层初始化（comm 创建）时读取一次。
+RDMA（RoCE/HCCP）路径为跨机通信组提供设备侧直驱的 AllGather/ReduceScatter/AllReduce 算子。默认关闭（`XLITE_RDMA_CCL` 未设置时逐位保持原有 IPC/HCCL 行为）；开启后不满足形状契约的调用自动逐次回退 HCCL。布尔开关 `XLITE_RDMA_CCL` / `XLITE_RDMA_FORCE_INTRA` 在 runtime 初始化时解析一次（`ParseRuntimeEnv`，早于 comm 创建，走下文 `isEnvironmentVariableTrue` 宽解析）；`XLITE_RDMA_PORT_BASE` / `XLITE_RDMA_SCRATCH_MB` / `XLITE_RDMA_DEV_IPS` 仍在传输层挂载（comm 创建）时读取一次。
 
 | 环境变量 | 类型 | 默认值 | 说明 |
 | --------- | ------ | -------- | ------ |
@@ -32,8 +32,6 @@ RDMA（RoCE/HCCP）路径为跨机通信组提供设备侧直驱的 AllGather/Re
 | `XLITE_RDMA_SCRATCH_MB` | 整数 | `96` | 每卡注册 scratch 大小（MB）。决定单分片容量上限 `chunkCap ≈ (scratch/5)/rankSize`：96MB 下 8-rank 组 chunkCap≈2.4MB、2-rank 组≈9.6MB。不满足容量的调用回退 HCCL。decode 高并发可提至 256。 |
 | `XLITE_RDMA_DEV_IPS` | 字符串 | 自动发现 | rank→RoCE IP 表（`0=ip,1=ip,...`，key 为 rank id 且升序）。未设置时每卡经 `hccn_tool` 自发现并通过会合交换建表。 |
 | `XLITE_RDMA_FORCE_INTRA` | 布尔 | `false` | 强制机内通信组也走 RDMA 算子（单机验证用；传输挂载条件之一）。未设置时机内组走 XCCL，不挂载传输（节省 96MB/卡 scratch）。 |
-
-> 以上布尔变量按首字符 `'1'` 判定开启（`e[0]=='1'`），非 `isEnvironmentVariableTrue` 宽解析。
 
 ## 布尔值解析规则
 
@@ -53,7 +51,7 @@ xlite 用 `isEnvironmentVariableTrue` / `isEnvironmentVariableFalse`（`base.h`�
 - `no`
 - `off`
 
-> 注意：规则按变量语义分两类。`XLITE_DISABLE_XCCL`、`XLITE_MOE_ALLTOALL`、`XLITE_ENABLE_GRAPH_COMM`、`XLITE_DISABLE_MOE_QUANT_HOIST` 等”启用型”变量用 `isEnvironmentVariableTrue`——未设置或任意非真值均视为 `false`，仅当值匹配 `true`/`1`/`yes`/`on` 时才置为 `true`。
+> 注意：规则按变量语义分两类。`XLITE_DISABLE_XCCL`、`XLITE_MOE_ALLTOALL`、`XLITE_ENABLE_GRAPH_COMM`、`XLITE_DISABLE_MOE_QUANT_HOIST`、`XLITE_RDMA_CCL`、`XLITE_RDMA_FORCE_INTRA` 等”启用型”变量用 `isEnvironmentVariableTrue`——未设置或任意非真值均视为 `false`，仅当值匹配 `true`/`1`/`yes`/`on` 时才置为 `true`。
 >
 > `XLITE_FORWARD_THREAD` 是相反方向的特例：它用 `isEnvironmentVariableFalse` 解析——未设置或任意非假值均视为 `true`，仅当值匹配 `false`/`0`/`no`/`off` 时才置为 `false`（即默认开启）。
 
