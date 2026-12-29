@@ -210,16 +210,39 @@ private:
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + xId);  // slot dead, its next load may issue
                 xId = 1 - xId;
 
-                for (uint32_t i = 0; i < r; i++) {
-                    LocalTensor<float> row = UbView(xf32, rowElems)[i * kPad];
-                    // Level-0 false reads Init's full-mask env instead of the
-                    // Level-2 count form's per-call mask dance.
-                    Mul<float, false>(row, row, UbView(scale_f32, kPad), (uint64_t)-1,
-                                      (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                if (r > kRepeats) {
+                    // Segment batch: one Mul/Add per 64-lane segment across r rows
+                    // (src1 stride 0 broadcast; r>kRepeats keeps stride/repeat in uint8).
+                    for (uint32_t j = 0; j < kRepeats; j++) {
+                        uint32_t seg = j * VECTOR_MAX_NUM_OF_FP32;
+                        Mul<float, false>(UbView(xf32, rowElems)[seg], UbView(xf32, rowElems)[seg],
+                                          UbView(scale_f32, kPad)[seg], (uint64_t)-1, (uint8_t)r,
+                                          BinaryRepeatParams(1, 1, 1, (uint8_t)(kPad / 8),
+                                                             (uint8_t)(kPad / 8), 0));
+                    }
                     PipeBarrier<PIPE_V>();
-                    Add<float, false>(row, row, UbView(offset_f32, kPad), (uint64_t)-1,
-                                      (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                    for (uint32_t j = 0; j < kRepeats; j++) {
+                        uint32_t seg = j * VECTOR_MAX_NUM_OF_FP32;
+                        Add<float, false>(UbView(xf32, rowElems)[seg], UbView(xf32, rowElems)[seg],
+                                          UbView(offset_f32, kPad)[seg], (uint64_t)-1, (uint8_t)r,
+                                          BinaryRepeatParams(1, 1, 1, (uint8_t)(kPad / 8),
+                                                             (uint8_t)(kPad / 8), 0));
+                    }
                     PipeBarrier<PIPE_V>();
+                } else {
+                    // Few rows, wide k: the per-row form already issues fewer
+                    // calls than the segment batch would (2r <= 2*kRepeats).
+                    for (uint32_t i = 0; i < r; i++) {
+                        LocalTensor<float> row = UbView(xf32, rowElems)[i * kPad];
+                        // Level-0 false reads Init's full-mask env instead of the
+                        // Level-2 count form's per-call mask dance.
+                        Mul<float, false>(row, row, UbView(scale_f32, kPad), (uint64_t)-1,
+                                          (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Add<float, false>(row, row, UbView(offset_f32, kPad), (uint64_t)-1,
+                                          (uint8_t)kRepeats, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                    }
                 }
 
                 // fp32→fp16(ODD)→int8(RINT): ODD keeps the fp16 value on the same
