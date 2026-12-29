@@ -8,7 +8,7 @@
 # ===============================================================================
 """Regression test for the async forward-thread error and teardown paths.
 
-Covers three scenarios:
+Covers four scenarios:
 
   b  a forward task that throws must still signal the output notify the caller
      queued before submitting; otherwise that stream waits forever.
@@ -16,6 +16,7 @@ Covers three scenarios:
      the device before freeing the tensor pool and the sync primitives.
   d  a submit that hits the error captured by a previous failed task must
      rethrow and still backfill the notify it queued, or the caller hangs.
+  e  repeated pool sizing must not invalidate the live runtime's streams.
 
 Run from any directory (the script locates the source tree itself):
 
@@ -180,7 +181,23 @@ CASE_D = SETUP_TEMPLATE + textwrap.dedent(
     """
 )
 
-CASES = (("b", CASE_B), ("c", CASE_C), ("d", CASE_D))
+# Scenario e: DummyRun must not reset a device acquired by the real runtime.
+CASE_E = SETUP_TEMPLATE + textwrap.dedent(
+    """
+    model, args = build()
+    tokens = torch.randint(0, args.vocab_size, (2, 64), dtype=torch.int32)
+    out = submit(model, args, tokens)
+    torch.npu.synchronize()
+    for _ in range(6):
+        model.xlite_model.get_tensor_pool_size()
+        submit(model, args, tokens, out)
+        torch.npu.synchronize()
+        assert torch.isfinite(out).all()
+    print("CASE-E-PASS", flush=True)
+    """
+)
+
+CASES = (("b", CASE_B), ("c", CASE_C), ("d", CASE_D), ("e", CASE_E))
 
 
 def run_case(name: str, code: str) -> str:
