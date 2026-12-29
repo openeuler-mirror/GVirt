@@ -1552,43 +1552,6 @@ void XModel::ForwardAttnLinearKda(XRuntime &rt, uint32_t layer,
     }
 }
 
-// GLM5 sparse-MLA indexer (kpool, no RoPE). Kpool layers: 4-token sliding softmax fills the
-// paged indexer cache + tail ring spill; pool-granularity topk fills rt.dsaPerLayerTopk
-// (width indexTopK + kpool - 1, PKI tail); short seqs take the full-attention path.
-XModel::IndexerKpoolShardPlan XModel::BuildIndexerKpoolShardPlan(XRuntime &rt, uint32_t m,
-                                                                 bool selectTopk)
-{
-    static const bool shardIndexer =
-        isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
-    const bool pureTp = _c.defDpSize == 1 && !_c.enableDsaCp && _c.defTpSize > 1 &&
-                        _c.defTpSize <= 8 && _c.indexKpool == 4 && _c.indexTopK == 2048;
-    // Account for a future long-context exchange in the allocator dry run,
-    // even when this planning step has no cached history yet. Query scratch is
-    // released before the real exchange, so the two peaks do not overlap.
-    if (shardIndexer && pureTp && rt.IsDummyRuntime() && m >= 1024 * _c.defTpSize) {
-        uint32_t cap = std::min(m, 2 * ((m + _c.defTpSize - 1) / _c.defTpSize));
-        auto &send = rt.GetTensor({cap, 512}, INT32, DBG_LOC);
-        auto &gathered = rt.GetTensor({cap * _c.defTpSize, 512}, INT32, DBG_LOC);
-        rt.PutTensor(gathered);
-        rt.PutTensor(send);
-    }
-    const auto &bounds = rt._indexerQueryRowBounds;
-    IndexerKpoolShardPlan plan;
-    plan.shardQueries = selectTopk && pureTp && !rt._linearDecodeStep &&
-                        bounds.size() == _c.defTpSize + 1 && bounds.back() == m;
-    plan.rank = _rankId % _c.defTpSize;
-    plan.queryBegin = plan.shardQueries ? bounds[plan.rank] : 0;
-    plan.queryEnd = plan.shardQueries ? bounds[plan.rank + 1] : m;
-    plan.queryRows = plan.queryEnd - plan.queryBegin;
-    plan.capacity = plan.queryRows;
-    if (plan.shardQueries) {
-        for (uint32_t r = 0; r < _c.defTpSize; ++r) {
-            plan.capacity = std::max(plan.capacity, bounds[r + 1] - bounds[r]);
-        }
-    }
-    return plan;
-}
-
 XModel::IndexerKpoolProjections XModel::ForwardIndexerKpoolProjections(
     XRuntime &rt, uint32_t layer, XTensor &hiddenState, XTensor &attnNormQc, bool selectTopk,
     const IndexerKpoolShardPlan &plan)
@@ -1732,7 +1695,6 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
     }
     XTensor &indexKCache = layerCache[2];
     XTensor *tailCache = hasTail ? &layerCache[3] : nullptr;
-    uint32_t m = hiddenState.shape[0];
     if (rt._hostLens.size() != rt._batch || rt._cachedLensHost.size() != rt._batch) {
         throw std::runtime_error(
             "ForwardAttnIndexerKpool: host lens not populated; PrepareAttn must run first");
@@ -1743,7 +1705,7 @@ void XModel::ForwardAttnIndexerKpool(XRuntime &rt, uint32_t layer, XTensor &hidd
             std::max(maxKvLen, static_cast<uint64_t>(rt._hostLens[i]) + rt._cachedLensHost[i]);
     }
     const bool selectTopk = hasTail && maxKvLen > _c.indexTopK;
-    const IndexerKpoolShardPlan plan = BuildIndexerKpoolShardPlan(rt, m, selectTopk);
+    const IndexerKpoolShardPlan &plan = rt._indexerKpoolShardPlan;
     const IndexerKpoolProjections projections =
         ForwardIndexerKpoolProjections(rt, layer, hiddenState, attnNormQc, selectTopk, plan);
 
@@ -3707,7 +3669,7 @@ void XModel::ForwardWithInputsEmbeds(XRuntime &rt, XTensor &input, XModelAttnMet
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks, _c.enableDsaCp);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
         inputIds.View(rt.batchedTokens);
@@ -3775,7 +3737,7 @@ void XModel::Forward(XRuntime &rt, XTensor &input, XModelAttnMeta &attnMeta,
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks, _c.enableDsaCp);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
     }
@@ -3799,7 +3761,7 @@ void XModel::ForwardAndGetLogits(XRuntime &rt, XTensor &input, XModelAttnMeta &a
                    (_c.nDenseLayers < _c.nLayers) ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                                                   : static_cast<int>(embed.dtype),
                    _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                   _c.indexKpoolCompress, _c.candidateTopkBlocks);
+                   _c.indexKpoolCompress, _c.candidateTopkBlocks, _c.enableDsaCp);
     if (rt.batchedTokens < input.shape[0]) {
         input.View(rt.batchedTokens);
     }
@@ -4641,7 +4603,7 @@ size_t XModel::DummyRun(int dbg)
                            ? static_cast<int>(moeGate[_c.nDenseLayers].dtype)
                            : static_cast<int>(embed.dtype),
                        _c.indexTopK, _layerTypes, _c.compressRatios, _c.indexKpool,
-                       _c.indexKpoolCompress, _c.candidateTopkBlocks);
+                       _c.indexKpoolCompress, _c.candidateTopkBlocks, _c.enableDsaCp);
         const size_t poolBefore = rt.maxUsedSize();
         Forward(rt, input, attnMeta, kvCache, deepstackInputEmbeds, freqsCisVec, output);
         XTensor indices;

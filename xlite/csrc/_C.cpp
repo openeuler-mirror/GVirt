@@ -938,9 +938,8 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                     // Undo only exact upcasts once, before graph capture/forward.
                     // Opt-in: default off, so the FP32 binding path is unchanged.
                     at::Tensor &qb = indexQB[i];
-                    if (isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_QB_BF16")) &&
-                        qb.scalar_type() == at::kFloat && qb.is_contiguous() &&
-                        !_model->indexQB[i].weight.nz && qb.dim() == 2 &&
+                    if (XRuntime::IndexerQbBf16Enabled() && qb.scalar_type() == at::kFloat &&
+                        qb.is_contiguous() && !_model->indexQB[i].weight.nz && qb.dim() == 2 &&
                         qb.size(0) == static_cast<int64_t>(c.indexNHeads) * c.indexHeadDim &&
                         qb.size(1) == c.qLoraRank) {
                         at::Tensor cpu = qb.to(at::kCPU);

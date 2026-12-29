@@ -126,8 +126,8 @@ public:
         assert(headDim <= 256 / sizeof(Dtype));
         constexpr uint32_t wsm0 = MBLOCKSIZE;
         // QK staging covers one aggregated chunk of index-KV rows (see
-        // INDEXER_QK_ROWS); blockSize-sized layouts are the blockSize == 128 case.
-        const uint64_t qkRows = MAX((uint64_t)blockSize, (uint64_t)INDEXER_QK_ROWS);
+        // INDEXER_KV_CHUNK_ROWS); blockSize-sized layouts are the blockSize == 128 case.
+        const uint64_t qkRows = MAX((uint64_t)blockSize, (uint64_t)INDEXER_KV_CHUNK_ROWS);
         uint64_t off = 0;
         uint64_t kl1Size = qkRows * headDim * sizeof(Dtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
@@ -323,7 +323,7 @@ public:
         // Aggregate whole index pages into one QK mmad: the score write below is
         // an L0C->GM fixpipe that drains PIPE_FIX per call, so amortising it over
         // pagesPerChunk pages is the dominant saving at long KV.
-        int pagesPerChunk = MAX(1, (int)(INDEXER_QK_ROWS / blockSize));
+        int pagesPerChunk = MAX(1, (int)(INDEXER_KV_CHUNK_ROWS / blockSize));
         int chunkRows = pagesPerChunk * (int)blockSize;
         int mIdxStart = kvOffset / blockSize;
         int mLoop = DIV_ROUND_UP(kvLen, chunkRows);
@@ -348,8 +348,8 @@ public:
         // This overlaps the ordinary score buffers, which are unused on this path.
         // Two 4-row banks use FIX_M events 4/5; QK and legacy scores retain 0..3.
         LocalTensor<float> batchScoreBuf(TPosition::CO1,
-                                         2 * INDEXER_QK_ROWS * nHeads * sizeof(MatDtype),
-                                         8 * MBLOCKSIZE * INDEXER_QK_ROWS);
+                                         2 * INDEXER_KV_CHUNK_ROWS * nHeads * sizeof(MatDtype),
+                                         8 * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS);
         constexpr int ScoreGroup = 4;
         bool batchScores = std::is_same<Dtype, bfloat16_t>::value && nHeads == 32 &&
                            headDim == 128 && compressRatio == 4 && packTail && candidateMode == 0 &&
@@ -500,7 +500,8 @@ public:
                     WaitFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
                 }
                 LocalTensor<float> scoreDst =
-                    batchScores ? batchScoreBuf[slot * MBLOCKSIZE * INDEXER_QK_ROWS] : l0cBuf[curr];
+                    batchScores ? batchScoreBuf[slot * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS]
+                                : l0cBuf[curr];
                 CalMmad(scoreDst, wl0aBuf[curr], kql0bBuf[curr], MBLOCKSIZE, wnBlockPad, nHeads,
                         true);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID2 + curr);
@@ -517,9 +518,10 @@ public:
                         int rows = q % ScoreGroup + 1;
                         int firstQ = q + 1 - rows;
                         int firstSlot = slot + 1 - rows;
-                        CopyScoreBatchToGm(scores[firstQ * tileSizeOfCachedKV + mOffset],
-                                           batchScoreBuf[firstSlot * MBLOCKSIZE * INDEXER_QK_ROWS],
-                                           rows, mSize, tileSizeOfCachedKV);
+                        CopyScoreBatchToGm(
+                            scores[firstQ * tileSizeOfCachedKV + mOffset],
+                            batchScoreBuf[firstSlot * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS], rows,
+                            mSize, tileSizeOfCachedKV);
                         SetFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
                     }
                 } else {

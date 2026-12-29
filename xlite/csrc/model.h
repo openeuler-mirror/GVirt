@@ -474,21 +474,12 @@ private:
                               XTensor &hiddenState);
     // HYBRID_KDA sparse-MLA layers reuse ForwardAttnMLAV2 (the indexer dispatch is
     // selected inside it by attnType == XMODEL_ATTN_HYBRID_KDA).
-    struct IndexerKpoolShardPlan {
-        bool shardQueries = false;
-        uint32_t rank = 0;
-        uint32_t queryBegin = 0;
-        uint32_t queryEnd = 0;
-        uint32_t queryRows = 0;
-        uint32_t capacity = 0;
-    };
     struct IndexerKpoolProjections {
         XTensor *q = nullptr;
         XTensor *weights = nullptr;
         XTensor *k = nullptr;
         XTensor *gate = nullptr;
     };
-    IndexerKpoolShardPlan BuildIndexerKpoolShardPlan(XRuntime &rt, uint32_t m, bool selectTopk);
     IndexerKpoolProjections ForwardIndexerKpoolProjections(XRuntime &rt, uint32_t layer,
                                                            XTensor &hiddenState,
                                                            XTensor &attnNormQc, bool selectTopk,

@@ -5,12 +5,15 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from xlite._C import AttnType, Model, ModelConfig
+from xlite._C import AttnType, Model, ModelConfig, Runtime
 
 
 @pytest.mark.parametrize("lossless,enabled", [(True, True), (False, True), (True, False)])
 def test_glm_qb_dtype_after_init(lossless, enabled, monkeypatch):
     monkeypatch.setenv("XLITE_INDEXER_QB_BF16", "1" if enabled else "0")
+    # The process environment is captured when an XRuntime is constructed;
+    # Model.init consumes that runtime snapshot rather than calling getenv.
+    runtime_env = Runtime(0, size=0)
     config = ModelConfig()
     values = dict(
         vocab_size=2,
@@ -82,6 +85,7 @@ def test_glm_qb_dtype_after_init(lossless, enabled, monkeypatch):
     model.index_q_b = [supplied]
     torch.npu.synchronize()
     model.init(config, 0)
+    assert runtime_env is not None
     bound = model.index_q_b[0]
     assert bound.dtype == (torch.bfloat16 if lossless and enabled else torch.float32)
     assert supplied.dtype == torch.float32

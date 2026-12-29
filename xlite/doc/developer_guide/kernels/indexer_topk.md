@@ -23,9 +23,9 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 `ForwardAttnIndexerKpool` 在投影 query 之前检查本步所有请求的最大实际 KV 长度。若每个请求的 cached+query 总长都不超过 `indexTopK`，则跳过 Q_B 投影以及 head weight 的投影和缩放；WK、key norm、gate 与 pooled KV/tail 写入仍处理全部输入行，保留后续步骤所需的历史。该优化自动生效，不改变 query dtype。
 
-`XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。`PrepareAttn` 每步根据 host 侧长度和历史计算一次连续的、按候选访问代价均衡的行切分；平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode、已捕获的 ACL Graph 和小规模步骤继续走复制路径。
+`XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode、已捕获的 ACL Graph 和小规模步骤继续走复制路径。
 
-每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。AllGather 交换的是每填充行 512 个 INT32 池索引，而不是展开后的 2176 列；`indexer_expand_pool_topk` 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
+每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。AllGather 交换的是每填充行 512 个 INT32 池索引，而不是展开后的 2176 列；[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
 
 交换缓冲的最大行容量为均分行数的两倍；历史长度高度偏斜时，若代价均衡切分超过该上限，则回退为按行均匀切分。dummy 内存规划将 send/receive 存储与投影/打分临时缓冲分开预留，后者在实际交换前释放。该路径目前为 opt-in，TP8 全模型计时尚未验证；双卡收益不能直接外推为端到端 TTFT。
 
@@ -131,7 +131,7 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 
 #### 查询投影 dtype
 
-原生 GLM `wq_b` 将 BF16 `[T,1536]` 输入经 BF16 `[4096,1536]` 权重投影为 BF16 query。旧适配层会将该权重与另外三组 key/gate/head-weight 投影一起提升为 FP32。模型初始化（`Model.init` 绑定 Indexer 权重）时，若 `XLITE_INDEXER_QB_BF16=1`，且当前 `wq_b` 为连续、ND、二维 FP32 张量，形状符合 `[indexNHeads*indexHeadDim, qLoraRank]`，并能无损往返 BF16，则将该层绑定恢复为 BF16；当前实现按上述张量条件判定，不按 SoC 名称做额外门控。该精度变更候选默认关闭，需在模型加载前设置环境变量，并等待真实模型 activation/generation 验收。替换由模型绑定完成，不会原地修改调用方 tensor；非无损 FP32 和量化权重保持原路径。不新增 kernel 或逐 forward 转换。
+原生 GLM `wq_b` 将 BF16 `[T,1536]` 输入经 BF16 `[4096,1536]` 权重投影为 BF16 query。旧适配层会将该权重与另外三组 key/gate/head-weight 投影一起提升为 FP32。`XRuntime` 初始化时读取并固化 `XLITE_INDEXER_QB_BF16`；模型初始化（`Model.init` 绑定 Indexer 权重）消费该运行时快照，若开关为 1，且当前 `wq_b` 为连续、ND、二维 FP32 张量，形状符合 `[indexNHeads*indexHeadDim, qLoraRank]`，并能无损往返 BF16，则将该层绑定恢复为 BF16；当前实现按上述张量条件判定，不按 SoC 名称做额外门控。该精度变更候选默认关闭，需在创建 Runtime 前设置环境变量，并等待真实模型 activation/generation 验收。替换由模型绑定完成，不会原地修改调用方 tensor；非无损 FP32 和量化权重保持原路径。不新增 kernel 或逐 forward 转换。
 
 该替换去掉 query 输入/输出 FP32 类型转换，并改用已有 BF16 MatMul（累加仍为 FP32）。归约顺序可能改变，因此应检查 query 输出及下游 top-k，不能假设逐位相等。WK、kpool gate 与 head weight 的 FP32 契约保持不变。
 

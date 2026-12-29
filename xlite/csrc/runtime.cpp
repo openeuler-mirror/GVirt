@@ -88,6 +88,22 @@ HcclResult XliteInitComm(uint32_t nRanks, const HcclRootInfo *rootInfo, uint32_t
 #define XLITE_EP_PORT_OFFSET 300
 #define XLITE_CCL_PORT_OFFSET 400
 
+namespace
+{
+bool gIndexerTpShardEnabled = false;
+bool gIndexerQbBf16Enabled = false;
+}  // namespace
+
+bool XRuntime::IndexerTpShardEnabled(void)
+{
+    return gIndexerTpShardEnabled;
+}
+
+bool XRuntime::IndexerQbBf16Enabled(void)
+{
+    return gIndexerQbBf16Enabled;
+}
+
 XRuntime::XRuntime(uint32_t devid, size_t sizeMB, uint32_t rankId, uint32_t tpSize, uint32_t dpSize,
                    uint32_t moeTpSize, uint32_t moeEpSize)
     : _devid(devid), _rankId(rankId), _tpSize(tpSize), _dpSize(dpSize), _moeTpSize(moeTpSize),
@@ -95,6 +111,10 @@ XRuntime::XRuntime(uint32_t devid, size_t sizeMB, uint32_t rankId, uint32_t tpSi
 {
     if (sizeMB != 0) {
         Init(sizeMB);
+    } else {
+        // Model.init can bind weights before init_tensor_pool(); publish the
+        // process environment snapshot from runtime construction already.
+        ParseRuntimeEnv();
     }
 }
 
@@ -247,6 +267,9 @@ void XRuntime::ParseRuntimeEnv(void)
     // Opt-in switch (default off); see the runtime.h field for rationale.
     disableMoeSwiGLUFusion =
         !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_MOE_SWIGLU_FUSION"));
+
+    gIndexerTpShardEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
+    gIndexerQbBf16Enabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_QB_BF16"));
 }
 
 XTensor &XRuntime::GetIndexerSeqPositions(size_t minEntries)
@@ -283,6 +306,11 @@ XTensor &XRuntime::GetIndexerSeqPositions(size_t minEntries)
 
 XRuntime::~XRuntime(void)
 {
+    // A size=0 runtime can exist only to expose the environment snapshot before
+    // model binding; it owns no device resources and must not reset the device.
+    if (!_inited) {
+        return;
+    }
     StopForwardThread();
 
     // Kernels already launched by the forward thread may still be running on the device:
@@ -1067,7 +1095,7 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
                            int weightsDtype, uint32_t indexTopK,
                            const std::vector<uint32_t> &layerTypes,
                            const std::vector<uint32_t> &compressRatios, uint32_t indexKpool,
-                           bool indexKpoolCompress, uint32_t candidateTopkBlocks)
+                           bool indexKpoolCompress, uint32_t candidateTopkBlocks, bool enableDsaCp)
 {
     if (!_attnInitialized) {
         InitAttn(attnMeta, maxBatchedTokens, maxBatch, maxSeqLen, blockSizes, indexTopK,
@@ -1157,17 +1185,45 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     _cachedLensHost = cachedLens;
 
     _indexerQueryRowBounds.clear();
-    static const bool shardIndexer =
-        isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
-    if (shardIndexer && !IsDummyRuntime() && !_linearDecodeStep && defDpSize == 1 && _tpSize > 1 &&
-        _tpSize <= 8 && indexKpoolCompress && indexKpool > 1) {
-        aclmdlRICaptureStatus status;
-        aclmdlRI capture = nullptr;
-        // A captured prefill would freeze the host cost split while KV lengths
-        // change on replay. Leave captured graphs on the replicated route.
-        if (aclmdlRICaptureGetInfo(stream, &status, &capture) == ACL_SUCCESS &&
-            status == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
-            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
+    _indexerKpoolShardPlan = IndexerKpoolShardPlan{};
+    const bool hasIndexerTail = indexKpoolCompress && indexKpool > 1;
+    const bool pureTpIndexer = defDpSize == 1 && !enableDsaCp && _tpSize > 1 && _tpSize <= 8 &&
+                               indexKpool == 4 && indexTopK == 2048;
+    if (XRuntime::IndexerTpShardEnabled() && pureTpIndexer && hasIndexerTail) {
+        if (IsDummyRuntime()) {
+            // Reserve the future long-context exchange in the allocator dry run.
+            if (batchedTokens >= 1024ull * _tpSize) {
+                uint32_t cap =
+                    std::min(batchedTokens, 2 * ((batchedTokens + _tpSize - 1) / _tpSize));
+                auto &send = GetTensor({cap, 512}, INT32, DBG_LOC);
+                auto &gathered = GetTensor({cap * _tpSize, 512}, INT32, DBG_LOC);
+                PutTensor(gathered);
+                PutTensor(send);
+            }
+        } else if (!_linearDecodeStep && _maxTotalLens > indexTopK) {
+            aclmdlRICaptureStatus status;
+            aclmdlRI capture = nullptr;
+            // A captured prefill would freeze the host cost split while KV lengths
+            // change on replay. Leave captured graphs on the replicated route.
+            if (aclmdlRICaptureGetInfo(stream, &status, &capture) == ACL_SUCCESS &&
+                status == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+                _indexerQueryRowBounds =
+                    PlanIndexerQueryRows(lens, cachedLens, _tpSize, indexKpool);
+            }
+        }
+    }
+    if (_indexerQueryRowBounds.size() == _tpSize + 1 &&
+        _indexerQueryRowBounds.back() == batchedTokens) {
+        auto &plan = _indexerKpoolShardPlan;
+        plan.shardQueries = true;
+        plan.rank = _rankId % _tpSize;
+        plan.queryBegin = _indexerQueryRowBounds[plan.rank];
+        plan.queryEnd = _indexerQueryRowBounds[plan.rank + 1];
+        plan.queryRows = plan.queryEnd - plan.queryBegin;
+        plan.capacity = plan.queryRows;
+        for (uint32_t r = 0; r < _tpSize; ++r) {
+            plan.capacity =
+                std::max(plan.capacity, _indexerQueryRowBounds[r + 1] - _indexerQueryRowBounds[r]);
         }
     }
 
