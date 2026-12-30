@@ -25,6 +25,8 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 `XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode 和小规模步骤继续走复制路径。
 
+外部 ACL Graph 捕获 prefill 时，满足上述条件仍可启用分片，无需通过 `aclmdlRICaptureGetInfo` 强制回退到复制路径。回放时，分片边界和交换容量沿用捕获时的值，Expand 仍从 GM 读取当前的 `positions` 计算因果尾部。在张量形状不变的前提下，KV 长度变化可能使各 rank 的负载不再均衡，因为回放不会重新执行 Host 侧的分片规划。
+
 每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。每行只交换 512 个 INT32 池索引。XCCL 和 HCCL 均使用标准 AllGather 等长收集，发送前只初始化各分片的无效尾行。[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
 
 交换缓冲的最大行容量为均分行数的两倍；历史长度高度偏斜时，若代价均衡切分超过该上限，则回退为按行均匀切分。dummy 内存规划将 send/receive 存储与投影/打分临时缓冲分开预留，后者在实际交换前释放。该路径目前为 opt-in，TP8 全模型计时尚未验证；双卡收益不能直接外推为端到端 TTFT。
