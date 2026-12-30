@@ -81,6 +81,7 @@ file(GLOB KERNEL_FILES_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_int4b_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_fp8_e4m3_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_mx_fp8_e4m3_t.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/matmul_mx_fp4x2_e2m1_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/unpack_activation_int8_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/group_matmul_int8_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/fused_group_matmul_dequant_int8_t.cpp
@@ -383,8 +384,11 @@ add_dependencies(xlite xlite_aclrtlaunch_all)
 if(SOC_VERSION MATCHES "^Ascend950")
     target_compile_definitions(xlite PRIVATE XLITE_DISABLE_INT4_MATMUL)
 else()
-    # A-series (2201): the fp8 TU compiles empty (its __DAV_C310__ gate), so the host FP8 dispatch is compiled out too — fp8 requests fail fast with "not supported".
+    # A-series (2201): the fp8/fp4 mx TUs compile empty (their __DAV_C310__ gates), so
+    # the host FP8/MXFP4 dispatches are compiled out too — those requests fail fast
+    # with "not supported".
     target_compile_definitions(xlite PRIVATE XLITE_DISABLE_FP8_MATMUL)
+    target_compile_definitions(xlite PRIVATE XLITE_DISABLE_FP4_MATMUL)
 endif()
 
 # ---------------------------------------------------------------------------

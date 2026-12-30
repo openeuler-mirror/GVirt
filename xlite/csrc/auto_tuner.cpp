@@ -268,15 +268,17 @@ void PickMatmulTiling(uint32_t aicNum, uint64_t l0cBytes, uint64_t biasBufBytes,
     }
     if (mxScales) {
         // Mirror of the Mx L1 layout in Matmul::Init (2 data + 2 e8m0 scale slots per
-        // side); shrink k0 until the footprint fits dav_c310's 512KB L1.
+        // side); shrink k0 until the footprint fits dav_c310's 512KB L1. Data tiles
+        // scale with the operand bit width (fp8=8b, packed fp4x2=4b); the e8m0 scale
+        // windows (k/64 pairs x 2B) are dtype-independent.
         constexpr uint64_t mxL1Budget = 512ULL * 1024;
-        auto mxL1Bytes = [](uint64_t m0_, uint64_t n0_, uint64_t k0_) {
-            return 2ULL * (m0_ * k0_ * 8 + n0_ * k0_ * 4 + m0_ * k0_ / 4 + n0_ * k0_ / 8);
+        auto mxL1Bytes = [](uint64_t m0_, uint64_t n0_, uint64_t k0_, uint64_t bits) {
+            return 2ULL * (m0_ * k0_ * bits + n0_ * k0_ * bits / 2 + m0_ * k0_ / 4 + n0_ * k0_ / 8);
         };
-        uint64_t l1Bytes = mxL1Bytes(m0, n0, k0);
+        uint64_t l1Bytes = mxL1Bytes(m0, n0, k0, weightDtypeBits);
         while (l1Bytes > mxL1Budget && k0 > 64) {
             k0 /= 2;
-            l1Bytes = mxL1Bytes(m0, n0, k0);
+            l1Bytes = mxL1Bytes(m0, n0, k0, weightDtypeBits);
         }
         if (l1Bytes > mxL1Budget) {
             throw std::runtime_error("PickMatmulTiling: mx L1 footprint exceeds 512KB!");

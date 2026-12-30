@@ -187,3 +187,49 @@ def test_matmul_mx_ragged_k_rejected(runtime):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
+
+
+@pytest.mark.parametrize("bcol_k", [256, 512, 1024, 2048, 4096, 7168], ids=lambda x: f"fp8-bcol-k{x}")
+def test_fp8_bcol_gradient(runtime, bcol_k):
+    """fp8 control for the fp4 bcol decoder: w's k runs e4m3 constants cycling,
+    x all ones, scales all ones. fp8 constants: 1.0=0x38, 2.0=0x40, 3.0=0x44,
+    4.0=0x48, 6.0=0x4c; C = 32 * sum(weights) per MX group semantics."""
+    m, n = 8, 32
+    k = bcol_k
+    ncols = k // 32
+    # e4m3fn byte = s eeee mmm (exp bias 7, exp = bits[6:3]): 1.0=0x38,
+    # 2.0=0x40, 3.0=0x44, 4.0=0x48, 6.0=0x4c (0x42 would be 2.5)
+    codes = [0x38, 0x40, 0x44, 0x48, 0x4C]
+    vals = [1.0, 2.0, 3.0, 4.0, 6.0]
+    with torch.device("cpu"):
+        # Build in the uint8 domain and view: assigning ints into an fp8-viewed
+        # tensor casts the int VALUE (e4m3-rounded 56/64/64/64/72), not the byte.
+        x_u8 = torch.full((m, k), 0x38, dtype=torch.uint8)
+        w_u8 = torch.empty(n, k, dtype=torch.uint8)
+        for c in range(ncols):
+            w_u8[:, c * 32 : (c + 1) * 32] = codes[c % 5]
+        x = x_u8.view(torch.float8_e4m3fn)
+        w = w_u8.view(torch.float8_e4m3fn)
+        sa = torch.full((m, k // 32), 0x7F, dtype=torch.uint8)
+        sb = torch.full((n, k // 32), 0x7F, dtype=torch.uint8)
+        z = torch.zeros(m, n, dtype=torch.float16)
+    x, w, sa, sb, z = x.npu(), w.npu(), sa.npu(), sb.npu(), z.npu()
+    torch.npu.synchronize()
+    matmul_mx(runtime, x, w, z, sa, sb)
+    torch.npu.synchronize()
+    with torch.device("cpu"):
+        actual = z.cpu().to(torch.float64)
+    expect = 32.0 * float(sum(vals[c % 5] for c in range(ncols)))
+    # Full-matrix fingerprint: a per-column delta that is a multiple of 32
+    # names the missing/duplicated 32-element groups for that column.
+    delta_mat = actual - expect
+    bad = [
+        (int(r), int(c), round(delta_mat[r, c].item(), 1))
+        for r, c in (delta_mat.abs() > 1e-6).nonzero(as_tuple=False)[:16]
+    ]
+    col0_deltas = [round(delta_mat[0, c].item(), 1) for c in range(min(n, 32))]
+    assert delta_mat.abs().max().item() == 0, (
+        f"fp8 bcol k={bcol_k}: C[0,0]={actual[0, 0].item()} expect={expect} "
+        f"delta={delta_mat[0, 0].item()} row0 per-col deltas={col0_deltas} "
+        f"bad(r,c,delta)={bad}"
+    )

@@ -1291,9 +1291,16 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     }
 
     const bool weightNZ = weight.nz;
+    // MXFP4 (Phase A): the packed fp4x2_e2m1 operands ride UINT8 (torch has no fp4
+    // dtype), two elements per byte, shapes [m, k/2] / [n, k/2]. Only the
+    // weight-shape-derived k needs the ×2 correction; m/n stay row counts.
+    const bool fp4Mx = EachXDtype(UINT8, in, weight) && scaleA.ptr != nullptr;
     uint64_t m = in.shape[0];
     uint64_t n = transpose ? weight.shape[1] : weight.shape[0];
     uint64_t k = transpose ? weight.shape[0] : weight.shape[1];
+    if (fp4Mx && !transpose) {
+        k *= 2;
+    }
     uint64_t swizzle = rt.defaultMatmulSwizzle;
     uint32_t aicNum;
 
@@ -1362,6 +1369,41 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
             launchKernel = aclrtlaunch_matmul_fp8_e4m3fn_t;
         }
 #endif
+#ifndef XLITE_DISABLE_FP4_MATMUL
+        // MXFP4 (Phase A, issue #47 T5): packed fp4x2_e2m1 checkpoint bytes ride
+        // UINT8 (torch has no fp4 dtype), two elements per byte, shapes [m, k/2] /
+        // [n, k/2]; the e8m0 scale pair applies in-cube via MmadMx. ND only: the
+        // kernel nz branch is not unit-correct for packed fp4 (it assumes the host
+        // rejects NZ there). No transposed-B load — mirror of the fp8 mx gate.
+    } else if (EachXDtype(UINT8, in, weight) && out.dtype == FP16 && !transpose && !weightNZ &&
+               (bias.ptr == nullptr || bias.dtype == FP32) && scaleA.ptr != nullptr &&
+               scaleB.ptr != nullptr) {
+        if ((scaleA.dtype != E8M0 && scaleA.dtype != UINT8) ||
+            (scaleB.dtype != E8M0 && scaleB.dtype != UINT8)) {
+            std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+            throw std::runtime_error(err_str + "mx scales must be 1-byte e8m0 codes!");
+        }
+        if (scaleA.shape.size() != 2 || scaleA.shape[0] != m || scaleA.shape[1] != k / 32 ||
+            scaleB.shape.size() != 2 || scaleB.shape[0] != n || scaleB.shape[1] != k / 32) {
+            std::string err_str =
+                DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(scaleA) + XT_STR(scaleB);
+            throw std::runtime_error(err_str +
+                                     "mx scale shape mismatch (expected [m, k/32] / [n, k/32])!");
+        }
+        if (in.shape[1] != k / 2 || (!transpose && weight.shape[1] != k / 2)) {
+            std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(weight);
+            throw std::runtime_error(
+                err_str + "fp4 operand shapes must be [m, k/2] / [n, k/2] packed bytes!");
+        }
+        if (k % 64 != 0) {
+            // Pair-packed e8m0 scales need an even group count per row.
+            std::string err_str = DBG_PREFIX + XT_STR(in);
+            throw std::runtime_error(err_str +
+                                     "k (=packed byte count * 2) must be a multiple of 64 for the "
+                                     "fp4 mx path!");
+        }
+        mxKernel = true;
+#endif
 #ifndef XLITE_DISABLE_INT4_MATMUL
         // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
         // the aclrtlaunch symbol does not exist. Leave the branch out; INT4 requests hit the
@@ -1395,8 +1437,12 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
 #ifndef XLITE_DISABLE_FP8_MATMUL
     } else if (launchKernel == aclrtlaunch_matmul_fp8_e4m3fn_t) {
         mmName = "matmul_fp8_e4m3fn_t";
-    } else if (mxKernel) {
+    } else if (mxKernel && !fp4Mx) {
         mmName = "matmul_mx_fp8_e4m3fn_t";
+#endif
+#ifndef XLITE_DISABLE_FP4_MATMUL
+    } else if (mxKernel && fp4Mx) {
+        mmName = "matmul_mx_fp4x2_e2m1_t";
 #endif
     }
     const msprofshape::TensorDesc mmInputs[] = {{inPtr, inDtype, in.shape},
@@ -1406,16 +1452,24 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     msprofshape::StageLaunchShapes(mmName, mmInputs, 2, mmOutputs, 1);
 #endif
     // The mx path has no fixpipe dequant (scaleB is the e8m0 companion there), so the
-    // deq staging clamp does not apply to it.
+    // deq staging clamp does not apply to it. fp4 rides UINT8: its per-element bit
+    // width is 4, not the 8 the XDtype table reports for the packed byte view.
     const bool hasDeqScale = !mxKernel && scaleB.ptr != nullptr;
+    const uint64_t operandBits = fp4Mx ? 4 : XDtypeBit(weight.dtype);
     PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
-                     XDtypeBit(weight.dtype), biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum,
-                     mxKernel);
+                     operandBits, biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum, mxKernel);
 #ifndef XLITE_DISABLE_FP8_MATMUL
-    if (mxKernel) {
+    if (mxKernel && !fp4Mx) {
         // The mx entry takes one more GM pointer than KERNEL_PTR_TYPE(matmul), so it
         // cannot ride the shared launchKernel pointer.
         aclrtlaunch_matmul_mx_fp8_e4m3fn_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k,
+                                           weightNZ, transpose, m0, n0, k0, swizzle, biasPtr,
+                                           scaleA.ptr, scaleB.ptr);
+    } else
+#endif
+#ifndef XLITE_DISABLE_FP4_MATMUL
+        if (mxKernel && fp4Mx) {
+        aclrtlaunch_matmul_mx_fp4x2_e2m1_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k,
                                            weightNZ, transpose, m0, n0, k0, swizzle, biasPtr,
                                            scaleA.ptr, scaleB.ptr);
     } else
