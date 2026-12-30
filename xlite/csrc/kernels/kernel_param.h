@@ -36,6 +36,100 @@ struct XcclParam {
     uint64_t ipcXTensorMems[XLITE_CCL_MAX_RANK_SIZE];
 };
 
+// RDMA (HCCP RoCE in-die) device-side state. Host fills this and passes it as a
+// __gm__ pointer, mirroring XcclParam's pattern. One peer slot per remote rank.
+// Layout derives from shmem's in-die WQE engine (ai_data_plane_info -> AiQpRMAWQ/
+// AiQpRMACQ) so the kernel can drive WQE/doorbell/CQE without per-call host work.
+// One RDMA-WRITE WQE carries at most this many payload bytes (larger messages
+// split into pieces). The collective gate also caps the CHUNK at this bound, so
+// every post is single-piece: mixed-size back-to-back multi-piece sequences
+// lose WQEs on the NIC even though isolated single-size runs pass, and the
+// extra chunk headroom is not worth an unreachable-by-contract risk — chunks
+// wider than this fall back to HCCL.
+#define XLITE_RDMA_WQE_MAX_BYTES (8U * 1024U * 1024U)
+#define XLITE_RDMA_WQE_CTX_BYTES 32  // 32B control ctx (opcode/owner/len/rkey/VA)
+#define XLITE_RDMA_SGE_BYTES 16      // 16B SGE (len/lkey/addr); WQE total 48B, wqeSize pad 64
+struct RdmaSqCtx {
+    uint32_t wqn;       // queue number (doorbell DB_TAG)
+    uint64_t bufAddr;   // sqVa: WQE ring base
+    uint32_t wqeSize;   // per-WQE slot bytes (64)
+    uint32_t depth;     // ring depth (power of 2)
+    uint64_t headAddr;  // producer index (PI) address
+    uint64_t tailAddr;  // consumer index (CI) address
+    uint64_t dbHwVa;    // hardware doorbell register address
+    uint32_t sl;        // service level (doorbell DB_SL)
+};
+struct RdmaCqCtx {
+    uint32_t cqn;         // completion queue number (doorbell DB_TAG)
+    uint64_t bufAddr;     // cqVa: CQE ring base
+    uint32_t cqeSize;     // per-CQE bytes (32)
+    uint32_t depth;       // ring depth (power of 2)
+    uint64_t cqTailAddr;  // CQ consumer index address
+    uint64_t dbHwVa;      // hardware doorbell register address
+};
+struct RdmaMr {
+    uint64_t addr;  // registered memory base (local or remote VA)
+    uint64_t size;
+    uint32_t lkey;
+    uint32_t rkey;
+};
+#define XLITE_RDMA_QPS_MAX 4  // QPs per edge (extra QPs = parallel NIC streams)
+struct RdmaParam {
+    // Full-mesh layout: sq[p*QPS_MAX+q]/cq[...] = MY QP q toward peer p (both
+    // endpoints of each edge create every QP — CM handshake needs both). A WQE
+    // for peer p posts on QP q of that edge; its CQEs land in cq[p*QPS_MAX+q].
+    // QP 0 carries the stamps; extra QPs (q>0) carry only parallel data slices.
+    RdmaSqCtx sq[XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX];
+    RdmaCqCtx cq[XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX];
+    RdmaMr localMr;  // this rank's scratch MR base (addr shared; lkey is per-QP below)
+    uint32_t localLkeyQp[XLITE_CCL_MAX_RANK_SIZE * XLITE_RDMA_QPS_MAX];  // MY lkey on QP (p,q)
+    RdmaMr remoteMr[XLITE_CCL_MAX_RANK_SIZE];  // peer p's scratch MR (addr; rkey per QP below)
+    RdmaMr remoteMrQp[XLITE_CCL_MAX_RANK_SIZE *
+                      XLITE_RDMA_QPS_MAX];  // peer (p,q): addr+rkey registered on ITS QP q
+    uint64_t capBytes;  // send-area capacity; chunkCap = capBytes / rankSize (same on all ranks)
+    uint32_t myRankId;
+    uint32_t rankSize;
+    uint32_t qps;  // QPs created per edge (host-filled; kernel uses min(qps, auto))
+    // Kernel-side fail mirror on a PLAIN (non-NIC-registered) allocation: the
+    // post-launch check D2Hs this word, and the SDMA engine must not touch the
+    // NIC-registered scratch while fabric traffic is in flight.
+    uint32_t hostFail;
+};
+
+// rdma scratch MR layout (one allocation per rank, registered once, rkey
+// exchanged at init; NIC writes land in it, kernel reads/writes it, host D2H-able):
+//   [0, 256)            stamp + forensics page: slot[r] @ r*4 for r < 16, then
+//                       DIAG(64)/MARK(80)/FAIL(84)/CYC(88,92)/stage(96..159).
+//                       The host gate pins RDMA to
+//                       rankSize <= XLITE_RDMA_MAX_RANKS.
+//   [256, 256+cap)      sendArea — my input copy (WQE SGE source region)
+//   [256+cap, ...)      rsRecv — parity-doubled, slot stride 2*chunkCap,
+//                       +Parity()*chunkCap per generation
+//   [256+3cap, ...)     agRecv — parity-doubled, same slot math as rsRecv
+// cap = (scratchBytes-256)/5, chunkCap = cap/rankSize (identical on all ranks).
+// Stamp protocol: stamp = 2*generation + phase (0 = rs/data, 1 = ag) written to
+// MY slot, SGE'd to peer's slot[me]; receivers poll slot[p] >= 2*gen+phase.
+// Per-QP WQE ordering (data before stamp on the same QP) makes a stamp imply
+// the peer's data landed — stamps are the only cross-rank sync needed.
+#define XLITE_RDMA_OFF_SEND XLITE_RDMA_SLOTS_BYTES  // 256: 16 stamp slots + forensics
+// rsRecv/agRecv are DOUBLE-BUFFERED by generation parity: a peer running one
+// iteration ahead (the max skew the stamp back-pressure allows before it must
+// wait for my stamp) posts its next data into the OTHER parity slot, so my
+// in-flight reduce/copy-out can never observe a torn overwrite.
+#define XLITE_RDMA_OFF_RS(cap) (XLITE_RDMA_SLOTS_BYTES + (cap))
+#define XLITE_RDMA_OFF_AG(cap) (XLITE_RDMA_SLOTS_BYTES + 3 * (cap))
+#define XLITE_RDMA_SLOTS_BYTES 256
+// Stamp/forensics page capacity: 16 stamp slots share the 256B page with the
+// forensics words — the RDMA dispatch refuses rankSize above this (falls to
+// HCCL, which handles any rank size).
+#define XLITE_RDMA_MAX_RANKS 16U
+#define XLITE_RDMA_DIAG_OFF 64
+#define XLITE_RDMA_MARK_OFF 80
+#define XLITE_RDMA_FAIL_OFF 84
+#define XLITE_RDMA_CYC0_OFF 88
+#define XLITE_RDMA_CYC1_OFF 92
+#define XLITE_RDMA_STAGE_OFF 96
+
 // norm
 #define RMS_NORM_SIGMOID_GATE_TILE_ROWS 32
 #define RMS_NORM_SIGMOID_GATE_MAX_HEAD_DIM 256

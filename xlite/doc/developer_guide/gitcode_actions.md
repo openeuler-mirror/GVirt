@@ -7,7 +7,7 @@ This repository runs two complementary CI layers:
 | Layer | Runner | Scope |
 | --- | --- | --- |
 | The polling `.gitcode/pr_ci_bot.py` bot | self-hosted Ascend machine | the authoritative per-PR checks: static, integration (vllm-ascend mypy), binding contract, accuracy — plus the kernel pytest suite (`tests/kernels`) when a `.gitcode` owner or the PR author comments `/pytest` |
-| GitCode Actions workflows under `.gitcode/workflows/` | hosted x86 pools (or self-hosted runners once registered) | the hosted subset that needs no Ascend toolchain, e.g. the `smoke` workflow |
+| GitCode Actions workflows under `.gitcode/workflows/` | hosted x86 pools (or self-hosted runners once registered) | the hosted subset that needs no Ascend toolchain |
 
 Workflow files live under `.gitcode/workflows/` (`*.yml` / `*.yaml` only) and are picked up
 from the repository's **default branch** — a workflow file that exists only on a PR branch
@@ -35,15 +35,15 @@ unverified** (base vs source branch): the official docs state target-branch matc
 for `pull_request_comment`'s filter, but no discriminating live test exists for
 `pull_request`, and a `branches: [master]` filter under source-branch matching would
 silently exclude every fork PR — the zero-runs symptom this repository saw before
-switching to the match-all form. `smoke.yml` therefore uses
-`branches-ignore: [__never__]`, which is correct under either reading.
+switching to the match-all form, `branches-ignore: [__never__]`, which is correct
+under either reading.
 
 ## Job structure
 
 `Event → Workflow → Stages (serial) → Jobs (parallel within a stage) → Steps (run | uses)`:
 
 ```yaml
-name: smoke
+name: demo
 on:
   pull_request:
     branches-ignore: [__never__]
@@ -51,10 +51,10 @@ on:
 permissions:
   repository: read
 stages:
-  smoke:
-    name: smoke
+  demo:
+    name: demo
     jobs:
-      smoke-checks:
+      demo-checks:
         runs-on: ubuntu-latest
         steps:
           - name: checkout the PR

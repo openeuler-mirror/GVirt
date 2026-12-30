@@ -20,6 +20,7 @@
 #include "runtime.h"
 #include "debug.h"
 #include "op.h"
+#include "rdma_transport.h"
 #include "sock.h"
 #include "ccl.h"
 #include "auto_tuner.h"
@@ -143,6 +144,11 @@ void XRuntime::Init(size_t sizeMB)
     }
 
     _rankSize = _tpSize * _dpSize;
+
+    // Env config resolves before any subsystem init: comm creation consumes the
+    // RDMA mount policy parsed here.
+    ParseRuntimeEnv();
+
     if (InitHcclComm()) {
         delete _pool;
         throw std::runtime_error("XRuntime: HCCL initialization failed");
@@ -192,8 +198,6 @@ void XRuntime::Init(size_t sizeMB)
         CHECK_ACL(aclrtCreateEvent(&_inEvents[i]));
         CHECK_ACL(aclrtCreateNotify(&_outNotifies[i], 0));
     }
-
-    ParseRuntimeEnv();
 
     uint64_t zeroSize = 1ull << 20;  // 1M bytes, enough for 128*512*2=131072 bytes (bf16) or
                                      // 128*512*4=262144 bytes (fp16)
@@ -267,6 +271,9 @@ void XRuntime::ParseRuntimeEnv(void)
     // Opt-in switch (default off); see the runtime.h field for rationale.
     disableMoeSwiGLUFusion =
         !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_MOE_SWIGLU_FUSION"));
+
+    rdmaCclEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_CCL"));
+    rdmaForceIntra = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_FORCE_INTRA"));
 
     gIndexerTpShardEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
     gIndexerQbBf16Enabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_QB_BF16"));
@@ -385,11 +392,6 @@ XRuntime::~XRuntime(void)
     if (hcclSideStream) {
         (void)aclrtDestroyStream(hcclSideStream);
     }
-    if (stream) {
-        (void)aclrtDestroyStream(stream);
-    }
-    (void)aclrtResetDevice(static_cast<int32_t>(_devid));
-
     if (_position.ptr) {
         (void)aclrtFree(_position.ptr);
     }
@@ -440,7 +442,13 @@ XRuntime::~XRuntime(void)
         (void)aclrtFree(_attnZeroBuffer.ptr);
     }
 
-    if (!_initOutside) {
+    // Only the real runtime acquires a device and creates a stream. DummyRun
+    // must not reset the caller's device when its sizing pass ends.
+    if (stream) {
+        (void)aclrtDestroyStream(stream);
+        (void)aclrtResetDevice(static_cast<int32_t>(_devid));
+    }
+    if (_inited && !_initOutside) {
         (void)aclFinalize();
     }
 }
@@ -497,6 +505,17 @@ void XRuntime::FiniXcclComm(void)
     delete _dpXcclComm;
 }
 
+// This process's host IP (node-major rank layout; GetNodeIps ran earlier via
+// InitHcclComm, so _ips/_nDevPerNode are final here).
+std::string XRuntime::MyNodeIp(void) const
+{
+    if (_ips.empty() || _nDevPerNode == 0) {
+        return "";
+    }
+    const size_t node = std::min<size_t>(_rankId / _nDevPerNode, _ips.size() - 1);
+    return _ips.at(node);
+}
+
 int XRuntime::InitXcclComm(void)
 {
     std::string ip;
@@ -515,11 +534,16 @@ int XRuntime::InitXcclComm(void)
         return 0;
     }
 
-    bool enableTpXccl = (_tpSize > 1 && _tpSize <= _nDevPerNode);
+    // XCCL comm creation: intra-node groups use the IPC self-kernel path as
+    // before. Cross-node groups can only be served by the RDMA transport —
+    // create the comm for them only when it is enabled (XLITE_RDMA_CCL=1);
+    // without RDMA the old intra-node-only gates keep HCCL on the direct path.
+    const bool rdmaEnabled = rdmaCclEnabled;
+    bool enableTpXccl = (_tpSize > 1) && (_tpSize <= _nDevPerNode || rdmaEnabled);
     // graph-comm captures DP ag/rs into ACL graphs; xccl self-kernels can't be captured, so
     // suppress DP xccl when graph-comm is on (TP ar stays eager-xccl). XLITE_DISABLE_XCCL still
     // forces both off via the global early-return above.
-    bool enableDpXccl = (_dpSize > 1 && _rankSize <= _nDevPerNode) &&
+    bool enableDpXccl = (_dpSize > 1) && (_rankSize <= _nDevPerNode || rdmaEnabled) &&
                         !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_GRAPH_COMM"));
 
     if (!enableTpXccl && !enableDpXccl) {
@@ -534,7 +558,10 @@ int XRuntime::InitXcclComm(void)
         ip = _ips.at(ROUND_DOWN(_rankId, _tpSize) / _nDevPerNode);
         port = _port + XLITE_CCL_PORT_OFFSET + _rankId / _tpSize + portOffset;
         _tpXcclComm = new XcclComm(_rankId % _tpSize, _tpSize);
-        if (_tpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey)) {
+        if (_tpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp(), rdmaEnabled,
+                              rdmaForceIntra)) {
+            delete _tpXcclComm;
+            _tpXcclComm = nullptr;
             return -EFAULT;
         }
     }
@@ -544,7 +571,10 @@ int XRuntime::InitXcclComm(void)
         port =
             _port + XLITE_CCL_PORT_OFFSET + XLITE_DP_PORT_OFFSET + _rankId % _tpSize + portOffset;
         _dpXcclComm = new XcclComm(_rankId / _tpSize, _dpSize);
-        if (_dpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey)) {
+        if (_dpXcclComm->Init(ip, port, myXTensorPtr, ipcXTensorKey, MyNodeIp(), rdmaEnabled,
+                              rdmaForceIntra)) {
+            delete _dpXcclComm;
+            _dpXcclComm = nullptr;
             return -EFAULT;
         }
     }
@@ -2137,6 +2167,10 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
     }
     _rankSize = _tpSize * _dpSize;
 
+    // Env config before comm creation: InitDummyXcclComm consumes the RDMA
+    // mount policy parsed here.
+    ParseRuntimeEnv();
+
     (void)InitDummyXcclComm();
 
     int64_t val;
@@ -2163,8 +2197,6 @@ void XDummyRuntime::InitDummyRuntime(size_t sizeMB)
         hw.ubSize = 253952;
     }
 
-    ParseRuntimeEnv();
-
     _inited = true;
 }
 
@@ -2181,11 +2213,16 @@ int XDummyRuntime::InitDummyXcclComm(void)
         return 0;
     }
 
-    bool enableTpXccl = (_tpSize > 1 && _tpSize <= _nDevPerNode);
+    // XCCL comm creation: intra-node groups use the IPC self-kernel path as
+    // before. Cross-node groups can only be served by the RDMA transport —
+    // create the comm for them only when it is enabled (XLITE_RDMA_CCL=1);
+    // without RDMA the old intra-node-only gates keep HCCL on the direct path.
+    const bool rdmaEnabled = rdmaCclEnabled;
+    bool enableTpXccl = (_tpSize > 1) && (_tpSize <= _nDevPerNode || rdmaEnabled);
     // graph-comm captures DP ag/rs into ACL graphs; xccl self-kernels can't be captured, so
     // suppress DP xccl when graph-comm is on (TP ar stays eager-xccl). XLITE_DISABLE_XCCL still
     // forces both off via the global early-return above.
-    bool enableDpXccl = (_dpSize > 1 && _rankSize <= _nDevPerNode) &&
+    bool enableDpXccl = (_dpSize > 1) && (_rankSize <= _nDevPerNode || rdmaEnabled) &&
                         !isEnvironmentVariableTrue(std::getenv("XLITE_ENABLE_GRAPH_COMM"));
 
     if (!enableTpXccl && !enableDpXccl) {
