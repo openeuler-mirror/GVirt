@@ -191,7 +191,11 @@ public:
     void EventWaitCurrStream(aclrtStream currStream);
     void EventRecordCurrStream(aclrtStream currStream);
 
+    // Async forward contract: one caller thread per Runtime, same caller stream,
+    // sequential submit (AcquireFwdSlot -> SubmitForward).
     uint64_t AllocFwdSeq();
+    void ReleaseFwdSlot(uint64_t seq);
+    void AcquireFwdSlot(aclrtStream currStream, uint64_t &seq);
     void RecordInputEvent(aclrtStream currStream, uint64_t seq);
     void WaitInputEvent(uint64_t seq);
     void RecordOutputEvent(uint64_t seq);
@@ -504,6 +508,11 @@ protected:
     // Signals "queue empty and worker idle" so StopForwardThread can drain
     // already-submitted tasks instead of dropping their completion notifies.
     std::condition_variable _fwdDrained;
+    // Bounds in-flight tasks to the single-use slot pool (seq % XLITE_FWD_POOL_SIZE):
+    // a slot is not reused until its previous task completes.
+    std::condition_variable _fwdSlotFree;
+    uint32_t _fwdInFlight = 0;
+    aclrtStream _fwdCallerStream = nullptr;
     enum { FWD_IDLE, FWD_RUNNING, FWD_STOP } _fwdState = FWD_IDLE;
     std::queue<ForwardTask> _fwdQueue;
     std::array<ForwardTaskHandler, 4> _fwdHandlers;  // indexed by ForwardTask::Kind
