@@ -1162,9 +1162,7 @@ void _CModel::Forward(XRuntime &rt, at::Tensor &input, XModelAttnMeta &attnMeta,
         task.freqsCis = _freqsCis;
         task.auxOutputs = _model->StealAuxOutputs();
         EnsureForwardHandlers(rt);
-        task.seq = rt.AllocFwdSeq();
-        rt.RecordInputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
-        rt.WaitOutputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
+        rt.AcquireFwdSlot(reinterpret_cast<aclrtStream>(currStream), task.seq);
         rt.SubmitForward(std::move(task));
         return;
     }
@@ -1425,9 +1423,7 @@ void _CModel::ForwardGetLogits(XRuntime &rt, at::Tensor &input, at::Tensor &indi
         task.indices = _indices;
         task.output = _output;
         EnsureForwardHandlers(rt);
-        task.seq = rt.AllocFwdSeq();
-        rt.RecordInputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
-        rt.WaitOutputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
+        rt.AcquireFwdSlot(reinterpret_cast<aclrtStream>(currStream), task.seq);
         rt.SubmitForward(std::move(task));
         return;
     }
@@ -1500,9 +1496,7 @@ void _CModel::ForwardAndGetLogits(XRuntime &rt, at::Tensor &input, XModelAttnMet
         task.indices = _indices;
         task.auxOutputs = _model->StealAuxOutputs();
         EnsureForwardHandlers(rt);
-        task.seq = rt.AllocFwdSeq();
-        rt.RecordInputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
-        rt.WaitOutputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
+        rt.AcquireFwdSlot(reinterpret_cast<aclrtStream>(currStream), task.seq);
         rt.SubmitForward(std::move(task));
         return;
     }
@@ -1620,9 +1614,7 @@ void _CModel::ForwardWithInputsEmbeds(XRuntime &rt, at::Tensor &input, XModelAtt
         task.inputIds = _inputIds;
         task.auxOutputs = _model->StealAuxOutputs();
         EnsureForwardHandlers(rt);
-        task.seq = rt.AllocFwdSeq();
-        rt.RecordInputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
-        rt.WaitOutputEvent(reinterpret_cast<aclrtStream>(currStream), task.seq);
+        rt.AcquireFwdSlot(reinterpret_cast<aclrtStream>(currStream), task.seq);
         rt.SubmitForward(std::move(task));
         return;
     }

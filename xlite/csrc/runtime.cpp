@@ -1576,12 +1576,47 @@ void XRuntime::EventRecordCurrStream(aclrtStream currStream)
 
 // ---- forward-thread async split (see runtime.h for the rationale) ----
 
-// ACL events/notifies are single-use binary primitives: a Record does not accumulate
-// with an unconsumed prior Record, so two in-flight tasks sharing one primitive
-// FIFO-violate and deadlock (one wait consumes the other's record).
+// Event/notify slots are single-use; block until a slot's prior task completed
+// (at most XLITE_FWD_POOL_SIZE tasks in flight). Caller ordering contract is
+// single-threaded, same caller stream, sequential submit.
 uint64_t XRuntime::AllocFwdSeq()
 {
+    std::unique_lock<std::mutex> lk(_fwdMtx);
+    _fwdSlotFree.wait(lk, [this] { return !_fwdAccepting || _fwdInFlight < XLITE_FWD_POOL_SIZE; });
+    if (!_fwdAccepting) {
+        throw std::runtime_error(std::string(__func__) +
+                                 ": runtime is shutting down; forward task rejected");
+    }
+    _fwdInFlight++;
     return _fwdSeq.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Caller thread: return a slot whose task never reached the forward thread.
+void XRuntime::ReleaseFwdSlot(uint64_t seq)
+{
+    std::scoped_lock lk(_fwdMtx);
+    _fwdInFlight--;
+    if (_fwdCallerStream != nullptr) {
+        (void)aclrtResetEvent(_inEvents[seq % XLITE_FWD_POOL_SIZE], _fwdCallerStream);
+    }
+    _fwdSlotFree.notify_one();
+}
+
+// Caller thread: reserve a slot and queue its input-done event + output wait on currStream.
+void XRuntime::AcquireFwdSlot(aclrtStream currStream, uint64_t &seq)
+{
+    seq = AllocFwdSeq();
+    {
+        std::scoped_lock lk(_fwdMtx);
+        _fwdCallerStream = currStream;
+    }
+    try {
+        RecordInputEvent(currStream, seq);
+        WaitOutputEvent(currStream, seq);
+    } catch (...) {
+        ReleaseFwdSlot(seq);
+        throw;
+    }
 }
 
 // Caller thread, at SubmitForward: record the slot's input-done event on currStream.
@@ -1700,6 +1735,8 @@ void XRuntime::ForwardThreadLoop()
         }
         {
             std::scoped_lock lk(_fwdMtx);
+            _fwdInFlight--;
+            _fwdSlotFree.notify_one();
             if (_fwdState != FWD_STOP && _fwdQueue.empty()) {
                 _fwdState = FWD_IDLE;
                 _fwdDrained.notify_all();
@@ -1722,6 +1759,13 @@ bool XRuntime::ForwardTaskHandlersReady() const
 void XRuntime::SubmitForward(ForwardTask &&task)
 {
     std::scoped_lock lk(_fwdMtx);
+    auto releaseSlot = [this](uint64_t seq) {
+        _fwdInFlight--;
+        if (_fwdCallerStream != nullptr) {
+            (void)aclrtResetEvent(_inEvents[seq % XLITE_FWD_POOL_SIZE], _fwdCallerStream);
+        }
+        _fwdSlotFree.notify_all();
+    };
     auto backfillCompletion = [this](uint64_t seq) {
         try {
             RecordOutputEvent(seq);
@@ -1737,10 +1781,12 @@ void XRuntime::SubmitForward(ForwardTask &&task)
         auto e = _fwdEx;
         _fwdEx = nullptr;
         backfillCompletion(task.seq);
+        releaseSlot(task.seq);
         std::rethrow_exception(e);
     }
     if (!_fwdAccepting) {
         backfillCompletion(task.seq);
+        releaseSlot(task.seq);
         throw std::runtime_error(std::string(__func__) +
                                  ": runtime is shutting down; forward task rejected");
     }
@@ -1757,6 +1803,8 @@ void XRuntime::StopForwardThread()
     {
         std::unique_lock<std::mutex> lk(_fwdMtx);
         _fwdAccepting = false;
+        // Wake callers blocked in AllocFwdSeq so they reject on shutdown.
+        _fwdSlotFree.notify_all();
         // Drain what is already queued. Every queued task has a caller waiting on its
         // output notify, so dropping it would leave that stream blocked forever.
         constexpr auto kDrainTimeout = std::chrono::seconds(10);

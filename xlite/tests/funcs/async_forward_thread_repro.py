@@ -8,7 +8,7 @@
 # ===============================================================================
 """Regression test for the async forward-thread error and teardown paths.
 
-Covers four scenarios:
+Covers five scenarios:
 
   b  a forward task that throws must still signal the output notify the caller
      queued before submitting; otherwise that stream waits forever.
@@ -17,6 +17,8 @@ Covers four scenarios:
   d  a submit that hits the error captured by a previous failed task must
      rethrow and still backfill the notify it queued, or the caller hangs.
   e  repeated pool sizing must not invalidate the live runtime's streams.
+  f  more in-flight tasks than the 8-slot event/notify pool holds must block
+     instead of reusing an active slot.
 
 Run from any directory (the script locates the source tree itself):
 
@@ -197,7 +199,21 @@ CASE_E = SETUP_TEMPLATE + textwrap.dedent(
     """
 )
 
-CASES = (("b", CASE_B), ("c", CASE_C), ("d", CASE_D), ("e", CASE_E))
+# Scenario f: more tasks than the 8-slot pool holds must block, not reuse
+# in-flight slots.
+CASE_F = SETUP_TEMPLATE + textwrap.dedent(
+    """
+    model, args = build()
+    tokens = torch.randint(0, args.vocab_size, (2, 9), dtype=torch.int32)
+    outs = [submit(model, args, tokens) for _ in range(3 * 8)]
+    torch.npu.synchronize()
+    for out in outs:
+        assert torch.isfinite(out).all()
+    print("CASE-F-PASS", flush=True)
+    """
+)
+
+CASES = (("b", CASE_B), ("c", CASE_C), ("d", CASE_D), ("e", CASE_E), ("f", CASE_F))
 
 
 def run_case(name: str, code: str) -> str:
