@@ -74,6 +74,7 @@
 | indexer_k_cache_c8 | [indexer_prepare_c8.md](indexer_prepare_c8.md) | Indexer C8 独立 K-cache 测试入口(indexer_prepare_c8 的 Q 禁用路径) |
 | indexer_scores | [indexer_scores.md](indexer_scores.md) | Indexer 分数计算 |
 | indexer_topk | [indexer_topk.md](indexer_topk.md) | Indexer TopK 选路(HYBRID_KDA kpool prefill 经 packTail 契约复用本算子) |
+| indexer_expand_pool_topk | [indexer_expand_pool_topk.md](indexer_expand_pool_topk.md) | GLM TP 分片 Indexer 的本地池索引展开、因果尾与 packed top-k 布局恢复 |
 | cxa | [cxa.md](cxa.md) | C4A/C128A 滑窗+压缩稀疏注意力(DeepSeek-V4) |
 | flash_cxa | [flash_cxa.md](flash_cxa.md) | CXA 的 flash 在线 softmax 变体(KV-len 分 tile 合并,长 prefill/topk 行) |
 | compressor | [compressor.md](compressor.md) | DeepSeek-V4 KV 压缩(overlap_transform + softmax 加权求和 + RMSNorm + RoPE + cache 写) |

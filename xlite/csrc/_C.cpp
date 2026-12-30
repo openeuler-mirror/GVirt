@@ -933,6 +933,22 @@ void _CModel::Init(struct XModelConfig &c, uint32_t rankId)
                     // k_norm; kpool gate+ape.
                     InitMatmulWeight("indexQB", indexQB, noQuant, noQuant, noQuant, noQuant,
                                      _model->indexQB, i, false, tpRank);
+                    // Native wq_b is BF16. Older adapters promote every indexer
+                    // weight to FP32, including this ordinary BF16 projection.
+                    // Undo only exact upcasts once, before graph capture/forward.
+                    // Opt-in: default off, so the FP32 binding path is unchanged.
+                    at::Tensor &qb = indexQB[i];
+                    if (XRuntime::IndexerQbBf16Enabled() && qb.scalar_type() == at::kFloat &&
+                        qb.is_contiguous() && !_model->indexQB[i].weight.nz && qb.dim() == 2 &&
+                        qb.size(0) == static_cast<int64_t>(c.indexNHeads) * c.indexHeadDim &&
+                        qb.size(1) == c.qLoraRank) {
+                        at::Tensor cpu = qb.to(at::kCPU);
+                        at::Tensor bf16 = cpu.to(at::kBFloat16);
+                        if (at::equal(cpu, bf16.to(at::kFloat))) {
+                            qb = bf16.to(qb.device());
+                            InitXTensor(_model->indexQB[i].weight, qb, DBG_LOC);
+                        }
+                    }
                     InitXTensor(_model->indexWK[i], indexWK[i], DBG_LOC);
                     InitXTensor(_model->indexWeightsProj[i], indexWeightsProj[i], DBG_LOC);
                     InitXTensor(_model->indexKNorm[i], indexKNorm[i], DBG_LOC);
@@ -3762,20 +3778,10 @@ void IndexerTopK(XRuntime &rt, at::Tensor &q, at::Tensor &kCache, at::Tensor &we
     uint32_t maxNumBlock =
         SliceBlockTableToLens(_blockTables, _lens, _cachedLens, blockSize, compressRatio);
     // generate the identity index table (0..max(maxSeqLen,topK)-1)
-    XTensor seqPositions;
-    std::vector<uint32_t> host;
     size_t maxSeqLen = static_cast<size_t>(blockSize) * maxNumBlock;
     maxSeqLen = INIT_MIN_SEQ_POS > maxSeqLen ? INIT_MIN_SEQ_POS : maxSeqLen;
     size_t len = maxSeqLen > topK ? maxSeqLen : topK;
-    size_t size = len * sizeof(uint32_t);
-    host.resize(len);
-    for (uint32_t i = 0; i < len; i++) {
-        host[i] = i;
-    }
-    void *ptr;
-    CHECK_ACL(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
-    CHECK_ACL(aclrtMemcpy(ptr, size, host.data(), size, ACL_MEMCPY_HOST_TO_DEVICE));
-    seqPositions.Init({len}, INT32, ptr);
+    XTensor &seqPositions = rt.GetIndexerSeqPositions(len);
 
     XTensor &scores =
         rt.GetTensor({2 * rt.aicNum * MAX_INDEXER_Q_TILE_LEN, MAX_INDEXER_KV_TILE_LEN},
@@ -3793,7 +3799,6 @@ void IndexerTopK(XRuntime &rt, at::Tensor &q, at::Tensor &kCache, at::Tensor &we
     rt.PutTensor(sync);
     rt.PutTensor(lastTopk);
     rt.PutTensor(scores);
-    (void)aclrtFree(seqPositions.ptr);
 }
 
 void Muls(XRuntime &rt, at::Tensor &input, float scale, at::Tensor &output, uint32_t calcOffset = 0,
@@ -4696,6 +4701,40 @@ static at::Tensor GatherMlaLargePrefillWalkMaxBind(const at::Tensor &lens,
     auto outAcc = out.accessor<int64_t, 1>();
     outAcc[0] = static_cast<int64_t>(walkQuery);
     outAcc[1] = static_cast<int64_t>(walkCached);
+    return out;
+}
+
+// Host probe adapter for PlanIndexerQueryRows: exposes the GLM Indexer TP
+// query-row planner to its pure-host tests without duplicating the cost model.
+static at::Tensor PlanIndexerQueryRowsBind(const at::Tensor &lens, const at::Tensor &cachedLens,
+                                           int64_t ranks, int64_t pool)
+{
+    TORCH_CHECK(lens.is_cpu() && cachedLens.is_cpu(), "lens/cached_lens must be CPU tensors");
+    TORCH_CHECK(lens.scalar_type() == at::kLong && cachedLens.scalar_type() == at::kLong,
+                "lens/cached_lens must be int64");
+    TORCH_CHECK(lens.dim() == 1 && cachedLens.dim() == 1, "lens/cached_lens must be 1-D");
+    TORCH_CHECK(ranks >= 0 && ranks <= UINT32_MAX && pool >= 0 && pool <= UINT32_MAX,
+                "ranks/pool must fit uint32");
+    std::vector<uint32_t> lensV, cachedVals;
+    lensV.reserve(lens.numel());
+    cachedVals.reserve(cachedLens.numel());
+    for (int64_t i = 0; i < lens.numel(); i++) {
+        int64_t value = lens[i].item<int64_t>();
+        TORCH_CHECK(value >= 0 && value <= UINT32_MAX, "lens value must fit uint32");
+        lensV.push_back(static_cast<uint32_t>(value));
+    }
+    for (int64_t i = 0; i < cachedLens.numel(); i++) {
+        int64_t value = cachedLens[i].item<int64_t>();
+        TORCH_CHECK(value >= 0 && value <= UINT32_MAX, "cached_lens value must fit uint32");
+        cachedVals.push_back(static_cast<uint32_t>(value));
+    }
+    const std::vector<uint32_t> bounds = PlanIndexerQueryRows(
+        lensV, cachedVals, static_cast<uint32_t>(ranks), static_cast<uint32_t>(pool));
+    auto out = at::empty({static_cast<int64_t>(bounds.size())}, lens.options());
+    auto outAcc = out.accessor<int64_t, 1>();
+    for (size_t i = 0; i < bounds.size(); i++) {
+        outAcc[static_cast<int64_t>(i)] = static_cast<int64_t>(bounds[i]);
+    }
     return out;
 }
 
@@ -5985,6 +6024,9 @@ TORCH_LIBRARY(xlite_sabi, m)
         .def("gather_mla_large_prefill_walk_max", op<&GatherMlaLargePrefillWalkMaxBind>,
              {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("batch"),
               torch::arg("small_prefill_threshold")})
+        .def("plan_indexer_query_rows", op<&PlanIndexerQueryRowsBind>,
+             {torch::arg("lens"), torch::arg("cached_lens"), torch::arg("ranks"),
+              torch::arg("pool")})
         .def("gather_mla_v2_fused_eligible", op<&GatherMlaV2FusedEligible>,
              {torch::arg("index_topk"), torch::arg("n_heads"), torch::arg("kv_lora_rank"),
               torch::arg("rope_head_dim"), torch::arg("block_size")})

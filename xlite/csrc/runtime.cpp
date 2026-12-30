@@ -10,6 +10,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <tuple>
 #include <unistd.h>
@@ -88,6 +89,22 @@ HcclResult XliteInitComm(uint32_t nRanks, const HcclRootInfo *rootInfo, uint32_t
 #define XLITE_EP_PORT_OFFSET 300
 #define XLITE_CCL_PORT_OFFSET 400
 
+namespace
+{
+bool gIndexerTpShardEnabled = false;
+bool gIndexerQbBf16Enabled = false;
+}  // namespace
+
+bool XRuntime::IndexerTpShardEnabled(void)
+{
+    return gIndexerTpShardEnabled;
+}
+
+bool XRuntime::IndexerQbBf16Enabled(void)
+{
+    return gIndexerQbBf16Enabled;
+}
+
 XRuntime::XRuntime(uint32_t devid, size_t sizeMB, uint32_t rankId, uint32_t tpSize, uint32_t dpSize,
                    uint32_t moeTpSize, uint32_t moeEpSize)
     : _devid(devid), _rankId(rankId), _tpSize(tpSize), _dpSize(dpSize), _moeTpSize(moeTpSize),
@@ -95,6 +112,10 @@ XRuntime::XRuntime(uint32_t devid, size_t sizeMB, uint32_t rankId, uint32_t tpSi
 {
     if (sizeMB != 0) {
         Init(sizeMB);
+    } else {
+        // Model.init can bind weights before init_tensor_pool(); publish the
+        // process environment snapshot from runtime construction already.
+        ParseRuntimeEnv();
     }
 }
 
@@ -253,10 +274,50 @@ void XRuntime::ParseRuntimeEnv(void)
 
     rdmaCclEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_CCL"));
     rdmaForceIntra = isEnvironmentVariableTrue(std::getenv("XLITE_RDMA_FORCE_INTRA"));
+
+    gIndexerTpShardEnabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_TP_SHARD"));
+    gIndexerQbBf16Enabled = isEnvironmentVariableTrue(std::getenv("XLITE_INDEXER_QB_BF16"));
+}
+
+XTensor &XRuntime::GetIndexerSeqPositions(size_t minEntries)
+{
+    if (_indexerSeqPositions.ptr && _indexerSeqPositions.shape[0] >= minEntries) {
+        return _indexerSeqPositions;
+    }
+    if (minEntries == 0 || minEntries > UINT32_MAX) {
+        throw std::invalid_argument("indexer identity table length must fit uint32");
+    }
+    // Runtime operations are serialized. Drain prior users before growing the cache.
+    if (_indexerSeqPositions.ptr) {
+        Synchronize();
+    }
+    std::vector<uint32_t> host(minEntries);
+    std::iota(host.begin(), host.end(), 0u);
+    size_t bytes = minEntries * sizeof(uint32_t);
+    void *ptr = nullptr;
+    CHECK_ACL(aclrtMalloc(&ptr, bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
+    XTensor replacement;
+    try {
+        CHECK_ACL(aclrtMemcpy(ptr, bytes, host.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        replacement.Init({minEntries}, INT32, ptr);
+    } catch (...) {
+        (void)aclrtFree(ptr);
+        throw;
+    }
+    std::swap(_indexerSeqPositions, replacement);
+    if (replacement.ptr) {
+        (void)aclrtFree(replacement.ptr);
+    }
+    return _indexerSeqPositions;
 }
 
 XRuntime::~XRuntime(void)
 {
+    // A size=0 runtime can exist only to expose the environment snapshot before
+    // model binding; it owns no device resources and must not reset the device.
+    if (!_inited) {
+        return;
+    }
     StopForwardThread();
 
     // Kernels already launched by the forward thread may still be running on the device:
@@ -318,6 +379,9 @@ XRuntime::~XRuntime(void)
     }
     if (_indexerHadamard.ptr) {
         (void)aclrtFree(_indexerHadamard.ptr);
+    }
+    if (_indexerSeqPositions.ptr) {
+        (void)aclrtFree(_indexerSeqPositions.ptr);
     }
     if (hcclEndEv) {
         (void)aclrtDestroyEvent(hcclEndEv);
@@ -1061,7 +1125,7 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
                            int weightsDtype, uint32_t indexTopK,
                            const std::vector<uint32_t> &layerTypes,
                            const std::vector<uint32_t> &compressRatios, uint32_t indexKpool,
-                           bool indexKpoolCompress, uint32_t candidateTopkBlocks)
+                           bool indexKpoolCompress, uint32_t candidateTopkBlocks, bool enableDsaCp)
 {
     if (!_attnInitialized) {
         InitAttn(attnMeta, maxBatchedTokens, maxBatch, maxSeqLen, blockSizes, indexTopK,
@@ -1150,6 +1214,51 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     _linearDecodeStep = allCached && !anyMultiToken && batch > 0;
     _cachedLensHost = cachedLens;
 
+    _indexerQueryRowBounds.clear();
+    _indexerKpoolShardPlan = IndexerKpoolShardPlan{};
+    const uint32_t tpRanks = _tpSize;
+    // Replicated-path fallback: every query row is projected/scored locally.
+    // Sharding below replaces this with the rank's balanced slice when enabled.
+    if (tpRanks == 0) {
+        throw std::invalid_argument("PrepareAttn requires a positive TP size");
+    }
+    _indexerKpoolShardPlan.rank = _rankId % tpRanks;
+    _indexerKpoolShardPlan.queryBegin = 0;
+    _indexerKpoolShardPlan.queryEnd = batchedTokens;
+    _indexerKpoolShardPlan.queryRows = batchedTokens;
+    _indexerKpoolShardPlan.capacity = batchedTokens;
+    const bool hasIndexerTail = indexKpoolCompress && indexKpool > 1;
+    const bool pureTpIndexer = defDpSize == 1 && !enableDsaCp && tpRanks > 1 && tpRanks <= 8 &&
+                               indexKpool == 4 && indexTopK == 2048;
+    if (XRuntime::IndexerTpShardEnabled() && pureTpIndexer && hasIndexerTail) {
+        if (IsDummyRuntime()) {
+            // Reserve the future long-context exchange in the allocator dry run.
+            if (batchedTokens >= 1024ull * tpRanks) {
+                uint32_t cap =
+                    std::min(batchedTokens, 2 * ((batchedTokens + tpRanks - 1) / tpRanks));
+                auto &send = GetTensor({cap, 512}, INT32, DBG_LOC);
+                auto &gathered = GetTensor({cap * tpRanks, 512}, INT32, DBG_LOC);
+                PutTensor(gathered);
+                PutTensor(send);
+            }
+        } else if (!_linearDecodeStep && _maxTotalLens > indexTopK) {
+            _indexerQueryRowBounds = PlanIndexerQueryRows(lens, cachedLens, tpRanks, indexKpool);
+        }
+    }
+    if (_indexerQueryRowBounds.size() == tpRanks + 1 &&
+        _indexerQueryRowBounds.back() == batchedTokens) {
+        auto &plan = _indexerKpoolShardPlan;
+        plan.shardQueries = true;
+        plan.queryBegin = _indexerQueryRowBounds[plan.rank];
+        plan.queryEnd = _indexerQueryRowBounds[plan.rank + 1];
+        plan.queryRows = plan.queryEnd - plan.queryBegin;
+        plan.capacity = plan.queryRows;
+        for (uint32_t r = 0; r < tpRanks; ++r) {
+            plan.capacity =
+                std::max(plan.capacity, _indexerQueryRowBounds[r + 1] - _indexerQueryRowBounds[r]);
+        }
+    }
+
     // Large-prefill fused-vs-flash verdict for the family gate (ForwardAttnMLAV2
     // reads _fusedPays). The walk inputs are per-entry (GatherMlaLargePrefillWalkMax):
     // the batch maxima would pair a decoder's cached with a chunker's query in mixed
@@ -1176,7 +1285,7 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
         const auto [walkQuery, walkCached] =
             GatherMlaLargePrefillWalkMax(lens, cachedLens, batch, XLITE_SMALL_PREFILL_THRESHOLD);
         _fusedPays = GatherMlaLargePrefillFusedPays(socName, walkQuery, walkCached, _dsaTopkWidth,
-                                                    nHeads / _tpSize, mixedStep);
+                                                    nHeads / tpRanks, mixedStep);
 #ifdef XLITE_DEBUG_ON
         if (walkQuery > 0) {
             XDebugStream s(_rankId, "PrepareAttn");
@@ -1196,8 +1305,8 @@ void XRuntime::PrepareAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, 
     if (IsDummyRuntime() || _maxTotalLens <= MAX_KV_TILE_SIZE) {
         _tileSizeOfCachedKV = MAX_KV_TILE_SIZE;
     } else {
-        uint32_t localHeads = std::max(nHeads / _tpSize, static_cast<uint32_t>(1));
-        uint32_t localKvHeads = std::max(nKVHeads / _tpSize, static_cast<uint32_t>(1));
+        uint32_t localHeads = std::max(nHeads / tpRanks, static_cast<uint32_t>(1));
+        uint32_t localKvHeads = std::max(nKVHeads / tpRanks, static_cast<uint32_t>(1));
         _tileSizeOfCachedKV = GetTileSizeOfCachedKV(
             cachedLens, lens, localHeads / localKvHeads, localKvHeads,
             attnMeta.attnType == XMODEL_ATTN_CXA ? blockSizes[CXA_COMPRESS_KV] : blockSizes[0],

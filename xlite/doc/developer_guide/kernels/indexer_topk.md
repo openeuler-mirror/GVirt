@@ -17,7 +17,19 @@ topkIndices[s,:] = TopK(index_score[s, :p0+1], topK)     # AIV,因果限定候�
 
 与 `indexer_scores` + `topk` 两算子组合相比,本算子把两步融合进同一 launch,并通过 `lastTopk`(KV tile 间的逐位置中转)避免中间大矩阵落盘。可选的 V4.1 candidate 两级 top-k(组粒度预筛)以 `candidate_mode=1/2` 叠加在本算子上(见下文专节)。
 
-**packTail 契约**(`packTail=1`,GLM-5.3 HYBRID_KDA kpool 压缩路径,复刻 native `glm5_next_lightning_indexer` 行布局):此时 `topK` 参数以**池数**传入(indexTopK/indexKpool 整除下取整,`csrc/model.cpp` 的 `ForwardAttnIndexerKpool`),kernel 把每个选中压缩块索引展开为 `kpool` 个连续 token 槽索引,并追加当前池未满部分的 PKI 因果尾部(`kpool-1` 列),行宽 = `topK*kpool + kpool-1`;每行按 `outStride`(行宽向上对齐到 `TOPK_RUN_ALIGN=128` 个 uint32 槽,即 512B)定距写入 `topkIndices`,`topkIndices.shape[1]` 必须等于 `outStride`(host 校验,`csrc/op.cpp` 的 `XliteOpIndexerTopK`)。逻辑行宽之后的 padding 列由 kernel 写 `0xFFFFFFFF`(读作 -1),被下游 attention softmax 的 range mask 过滤;GLM-5.3 典型为 `outWidth=2051`、`outStride=2176`。稠密默认行不再是纯模板 `0...topK-1`:每行尾部 `kpool-1` 列需 patch 当前池 tail token 位置(单模板 UB 整行复制 + `RestorePrevTail`/`BuildTail` 恢复被覆写的模板 lane,见 `csrc/kernels/indexer_topk.h` 的 `StoreDefaultTopkRows`/`BuildTail`)。`reluQk=0` 跳过 per-head ReLU——GLM-5.3 indexer scores 是线性 qbar 聚合,无 DSA 的 ReLU 截断。用例 `tests/kernels/test_indexer_topk_pack_tail.py`。
+**packTail 契约**(`packTail=1`,GLM-5.3 HYBRID_KDA kpool 压缩路径,复刻 native `glm5_next_lightning_indexer` 行布局):此时 `topK` 参数以**池数**传入(indexTopK/indexKpool 整除下取整,`csrc/model.cpp` 的 `ForwardAttnIndexerKpool`),kernel 把每个选中压缩块索引展开为 `kpool` 个连续 token 槽索引,并追加当前池未满部分的 PKI 因果尾部(`kpool-1` 列),行宽 = `topK*kpool + kpool-1`;每行按 `outStride`(行宽向上对齐到 `TOPK_RUN_ALIGN=128` 个 uint32 槽,即 512B)定距写入 `topkIndices`,`topkIndices.shape[1]` 必须等于 `outStride`(host 校验,`csrc/op.cpp` 的 `XliteOpIndexerTopK`)。逻辑行宽之后的 padding 列由 kernel 写 `0xFFFFFFFF`(读作 -1),被下游 attention softmax 的 range mask 过滤;GLM-5.3 典型为 `outWidth=2051`、`outStride=2176`。仅稠密行更新 `lastTailCol`，避免稀疏行写回覆盖稠密模板的恢复位置。稠密默认行不再是纯模板 `0...topK-1`:每行尾部 `kpool-1` 列需 patch 当前池 tail token 位置(单模板 UB 整行复制 + `RestorePrevTail`/`BuildTail` 恢复被覆写的模板 lane,见 `csrc/kernels/indexer_topk.h` 的 `StoreDefaultTopkRows`/`BuildTail`)。`reluQk=0` 跳过 per-head ReLU——GLM-5.3 indexer scores 是线性 qbar 聚合,无 DSA 的 ReLU 截断。用例 `tests/kernels/test_indexer_topk_pack_tail.py`。
+
+### GLM 短上下文与 TP query 分片
+
+`ForwardAttnIndexerKpool` 在投影 query 之前检查本步所有请求的最大实际 KV 长度。若每个请求的 cached+query 总长都不超过 `indexTopK`，则跳过 Q_B 投影以及 head weight 的投影和缩放；WK、key norm、gate 与 pooled KV/tail 写入仍处理全部输入行，保留后续步骤所需的历史。该优化自动生效，不改变 query dtype。
+
+`XLITE_INDEXER_TP_SHARD=1` 开启实验性的长 prefill TP query 分片路径，仅适用于纯 TP2–TP8、DP1、GLM pool4/top2048 且未启用 DSA-CP 的场景。开关在 `XRuntime` 初始化时读取并固化；`XRuntime::PrepareAttn` 每步根据 host 侧长度和历史生成一次完整的 Kpool query 分片计划（行边界、本 rank 区间与交换容量），所有稀疏 Indexer 层复用该计划。平均每 rank 至少需要 1024 个 query 行，且按可见池数累计的候选访问代价不少于 `16×1024×1024`。全 decode 和小规模步骤继续走复制路径。
+
+外部 ACL Graph 捕获 prefill 时，满足上述条件仍可启用分片，无需通过 `aclmdlRICaptureGetInfo` 强制回退到复制路径。回放时，分片边界和交换容量沿用捕获时的值，Expand 仍从 GM 读取当前的 `positions` 计算因果尾部。在张量形状不变的前提下，KV 长度变化可能使各 rank 的负载不再均衡，因为回放不会重新执行 Host 侧的分片规划。
+
+每个 rank 只投影和扫描自己的 query 行；完整的 WK、gate 和 cache 写入仍保持复制。每行只交换 512 个 INT32 池索引。XCCL 和 HCCL 均使用标准 AllGather 等长收集，发送前只初始化各分片的无效尾行。[indexer_expand_pool_topk](indexer_expand_pool_topk.md) 在本地去除 rank padding、把每个池索引展开为四个 token id，并恢复原始因果尾部和 `-1` padding。面向 attention 的输出仍为 `[T,2176]`。
+
+交换缓冲的最大行容量为均分行数的两倍；历史长度高度偏斜时，若代价均衡切分超过该上限，则回退为按行均匀切分。dummy 内存规划将 send/receive 存储与投影/打分临时缓冲分开预留，后者在实际交换前释放。该路径目前为 opt-in，TP8 全模型计时尚未验证；双卡收益不能直接外推为端到端 TTFT。
 
 ## 输入输出参数
 
@@ -117,6 +129,20 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 
 本算子是混合核(`KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)`,`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`,关键字 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)`):每个 block 配 1 个 AIC(Cube,算得分)+ 2 个 AIV(Vector,topk,`AIV_TO_AIC=2`,`csrc/kernels/indexer_topk.h` 的 `AIV_TO_AIC` 宏,关键字 `#define AIV_TO_AIC 2u`)。AIC 与 AIV 通过 AscendC `CrossCoreSetFlag<2, PIPE_FIX/PIPE_MTE2>` / `CrossCoreWaitFlag` 组内同步(原 `ffts_cross_core_sync`/`wait_flag_dev`,R15-2 换出、指令逐位等价;`mode=2` 编码进模板实参,flag 定义 `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`,关键字 `a2vSyncFlag` / `v2aSyncFlag` flag 定义段(两侧统一为裸 flag id);置位点关键字 `CrossCoreSetFlag<2, PIPE_MTE2>` 与 `CrossCoreSetFlag<2, PIPE_FIX>`):flag 0/1 由 AIC 置位表示某乒乓 scores 缓冲就绪,flag 2/3 由 AIV 置位表示缓冲已消费完毕。
 
+### GLM Indexer 投影与权重初始化
+
+#### 查询投影 dtype
+
+原生 GLM `wq_b` 将 BF16 `[T,1536]` 输入经 BF16 `[4096,1536]` 权重投影为 BF16 query。旧适配层会将该权重与另外三组 key/gate/head-weight 投影一起提升为 FP32。`XRuntime` 初始化时读取并固化 `XLITE_INDEXER_QB_BF16`；模型初始化（`Model.init` 绑定 Indexer 权重）消费该运行时快照，若开关为 1，且当前 `wq_b` 为连续、ND、二维 FP32 张量，形状符合 `[indexNHeads*indexHeadDim, qLoraRank]`，并能无损往返 BF16，则将该层绑定恢复为 BF16；当前实现按上述张量条件判定，不按 SoC 名称做额外门控。该精度变更候选默认关闭，需在创建 Runtime 前设置环境变量，并等待真实模型 activation/generation 验收。替换由模型绑定完成，不会原地修改调用方 tensor；非无损 FP32 和量化权重保持原路径。不新增 kernel 或逐 forward 转换。
+
+该替换去掉 query 输入/输出 FP32 类型转换，并改用已有 BF16 MatMul（累加仍为 FP32）。归约顺序可能改变，因此应检查 query 输出及下游 top-k，不能假设逐位相等。WK、kpool gate 与 head weight 的 FP32 契约保持不变。
+
+#### kpool 投影输入复用
+
+模型的 `ForwardAttnIndexerKpool` 在 BF16 hidden 输入、WK/gate/weights 三组权重均为 FP32 ND 时，只转换一次 hidden，并由三个原有 FP32 MatMul 共享该输入。WK 输出仍先舍入到 BF16，再执行 LayerNorm；weights 输出仍先舍入到 BF16，再进行 head scaling；gate 保留 FP32。query 投影、cache 压缩和 top-k 的计算语义保持不变。其他输入和权重配置继续使用原有投影路径，无需新增环境变量或 kernel。
+
+共享输入在三个投影完成后归还运行时 tensor pool。T=8192、hidden=4096 时，该 FP32 buffer 为 128 MiB；它延长了单次转换结果的生命周期，内存规划必须按完整 Indexer 准备链测量，不能仅凭转换次数减少就推断峰值内存下降。
+
 ### 混合分核策略、稠密/未来 chunk 跳过与 scores workspace 布局
 
 **模式自判**(host 下发前,每个 forward 一次):`PrepareAttn` 先用 `PickIndexerQTile`(`csrc/auto_tuner.cpp`)选定本 forward 的 query tile 长度(见下),再由 `PickIndexerKvSplit`(`csrc/auto_tuner.cpp` 的 `PickIndexerKvSplit`)以同一 tile 统计**稀疏 query tile 数** `sparseTiles`——对每个 query tile,若其末 token 因果边界 `p0End >= topK`(稀疏,`p0End` 复刻 kernel 的 `MapPosToKv`:ratio≤1 为 token 位置、否则为已完成压缩块边界)则计数加一;`kvSplit = sparseTiles < blockNum / 2`。**不能按 (tile, chunk) 任务数判**——少 tile 多 chunk 的长 cache decode(如 batch=1 cachedLen≥10 万)任务数足以过关,但串行模式只会用 1 个核;阈值取**半满**(blockNum/2)而非满 block 是 910B 同窗交替 A/B 的实测结论:sparseTiles 超过 block 数一半后,各 tile 的 chunk 接力链会在同一批 block 上排队(每 chunk q/w L1 重载 + 跨核 topK 接力),而串行模式此时已满宽度且对 batch 平坦(decode 并发翻转点 ≈ block_num/2:8 并发 64k-KV 时 split 快 24%,12/16 并发反慢 16%/34%,16 并发 64k 下 split 492.4us vs 串行 366.1us),故 [blockNum/2, blockNum) 区间应留在串行模式。调用点:模型路径在 `XRuntime::PrepareAttn`(host 镜像 `rt._hostLens`/`rt._cachedLensHost` 上计算,无 D2H,结果存 `rt._indexerKvSplit`,DSA 取 ratio=1、CXA 取 indexer 层的 ratio=4),`csrc/op.cpp` 的 `XliteOpIndexerTopK` 只透传 launch(launch 用的 block 数即决策比较的 `rt.aicNum`);standalone 入口(`csrc/_C.cpp` 的 `IndexerTopK`)没有 PrepareAttn,由外部通过 `kv_split`/`q_tile` 参数显式传入(测试 `tests/kernels/test_indexer_topk.py` 双模式×tile 全用例覆盖;perf 脚本 `tests/perf/indexer_topk.py` 用 `-S 0/1`/`-Q` 选择)。CP 路径(`ForwardAttnMLAV2DsaCp`)同样消费 `rt._indexerKvSplit`(按全局 lens 决策)。**有意不按 rank 重判**:CP 跑的是 prefill 宽 tile,窗口内(全局 ≥blockNum/2 串行而本 rank 切片后 <blockNum/2)的实测(910B, tile=22, S0/S1 交替中位数)表明宽 tile 下 S0/S1 优劣由 KV chunk 链长主导、与本 rank tile 数无关——cl=65536(8 chunk)split 劣 16~43%,cl=16384(2 chunk)split 优 8~12%,cl=4096(1 chunk)持平;`blockNum/2` 翻转点是 decode 薄 tile(ql=1)的实测结论,不能外推到宽 tile(曾按 rank 重判的 99fdcf83 已实测证伪并回退)。**CXA(ratio=4)同样消费该半满阈值,但实测网格未覆盖 ratio=4**(A/B 网格全部按 ratio=1/DSA 标定——41 例可测负载,10 例同噪声 tie、31 例分出胜负,其中旧阈值判错 3、新阈值 0 错;standalone 绑定的 `compress_ratio` 参数 perf 脚本从未透传):ratio=4 下 kCache 行为压缩块,同 token 位置的 KV 链长约为 DSA 的 1/4,`MapPosToKv` 使稀疏判定移动到 `cl ≳ 4·topK` token——半满翻转点在 CXA 的链长坐标下未标定,已知链长会移动翻转点(见上 CP 段实测),故窗口 [blockNum/2, blockNum) 内的 CXA 负载(长 cache CXA decode、≥12 稀疏 tile 的 CXA prefill)的翻转点可能不在半满;调 CXA 前须先按 ratio=4 补标定(`tests/perf/indexer_topk.py` 加 `compress_ratio` 透传即可,绑定已支持)。两种模式:
@@ -146,6 +172,18 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 - **从 Nd2Nz 布局的 L1 读 q/weight 须带列块步距**:`CopyToL0ACol`/`CopyToL0BCol`(`csrc/kernels/kernel_macro.h`)新增可选参 `srcNzC0Stride`,q 搬运传 `nTotalBlockPad`、weight 搬运传 `wmBlockPad` 按 NZ 列块步距寻址(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAicIndexerScores`,关键字 `CopyToL0BCol(l0bBuf[curr], ql1Buf, nBlockNum, 0, kBlockNum, nTotalBlockPad)`);省缺 0 保持旧的连续布局语义,`indexer_scores` 等既有调用不受影响;
 - **ReLU 融合进 L0C→L1 搬运**:per-head QK 得分在 `CopyL0CToL1` 下 L0C 时以 `reluEn` 过滤(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAicIndexerScores`,关键字 `CopyL0CToL1(..., 1.0f / 1024.0f, this->reluQk)` C8 路径 / `CopyL0CToL1(..., /*reluEn=*/this->reluQk)` 浮点路径;C8 路径以 `1/1024` 缩放取整),即每头得分先过 `max(x, 0)` 再进第二级加权求和——DSA indexer 定义中的负得分截断,不占额外向量指令;`reluQk=0` 时该过滤整体关闭(GLM-5.3 线性聚合);
 - L1/L0 布局:ql1/wl1 任务级单份(事件 4,24 token 上限);kl1 乒乓(事件 0/1,与 `indexer_scores` 一致),kql1 乒乓(事件 2/3,indexer_scores 为 0/1);l0aBuf 单份(事件 4),l0bBuf 乒乓(事件 0/1),wl0aBuf/kql0bBuf/l0cBuf 乒乓(事件 2/3),qkl0cBuf 乒乓(事件 0/1)——L0C 不再是 QK 与 scores 共享的单份 CO1,两相各有独立乒乓。AIC 完成后 `CrossCoreSetFlag<2, PIPE_FIX>((uint16_t)a2vSyncFlag[curr])` 通知 AIV(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunTaskChunk`,关键字 `CrossCoreSetFlag<2, PIPE_FIX>`)。
+
+#### GLM prefill 得分批量搬出
+
+当输入为 BF16、32 heads、head_dim=128、compress_ratio=4、开启 packTail 或满足紧凑输出条件（topK=512 且 reluQk=0）、candidateMode=0，且当前 query 任务多于一行时，得分使用四行一组的批量 NZ→ND 搬出。每个 query 仍按原顺序完成 QK、BF16 转换和 head 加权 GEMM；每行的有效得分保存在独立的物理 `16×128` FP32 L0C 槽位中，仅首行有效。凑满四行或到达 query 任务尾部后，由一次 Fixpipe 按原 GM 行距写出这些独立矩阵，不合并不同请求或任务。
+
+两组得分缓冲交替使用，共占 64 KiB L0C；QK 双缓冲占 32 KiB，合计 96 KiB。`FIX_M` 事件 4/5 保护得分缓冲从搬出到复用的整个过程，既有 QK/得分事件 0..3 继续服务原逐行路径。最后一个不足四行的组仅搬出有效矩阵；批量搬出后恢复单矩阵 NZ2ND 配置，所有得分完成后才发出原有 AIC→AIV 通知。GM 得分布局、workspace 和公开参数保持不变。
+
+单 query 任务（包括 decode）、其他 dtype/head 维度以及 candidate 路径沿用原逐行搬出。没有新增服务环境变量。默认索引模板输出不经过得分计算，因此短上下文高并发的这部分开销不会由本优化解决。
+
+blueMc 910B4-1 实测（基线官方 master `c4ee939`，修改后本 PR head `ec0ee8c9`；同输入、同页表，`msprof kernel_details.csv` 中 `indexer_topk_bfloat16_t_7` 的设备 kernel Duration，每 shape 7 次取中位数）：GLM-5.3-Flash prefill 形状（B1、32 heads、head_dim=128、kpool=4、pool top-k=512、out_stride=2176、compress_ratio=4、relu_qk=0、pack_tail=1、kv_split=0，q_tile 按模型 `PickIndexerQTile` 取 22/17/24）下，B1/Q8192/prefix57344/block_size=128 由 17.362 ms 降到 9.329 ms（-8.033 ms，-46.3%，1.861×）；Q1024/2048/4096/8192（prefix 57344）分别降 47.6%/47.2%/47.6%/46.3%；prefix 32768/57344/131072（Q8192）分别降 52.2%/46.3%/29.2%；Q4096/prefix8192 降 82.6%（5.757×）；block_size=32 的 B1/Q8192/prefix57344 由 33.797 ms 降到 9.302 ms（-72.5%，3.633×）。公开绑定 `xlite._C.indexer_topk` 端到端（含 host 同步、workspace 获取与 seqPositions 缓存）趋势一致，B1/Q8192/prefix57344 由 17.786 ms 降到 9.582 ms（-46.1%，1.856×）；该端到端收益中的 seqPositions 缓存部分不计入设备 kernel 数据。上述数字只覆盖 `indexer_topk` 算子，不是模型 TTFT；XLite GLM 的 `relu_qk=0` 与原生固定 ReLU 存在计分语义差异。模型级 BF16->FP32 共享 cast、`XLITE_INDEXER_TP_SHARD` 的 TP query 分片、`indexer_expand_pool_topk` 与 `XLITE_INDEXER_QB_BF16` 的收益未计入本表。
+
+正确性回归见`test_indexer_topk_score_batch.py`：覆盖分组尾部、KV分块、混合请求及kv_split，利用单query原路径逐位验证多query结果，并以CPU参考检查选中池质量、因果尾部和padding。
 
 ### AIV 侧:RunAivTopk —— 逐位置因果 topk + 分块排序 + 归并 + 跨 KV tile 融合
 
@@ -274,14 +312,6 @@ UB 侧为"裸指针成员 + 使用点视图"模式:全部槽位(in/lastSort/out/
 - 末 tile `topKSortRepeat<=1` 分支的 `copy_ubuf_to_ubuf(out[curr], index0, 0, 1, topK*4, 0, 0)` 以 **32B 块**计的 lenBurst=`topK*4` 是预存在的 32× 过拷(topK≤32 分支内,topK*128B ≤ 4KB,`out` 缓冲 ≥2048 槽 = 8KB,越界垃圾仍落在缓冲内、写出 GM 的部分只取 `outStride` 窗口,无害);迁移按 `DataCopyParams{1, topK*4, 0, 0}` 原字段平移,该行为逐位保留,不修;
 - 跨核中继的 4B sync scratch 与 `totalSort[0]`(UB 偏移 0)别名是原设计:`SetNextCore` 调用点先 `SetFlag/WaitFlag<HardEvent::MTE3_S>` 排空 MTE3 队列再写,下一任务使用 totalSort 前必被重写;迁移保持同址同宽,不重排。
 
-### 关键代码位置
-
-- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`:batch/task 主循环,`kvSplit` 两模式分派、稠密模板写出与任务静态分配;
-- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunTaskChunk`:(query tile, KV chunk) 执行体,AIC/AIV 组内 CrossCore 握手与 q/w L1 装载守卫;
-- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAicIndexerScores`:AIC 侧逐 token 两级 mmad + MTE2/MTE1/FIX 双层乒乓流水;
-- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`:AIV 侧逐位置因果截断、分块排序/归并/跨 tile 融合与末 tile 收尾;
-- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunCandidateSource` / `IndexerTopK::RunCandidateMask` / `IndexerTopK::CandidateEmit`:V4.1 candidate 两级 top-k 的源/消费/输出三入口。
-
 ### 片上缓冲分配与占用汇总(AIC L1/L0A/L0B/L0C、AIV UB)
 
 `Init`(`csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`)手动排布全部片上缓冲:AIC 侧(`__DAV_C220_CUBE__`/`__DAV_C310_CUBE__` 双架构守卫)依次在 L1(`TPosition::A1`)/L0A(`A2`)/L0B(`B2`)/L0C(`CO1`)上累进 `bufferAddr` 偏移,L1 四个缓冲连续排布,L0A/L0B/L0C 三级物理独立、各自从偏移 0 重新起排;AIV 侧(`__DAV_C220_VEC__`/`__DAV_C310_VEC__` 双架构守卫)在 UB 上排布,低地址区自 0 顺序累进、`mrgSortBuf0` 钉在顶端,`assert(off <= invoff)` 保证低区不越界。硬件容量(910B/dav C220,NpuArch 2201,CANN 平台配置 `l0_a_size`/`l0_b_size`/`l0_c_size`/`l1_size`):L0A 64KB、L0B 64KB、L1 512KB,L0C 总容量 128KB（`l0_c_size=131072`，16 bank × 8KB），Mmad 累加缓冲即 `TPosition::CO1` 且占满整个 L0C;AIV UB 预算取 `UB_SIZE=192KB`(定义于 `csrc/kernels/kernel_param.h` 的 `UB_SIZE`:非 3510 架构 192KB,`__NPU_ARCH__ == 3510`(C310)为 248KB——253952B,256KB bank 总量保留 8KB 后的可用额度;C220 下 4KB×48 bank 见 `csrc/kernels/kernel_macro.h` 的 `UB_BANK_SIZE`/`UB_BANK_NUM`),每个 AIV subblock 各持一份独立 UB、布局相同。
@@ -355,3 +385,11 @@ dtype 记法(模板实参 `IndexerTopK<Dtype, MatDtype, WeightDtype, ScoreDtype>
 - `ql1Buf`(query tile 全量 q)按 `MAX_INDEXER_Q_TILE_LEN=24` 编译期上限分配(浮点 393216 B),独占 L1 的 79.3%,是绝对大头;运行期 tile 由 host 按负载经 `qTileOverride` launch 参数传入(kernel 钳到 ≤24),L1 分配不随运行期 tile 缩小;C8 路径 q/K 为 1B,L1/L0A/L0B 占用更低,L0C 两路径相同(`MatDtype` 均 4B);
 - UB 布局与 dtype 无关(`WeightDtype` 恒 2B):非 packTail 低地址区 155904 B(topK=2048)+ 顶端 `mrgSortBuf0` 32768 B = 188672 B;packTail 低地址区 157440 B(outStride=2176)+ 32768 B = 190208 B,`[off, invoff)` 分别仍余 7936 B / 6400 B(`UB_SIZE` 顶界以上的库保留区不计入占用,见本节引言)。`defaultTopkIndices` 随 `outStride = ROUND_UP(topK*kpool + kpool - 1, 128)` 缩放,两份 `out` 按 `max(outStride, MAX_TOPK_NUM)` 保留旧输出缓冲契约;host 除 `topK <= MAX_TOPK_NUM=2048` 外还校验 packTail 的 `outWidth <= MAX_TOPK_RUN_NUM=2176`,二者共同构成该表的容量来源;
 - 跨核接力(`kvSplit=1`)的标量 `val`(`SetNextCore`/`WaitPrevCore`/`ResetPrevCore`)固定借用 UB 偏移 0 的 4 字节,与 `totalSort` 首元素别名(见上文 `kvSplit=1` 段),不占独立槽位。
+
+## 关键代码位置
+
+- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Init`：tiling、任务模式与片上缓冲布局；
+- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::Run`：batch/task 主循环、`kvSplit` 两模式分派、稠密模板写出与任务分配；
+- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunTaskChunk`：（query tile, KV chunk）执行体、AIC/AIV 组内握手与 q/w L1 装载守卫；
+- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAicIndexerScores`：AIC 侧逐 token 两级 mmad 与 MTE2/MTE1/FIX 乒乓流水；
+- `csrc/kernels/indexer_topk.h` 的 `IndexerTopK::RunAivTopk`：AIV 侧逐位置因果截断、分块排序/归并、跨 tile 融合与末 tile 收尾。

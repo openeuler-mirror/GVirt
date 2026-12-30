@@ -3600,6 +3600,39 @@ void XliteOpGroupMatmulDeQuant(XRuntime &rt, XTensor &in, XTensor &weights, XTen
     }
 }
 
+void XliteOpIndexerExpandPoolTopk(XRuntime &rt, XTensor &gathered, XTensor &positions,
+                                  XTensor &identity, XTensor &out,
+                                  const std::vector<uint32_t> &bounds, uint32_t capacity)
+{
+    const bool positionsRankOk =
+        positions.shape.size() == 1 || (positions.shape.size() == 2 && positions.shape[0] == 1);
+    if (bounds.size() != rt.tpSize() + 1 || bounds.size() < 3 || bounds.size() > 9 ||
+        bounds.front() != 0 || gathered.shape.size() != 2 || out.shape.size() != 2 ||
+        identity.dtype != INT32 || identity.numel < 2048 || bounds.back() != out.shape[0] ||
+        gathered.dtype != INT32 || out.dtype != INT32 || positions.dtype != INT64 ||
+        !positionsRankOk || positions.numel < out.shape[0] ||
+        gathered.shape[0] != capacity * (bounds.size() - 1) || gathered.shape[1] != 512 ||
+        out.shape[1] != 2176) {
+        throw std::invalid_argument("IndexerExpandPoolTopk requires GLM pool4/top512 TP rows");
+    }
+    for (uint32_t i = 1; i < bounds.size(); ++i) {
+        if (bounds[i] <= bounds[i - 1] || bounds[i] - bounds[i - 1] > capacity) {
+            throw std::invalid_argument("Invalid indexer TP row bounds");
+        }
+    }
+    if (IsDummyRuntime(rt)) {
+        return;
+    }
+    uint32_t ends[7];
+    for (uint32_t i = 0; i < 7; ++i) {
+        ends[i] = i + 1 < bounds.size() ? bounds[i + 1] : bounds.back();
+    }
+    aclrtlaunch_indexer_expand_pool_topk(PickMinBlockNum(rt.aivNum, out.shape[0]), rt.stream,
+                                         gathered.ptr, positions.ptr, out.ptr, identity.ptr,
+                                         out.shape[0], capacity, ends[0], ends[1], ends[2], ends[3],
+                                         ends[4], ends[5], ends[6]);
+}
+
 void XliteOpConcat(XRuntime &rt, const std::vector<XTensor> &inputs, XTensor &out)
 {
     if (IsDummyRuntime(rt)) {

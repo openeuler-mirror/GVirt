@@ -125,15 +125,18 @@ public:
         assert(nHeads <= 64 && blockSize <= 128);
         assert(headDim <= 256 / sizeof(Dtype));
         constexpr uint32_t wsm0 = MBLOCKSIZE;
+        // QK staging covers one aggregated chunk of index-KV rows (see
+        // INDEXER_KV_CHUNK_ROWS); blockSize-sized layouts are the blockSize == 128 case.
+        const uint64_t qkRows = MAX((uint64_t)blockSize, (uint64_t)INDEXER_KV_CHUNK_ROWS);
         uint64_t off = 0;
-        uint64_t kl1Size = blockSize * headDim * sizeof(Dtype);
+        uint64_t kl1Size = qkRows * headDim * sizeof(Dtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kl1Buf[i].address_.logicPos = static_cast<uint8_t>(TPosition::A1);
             kl1Buf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
             off += kl1Size;
         }
 
-        uint64_t kql1Size = blockSize * nHeads * sizeof(WeightDtype);
+        uint64_t kql1Size = qkRows * nHeads * sizeof(WeightDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kql1Buf[i].address_.logicPos = static_cast<uint8_t>(TPosition::A1);
             kql1Buf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -153,7 +156,7 @@ public:
 
         off = 0;
         // QK and weighted scores reuse the same L0A/L0B storage in sequential phases.
-        uint64_t kql0aSize = blockSize * headDim * sizeof(Dtype);
+        uint64_t kql0aSize = qkRows * headDim * sizeof(Dtype);
         l0aBuf.address_.logicPos = static_cast<uint8_t>(TPosition::A2);
         l0aBuf.address_.bufferAddr = reinterpret_cast<uint64_t>(off);
         off += kql0aSize;
@@ -173,7 +176,7 @@ public:
             off += kql0bSize;
         }
 
-        uint64_t wsl0bSize = blockSize * nHeads * sizeof(WeightDtype);
+        uint64_t wsl0bSize = qkRows * nHeads * sizeof(WeightDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kql0bBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::B2);
             kql0bBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -181,13 +184,13 @@ public:
         }
 
         off = 0;
-        uint64_t qkl0cSize = blockSize * nHeads * sizeof(MatDtype);
+        uint64_t qkl0cSize = qkRows * nHeads * sizeof(MatDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             qkl0cBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
             qkl0cBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
             off += qkl0cSize;
         }
-        uint64_t scoresSize = wsm0 * blockSize * sizeof(float);
+        uint64_t scoresSize = wsm0 * qkRows * sizeof(float);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             l0cBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
             l0cBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -298,15 +301,33 @@ public:
     }
 
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C310_CUBE__)
+    // Each query retains its original 16xN score GEMM in an 8 KiB L0C slot.
+    // Only row 0 is valid. A2's matrix source stride is in 1024-byte FP32 units;
+    // the destination stride is in BF16 elements. Preserve the caller's GM layout.
+    __aicore__ inline void CopyScoreBatchToGm(GlobalTensor<ScoreDtype> dst, LocalTensor<float> src,
+                                              int rows, int columns, int rowStride)
+    {
+        DataCopyCO12DstParams params(columns, 1, rowStride, MBLOCKSIZE, F322BF16, 0, 0, 1);
+        SetFixpipeNz2ndFlag(rows, 8, rowStride);
+        DataCopy(dst, src, params);
+        // The setting is shared state also consumed by ordinary score copies.
+        SetFixpipeNz2ndFlag(1, 1, 1);
+    }
+
     __aicore__ inline void RunAicIndexerScores(int queryLen,
                                                const GlobalTensor<uint32_t> &blockTable,
                                                int kvOffset, int kvLen,
                                                GlobalTensor<ScoreDtype> scores)
     {
         constexpr int kBlockSize = 32 / sizeof(Dtype);
+        // Aggregate whole index pages into one QK mmad: the score write below is
+        // an L0C->GM fixpipe that drains PIPE_FIX per call, so amortising it over
+        // pagesPerChunk pages is the dominant saving at long KV.
+        int pagesPerChunk = MAX(1, (int)(INDEXER_KV_CHUNK_ROWS / blockSize));
+        int chunkRows = pagesPerChunk * (int)blockSize;
         int mIdxStart = kvOffset / blockSize;
-        int mLoop = DIV_ROUND_UP(kvLen, blockSize);
-        int mSize = blockSize;
+        int mLoop = DIV_ROUND_UP(kvLen, chunkRows);
+        int mSize = chunkRows;
         int mBlockPad = ROUND_UP(mSize, MBLOCKSIZE);
         int mBlockNum = mBlockPad / MBLOCKSIZE;
         int nSize = queryLen * nHeads;
@@ -317,12 +338,27 @@ public:
 
         int wmSize = queryLen;
         int wmBlockPad = ROUND_UP(wmSize, MBLOCKSIZE);
-        int wnSize = blockSize;
+        int wnSize = chunkRows;
         int wnBlockPad = ROUND_UP(wnSize, NBLOCKSIZE);
         int wnBlockNum = wnBlockPad / NBLOCKSIZE;
         constexpr int weightBlockSize = 32 / sizeof(WeightDtype);
         int wkBlockNum = nHeads / weightBlockSize;
 
+        // Batch scores occupy 64 KiB after the 32 KiB QK double buffer.
+        // This overlaps the ordinary score buffers, which are unused on this path.
+        // Two 4-row banks use FIX_M events 4/5; QK and legacy scores retain 0..3.
+        LocalTensor<float> batchScoreBuf(TPosition::CO1,
+                                         2 * INDEXER_KV_CHUNK_ROWS * nHeads * sizeof(MatDtype),
+                                         8 * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS);
+        constexpr int ScoreGroup = 4;
+        bool batchScores = std::is_same<Dtype, bfloat16_t>::value && nHeads == 32 &&
+                           headDim == 128 && compressRatio == 4 &&
+                           (packTail || (topK == 512 && !reluQk)) && candidateMode == 0 &&
+                           queryLen > 1;
+        if (batchScores) {
+            SetFlag<HardEvent::FIX_M>(EVENT_ID4);
+            SetFlag<HardEvent::FIX_M>(EVENT_ID5);
+        }
         int kPingpong = 0;
         int curr = 0;
         SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
@@ -338,8 +374,8 @@ public:
         SetFlag<HardEvent::FIX_M>(EVENT_ID3);
         SetFlag<HardEvent::MTE1_FIX>(EVENT_ID2);
         SetFlag<HardEvent::MTE1_FIX>(EVENT_ID3);
-        for (int mIdx = 0; mIdx < mLoop; mIdx++) {
-            int mOffset = mIdx * blockSize;
+        for (int mIdx = 0; mIdx < mLoop; mIdx++) {  // kvLen
+            int mOffset = mIdx * chunkRows;
             if (mOffset + mSize > kvLen) {
                 mSize = kvLen - mOffset;
                 mBlockPad = ROUND_UP(mSize, MBLOCKSIZE);
@@ -349,10 +385,21 @@ public:
                 wnBlockNum = wnBlockPad / NBLOCKSIZE;
             }
 
-            uint32_t block = blockTable.GetValue((uint32_t)(mIdx + mIdxStart));
+            // Copy the chunk's index pages (blockSize rows each) as one
+            // (mSize, headDim) Nz matrix. Each k-fractal group holds
+            // kBlockSize = 32/sizeof(Dtype) columns, so page p starts
+            // p*blockSize*kBlockSize elements into the group (32 for int8,
+            // 16 for bf16/fp16).
+            int pageBase = mIdxStart + mIdx * pagesPerChunk;
+            int nPages = DIV_ROUND_UP(mSize, (int)blockSize);
             WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0 + kPingpong);
-            CopyGmToL1Nd2Nz(kl1Buf[kPingpong], kCache[(uint64_t)block * kCacheStride], mSize,
-                            headDim, headDim, mBlockPad);
+            for (int p = 0; p < nPages; p++) {
+                uint32_t block = blockTable.GetValue((uint32_t)(pageBase + p));
+                int rows = MIN((int)blockSize, mSize - p * (int)blockSize);
+                CopyGmToL1Nd2Nz(kl1Buf[kPingpong][(uint32_t)p * blockSize * kBlockSize],
+                                kCache[(uint64_t)block * kCacheStride], rows, headDim, headDim,
+                                mBlockPad);
+            }
 
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0 + kPingpong);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0 + kPingpong);
@@ -443,8 +490,19 @@ public:
                 SetFlag<HardEvent::MTE1_M>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::MTE1_M>(EVENT_ID2 + curr);
 
-                WaitFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
-                CalMmad(l0cBuf[curr], wl0aBuf[curr], kql0bBuf[curr], MBLOCKSIZE, wnBlockPad, nHeads,
+                // mmad scores (1, chunkRows)
+                int bank = (q / ScoreGroup) % 2;
+                int slot = bank * ScoreGroup + q % ScoreGroup;
+                if (batchScores) {
+                    if (q % ScoreGroup == 0)
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
+                } else {
+                    WaitFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
+                }
+                LocalTensor<float> scoreDst =
+                    batchScores ? batchScoreBuf[slot * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS]
+                                : l0cBuf[curr];
+                CalMmad(scoreDst, wl0aBuf[curr], kql0bBuf[curr], MBLOCKSIZE, wnBlockPad, nHeads,
                         true);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID2 + curr);
                 if (wnBlockNum < 10) {
@@ -454,13 +512,31 @@ public:
                 SetFlag<HardEvent::M_FIX>(EVENT_ID2 + curr);
                 WaitFlag<HardEvent::M_FIX>(EVENT_ID2 + curr);
 
-                CopyToGm(scores[q * tileSizeOfCachedKV + mOffset], l0cBuf[curr], 1, mSize,
-                         MBLOCKSIZE, tileSizeOfCachedKV);
-                SetFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
+                // copy scores (1, chunkRows) from L0C to GM
+                if (batchScores) {
+                    if (q % ScoreGroup == ScoreGroup - 1 || q + 1 == queryLen) {
+                        int rows = q % ScoreGroup + 1;
+                        int firstQ = q + 1 - rows;
+                        int firstSlot = slot + 1 - rows;
+                        CopyScoreBatchToGm(
+                            scores[firstQ * tileSizeOfCachedKV + mOffset],
+                            batchScoreBuf[firstSlot * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS], rows,
+                            mSize, tileSizeOfCachedKV);
+                        SetFlag<HardEvent::FIX_M>(EVENT_ID4 + bank);
+                    }
+                } else {
+                    CopyToGm(scores[q * tileSizeOfCachedKV + mOffset], l0cBuf[curr], 1, mSize,
+                             MBLOCKSIZE, tileSizeOfCachedKV);
+                    SetFlag<HardEvent::FIX_M>(EVENT_ID2 + curr);
+                }
                 curr = 1 - curr;
             }
             SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
             kPingpong = 1 - kPingpong;
+        }
+        if (batchScores) {
+            WaitFlag<HardEvent::FIX_M>(EVENT_ID4);
+            WaitFlag<HardEvent::FIX_M>(EVENT_ID5);
         }
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID3);
         WaitFlag<HardEvent::MTE1_FIX>(EVENT_ID2);
@@ -1356,16 +1432,47 @@ public:
                 }
                 PipeBarrier<PIPE_V>();
                 if (packTail) {
-                    // Expand block indices to token indices in place, back to front so
-                    // source slot c/kpool is still untouched when slot c is written.
+                    if (kpool == 4 && topK == 512) {
+                        // GLM's 512 pool ids become 2048 token ids. The sort buffers
+                        // are dead here, so expand through them before overwriting out.
+                        constexpr int32_t packedCount = 2048;
+                        LocalTensor<int32_t> ramp = mrgSortBuf0Ub.ReinterpretCast<int32_t>();
+                        LocalTensor<uint32_t> offsets = mrgSortBuf1Ub.ReinterpretCast<uint32_t>();
+                        LocalTensor<int32_t> expanded = totalSortUb.ReinterpretCast<int32_t>();
+                        Adds(ramp, sortIndicesUb.ReinterpretCast<int32_t>(),
+                             -(int32_t)sortIndicesStart, packedCount);
+                        PipeBarrier<PIPE_V>();
+                        ShiftRight(offsets, ramp.ReinterpretCast<uint32_t>(), uint32_t(2),
+                                   uint64_t(64), uint8_t(32), UnaryRepeatParams(1, 1, 8, 8));
+                        PipeBarrier<PIPE_V>();
+                        Muls(offsets.ReinterpretCast<int32_t>(), offsets.ReinterpretCast<int32_t>(),
+                             int32_t(4), packedCount);
+                        PipeBarrier<PIPE_V>();
+                        Gather(expanded.ReinterpretCast<uint32_t>(), outUb, offsets, 0,
+                               packedCount);
+                        PipeBarrier<PIPE_V>();
+                        Sub(ramp, ramp, offsets.ReinterpretCast<int32_t>(), packedCount);
+                        PipeBarrier<PIPE_V>();
+                        Muls(expanded, expanded, int32_t(4), packedCount);
+                        PipeBarrier<PIPE_V>();
+                        Add(expanded, expanded, ramp, packedCount);
+                        PipeBarrier<PIPE_V>();
+                        DataCopy(outUb, expanded.ReinterpretCast<uint32_t>(),
+                                 DataCopyParams(1, packedCount * sizeof(uint32_t) / 32, 0, 0));
+                    } else {
+                        // Keep other pool widths on the existing scalar path. Raw UB
+                        // derefs for the slot reads/writes (the tensor API's implicit
+                        // S-pipe handling is redundant under the V_S pair above; the
+                        // S_V pair below covers the stores).
+                        SetFlag<HardEvent::V_S>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                        for (int32_t c = (int32_t)topK * (int32_t)kpool - 1; c >= 0; c--) {
+                            uint32_t slot = out[curr][(uint32_t)c / kpool];
+                            out[curr][(uint32_t)c] = slot * kpool + (uint32_t)(c % (int32_t)kpool);
+                        }
+                    }
                     SetFlag<HardEvent::V_S>(EVENT_ID0);
                     WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                    // Raw UB derefs: the tensor API's implicit S-pipe handling is
-                    // redundant under the V_S pair; the S_V pair below covers stores.
-                    for (int32_t c = (int32_t)topK * (int32_t)kpool - 1; c >= 0; c--) {
-                        uint32_t slot = out[curr][(uint32_t)c / kpool];
-                        out[curr][(uint32_t)c] = slot * kpool + (uint32_t)(c % (int32_t)kpool);
-                    }
                     for (int32_t toff = 0; toff < (int32_t)kpool - 1; toff++) {
                         out[curr][topK * kpool + (uint32_t)toff] = 0xFFFFFFFFu;
                     }
@@ -1426,7 +1533,7 @@ public:
     // packTail row epilogue: patch tail lanes into the template UB so each row
     // goes out in one MTE3 copy; scalar S-pipe GM stores race the next row copy
     // even across set/wait fences.
-    __aicore__ inline void BuildTail(LocalTensor<uint32_t> tmpl, int32_t pos)
+    __aicore__ inline int32_t BuildTail(LocalTensor<uint32_t> tmpl, int32_t pos)
     {
         int32_t tailStart = ((pos + 1) / (int32_t)kpool) * (int32_t)kpool;
         int32_t tailCol = MIN(tailStart, (int32_t)(topK * kpool));
@@ -1435,7 +1542,7 @@ public:
             tmpl.SetValue((uint32_t)(tailCol + toff),
                           toff < tailCount ? (uint32_t)(tailStart + toff) : 0xFFFFFFFFu);
         }
-        lastTailCol = tailCol;
+        return tailCol;
     }
 
     // Restore the template lanes clobbered by the previous BuildTail.
@@ -1462,7 +1569,7 @@ public:
             }
             if (packTail) {
                 RestorePrevTail(tmpl);
-                BuildTail(tmpl, queryPosBase + i);
+                lastTailCol = BuildTail(tmpl, queryPosBase + i);
                 SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
             }
@@ -1813,7 +1920,7 @@ private:
     // Element counts for the use-site UbView bindings (out windows cover the
     // legacy MAX_TOPK_NUM-wide contract too).
     uint32_t outElems = 0;
-    // template lanes clobbered by BuildTail, restored by RestorePrevTail
+    // Only the dense template persists across rows. Sparse output uses a separate UB.
     int32_t lastTailCol = -1;
     uint32_t sortIndicesStart = 0;
     uint32_t sortIndicesBytes = 32;

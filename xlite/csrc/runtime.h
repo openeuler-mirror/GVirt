@@ -155,12 +155,25 @@ enum commType {
     MAX_COMM_TYPE,
 };
 
+struct IndexerKpoolShardPlan {
+    bool shardQueries = false;
+    uint32_t rank = 0;
+    uint32_t queryBegin = 0;
+    uint32_t queryEnd = 0;
+    uint32_t queryRows = 0;
+    uint32_t capacity = 0;
+};
+
 class XRuntime
 {
 public:
     XRuntime(uint32_t devid, size_t sizeMB = 0, uint32_t rankId = 0, uint32_t tpSize = 1,
              uint32_t dpSize = 1, uint32_t moeTpSize = 1, uint32_t moeEpSize = 1);
     virtual ~XRuntime(void);
+    // Process-level opt-in switches captured by XRuntime construction. Model
+    // binding consumes the QB snapshot because it can run before pool init.
+    static bool IndexerTpShardEnabled(void);
+    static bool IndexerQbBf16Enabled(void);
     void Init(size_t sizeMB);
     void InitAttn(XModelAttnMeta &attnMeta, uint64_t maxBatchedTokens, uint64_t maxBatch,
                   uint64_t maxSeqLen, const std::vector<uint32_t> &blockSizes, uint32_t indexTopK,
@@ -172,7 +185,8 @@ public:
                      uint32_t defDpSize, int inputDtype, int weightsDtype, uint32_t indexTopK,
                      const std::vector<uint32_t> &layerTypes,
                      const std::vector<uint32_t> &compressRatios = {}, uint32_t indexKpool = 1,
-                     bool indexKpoolCompress = false, uint32_t candidateTopkBlocks = 0);
+                     bool indexKpoolCompress = false, uint32_t candidateTopkBlocks = 0,
+                     bool enableDsaCp = false);
     void Synchronize(void);
     void EventWaitCurrStream(aclrtStream currStream);
     void EventRecordCurrStream(aclrtStream currStream);
@@ -241,6 +255,8 @@ public:
     int InitTensorPool(size_t sizeMB);  // legacy: fixed default buffer size
     int InitTensorPool(size_t sizeMB, const CommMsgBytes &msgBytes);
     XTensor &GetTensor(std::vector<size_t> shape, enum XDtype dtype, DebugSrcLoc loc);
+    // Standalone indexer binding cache; model forwards already own their identity table.
+    XTensor &GetIndexerSeqPositions(size_t minEntries);
     void InitIndexerHadamard();
     void PutTensor(XTensor &t);
     bool TensorInPool(XTensor &t);
@@ -370,6 +386,11 @@ public:
     // Host-side: true when this step is decode (seqlen==1 and all cached_lens>0).
     // Avoids D2H sync via GetFirstAttnPosition in every linear layer.
     bool _linearDecodeStep = false;
+    // Optional cost-balanced GLM indexer query slices; shared by all layers of
+    // this step. Cache writes still use full-batch attention metadata.
+    std::vector<uint32_t> _indexerQueryRowBounds;
+    // Final per-step GLM indexer query partition, built once in PrepareAttn.
+    IndexerKpoolShardPlan _indexerKpoolShardPlan;
     // Per-layer GDN kernel operands, derived zero-copy in XRuntime::PrepareAttn from the
     // family metadata (blockTables[1..] state pages, queryStartLoc, cachedLens); full-attention
     // layer entries stay default-constructed. Indexed by model layer.
@@ -492,6 +513,9 @@ protected:
     bool _fwdAccepting = true;
     bool _fwdEnabled = false;
     bool _fwdSubscribed = false;
+
+private:
+    XTensor _indexerSeqPositions;
 };
 
 class XDummyRuntime : public XRuntime

@@ -5,6 +5,7 @@
 #include "auto_tuner.h"
 #include "debug.h"
 #include "kernels/kernel_param.h"
+#include <algorithm>
 
 // same logic with flash attention/mla kernels
 static uint32_t CalcTaskNum(uint32_t cachedLen, uint32_t queryLen, uint32_t headNumInGroup,
@@ -455,4 +456,55 @@ bool GatherMlaLargePrefillFusedPays(const std::string &socName, uint32_t walkQue
     uint32_t walkEquiv = GatherMlaFusedWalkEquiv(socName, mixedStep);
     return static_cast<uint64_t>(walkCached) + static_cast<uint64_t>(walkQuery) / 2 >
            static_cast<uint64_t>(walkEquiv) * topkWidth / nLocalHeads;
+}
+
+std::vector<uint32_t> PlanIndexerQueryRows(const std::vector<uint32_t> &lens,
+                                           const std::vector<uint32_t> &cached, uint32_t ranks,
+                                           uint32_t pool)
+{
+    if (ranks < 2 || ranks > 8 || pool == 0 || lens.size() != cached.size()) {
+        return {};
+    }
+    uint64_t rows = 0;
+    for (auto n : lens) {
+        rows += n;
+    }
+    if (rows < 1024ull * ranks || rows > UINT32_MAX) {
+        return {};
+    }
+    // Host metadata only, once per PrepareAttn; no D2H or per-layer H2D table.
+    std::vector<uint64_t> costs;
+    costs.reserve(rows);
+    uint64_t total = 0;
+    for (size_t b = 0; b < lens.size(); ++b) {
+        for (uint32_t t = 0; t < lens[b]; ++t) {
+            total += (static_cast<uint64_t>(cached[b]) + t + 1) / pool;
+            costs.push_back(total);
+        }
+    }
+    if (total < 16ull * 1024 * 1024) {
+        return {};
+    }
+    std::vector<uint32_t> bounds(ranks + 1);
+    bounds.back() = rows;
+    for (uint32_t r = 1; r < ranks; ++r) {
+        bounds[r] = std::lower_bound(costs.begin(), costs.end(), total * r / ranks) - costs.begin();
+        bounds[r] = std::max(bounds[r], bounds[r - 1] + 1);
+    }
+    for (uint32_t r = ranks - 1; r > 0; --r) {
+        bounds[r] = std::min(bounds[r], bounds[r + 1] - 1);
+    }
+    // Bound transient exchange storage to twice an equal-row split. Highly
+    // unequal histories retain a bounded uniform split instead of allocating
+    // up to TP times the full index table on every rank.
+    const uint32_t cap = 2 * ((rows + ranks - 1) / ranks);
+    for (uint32_t r = 0; r < ranks; ++r) {
+        if (bounds[r + 1] - bounds[r] > cap) {
+            for (uint32_t i = 0; i <= ranks; ++i) {
+                bounds[i] = rows * i / ranks;
+            }
+            break;
+        }
+    }
+    return bounds;
 }

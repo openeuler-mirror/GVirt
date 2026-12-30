@@ -4210,6 +4210,28 @@ def gather_mla_v2_fused_eligible(
     """
     ...
 
+def plan_indexer_query_rows(
+    lens: torch.Tensor,
+    cached_lens: torch.Tensor,
+    ranks: int,
+    pool: int,
+) -> torch.Tensor:
+    """Host probe for the GLM Indexer TP query-row planner.
+
+    Mirrors ``PlanIndexerQueryRows`` (auto_tuner.cpp). ``lens`` and
+    ``cached_lens`` are 1-D CPU int64 tensors of per-request query and cached
+    lengths, ``ranks`` is the TP size and ``pool`` is the kpool compression
+    ratio. Returns a 1-D int64 CPU tensor with ``ranks + 1`` contiguous row
+    boundaries when the step is eligible, or an empty tensor when ranks/pool
+    are invalid, the inputs mismatch, total rows are outside
+    ``[1024 * ranks, UINT32_MAX]``, or
+    accumulated pooled-candidate work is below ``16 * 1024 * 1024``. Boundaries
+    balance accumulated cost ``sum((cached + token_index + 1) // pool)`` and
+    fall back to a uniform row split when the balanced split exceeds twice the
+    equal-row share.
+    """
+    ...
+
 def gather_mla_v2(
     rt: Runtime,
     q_with_qr: torch.Tensor,
