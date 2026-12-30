@@ -2,43 +2,61 @@
   <img src="doc/images/xlite_logo.png" alt="xlite logo">
 </div>
 
-<h1 align="center">Xlite轻量化推理运行时</h1>
+<h1 align="center">xlite轻量化推理运行时</h1>
 
 ## 介绍
 
-xlite (GVirt前端)：轻量级Transformer模型运行时，支持多样性算力协同，当前支持在昇腾硬件上高效运行。
-xlite公开了Transformer运行所需的模型构图以及算子，所有算子基于昇腾AscendC/CCE开发。
+xlite是面向昇腾的模型级推理执行后端。其向上目前主要[对接vllm-ascend](https://docs.vllm.ai/projects/ascend/zh-cn/latest/user_guide/feature_guide/graph_mode.html#using-xlitegraph)，向下对接CANN昇腾基础软件栈，如下图所示：
 
-## 背景与动机
+![image](doc/images/xlite_external_arch.png)
 
-在大模型推理场景中，传统的单流串行执行模式存在以下问题：
+xlite与vllm-ascend有稳定的[版本配套关系](doc/user_guide/vllm_ascend_version_matrix.md)，可通过pip install一键安装、[修改vllm serve启动参数](https://docs.vllm.ai/projects/ascend/zh-cn/latest/user_guide/feature_guide/graph_mode.html#_11)快速启用。关于[模型](doc/user_guide/models.md)与[特性](doc/user_guide/feature_matrix.md)支持列表，详见链接文档。
 
-- **核间负载不均**：不同AICORE之间的任务分配不均衡，部分核心闲置
-- **资源浪费多**：计算资源和传输资源利用率低，存在显著浪费
-- **执行时间长**：Host CPU下发算子开销大，造成严重的host bond问题
+xlite已在多个场景完成收益测试及落地，欢迎试用！
 
-xlite通过以下技术手段解决上述问题：
+## xlite内部结构
 
-- **多流并行**：充分利用卡内资源，将单流串行改为多流并行执行
-- **核间负载均衡**：核间负载均衡，提升资源利用率
-- **CPU NPU协同**：C++侧完全消除Python的GC、线程等干扰，简化Host tiling计算，去除小块内存申请释放及拷贝，消除Host bond
+![image](doc/images/xlite_internal_arch.png)
 
-性能效果显著：
+<br>
 
-在GLM-4.7双机推理场景（40K输入、1K输出、prefix cache命中率约90%）下：
+**xlite的内部结构如上图所示：**
 
-- TPOT时延降低17%~30%
-- 吞吐提升13%~41%
+- 核心结构是“C++ Host模型执行逻辑 + XRuntime运行时 + 仓内Ascend C/CCE算子”。
+- 上层Serving框架（如vllm-ascend）负责请求调度和KVCache生命周期，xlite通过显式的XModel::Forward* 组织Embedding、Attention、MLP/MoE、通信及输出计算；
+- XRuntime管理设备 Stream、Event/Notify、张量池、注意力元数据和 HCCL/XCCL 通信；
+- csrc/kernels 则提供 Attention/MLA、Matmul、量化、MoE及集合通信等具体实现。
 
-详细性能数据参考 [PR #7935](https://github.com/vllm-project/vllm-ascend/pull/7935)。
+<br>
 
-## 软件架构
+**每次前向执行时：**
 
-![image](doc/images/architecture.png)
+- Host先根据Batch、Token 数、Query/KV 长度和Block Table等准备运行时元数据，再逐层调用 XliteOp*。这些调用既可以直接启动单个算子，也可以根据 Shape 和负载选择不同 Tiling、融合实现或通信路径。
+- 整网主体仍是 Host 驱动的逐层、逐算子执行，而非整图捕获回放；AllGather、ReduceScatter、AllReduce 等局部通信则可使用 ACL 图捕获与回放。因此，**更准确的概括是“Host动态调度 + 单算子/融合算子 + 局部图化”的混合执行结构。**
+- 设备侧通过 Stream 异步执行计算、通信和数据拷贝，并结合多流、事件同步和张量复用减少执行气泡与资源管理开销。
 
-xlite已适配vllm_ascend，可通过xlite_graph_config配置快速使能xlite加速效果，使用方法参考[官方指导文档](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/graph_mode.html)。
+<br>
 
-xlite支持模型见[模型列表](doc/user_guide/models.md)。
+**xlite的突出特点是 Host调度策略 与 设备算子联合设计**：既能按运行时负载调整 Attention Tiling、Matmul 参数，也能按 Shape 切换 Quant-Matmul-Dequant 等算子的融合或串并行路径；相应地，这些模型执行与优化路径主要由代码显式表达，而不是依赖通用编译器自动生成。
+
+## xlite收益来源
+
+在结合C++及若干工程优化，将host调度开销显著降低的基础上，xlite的**性能优势主要来源于上述Host调度和算子的联合设计**，目前细分为以下两类：
+
+- 第一类称为“动态执行参数优化”：例子包括根据kvLen等参数，动态修改attention算子的tiling配置，优化其在NPU侧的执行策略及性能（如下图所示）。这类优化需要算子实现符合一定模板规则、支持外部配置参数，不会改变算子或图结构。
+
+![image](doc/images/dynamic_tiling_example.png)
+
+- 第二类称为“动态执行结构优化”：以Quant（量化, Vector）- MatMul（矩阵乘, Cube） – Dequant（反量化, Vector）为例，该逻辑有至少两种执行结构：
+
+    - A. 使用AIC/AIV融合算子，将卡内AIV/AIC做流水融合并行，即将待处理数据做小块切分，当AIV处理完其中一小块数据时，便立刻传到AIC做处理，同时AIV处理下一块数据，形成并行流水；
+    - B. 直白的串行执行：AIV处理完所有数据后，再由AIC执行下一阶段。
+
+    这个例子中的两种执行结构，涉及 AIV/AIC同步开销 和 融合并行收益之间的权衡。当负载较大（例如输入shape较大）时，融合并行收益大于同步开销，故该选择结构A；反之选择结构B。这会涉及在两个局部执行结构之间的动态切换。如下图所示：
+
+![image](doc/images/dynamic_exec_example.png)
+
+在xlite中，两类例子下均有多个具体案例，其性能优势也缘于这些案例的累积。
 
 ## 快速开始
 
