@@ -93,7 +93,23 @@ using namespace AscendC;
 #define NBLOCKSIZE 16
 #define ASCEND_L0_BYTES (64 * 1024)
 
-#define GetDTypeBits(Dtype) (std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS))
+// Per-element bit width; the packed 4-bit types (one byte holds two elements) report
+// 4 so tile-byte derivations divide the packed byte count correctly. The fp4x2 probe
+// rides a trait (not a bare type name): fp4x2_e2m1_t is only visible in dav-c310
+// compilation, and matmul.h instantiates this macro from every matmul TU.
+template <typename T>
+struct IsFp4x2Type : std::false_type {
+};
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+template <>
+struct IsFp4x2Type<fp4x2_e2m1_t> : std::true_type {
+};
+#endif
+
+#define GetDTypeBits(Dtype)                                             \
+    ((std::is_same<Dtype, int4b_t>::value || IsFp4x2Type<Dtype>::value) \
+         ? 4                                                            \
+         : (sizeof(Dtype) * BYTE_BITS))
 
 // fp8 device dtypes (dav_3510-only cube operands, issue #47 T5); specializations 3510-gated — fp8
 // type names are only visible in dav-c310 compilation.
@@ -128,9 +144,12 @@ __aicore__ inline void CopyGmToL1Nd2Nz(const LocalTensor<Dtype> &dst,
                                        const GlobalTensor<Dtype> &src, int nValue, int dValue,
                                        int srcDValue, int dstNzC0Stride)
 {
-    int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
-    srcDValue = std::is_same<Dtype, int4b_t>::value ? srcDValue / 2 : srcDValue;
-    dValue = std::is_same<Dtype, int4b_t>::value ? dValue / 2 : dValue;
+    // Packed 4-bit types (two elements per byte): the byte-level DMA takes
+    // byte-unit dValue/srcDValue, so halve the element-unit inputs here.
+    constexpr bool packed4 = std::is_same<Dtype, int4b_t>::value || IsFp4x2Type<Dtype>::value;
+    int dtypeBits = packed4 ? 4 : (sizeof(Dtype) * BYTE_BITS);
+    srcDValue = packed4 ? srcDValue / 2 : srcDValue;
+    dValue = packed4 ? dValue / 2 : dValue;
     if (srcDValue <= 65535) {
         Nd2NzParams nd2nzParams(1 /* NdNum */, nValue, dValue, 0 /* srcNdMatrixStride */, srcDValue,
                                 dstNzC0Stride, 1 /* dstNzNStride */, 0 /* dstNzMatrixStride */);
@@ -157,7 +176,8 @@ __aicore__ inline void CopyGmToL1(const LocalTensor<Dtype> &dst, const GlobalTen
                                   int nValue, int kBlockNum, int nStride)
 {
     if (nStride - nValue > 0xFFFF) {
-        int dtypeBits = std::is_same<Dtype, int4b_t>::value ? 4 : (sizeof(Dtype) * BYTE_BITS);
+        constexpr bool packed4 = std::is_same<Dtype, int4b_t>::value || IsFp4x2Type<Dtype>::value;
+        int dtypeBits = packed4 ? 4 : (sizeof(Dtype) * BYTE_BITS);
         int elemsPerBlock = 32 * BYTE_BITS / dtypeBits;
         DataCopyParams rowParams(1, nValue, 0, 0);
         for (int i = 0; i < kBlockNum; i++) {
@@ -257,6 +277,10 @@ __aicore__ inline void CopyToL0BTCol(const LocalTensor<Dtype> &dst, const LocalT
         // Unreachable: dav_3510 has no fp8 transposed L1->L0B load and the host rejects fp8
         // transpose; the empty branch keeps legacy LoadData static_asserts out of the fp8
         // instantiation.
+    } else if constexpr (IsFp4x2Type<Dtype>::value) {
+        // Same as fp8: no transposed fp4 L1->L0B load, host rejects it; the empty
+        // branch keeps the legacy 4-arg LoadData (no fp4x2 in its SupportType list)
+        // out of the fp4 instantiation.
     } else {
         int cubeSize = 512 * 8 / dtypeBits;
         LoadData2dParams params(0, nBlockNum, srcStride, 0, 0, 1, inc);
@@ -294,35 +318,56 @@ __aicore__ inline void CopyToL0AColMx(const LocalTensor<Dtype> &dst, const Local
     params.sid = 0;
     LoadData2DMxParams mxParams;
     mxParams.xStartPosition = 0;
-    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    // One mx scale pair covers 64 elements; a 32B c0 block holds 32 fp8 elements
+    // (half a pair) or 64 fp4 elements (a whole pair), so the pair units scale with
+    // the operand width.
+    constexpr int elemsPerBlock = 32 * BYTE_BITS / GetDTypeBits(Dtype);
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart * elemsPerBlock / 64);
     mxParams.xStep = static_cast<uint8_t>(mBlockNum);
-    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum * elemsPerBlock, 64));
     mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
     mxParams.dstStride = mxParams.yStep;
+    // fp4x2 passes dst/src at their own dtype: the 5-arg LoadData whitelist
+    // gates the src (fp4x2_e2m1_t/e1m2_t or the fp8 tuples) and its impl
+    // dispatches to load_cbuf_to_ca_s4 for fp4 regardless of the dst type.
     LoadData(dst, src, srcScale, params, mxParams);
 #endif
 }
 
-// Mx LoadData B: data geometry = the CopyToL0BCol fp8 ==0 branch (k-major L1);
-// the e8m0 companion rides the same call into L0B_MX (scale L1 layout is its own
-// X-major [n1][pairs], addressed by the Mx params).
+// Mx LoadData B: mirrors CopyToL0AColMx with N in place of M -- the staged B
+// window is the same ND->NZ fractal grid, so grid strides and the hw
+// kStartPosition follow the conventions that keep the A-side multi-fractal
+// load correct; the e8m0 companion rides the same call into L0B_MX.
 template <typename Dtype>
 __aicore__ inline void CopyToL0BColMx(const LocalTensor<Dtype> &dst, const LocalTensor<Dtype> &src,
                                       const LocalTensor<fp8_e8m0_t> &srcScale, int nBlockNum,
-                                      int kBlockStart, int kBlockNum, int stagedPairs)
+                                      int kBlockStart, int kBlockNum, int stagedPairs,
+                                      int srcNzC0Stride = 0)
 {
 #if __NPU_ARCH__ == 3510
-    constexpr int cubeSize = 512 * 8 / (sizeof(Dtype) * BYTE_BITS);
-    LoadData2DParamsV2 params(0, 0, 1, static_cast<uint16_t>(kBlockNum * nBlockNum), 1, 1, false,
-                              0);
+    int srcPitch = srcNzC0Stride == 0 ? nBlockNum : srcNzC0Stride / 16;
+    LoadData2DParamsV2 params;
+    params.mStartPosition = 0;
+    params.kStartPosition = static_cast<uint32_t>(kBlockStart);
+    params.mStep = static_cast<uint16_t>(nBlockNum);
+    params.kStep = static_cast<uint16_t>(kBlockNum);
+    params.srcStride = srcPitch;
+    params.dstStride = static_cast<uint16_t>(nBlockNum);
+    params.ifTranspose = false;
+    params.sid = 0;
     LoadData2DMxParams mxParams;
     mxParams.xStartPosition = 0;
-    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart / 2);
+    // Same dtype-scaled pair arithmetic as the A-side mx load (one 32B c0 block =
+    // half a pair for fp8, a whole pair for packed fp4x2).
+    constexpr int elemsPerBlock = 32 * BYTE_BITS / GetDTypeBits(Dtype);
+    mxParams.yStartPosition = static_cast<uint16_t>(kBlockStart * elemsPerBlock / 64);
     mxParams.xStep = static_cast<uint8_t>(nBlockNum);
-    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum, 2));
+    mxParams.yStep = static_cast<uint8_t>(DIV_ROUND_UP(kBlockNum * elemsPerBlock, 64));
     mxParams.srcStride = static_cast<uint16_t>(stagedPairs);
     mxParams.dstStride = mxParams.yStep;
-    LoadData(dst, src[kBlockStart * nBlockNum * cubeSize], srcScale, params, mxParams);
+    // Same dtype-pass-through as the A-side mx load: the s4 intrinsic variant
+    // is selected by the src dtype inside the 5-arg LoadData.
+    LoadData(dst, src, srcScale, params, mxParams);
 #endif
 }
 

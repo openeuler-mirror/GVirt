@@ -409,7 +409,8 @@ private:
                     if (kOffset + kRemSize > k) {
                         kRemSize = k - kOffset;
                     }
-                    CopyGmToL1Nd2Nz(l1aBuf[pingpongL1A], aGmBuf[mOffset * srcDValue + kOffset],
+                    CopyGmToL1Nd2Nz(l1aBuf[pingpongL1A],
+                                    aGmBuf[static_cast<uint64_t>(mOffset) * srcDValue + kOffset],
                                     mActual, kRemSize, srcDValue, mActualBlockPad);
                     if constexpr (MxScale) {
 #if __NPU_ARCH__ == 3510
@@ -468,19 +469,27 @@ private:
                     if (transpose == 0 && nz == 0) {
                         // Pitch is bSrcDValue (the parent k for split-K slices), NOT the
                         // sliced k: they differ whenever a caller overrides bSrcDValue.
-                        CopyGmToL1Nd2Nz(l1bBuf[pingpongL1B], bGmBuf[nOffset * bSrcDValue + kOffset],
-                                        nActual, kRemSize, bSrcDValue, nActualBlockPad);
+                        // packed fp4x2 GM operands index in elements; GlobalTensor
+                        // operator[] halves the element offset into bytes.
+                        CopyGmToL1Nd2Nz(
+                            l1bBuf[pingpongL1B],
+                            bGmBuf[static_cast<uint64_t>(nOffset) * bSrcDValue + kOffset], nActual,
+                            kRemSize, bSrcDValue, nActualBlockPad);
                     } else if (transpose == 0 && nz == 1) {
+                        // Not reachable for packed fp4x2 (the host rejects NZ weights there).
                         CopyGmToL1(l1bBuf[pingpongL1B],
-                                   bGmBuf[kOffset * nStride + nOffset * kBlockSize], nActual,
-                                   k4TileActualBlockNum[pingpongL1B], nStride);
+                                   bGmBuf[static_cast<uint64_t>(kOffset) * nStride +
+                                          static_cast<uint64_t>(nOffset) * kBlockSize],
+                                   nActual, k4TileActualBlockNum[pingpongL1B], nStride);
                     } else if (transpose == 1 && nz == 0) {
-                        CopyGmToL1Nd2Nz(l1bBuf[pingpongL1B], bGmBuf[kOffset * n + nOffset],
+                        CopyGmToL1Nd2Nz(l1bBuf[pingpongL1B],
+                                        bGmBuf[static_cast<uint64_t>(kOffset) * n + nOffset],
                                         kRemSize, nActual, n, ROUND_UP(kRemSize, kBlockSize));
                     } else if (transpose == 1 && nz == 1) {
                         CopyGmToL1(l1bBuf[pingpongL1B],
-                                   bGmBuf[nOffset * kStride + kOffset * nBlockSize], kRemSize,
-                                   DIV_ROUND_UP(nActual, nBlockSize), kStride);
+                                   bGmBuf[static_cast<uint64_t>(nOffset) * kStride +
+                                          static_cast<uint64_t>(kOffset) * nBlockSize],
+                                   kRemSize, DIV_ROUND_UP(nActual, nBlockSize), kStride);
                     }
                     if (residency) {
                         nROffset[pingpongL1B] = nOffset;

@@ -2222,19 +2222,26 @@ def matmul_mx(
     weight_nz: bool = False,
     transpose: bool = False,
 ) -> None:
-    """MXFP8 matmul: per-32-group e8m0 scales applied in-cube (dav_3510 only).
+    """MX matmul: per-32-group e8m0 scales applied in-cube (dav_3510 only).
+
+    Operand dtype selects the route: fp8 e4m3 operands run the MXFP8 route (both
+    sides fp8, Phase B1); uint8 operands run the MXFP4 route (packed fp4x2_e2m1
+    checkpoint bytes, two elements per byte, Phase A).
 
     Args:
         rt (Runtime): Native runtime handle.
-        x (torch.Tensor): Left matrix, shape ``[m, k]``, fp8 e4m3.
-        y (torch.Tensor): Right matrix/weight, shape ``[n, k]`` (ND or NZ), fp8 e4m3.
+        x (torch.Tensor): Left matrix. MXFP8: shape ``[m, k]``, fp8 e4m3. MXFP4:
+            shape ``[m, k/2]``, packed uint8 (low nibble = even element).
+        y (torch.Tensor): Right matrix/weight, shape ``[n, k]`` (ND or NZ) for
+            MXFP8, or ``[n, k/2]`` packed uint8 ND for MXFP4 (NZ weights are
+            rejected: the kernel nz branch is not unit-correct for packed fp4).
         z (torch.Tensor): Output matrix, shape ``[m, n]``, fp16.
         scale_a (torch.Tensor): Activation e8m0 scale bytes, shape ``[m, k/32]``, uint8;
             ``k`` must be a multiple of 64 (pair-packed scale rows).
         scale_b (torch.Tensor): Weight e8m0 scale bytes, shape ``[n, k/32]``, uint8.
         bias (Optional[torch.Tensor]): Per-column fp32 bias, shape ``[n]``, or None.
         weight_nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
-        transpose (bool): Unsupported for fp8 (the transposed-B load rejects it).
+        transpose (bool): Unsupported for fp8/fp4 (the transposed-B load rejects it).
 
     Returns:
         None: `z` is written in place.
