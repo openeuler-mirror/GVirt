@@ -61,6 +61,133 @@ __aicore__ inline void duplicate_item(__ubuf__ float *buf, uint32_t cnt_per_toke
     }
 }
 
+#if defined(__DAV_C310_VEC__)
+// dav_c310 VF companions for norm<>'s 128-wide weight-carrying RMS rows (reduce_sum == 128
+// pair-add): keep widen->square->scale->pair-add and normalize->narrow register-resident.
+static constexpr Reg::CastTrait NORM_VF_WIDEN = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                                 Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr Reg::CastTrait NORM_VF_NARROW = {
+    Reg::RegLayout::ZERO, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+// One 128-wide RMS row per iteration: sum = widen(row)^2 * invN pairwise over the two
+// halves (reduce_sum == 128 lane order, bit-exact), stored as one packed 64-lane fp32 row.
+template <typename Dtype>
+__simd_vf__ inline void NormSumSqVF(__ubuf__ Dtype *srcAddr, __ubuf__ float *sumAddr, float invN,
+                                    uint16_t rowTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<Dtype> srcReg;
+    Reg::RegTensor<float> aReg;
+    Reg::RegTensor<float> bReg;
+    Reg::RegTensor<float> sumReg;
+    Reg::MaskReg maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    for (uint16_t r = 0; r < rowTimes; ++r) {
+        __ubuf__ Dtype *row = srcAddr + r * (2 * fRep);
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, row);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(aReg, srcReg, maskAll);
+        Reg::Mul(sumReg, aReg, aReg, maskAll);
+        Reg::Muls(sumReg, sumReg, invN, maskAll);
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, row + fRep);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(bReg, srcReg, maskAll);
+        Reg::Mul(bReg, bReg, bReg, maskAll);
+        Reg::Muls(bReg, bReg, invN, maskAll);
+        Reg::Add(sumReg, sumReg, bReg, maskAll);
+        Reg::StoreAlign<float>(sumAddr + r * fRep, sumReg, maskAll);
+    }
+}
+
+// Normalize the packed rows (lane-0 sums: +eps, sqrt -- the membase Adds/Sqrt pair's
+// INTRINSIC instructions), widen->Div->weight->bias->store, fp32 (kOutFp32)/CAST_RINT.
+template <typename Dtype, bool kOutFp32, bool kHasBias>
+__simd_vf__ inline void NormRmsPackVF(__ubuf__ Dtype *srcAddr, __ubuf__ float *sumAddr,
+                                      __ubuf__ float *outFpAddr, __ubuf__ Dtype *outAddr,
+                                      __ubuf__ Dtype *weightAddr, __ubuf__ Dtype *biasAddr,
+                                      float eps, uint16_t rowTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<Dtype> srcReg;
+    Reg::RegTensor<Dtype> dstReg;
+    Reg::RegTensor<float> xReg;
+    Reg::RegTensor<float> yReg;
+    Reg::RegTensor<float> denReg;
+    Reg::RegTensor<float> w0Reg;
+    Reg::RegTensor<float> w1Reg;
+    Reg::RegTensor<float> b0Reg;
+    Reg::RegTensor<float> b1Reg;
+    Reg::MaskReg maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, weightAddr);
+    Reg::Cast<float, Dtype, NORM_VF_WIDEN>(w0Reg, srcReg, maskAll);
+    Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, weightAddr + fRep);
+    Reg::Cast<float, Dtype, NORM_VF_WIDEN>(w1Reg, srcReg, maskAll);
+    if constexpr (kHasBias) {
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, biasAddr);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(b0Reg, srcReg, maskAll);
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, biasAddr + fRep);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(b1Reg, srcReg, maskAll);
+    }
+    for (uint16_t r = 0; r < rowTimes; ++r) {
+        Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(denReg, sumAddr + r * fRep);
+        Reg::Adds(denReg, denReg, eps, maskAll);
+        Reg::Sqrt(denReg, denReg, maskAll);
+        __ubuf__ Dtype *row = srcAddr + r * (2 * fRep);
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, row);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(xReg, srcReg, maskAll);
+        Reg::Div(yReg, xReg, denReg, maskAll);
+        Reg::Mul(yReg, w0Reg, yReg, maskAll);
+        if constexpr (kHasBias) {
+            Reg::Add(yReg, b0Reg, yReg, maskAll);
+        }
+        if constexpr (kOutFp32) {
+            Reg::StoreAlign<float>(outFpAddr + r * (2 * fRep), yReg, maskAll);
+        } else {
+            Reg::Cast<Dtype, float, NORM_VF_NARROW>(dstReg, yReg, maskAll);
+            Reg::StoreAlign<Dtype, Reg::StoreDist::DIST_PACK_B32>(outAddr + r * (2 * fRep), dstReg,
+                                                                  maskAll);
+        }
+        Reg::LoadAlign<Dtype, Reg::LoadDist::DIST_UNPACK_B16>(srcReg, row + fRep);
+        Reg::Cast<float, Dtype, NORM_VF_WIDEN>(xReg, srcReg, maskAll);
+        Reg::Div(yReg, xReg, denReg, maskAll);
+        Reg::Mul(yReg, w1Reg, yReg, maskAll);
+        if constexpr (kHasBias) {
+            Reg::Add(yReg, b1Reg, yReg, maskAll);
+        }
+        if constexpr (kOutFp32) {
+            Reg::StoreAlign<float>(outFpAddr + r * (2 * fRep) + fRep, yReg, maskAll);
+        } else {
+            Reg::Cast<Dtype, float, NORM_VF_NARROW>(dstReg, yReg, maskAll);
+            Reg::StoreAlign<Dtype, Reg::StoreDist::DIST_PACK_B32>(outAddr + r * (2 * fRep) + fRep,
+                                                                  dstReg, maskAll);
+        }
+    }
+}
+
+// Loop-invariant stage-2 arm dispatch (bias/outFp32 are launch constants).
+template <typename Dtype>
+__aicore__ inline void NormRmsPackCall(__ubuf__ Dtype *srcAddr, __ubuf__ float *sumAddr,
+                                       __ubuf__ float *outFpAddr, __ubuf__ Dtype *outAddr,
+                                       __ubuf__ Dtype *weightAddr, __ubuf__ Dtype *biasAddr,
+                                       float eps, uint16_t rowTimes, bool outFp32, bool hasBias)
+{
+    if (outFp32) {
+        if (hasBias) {
+            asc_vf_call<NormRmsPackVF<Dtype, true, true>>(srcAddr, sumAddr, outFpAddr, outAddr,
+                                                          weightAddr, biasAddr, eps, rowTimes);
+        } else {
+            asc_vf_call<NormRmsPackVF<Dtype, true, false>>(srcAddr, sumAddr, outFpAddr, outAddr,
+                                                           weightAddr, biasAddr, eps, rowTimes);
+        }
+    } else {
+        if (hasBias) {
+            asc_vf_call<NormRmsPackVF<Dtype, false, true>>(srcAddr, sumAddr, outFpAddr, outAddr,
+                                                           weightAddr, biasAddr, eps, rowTimes);
+        } else {
+            asc_vf_call<NormRmsPackVF<Dtype, false, false>>(srcAddr, sumAddr, outFpAddr, outAddr,
+                                                            weightAddr, biasAddr, eps, rowTimes);
+        }
+    }
+}
+#endif  // __DAV_C310_VEC__
+
 // Tiled no-affine RMSNorm for norm_dim > NORM_TILED_THRESHOLD.
 // Two-pass scan in tileDim chunks (re-reads GM in pass 2; row ~32KB so cheap):
 //   pass 1: sum(x^2) -> scalar;  pass 2: y = x * rsqrt(sum/norm_dim + eps)
@@ -281,6 +408,15 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
     auto normKind = static_cast<NormKind>(kind);
+#if defined(__DAV_C310_VEC__)
+    // dav_c310 VF fast path: 128-wide weight-carrying RMS rows (the reduce_sum
+    // == 128 pair-add shape). Layer/addInOut/variance/affine-less stay membase.
+    const bool normVFPath = useNorm && normKind == NormKind::Rms && !addInOut && !variance &&
+                            weight && norm_dim == 128 && !std::is_same_v<Dtype, float>;
+    const uint64_t normBfLen =
+        normVFPath ? ROUND_UP(norm_dim * sizeof(Dtype), UB_BUF_ALIGN_SIZE) : 0;
+    const uint32_t weightBfElems = (uint32_t)(normBfLen / sizeof(Dtype));
+#endif
 
     if (useNorm && !weight && norm_dim > 6144 && cnt_per_token == 1 && normKind == NormKind::Rms) {
         rmsnorm_noaffine_tiled<Dtype>(reinterpret_cast<__gm__ Dtype *>(input),
@@ -365,11 +501,26 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
     off += calc_blocksize;
     __ubuf__ float *calc1 = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
+#if defined(__DAV_C310_VEC__)
+    // Path-conditional staging: the VF fast path reads raw bf16 weight/bias
+    // (2 x 256B) and never touches the widened+replicated f32 copies; the
+    // membase path keeps the master envelope exactly (no bf16 slots).
+    __ubuf__ float *weight_calc = normVFPath ? nullptr : reinterpret_cast<__ubuf__ float *>(off);
+    off += normVFPath ? 0 : calc_blocksize;
+    __ubuf__ float *bias_calc = normVFPath ? nullptr : reinterpret_cast<__ubuf__ float *>(off);
+    off += normVFPath ? 0 : calc_blocksize;
+    const uint32_t calcElems = (uint32_t)(calc_blocksize / sizeof(float));
+    __ubuf__ Dtype *weightBf = normVFPath ? reinterpret_cast<__ubuf__ Dtype *>(off) : nullptr;
+    off += normBfLen;
+    __ubuf__ Dtype *biasBf = normVFPath ? reinterpret_cast<__ubuf__ Dtype *>(off) : nullptr;
+    off += normBfLen;
+#else
     __ubuf__ float *weight_calc = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
     __ubuf__ float *bias_calc = reinterpret_cast<__ubuf__ float *>(off);
     off += calc_blocksize;
     const uint32_t calcElems = (uint32_t)(calc_blocksize / sizeof(float));
+#endif
     assert(off <= UB_SIZE);
 
     // GM bindings: one raw pointer per actual element type (the fp32-storing
@@ -390,47 +541,67 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
 
     if (token_num >= block_num || (block_idx >= coreOffset && block_idx < coreOffset + token_num) ||
         (block_idx < coreOffset && block_idx < ((coreOffset + token_num) % block_num))) {
-        if (weight) {
-            DataCopy(UbView(in[inCurr], inElems), GmView(weightGm), copy_count_per_norm);
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            if constexpr (std::is_same_v<Dtype, float>) {
-                DataCopy(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
-                         DataCopyParams(1, (uint16_t)len_burst_per_norm, 0, 0));
-            } else {
-                ConvertInput(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
-                             (uint16_t)repeat_per_norm);
+#if defined(__DAV_C310_VEC__)
+        if (normVFPath) {
+            // Stage raw bf16 weight/bias once; the normalize VF widens them
+            // in-register per launch (no widened+replicated f32 copies).
+            if (weight) {
+                DataCopy(UbView(weightBf, weightBfElems), GmView(weightGm), copy_count_per_norm);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             }
-            inCurr = 1 - inCurr;
-        }
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-
-        if (bias) {
-            DataCopy(UbView(in[inCurr], inElems), GmView(biasGm), copy_count_per_norm);
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            ConvertInput(UbView(bias_calc, calcElems), UbView(in[inCurr], inElems),
-                         (uint16_t)repeat_per_norm);
-            inCurr = 1 - inCurr;
-        }
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-
-        PipeBarrier<PIPE_V>();
-
-        if (weight || bias) {
-            for (uint32_t norm_idx = 1; norm_idx < cnt_per_token; norm_idx++) {
-                if (weight) {
-                    DataCopy(UbView(weight_calc, calcElems)[norm_idx * norm_dim],
-                             UbView(weight_calc, calcElems),
-                             DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
+            if (bias) {
+                DataCopy(UbView(biasBf, weightBfElems), GmView(biasGm), copy_count_per_norm);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+            }
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        } else
+#endif
+        {
+            if (weight) {
+                DataCopy(UbView(in[inCurr], inElems), GmView(weightGm), copy_count_per_norm);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                if constexpr (std::is_same_v<Dtype, float>) {
+                    DataCopy(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
+                             DataCopyParams(1, (uint16_t)len_burst_per_norm, 0, 0));
+                } else {
+                    ConvertInput(UbView(weight_calc, calcElems), UbView(in[inCurr], inElems),
+                                 (uint16_t)repeat_per_norm);
                 }
-                if (bias) {
-                    DataCopy(UbView(bias_calc, calcElems)[norm_idx * norm_dim],
-                             UbView(bias_calc, calcElems),
-                             DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
-                }
-                if (norm_idx == cnt_per_token - 1) {
-                    PipeBarrier<PIPE_V>();
+                inCurr = 1 - inCurr;
+            }
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+
+            if (bias) {
+                DataCopy(UbView(in[inCurr], inElems), GmView(biasGm), copy_count_per_norm);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                ConvertInput(UbView(bias_calc, calcElems), UbView(in[inCurr], inElems),
+                             (uint16_t)repeat_per_norm);
+                inCurr = 1 - inCurr;
+            }
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+
+            PipeBarrier<PIPE_V>();
+
+            if (weight || bias) {
+                for (uint32_t norm_idx = 1; norm_idx < cnt_per_token; norm_idx++) {
+                    if (weight) {
+                        DataCopy(UbView(weight_calc, calcElems)[norm_idx * norm_dim],
+                                 UbView(weight_calc, calcElems),
+                                 DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
+                    }
+                    if (bias) {
+                        DataCopy(UbView(bias_calc, calcElems)[norm_idx * norm_dim],
+                                 UbView(bias_calc, calcElems),
+                                 DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
+                    }
+                    if (norm_idx == cnt_per_token - 1) {
+                        PipeBarrier<PIPE_V>();
+                    }
                 }
             }
         }
@@ -469,183 +640,215 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
-        // fp32 input is already the calc dtype: stage it with a plain copy
-        // (ConvertInput emits nothing for float — calc0 would stay stale); in
-        // and calc0 are 32B-rounded to the same length, so one burst suffices.
-        if constexpr (std::is_same_v<Dtype, float>) {
-            DataCopy(UbView(calc0, calcElems), UbView(in[inCurr], inElems),
-                     DataCopyParams(1, (uint16_t)len_burst, 0, 0));
-        } else {
-            ConvertInput(UbView(calc0, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
-        }
-        PipeBarrier<PIPE_V>();
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-        inCurr = 1 - inCurr;
-
-        if (addInOut) {
-            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-            DataCopy(UbView(in[inCurr], inElems), GmView(addInOutGm + in_offset), copy_count);
-
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-
-            ConvertInput(UbView(calc1, calcElems), UbView(in[inCurr], inElems), (uint16_t)repeat);
+#if defined(__DAV_C310_VEC__)
+        if (normVFPath) {
+            // Stage 1: widen+square+scale+pair-add -> packed per-row partials in
+            // calc1 (one 64-lane fp32 row per 128-wide input row).
+            asc_vf_call<NormSumSqVF<Dtype>>(in[inCurr], calc1, inv_n, (uint16_t)cnt_per_token);
+            PipeBarrier<PIPE_V>();
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            // Per-row cross-lane sum stays on membase WholeReduceSum (the
+            // bit-order contract with the reduce_sum == 128 branch).
+            LocalTensor<float> packedL(TPosition::VECCALC,
+                                       (uint32_t)reinterpret_cast<uint64_t>(calc1),
+                                       cnt_per_token * 64);
+            for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
+                LocalTensor<float> rowL = packedL[norm_idx * 64];
+                WholeReduceSum<float, false>(rowL, rowL, fullMask, 1, 1, 1, 8);
+            }
+            PipeBarrier<PIPE_V>();
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
+            NormRmsPackCall<Dtype>(in[inCurr], calc1, outFp32 ? out_float[outCurr] : nullptr,
+                                   outFp32 ? nullptr : out[outCurr], weightBf, biasBf, norm_eps,
+                                   (uint16_t)cnt_per_token, outFp32, bias != nullptr);
+            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+            // The in[] slot frees only after stage 2's last read of x.
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
+            inCurr = 1 - inCurr;
+        } else
+#endif
+        {
+            // fp32 input is already the calc dtype: stage it with a plain copy
+            // (ConvertInput emits nothing for float — calc0 would stay stale); in
+            // and calc0 are 32B-rounded to the same length, so one burst suffices.
+            if constexpr (std::is_same_v<Dtype, float>) {
+                DataCopy(UbView(calc0, calcElems), UbView(in[inCurr], inElems),
+                         DataCopyParams(1, (uint16_t)len_burst, 0, 0));
+            } else {
+                ConvertInput(UbView(calc0, calcElems), UbView(in[inCurr], inElems),
+                             (uint16_t)repeat);
+            }
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
             inCurr = 1 - inCurr;
-            Add<float, false>(UbView(calc0, calcElems), UbView(calc1, calcElems),
-                              UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
-                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            PipeBarrier<PIPE_V>();
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            ConvertOutput(UbView(out[outCurr], outElems), UbView(calc0, calcElems),
-                          (uint16_t)repeat);
 
-            PipeBarrier<PIPE_V>();
+            if (addInOut) {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
+                DataCopy(UbView(in[inCurr], inElems), GmView(addInOutGm + in_offset), copy_count);
 
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
 
-            DataCopy(GmView(addInOutGm + in_offset), UbView(out[outCurr], outElems), copy_count);
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            outCurr = 1 - outCurr;
-        }
+                ConvertInput(UbView(calc1, calcElems), UbView(in[inCurr], inElems),
+                             (uint16_t)repeat);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
+                inCurr = 1 - inCurr;
+                Add<float, false>(UbView(calc0, calcElems), UbView(calc1, calcElems),
+                                  UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                PipeBarrier<PIPE_V>();
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
+                ConvertOutput(UbView(out[outCurr], outElems), UbView(calc0, calcElems),
+                              (uint16_t)repeat);
 
-        // Compute (x - mean) if LayerNorm
-        if (normKind == NormKind::Layer) {
-            // x / n
-            Muls<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems), inv_n, fullMask,
-                               (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
-            PipeBarrier<PIPE_V>();
+                PipeBarrier<PIPE_V>();
 
-            // mean = sum(x / n)
-            reduce_sum(calc1, cnt_per_token, norm_dim);
-            PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
 
-            SetFlag<HardEvent::V_S>(EVENT_ID0);
-            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                DataCopy(GmView(addInOutGm + in_offset), UbView(out[outCurr], outElems),
+                         copy_count);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
+                outCurr = 1 - outCurr;
+            }
 
-            // duplicate item
-            duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
-            PipeBarrier<PIPE_V>();
-
-            // x - mean
-            Sub<float, false>(UbView(calc0, calcElems), UbView(calc0, calcElems),
-                              UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
-                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            PipeBarrier<PIPE_V>();
-        }
-
-        if (variance) {
-            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-            // 4-byte scalar load: the float binding selects the b32
-            // byte-granular primitive.
-            DataCopyPad(UbView(in_variance_float[inCurr], inVarElems), GmView(varianceGm + loop),
-                        DataCopyExtParams(1, sizeof(float), 0, 0, 0),
-                        DataCopyPadExtParams<float>());
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
-            // count = one 64-lane fp32 vector.
-            Muls<float, false>(UbView(calc1, calcElems),
-                               UbView(in_variance_float[inCurr], inVarElems), divTpSize, fullMask,
-                               (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
-            PipeBarrier<PIPE_V>();
-            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
-        } else {
-            // x ^ 2
-            Mul<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
-                              UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
-                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            PipeBarrier<PIPE_V>();
-
-            if (normKind != NormKind::L2) {
-                // x ^ 2 / n
-                Muls<float, false>(UbView(calc1, calcElems), UbView(calc1, calcElems), inv_n,
+            // Compute (x - mean) if LayerNorm
+            if (normKind == NormKind::Layer) {
+                // x / n
+                Muls<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems), inv_n,
                                    fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-            }
 
-            // sum(x ^ 2)
-            reduce_sum(calc1, cnt_per_token, norm_dim);
-            PipeBarrier<PIPE_V>();
-        }
+                // mean = sum(x / n)
+                reduce_sum(calc1, cnt_per_token, norm_dim);
+                PipeBarrier<PIPE_V>();
 
-        if (useNorm) {
-            // Level-0 bit-mask calls (mask[0]=lo=0x1, mask[1]=hi=0): lane 0 of
-            // every norm segment only. The lane-0 window is pinned once for the
-            // Adds/Sqrt pair; the set_vector_mask below restores the full ambient
-            // mask for the isSetMask=false chain that follows, so the kernel
-            // exits with the mask in (norm, full) state.
-            uint64_t lane0Mask[2] = {0x1, 0x0};
-            set_vector_mask(lane0Mask[1], lane0Mask[0]);
-            // sum(x ^ 2) + eps
-            Adds<float, false>(
-                UbView(calc1, calcElems), UbView(calc1, calcElems), norm_eps, lane0Mask,
-                (uint8_t)cnt_per_token,
-                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
-            PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
-            // sqrt(sum(x ^ 2) + eps)
-            Sqrt<float, false>(
-                UbView(calc1, calcElems), UbView(calc1, calcElems), lane0Mask,
-                (uint8_t)cnt_per_token,
-                UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
-            PipeBarrier<PIPE_V>();
-            // Restore the full ambient mask for the isSetMask=false chain below;
-            // duplicate_item reads the register.
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
+                // duplicate item
+                duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
+                PipeBarrier<PIPE_V>();
 
-            SetFlag<HardEvent::V_S>(EVENT_ID0);
-            WaitFlag<HardEvent::V_S>(EVENT_ID0);
-
-            // duplicate item
-            duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
-            PipeBarrier<PIPE_V>();
-
-            // x / sqrt(sum(x ^ 2) + eps)
-            Div<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
-                              UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
-                              BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-            PipeBarrier<PIPE_V>();
-
-            // x / sqrt(sum(x ^ 2) + eps) * weight
-            if (weight) {
-                Mul<float, false>(UbView(calc1, calcElems), UbView(weight_calc, calcElems),
+                // x - mean
+                Sub<float, false>(UbView(calc0, calcElems), UbView(calc0, calcElems),
                                   UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
                                   BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                 PipeBarrier<PIPE_V>();
             }
 
-            // x / sqrt(sum(x ^ 2) + eps) * weight + bias
-            if (bias) {
-                Add<float, false>(UbView(calc1, calcElems), UbView(bias_calc, calcElems),
-                                  UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
-                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            if (variance) {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
+                // 4-byte scalar load: the float binding selects the b32
+                // byte-granular primitive.
+                DataCopyPad(UbView(in_variance_float[inCurr], inVarElems),
+                            GmView(varianceGm + loop), DataCopyExtParams(1, sizeof(float), 0, 0, 0),
+                            DataCopyPadExtParams<float>());
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + inCurr);
+                // count = one 64-lane fp32 vector.
+                Muls<float, false>(UbView(calc1, calcElems),
+                                   UbView(in_variance_float[inCurr], inVarElems), divTpSize,
+                                   fullMask, (uint8_t)1, UnaryRepeatParams(1, 1, 8, 8));
                 PipeBarrier<PIPE_V>();
-            }
-
-            // cast data type
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            if (outFp32) {
-                // FP32 output contains every head/group, not only the first norm segment.
-                DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
-                         DataCopyParams(1, (uint16_t)len_burst_float, 0, 0));
-            } else if constexpr (std::is_same_v<Dtype, float>) {
-                // fp32 output needs no downcast: stage calc1 into the out buffer
-                // (ConvertOutput emits nothing for float — out would stay stale and
-                // the GM store would write UB residue); both are 32B-rounded alike.
-                DataCopy(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
-                         DataCopyParams(1, (uint16_t)len_burst, 0, 0));
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + inCurr);
             } else {
-                ConvertOutput(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
-                              (uint16_t)repeat);
+                // x ^ 2
+                Mul<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
+                                  UbView(calc0, calcElems), fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                PipeBarrier<PIPE_V>();
+
+                if (normKind != NormKind::L2) {
+                    // x ^ 2 / n
+                    Muls<float, false>(UbView(calc1, calcElems), UbView(calc1, calcElems), inv_n,
+                                       fullMask, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                }
+
+                // sum(x ^ 2)
+                reduce_sum(calc1, cnt_per_token, norm_dim);
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_V>();
-        } else {
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
-            DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
-                     DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
-            PipeBarrier<PIPE_V>();
+
+            if (useNorm) {
+                // Level-0 bit-mask calls (mask[0]=lo=0x1, mask[1]=hi=0): lane 0 of
+                // every norm segment only. The lane-0 window is pinned once for the
+                // Adds/Sqrt pair; the set_vector_mask below restores the full ambient
+                // mask for the isSetMask=false chain that follows, so the kernel
+                // exits with the mask in (norm, full) state.
+                uint64_t lane0Mask[2] = {0x1, 0x0};
+                set_vector_mask(lane0Mask[1], lane0Mask[0]);
+                // sum(x ^ 2) + eps
+                Adds<float, false>(
+                    UbView(calc1, calcElems), UbView(calc1, calcElems), norm_eps, lane0Mask,
+                    (uint8_t)cnt_per_token,
+                    UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+                PipeBarrier<PIPE_V>();
+
+                // sqrt(sum(x ^ 2) + eps)
+                Sqrt<float, false>(
+                    UbView(calc1, calcElems), UbView(calc1, calcElems), lane0Mask,
+                    (uint8_t)cnt_per_token,
+                    UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+                PipeBarrier<PIPE_V>();
+                // Restore the full ambient mask for the isSetMask=false chain below;
+                // duplicate_item reads the register.
+                set_vector_mask((uint64_t)-1, (uint64_t)-1);
+
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+
+                // duplicate item
+                duplicate_item(calc1, cnt_per_token, repeat_per_norm, norm_dim);
+                PipeBarrier<PIPE_V>();
+
+                // x / sqrt(sum(x ^ 2) + eps)
+                Div<float, false>(UbView(calc1, calcElems), UbView(calc0, calcElems),
+                                  UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
+                                  BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                PipeBarrier<PIPE_V>();
+
+                // x / sqrt(sum(x ^ 2) + eps) * weight
+                if (weight) {
+                    Mul<float, false>(UbView(calc1, calcElems), UbView(weight_calc, calcElems),
+                                      UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
+                                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                }
+
+                // x / sqrt(sum(x ^ 2) + eps) * weight + bias
+                if (bias) {
+                    Add<float, false>(UbView(calc1, calcElems), UbView(bias_calc, calcElems),
+                                      UbView(calc1, calcElems), fullMask, (uint8_t)repeat,
+                                      BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                    PipeBarrier<PIPE_V>();
+                }
+
+                // cast data type
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
+                if (outFp32) {
+                    // FP32 output contains every head/group, not only the first norm segment.
+                    DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
+                             DataCopyParams(1, (uint16_t)len_burst_float, 0, 0));
+                } else if constexpr (std::is_same_v<Dtype, float>) {
+                    // fp32 output needs no downcast: stage calc1 into the out buffer
+                    // (ConvertOutput emits nothing for float — out would stay stale and
+                    // the GM store would write UB residue); both are 32B-rounded alike.
+                    DataCopy(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
+                             DataCopyParams(1, (uint16_t)len_burst, 0, 0));
+                } else {
+                    ConvertOutput(UbView(out[outCurr], outElems), UbView(calc1, calcElems),
+                                  (uint16_t)repeat);
+                }
+                PipeBarrier<PIPE_V>();
+            } else {
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + outCurr);
+                DataCopy(UbView(out_float[outCurr], outFloatElems), UbView(calc1, calcElems),
+                         DataCopyParams(1, (uint16_t)len_burst_float_per_norm, 0, 0));
+                PipeBarrier<PIPE_V>();
+            }
         }
 
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + outCurr);
