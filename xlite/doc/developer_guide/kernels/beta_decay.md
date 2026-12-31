@@ -27,7 +27,7 @@ Python 入口 `beta_decay(rt, b, a, A_log, dt_bias, beta, g, bsz, seqlen, num_v_
 | seqlen | 标量 | - | uint32_t | 序列长度;总行数 = bsz × seqlen |
 | num_v_heads | 标量 | - | uint32_t | v head 数(每行元素数) |
 
-测试参考:[tests/kernels/test_beta_decay.py](../../../tests/kernels/test_beta_decay.py):batch 1~8 × seq_len 2^0~2^12 × fp32/fp16/bf16 全组合,与 `torch.sigmoid` / `-A_log.exp() * F.softplus(a + dt_bias)` 对比;另有 num_v_heads=192 边界用例(跨 Cast 第二 repeat 窗口,fp32/fp16/bf16)与 host envelope 负向用例(issue #69)。
+测试参考:[tests/kernels/test_beta_decay.py](../../../tests/kernels/test_beta_decay.py):batch 1~8 × seq_len 2^0~2^12 × fp32/fp16/bf16 全组合,与 `torch.sigmoid` / `-A_log.exp() * F.softplus(a + dt_bias)` 对比;另有 num_v_heads=192 边界用例(跨 Cast 第二 repeat 窗口,fp32/fp16/bf16)、host envelope 负向用例(issue #69),以及窄行字节精确搬运回归用例(bf16/fp16 4 头、fp32 2 头,连续 buffer + sentinel,覆盖 native 与同 dtype 分支,issue #75)。
 
 ## 支持的数据类型
 
@@ -53,7 +53,7 @@ UB 缓冲(全部按 `DIV_ROUND_UP(num_v_heads * sizeof, 256) * 256` 对齐分配
 | b_buf / a_buf / A_log_buf / dt_bias_buf / beta_buf / g_buf | float | fp32 计算缓冲 |
 | ones_buf | float | 常量 1,供 `vdiv` 求倒数(sigmoid 用 1/x) |
 
-`num = ceil(num_v_heads * sizeof(Dtype) / 32)`(32B 对齐搬运块数,GM/UB 搬运粒度),`calcRepeat = ceil(num_v_heads * sizeof(float) / 256)`(向量 repeat 数,按 fp32 计算缓冲的包络推导——所有 Level-0 向量指令都在 fp32 缓冲上执行、每 repeat 消费 8 块 256B;历史版本按窄侧块数 `ceil(num / 8)` 推导,fp16/bf16 且 num_v_heads > 64 时包络减半致尾窗永不执行,已随 issue #69 修正)。
+`rowBytes = num_v_heads * sizeof(Dtype)`(每行真实字节数;GM↔UB 搬运按字节精确执行,32B 整数倍走块搬运、非整数倍走对齐字节搬运——历史版本用 `num = ceil(num_v_heads * sizeof(Dtype) / 32)` 作为 32B 块数搬运,窄行会越界写相邻存储,已随 issue #75 修正)。`calcRepeat = ceil(num_v_heads * sizeof(float) / 256)`(向量 repeat 数,按 fp32 计算缓冲的包络推导——所有 Level-0 向量指令都在 fp32 缓冲上执行、每 repeat 消费 8 块 256B;历史版本按窄侧块数 `ceil(num / 8)` 推导,fp16/bf16 且 num_v_heads > 64 时包络减半致尾窗永不执行,已随 issue #69 修正)。
 
 ### 多 Block 并行
 
@@ -64,8 +64,8 @@ UB 缓冲(全部按 `DIV_ROUND_UP(num_v_heads * sizeof, 256) * 256` 对齐分配
 由于每行数据量小、搬运与计算交替密集,采用逐行 MTE2/MTE3 事件握手 + `PipeBarrier`:
 
 - 搬入前 `SetFlag<HardEvent::MTE3_MTE2>` / `WaitFlag` 确保上一次 GM 写出完成、UB 缓冲可复用(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `SetFlag<HardEvent::MTE3_MTE2>`);
-- `DataCopy` + `PipeBarrier<PIPE_MTE2>` + `MTE2→V` 事件等待数据就绪(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `DataCopy(UbView(b_buf`);
-- 计算完 `V→MTE3` 事件后写出,`PipeBarrier<PIPE_MTE3>` 收尾(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `DataCopy(GmView(beta + bOffset)`)。
+- `CopyGmToUbufAligned` + `PipeBarrier<PIPE_MTE2>` + `MTE2→V` 事件等待数据就绪(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `CopyGmToUbufAligned(UbView(b_buf`);
+- 计算完 `V→MTE3` 事件后写出,`PipeBarrier<PIPE_MTE3>` 收尾(`csrc/kernels/beta_decay.h` 的 `BetaDecay::Beta`,关键字 `CopyUbufToGmAligned(GmView(beta + bOffset)`);
 
 fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `Cast`(f16/bf16→fp32,`RoundMode::CAST_NONE`)转 fp32,输出前反向转换按 dtype 选模式(fp16 用 `CAST_NONE`、bf16 用 `CAST_RINT`——两者同义 round-to-nearest-even,分派原因是 dav_c220 无 f32→bf16 的 `CAST_NONE` 指令实现,见 kernel_macro.h `ConvertOutput` 注释)。
 
@@ -85,13 +85,13 @@ fp32 直接在计算缓冲上搬运;fp16/bf16 先搬入 conv 缓冲再 `Cast`(f1
 
 ### 边界处理
 
-- `num_v_heads` 非 32B 块整数倍时,`num` 向上取整搬运(尾部会多搬补齐字节,但向量计算 `calcRepeat` 覆盖有效元素;写出同样按对齐块数);
+- `num_v_heads` 非 32B 块整数倍时按 `rowBytes` 做字节精确搬运,不再向上取整多写(历史版本按 32B 块搬运会越界覆盖相邻 `g`/`beta` 存储,issue #75 修复);向量计算 `calcRepeat` 覆盖有效元素;
 - bsz × seqlen 不是 block_num 整数倍时轮转条件自然跳过空闲核;
 - 每行元素数(num_v_heads)的支持范围由 host 侧 envelope 守卫界定(`csrc/kernels/kernel_param.h` 的 `BETA_DECAY_MAX_V_HEADS`,`csrc/op.cpp` 的 `XliteOpBetaDecay` fail-fast):上限 5120 为 fp16/bf16 布局 11 个 UB 槽位字节预算(184320B)的零 padding 整角,原始 dav_c220 184KB TPipe 边界实际允许到 5184,取 5120 保守;`calcRepeat` 可以大于 1,Cast 的 repeat stride 已按规范值寻址(issue #69)。
 
 ### AscendC 迁移注记(路线 A)
 
-本算子已按路线 A 完成 CCE 内联 API → AscendC 迁移:函数骨架、UB 布局、逐行事件编排逐字节保持,仅替换调用表面(`set_atomic_none`→`SetAtomicNone`、`copy_gm_to_ubuf`/`copy_ubuf_to_gm`→`DataCopy`(块参数形态)、`CopyGmToUbufAligned`/`CopyUbufToGmAligned`→直调共享 helper(张量化签名;现调用点从裸 `__gm__`/`__ubuf__` 指针经 `GmView`/`UbView` 构造视图传入)、`vector_dup`→`Duplicate`、`vmuls/vexp/vadds/vdiv/vadd/vln/vmul`→`Muls/Exp/Adds/Div/Add/Ln/Mul`、`set_flag`/`wait_flag`/`pipe_barrier`→`SetFlag`/`WaitFlag`/`PipeBarrier`;入口 `set_mask_norm`+`set_vector_mask` 两行紧跟 `SetAtomicNone()`(legacy 内建形式)。掩码发射现为 Level-0 false 形态:sigmoid/softplus 全链 `Muls/Exp/Adds/Div/Add/Ln/Mul` 及 `Duplicate`/`Cast` 均为 `isSetMask=false`(携 `fullMask` 读入口 pin 的全窗,repeat 仍取 `calcRepeat` × 每 repeat lane 数的包络,不再逐调用发 count-mode 掩码指令;本核无部分窗算子,pin 全程有效)。本次迁移捆绑更新共享调试头 [debug.h](../../../csrc/kernels/debug.h) 中仅有的 2 处 `pipe_barrier(PIPE_ALL)` → `PipeBarrier<PIPE_ALL>()`(1:1 平移,位于 `XLITE_KERNEL_DEBUG` 死分支内,编译行为不变,所有 include 它的内核受益)。迁移期 GM/UB 操作数曾短暂改用 `GlobalTensor`/`LocalTensor` 成员(含 A_log/dt_bias/g 的 fp32 三视图),现已回归裸指针成员 + 使用点 `UbView`/`GmView` 视图;block 几何按 CANN 重命名回归 `block_idx`/`block_num` 原生全局量(int64_t,算术语义不变)。
+本算子已按路线 A 完成 CCE 内联 API → AscendC 迁移:函数骨架、UB 布局、逐行事件编排逐字节保持,仅替换调用表面(`set_atomic_none`→`SetAtomicNone`、`copy_gm_to_ubuf`/`copy_ubuf_to_gm`→`DataCopy`(块参数形态)、`CopyGmToUbufAligned`/`CopyUbufToGmAligned`→直调共享 helper(张量化签名;现调用点从裸 `__gm__`/`__ubuf__` 指针经 `GmView`/`UbView` 构造视图传入)、`vector_dup`→`Duplicate`、`vmuls/vexp/vadds/vdiv/vadd/vln/vmul`→`Muls/Exp/Adds/Div/Add/Ln/Mul`、`set_flag`/`wait_flag`/`pipe_barrier`→`SetFlag`/`WaitFlag`/`PipeBarrier`;入口 `set_mask_norm`+`set_vector_mask` 两行紧跟 `SetAtomicNone()`(legacy 内建形式)。掩码发射现为 Level-0 false 形态:sigmoid/softplus 全链 `Muls/Exp/Adds/Div/Add/Ln/Mul` 及 `Duplicate`/`Cast` 均为 `isSetMask=false`(携 `fullMask` 读入口 pin 的全窗,repeat 仍取 `calcRepeat` × 每 repeat lane 数的包络,不再逐调用发 count-mode 掩码指令;本核无部分窗算子,pin 全程有效)。本次迁移捆绑更新共享调试头 [debug.h](../../../csrc/kernels/debug.h) 中仅有的 2 处 `pipe_barrier(PIPE_ALL)` → `PipeBarrier<PIPE_ALL>()`(1:1 平移,位于 `XLITE_KERNEL_DEBUG` 死分支内,编译行为不变,所有 include 它的内核受益)。迁移期 GM/UB 操作数曾短暂改用 `GlobalTensor`/`LocalTensor` 成员(含 A_log/dt_bias/g 的 fp32 三视图),现已回归裸指针成员 + 使用点 `UbView`/`GmView` 视图;block 几何按 CANN 重命名回归 `block_idx`/`block_num` 原生全局量(int64_t,算术语义不变)。窄行 GM↔UB 搬运现为 `CopyGmToUbufAligned`/`CopyUbufToGmAligned(..., rowBytes)` 字节精确形态(见边界处理,issue #75)。
 
 `vconv_f162f32`/`vconv_bf162f32`/`vconv_f322f16`/`vconv_f322bf16r` 采用 CANN `Cast` 混合位宽规范 repeat stride(位宽不同时每 repeat 按宽类型计 64 个元素:f32 侧 8 块、f16/bf16 侧 4 块),以 Level-0 `Cast` 形态(全掩码 + 显式 repeat)发射以复用入口 pin 的全窗掩码——count 形态会逐调用重发掩码编程。历史版本曾用对称 `1,1,8,8`,fp16/bf16 侧每 repeat 前进 128 元素,致 `calcRepeat > 1`(历史窄侧包络公式下即 num_v_heads > 128)时头 [64,128) 未写入(垃圾输出),已修复为规范 stride(issue #69;`calcRepeat == 1` 时 stride 参数无效,在役形状行为逐位不变)。fp32 一元/二元指令 stride 均为规范连续值,Level-0 false 形态(读入口 pin 全窗、repeat 取包络)与之逐位一致。
 

@@ -142,5 +142,57 @@ def test_beta_decay_native(runtime, dtype, bias_dtype, heads):
     torch.testing.assert_close(gate.cpu(), expected_gate.cpu(), rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "dtype,gate_dtype,heads",
+    [
+        (torch.bfloat16, torch.float32, 4),
+        (torch.float16, torch.float32, 4),
+        (torch.bfloat16, torch.bfloat16, 4),
+        (torch.float16, torch.float16, 4),
+        (torch.float32, torch.float32, 2),
+    ],
+    ids=["bf16-h4-native", "fp16-h4-native", "bf16-h4-gate-bf16", "fp16-h4-gate-fp16", "fp32-h2"],
+)
+def test_beta_decay_narrow_rows_are_byte_exact(runtime, dtype, gate_dtype, heads):
+    """Narrow rows must be copied byte-exactly without overrunning neighbors (issue #75).
+
+    A 32B block copy overshot rows narrower than 32B (e.g. 4 bf16/fp16 heads = 8B,
+    or 2 fp32 heads = 8B). With beta and gate allocated contiguously (as in the
+    xlite tensor pool), the last row's tail overwrote the following gate storage.
+    Sentinel-guard the bytes past both outputs to keep the DMA exact for both the
+    native FP32-gate branch and the plain same-dtype branch.
+    """
+    beta_bytes = heads * torch.empty(0, dtype=dtype).element_size()
+    gate_bytes = heads * torch.empty(0, dtype=gate_dtype).element_size()
+    guard_bytes = 32
+    raw = torch.full((beta_bytes + gate_bytes + guard_bytes,), 0x5A, dtype=torch.uint8)
+    beta = raw[:beta_bytes].view(dtype).view(1, heads)
+    gate = raw[beta_bytes : beta_bytes + gate_bytes].view(gate_dtype).view(1, heads)
+    guard = raw[beta_bytes + gate_bytes :].clone()
+
+    b = torch.randn(1, heads, dtype=dtype)
+    a = torch.randn(1, heads, dtype=dtype)
+    log_dtype = torch.float32 if gate_dtype == torch.float32 else dtype
+    log = torch.randn(heads, dtype=log_dtype) * 0.5
+    bias = torch.randn(heads, dtype=log_dtype)
+    expected_beta = torch.sigmoid(b.float())
+    if dtype != torch.float32:
+        expected_beta = expected_beta.to(dtype)
+    expected_gate = -log.exp()[None] * F.softplus(a.float() + bias.float()[None])
+    if gate_dtype != torch.float32:
+        expected_gate = expected_gate.to(gate_dtype)
+
+    torch.npu.synchronize()
+    beta_decay(runtime, b, a, log, bias, beta, gate, 1, 1, heads)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(beta.cpu(), expected_beta.cpu(), rtol=0.004, atol=0.002)
+    if gate_dtype == torch.float32:
+        torch.testing.assert_close(gate.cpu(), expected_gate.cpu(), rtol=1e-4, atol=1e-5)
+    else:
+        torch.testing.assert_close(gate.cpu(), expected_gate.cpu(), rtol=1e-2, atol=1e-3)
+    assert torch.equal(raw[beta_bytes + gate_bytes :], guard), "narrow beta/gate rows overran the output storage"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

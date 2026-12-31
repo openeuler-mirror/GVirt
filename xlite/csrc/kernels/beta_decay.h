@@ -240,7 +240,7 @@ public:
         this->biasFp32 = biasFp32;
         this->gFp32 = gFp32;
 
-        num = DIV_ROUND_UP(num_v_heads * sizeof(Dtype), 32);
+        rowBytes = num_v_heads * sizeof(Dtype);
         // Every Level-0 vector instruction runs on the fp32 compute buffers and
         // consumes 64 floats (8 blocks) per repeat, so the repeat envelope is
         // derived from the fp32 width, not the staging dtype's block count
@@ -309,16 +309,14 @@ public:
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                DataCopy(UbView(b_buf, bufElems), GmView(b + bOffset),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyGmToUbufAligned(UbView(b_buf, bufElems), GmView(b + bOffset), rowBytes);
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                DataCopy(UbView(conv_b, convElems), GmView(b + bOffset),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyGmToUbufAligned(UbView(conv_b, convElems), GmView(b + bOffset), rowBytes);
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -364,8 +362,7 @@ public:
             if constexpr (std::is_same<Dtype, float>::value) {
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(GmView(beta + bOffset), UbView(b_buf, bufElems),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyUbufToGmAligned(GmView(beta + bOffset), UbView(b_buf, bufElems), rowBytes);
                 PipeBarrier<PIPE_MTE3>();
             } else {
 #if __NPU_ARCH__ == 3510
@@ -373,8 +370,7 @@ public:
                 // VF; conv_b already holds the narrowed result lanes.
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(GmView(beta + bOffset), UbView(conv_b, convElems),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyUbufToGmAligned(GmView(beta + bOffset), UbView(conv_b, convElems), rowBytes);
                 PipeBarrier<PIPE_MTE3>();
 #else
                 // CAST_NONE and CAST_RINT denote the same round-to-nearest-even for
@@ -389,8 +385,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(GmView(beta + bOffset), UbView(conv_b, convElems),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyUbufToGmAligned(GmView(beta + bOffset), UbView(conv_b, convElems), rowBytes);
                 PipeBarrier<PIPE_MTE3>();
 #endif
             }
@@ -421,7 +416,7 @@ public:
             asc_vf_call<DecayGateVF<float>>(A_log_buf, A_log_buf, vfCount, vfRepeat);
 #endif
         } else {
-            DataCopy(UbView(conv_A_log, convElems), GmView(A_log), DataCopyParams(num, 1, 0, 0));
+            CopyGmToUbufAligned(UbView(conv_A_log, convElems), GmView(A_log), rowBytes);
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -454,8 +449,7 @@ public:
                                 GmView(reinterpret_cast<__gm__ float *>(dt_bias)), gateBytes);
             PipeBarrier<PIPE_MTE2>();
         } else {
-            DataCopy(UbView(conv_dt_bias, convElems), GmView(dt_bias),
-                     DataCopyParams(num, 1, 0, 0));
+            CopyGmToUbufAligned(UbView(conv_dt_bias, convElems), GmView(dt_bias), rowBytes);
             PipeBarrier<PIPE_MTE2>();
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -479,14 +473,12 @@ public:
             SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             if constexpr (std::is_same<Dtype, float>::value) {
-                DataCopy(UbView(a_buf, bufElems), GmView(a + aOffset),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyGmToUbufAligned(UbView(a_buf, bufElems), GmView(a + aOffset), rowBytes);
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             } else {
-                DataCopy(UbView(conv_a, convElems), GmView(a + aOffset),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyGmToUbufAligned(UbView(conv_a, convElems), GmView(a + aOffset), rowBytes);
                 PipeBarrier<PIPE_MTE2>();
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -513,8 +505,7 @@ public:
                                                      vfCount, vfRepeat);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(GmView(g + aOffset), UbView(conv_a, convElems),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyUbufToGmAligned(GmView(g + aOffset), UbView(conv_a, convElems), rowBytes);
                 PipeBarrier<PIPE_MTE3>();
             }
 #else
@@ -572,8 +563,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopy(GmView(g + aOffset), UbView(conv_a, convElems),
-                         DataCopyParams(num, 1, 0, 0));
+                CopyUbufToGmAligned(GmView(g + aOffset), UbView(conv_a, convElems), rowBytes);
                 PipeBarrier<PIPE_MTE3>();
             }
 #endif
@@ -602,13 +592,13 @@ private:
     // Element counts for the UbView bindings above (256B-aligned slot extents).
     uint32_t convElems;
     uint32_t bufElems;
+    uint32_t rowBytes;
 
     uint32_t bsz;
     uint32_t seqlen;
     uint32_t num_v_heads;
     uint32_t logFp32, biasFp32, gFp32;
 
-    int num;
     int calcRepeat;
 };
 
