@@ -1139,6 +1139,17 @@ void XliteOpEmbed(XRuntime &rt, XTensor &in, XTensor &embed, uint32_t start, uin
                  embed.shape[1], in.shape[0], start, end, rt.tpSize());
 }
 
+// The membase repeat envelope is 64 fp32 lanes (256B) per row while the calc buffer
+// only pads to 32B: rows with norm_dim % 64 != 0 overflow calc1 into the weight/bias
+// slots and silently corrupt the output. These shapes were never supported; fail fast.
+static void ValidateNormRowShape(const char *op, uint32_t normDim)
+{
+    if (normDim % 64 != 0) {
+        throw std::invalid_argument(std::string(op) + ": unsupported norm_dim=" +
+                                    std::to_string(normDim) + " (requires norm_dim % 64 == 0)");
+    }
+}
+
 void XliteOpRmsNorm(XRuntime &rt, XTensor &in, const XTensor &norm, XTensor &out, float normEps,
                     uint32_t normDim, bool useNorm, const XTensor &normBias, uint32_t cntPerToken,
                     uint32_t inStartOffset, uint32_t outStartOffset, const XTensor &variance)
@@ -1146,6 +1157,7 @@ void XliteOpRmsNorm(XRuntime &rt, XTensor &in, const XTensor &norm, XTensor &out
     if (IsDummyRuntime(rt)) {
         return;
     }
+    ValidateNormRowShape("rms norm", normDim);
     KERNEL_PTR_TYPE(norm) * launchKernel;
     if (in.dtype == FP16 && (out.dtype == FP16 || out.dtype == FP32)) {
         launchKernel = aclrtlaunch_norm_float16_t;
@@ -1170,6 +1182,7 @@ void XliteOpLayerNorm(XRuntime &rt, XTensor &in, XTensor &norm, XTensor &normBia
     if (IsDummyRuntime(rt)) {
         return;
     }
+    ValidateNormRowShape("layer norm", normDim);
     KERNEL_PTR_TYPE(norm) * launchKernel;
     if (in.dtype == FP16 && (out.dtype == FP16 || out.dtype == FP32)) {
         launchKernel = aclrtlaunch_norm_float16_t;
@@ -1193,6 +1206,7 @@ void XliteOpL2Norm(XRuntime &rt, XTensor &in, XTensor &out, float normEps, uint3
     if (IsDummyRuntime(rt)) {
         return;
     }
+    ValidateNormRowShape("l2 norm", normDim);
     KERNEL_PTR_TYPE(norm) * launchKernel;
     if (in.dtype == FP16 && (out.dtype == FP16 || out.dtype == FP32)) {
         launchKernel = aclrtlaunch_norm_float16_t;
@@ -1250,6 +1264,7 @@ void XliteOpAddAndRmsNorm(XRuntime &rt, XTensor &in, XTensor &addInOut, XTensor 
     if (IsDummyRuntime(rt)) {
         return;
     }
+    ValidateNormRowShape("add and rms norm", in.shape[1]);
     KERNEL_PTR_TYPE(norm) * launchKernel;
     if (EachXDtype(FP16, in, addInOut, out)) {
         launchKernel = aclrtlaunch_norm_float16_t;
