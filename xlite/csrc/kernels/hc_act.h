@@ -127,6 +127,52 @@ __simd_vf__ inline void HcNormalizeDivVF(__ubuf__ float *combAddr, __ubuf__ floa
         AscendC::Reg::StoreAlign(combAddr, outReg, addr, mask);
     }
 }
+
+// Sub(per-row max, already replicated into the Brcb window) + Exp in one pass: the membase
+// softmax chain's Sub and Exp, bit-identical (every Reg op lowers to the same instruction).
+__simd_vf__ inline void HcSubExpVF(__ubuf__ float *combAddr, __ubuf__ float *maxAddr,
+                                   uint32_t count, uint16_t repeatTimes)
+{
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<float> srcReg;
+    AscendC::Reg::RegTensor<float> maxReg;
+    AscendC::Reg::RegTensor<float> outReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<float>(i, fOneRepeatSize);
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign(srcReg, combAddr, addr);
+        AscendC::Reg::LoadAlign(maxReg, maxAddr, addr);
+        AscendC::Reg::Sub(outReg, srcReg, maxReg, mask);
+        AscendC::Reg::Exp(outReg, outReg, mask);
+        AscendC::Reg::StoreAlign(combAddr, outReg, addr, mask);
+    }
+}
+
+// Div(per-row sum, Brcb window) + Adds(eps) in one pass: the membase softmax tail's
+// Div and eps Adds, same element-wise order (divide, then add eps) per lane.
+__simd_vf__ inline void HcDivEpsVF(__ubuf__ float *combAddr, __ubuf__ float *denAddr,
+                                   uint32_t count, uint16_t repeatTimes, float eps)
+{
+    constexpr uint32_t fOneRepeatSize = VECTOR_MAX_BYTESIZE / sizeof(float);
+    AscendC::Reg::RegTensor<float> srcReg;
+    AscendC::Reg::RegTensor<float> denReg;
+    AscendC::Reg::RegTensor<float> outReg;
+    AscendC::Reg::MaskReg mask;
+    AscendC::Reg::AddrReg addr;
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        addr = AscendC::Reg::CreateAddrReg<float>(i, fOneRepeatSize);
+        uint32_t remain = count - i * fOneRepeatSize;
+        mask = AscendC::Reg::UpdateMask<float>(remain);
+        AscendC::Reg::LoadAlign(srcReg, combAddr, addr);
+        AscendC::Reg::LoadAlign(denReg, denAddr, addr);
+        AscendC::Reg::Div(outReg, srcReg, denReg, mask);
+        AscendC::Reg::Adds(outReg, outReg, eps, mask);
+        AscendC::Reg::StoreAlign(combAddr, outReg, addr, mask);
+    }
+}
 #endif
 
 // Group-batched Sinkhorn: the helpers below take a trailing tokens parameter (1 = the
@@ -254,12 +300,19 @@ __aicore__ inline void hc_softmax_rows(__ubuf__ float *comb, __ubuf__ float *sca
          (uint8_t)DIV_ROUND_UP(tokens * hcMult, 8), BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#if __NPU_ARCH__ == 3510
+    // Sub(per-row max) + Exp as one in-order VF pass; the shared barrier below still
+    // drains its store before the WholeReduceSum reads comb.
+    asc_vf_call<HcSubExpVF>(comb, brcbBuf, combElems, (uint16_t)combRep);
+    PipeBarrier<PIPE_V>();
+#else
     Sub<float, false>(UbView(comb, combElems), UbView(comb, combElems), UbView(brcbBuf, combElems),
                       fullMask, (uint8_t)combRep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
     PipeBarrier<PIPE_V>();
     Exp<float, false>(UbView(comb, combElems), UbView(comb, combElems), fullMask, (uint8_t)combRep,
                       UnaryRepeatParams(1, 1, 8, 8));
     PipeBarrier<PIPE_V>();
+#endif
     WholeReduceSum(UbView(scalarBuf, combElems), UbView(comb, combElems), maskArr,
                    (int32_t)(tokens * hcMult), 1, 1, 1);
     PipeBarrier<PIPE_V>();
@@ -268,17 +321,16 @@ __aicore__ inline void hc_softmax_rows(__ubuf__ float *comb, __ubuf__ float *sca
     PipeBarrier<PIPE_V>();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 #if __NPU_ARCH__ == 3510
-    // The VF carries its own MaskReg; re-pin the full window for the Level-0 Adds below.
-    asc_vf_call<HcNormalizeDivVF>(comb, brcbBuf, combElems, (uint16_t)combRep);
-    PipeBarrier<PIPE_V>();
-    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    // Divide by the broadcast row sum + eps as one VF pass (membase Div + Adds pair,
+    // same per-lane order: divide, then add eps).
+    asc_vf_call<HcDivEpsVF>(comb, brcbBuf, combElems, (uint16_t)combRep, eps);
 #else
     Div<float, false>(UbView(comb, combElems), UbView(comb, combElems), UbView(brcbBuf, combElems),
                       fullMask, (uint8_t)combRep, BinaryRepeatParams(1, 1, 1, 8, 8, 8));
-#endif
     PipeBarrier<PIPE_V>();
     Adds<float, false>(UbView(comb, combElems), UbView(comb, combElems), eps, fullMask,
                        (uint8_t)combRep, UnaryRepeatParams(1, 1, 8, 8));
+#endif
     PipeBarrier<PIPE_V>();
 }
 
@@ -344,21 +396,11 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     off += lenPrePost;
     __ubuf__ float *postOut1 = reinterpret_cast<__ubuf__ float *>(off);
     off += lenPrePost;
-    __ubuf__ float *combOut0 = reinterpret_cast<__ubuf__ float *>(off);
-    off += lenBaseUb;
-    __ubuf__ float *combOut1 = reinterpret_cast<__ubuf__ float *>(off);
-    off += lenBaseUb;
     __ubuf__ float *postOut[2] = {postOut0, postOut1};
-    __ubuf__ float *combOut[2] = {combOut0, combOut1};
 
     const uint32_t hcMultAlign = ROUND_UP(hcMult, BLOCK_SIZE / sizeof(float));    // hcMult=4 → 8
     const uint64_t combAlignBytes = hcMult * hcMultAlign * sizeof(float);         // 4*8*4 = 128B
     const uint64_t lenCombAlign = ROUND_UP(combAlignBytes, VECTOR_MAX_BYTESIZE);  // 256B
-    const int combRep =
-        DIV_ROUND_UP(hcMult * hcMultAlign, calcPad);  // whole-block vector repeats over combAlign
-    const uint32_t combAlignElems = (uint32_t)(lenCombAlign / sizeof(float));
-    __ubuf__ float *combAlign = reinterpret_cast<__ubuf__ float *>(off);
-    off += lenCombAlign;
 
     __ubuf__ float *baseUb = reinterpret_cast<__ubuf__ float *>(off);
     off += lenBaseUb;
@@ -431,9 +473,8 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     __ubuf__ Dtype *inDtypeArr[2] = {inDtype0, inDtype1};
     __ubuf__ Dtype *outDtypeArr[2] = {outDtype0, outDtype1};
     const uint32_t yCalcElems = preSum ? mergeF32Elems : prePostElems;
-    // Batched-sinkhorn staging for [G] comb matrices (the per-token path keeps
-    // combAlign/combOut); scalarBuf/colBuf (64 elems each) already cover the
-    // batched windows (G*hcMult <= 56, G*hcMultAlign = 64).
+    // Batched-sinkhorn staging for [G] comb matrices; scalarBuf/colBuf (64 elems
+    // each) already cover the batched windows (G*hcMult <= 56, G*hcMultAlign = 64).
     const uint32_t combBatchElems = HC_BATCH_GROUP * hcMult * hcMultAlign;
     __ubuf__ float *combBatch = headOnly ? nullptr : reinterpret_cast<__ubuf__ float *>(off);
     if (!headOnly) {
@@ -468,9 +509,8 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     if (!headOnly) {
-        // comb writeback ping-pong uses EVENT_ID2/3; head mode skips it entirely.
+        // comb writeback uses EVENT_ID2; head mode skips it entirely.
         SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
     }
     SetFlag<HardEvent::MTE3_V>(EVENT_ID6);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID7);
@@ -479,10 +519,8 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         DIV_ROUND_UP(hidden, calcPad);  // vector repeats over hidden (calcPad=64 fp32/repeat)
     const uint32_t dBytes = hidden * sizeof(Dtype);
     int curr = 0;
-    // Batched-sinkhorn groups: the first fullGroups * HC_BATCH_GROUP tokens of this
-    // AIV's flat range stage their comb Gathers into combBatch and run the whole
-    // Sinkhorn per group (phase 2 below); head mode and the strided tail tokens
-    // keep the per-token path.
+    // Batched-sinkhorn groups: this AIV's tokens stage their comb Gathers into combBatch and
+    // run Sinkhorn per group (tail closes as one partial group; head mode stays per-token).
     uint32_t tokensThisAiv = 0;
     if (m > (uint32_t)block_idx) {
         tokensThisAiv = (m - (uint32_t)block_idx + (uint32_t)block_num - 1) / (uint32_t)block_num;
@@ -491,13 +529,16 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
     const uint32_t groupTokens = fullGroups * HC_BATCH_GROUP;
     const int combRepBatch = (int)(combBatchElems / (uint32_t)calcPad);
     const uint32_t combBatchRowElems = hcMult * hcMultAlign;
+    // Tail rows ride the same combBatch group envelope on both archs: the AIV's range
+    // ends as one partial group, k counting rows from group start (process - k*block_num).
+    const uint32_t tailTokens = headOnly ? 0 : tokensThisAiv - groupTokens;
+    const int combRepPartial = (int)DIV_ROUND_UP(tailTokens * combBatchRowElems, (uint32_t)calcPad);
     for (uint32_t process = block_idx; process < m; process += uint32_t(block_num)) {
         const uint64_t mixOff = (uint64_t)process * mixHc;
         const uint64_t xBase = (uint64_t)process * hcMult * hidden;
         const uint64_t yRow = (uint64_t)process * hidden;
         const uint32_t tok = (process - (uint32_t)block_idx) / (uint32_t)block_num;
-        const bool batched = tok < groupTokens;
-        const uint32_t k = batched ? tok % HC_BATCH_GROUP : 0;
+        const uint32_t k = tok % HC_BATCH_GROUP;
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + curr);
         CopyGmToUbufAligned(UbView(mixesUb[curr], baseElems), GmView(mixes + mixOff),
@@ -586,7 +627,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                                maskPostArr, (uint8_t)repeat, UnaryRepeatParams(1, 1, 8, 8));
             PipeBarrier<PIPE_V>();
 #endif
-            if (batched && k == 0) {
+            if (k == 0) {
                 // Phase-2 comb GM copies of the previous group may still be
                 // draining MTE3; the Gathers below overwrite combBatch, so wait
                 // (token 0 only — the wait is program-order for the whole group).
@@ -595,8 +636,7 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
             // Gather Level-2 with count=hcMult (<64) lowers to the same bit-masked vgather
             // (dstRepStride=8, repeat=1); the source is addressed as base tensor + byte
             // offset.
-            __ubuf__ float *combStage =
-                batched ? combBatch + (uint64_t)k * combBatchRowElems : combAlign;
+            __ubuf__ float *combStage = combBatch + (uint64_t)k * combBatchRowElems;
             for (uint32_t r = 0; r < hcMult; r++) {
                 Gather(UbView(combStage, hcMult * hcMultAlign)[r * hcMultAlign],
                        UbView(calcUb, baseElems), UbView(offRamp, prePostElems),
@@ -672,14 +712,15 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
         }
         SetFlag<HardEvent::MTE3_V>(EVENT_ID6 + curr);
 
-        // comb Sinkhorn + writeback: batched tokens at the group boundary run the
-        // same helper chain over combBatch (tokens=HC_BATCH_GROUP) and write the whole
-        // group back on EVENT_ID2; tail tokens run it over combAlign (tokens=1) and
-        // relay through combOut on EVENT_ID2+curr.
-        if (!headOnly && (!batched || k == HC_BATCH_GROUP - 1)) {
-            __ubuf__ float *combSink = batched ? combBatch : combAlign;
-            const int combRepSink = batched ? combRepBatch : combRep;
-            const uint32_t sinkTokens = batched ? HC_BATCH_GROUP : 1u;
+        // comb Sinkhorn + writeback: full groups plus the closing partial group write
+        // back on EVENT_ID2 via the combBatch chain (both archs).
+        if (!headOnly && (k == HC_BATCH_GROUP - 1 || tok == tokensThisAiv - 1)) {
+            __ubuf__ float *combSink = combBatch;
+            // Full groups run the 8-row envelope; the tail rows close as one partial
+            // group (k indexes rows from the group start = process - k * block_num).
+            const bool fullGroup = k == HC_BATCH_GROUP - 1;
+            const uint32_t sinkTokens = fullGroup ? HC_BATCH_GROUP : tailTokens;
+            const int combRepSink = fullGroup ? combRepBatch : combRepPartial;
             PipeBarrier<PIPE_V>();
             // Softmax over rows + Sinkhorn: col-norm once, then (row-norm, col-norm)*(iters-1).
             hc_softmax_rows(combSink, scalarBuf, brcbBuf, hcMult, hcMultAlign, combRepSink, eps,
@@ -691,43 +732,26 @@ __aicore__ inline void hc_act(__gm__ float *mixes, __gm__ float *hcBase, __gm__ 
                 hc_col_normalize(combSink, colBuf, hcMult, hcMultAlign, eps, sinkTokens);
             }
             const uint32_t combBytes = hcMult * sizeof(float);
-            if (batched) {
-                // Group writeback on EVENT_ID2 (orders the next group's Gathers).
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
-                const uint32_t gFirst = process - (HC_BATCH_GROUP - 1) * (uint32_t)block_num;
-                for (uint32_t j2 = 0; j2 < HC_BATCH_GROUP; j2++) {
-                    const uint32_t row = gFirst + j2 * (uint32_t)block_num;
-                    for (uint32_t r = 0; r < hcMult; r++) {
-                        CopyUbufToGmAligned(
-                            GmView(comb + (uint64_t)row * combElems + r * hcMult),
-                            UbView(combBatch,
-                                   combBatchElems)[j2 * combBatchRowElems + r * hcMultAlign],
-                            combBytes);
-                    }
-                }
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
-            } else {
-                WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
-                // Relay hcMult contiguous 32B blocks from combAlign to combOut (no gap).
-                DataCopy(UbView(combOut[curr], baseElems), UbView(combAlign, combAlignElems),
-                         DataCopyParams(hcMult, 1, 0, 0));
-                PipeBarrier<PIPE_V>();
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + curr);
+            // Group writeback on EVENT_ID2 (orders the next group's Gathers).
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
+            const uint32_t gFirst = process - k * (uint32_t)block_num;
+            const uint32_t groupRows = sinkTokens;
+            for (uint32_t j2 = 0; j2 < groupRows; j2++) {
+                const uint32_t row = gFirst + j2 * (uint32_t)block_num;
                 for (uint32_t r = 0; r < hcMult; r++) {
-                    CopyUbufToGmAligned(GmView(comb + (uint64_t)process * combElems + r * hcMult),
-                                        UbView(combOut[curr], baseElems)[r * hcMultAlign],
-                                        combBytes);
+                    CopyUbufToGmAligned(
+                        GmView(comb + (uint64_t)row * combElems + r * hcMult),
+                        UbView(combBatch, combBatchElems)[j2 * combBatchRowElems + r * hcMultAlign],
+                        combBytes);
                 }
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + curr);
             }
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
         }
         curr = 1 - curr;
     }
-    // EVENT_ID2/3 are comb-only (head skips them); trailing waits must match what was set.
+    // EVENT_ID2 is comb-only (head skips it); the trailing wait matches the entry Set.
     if (!headOnly) {
-        WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
     }
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID7);
