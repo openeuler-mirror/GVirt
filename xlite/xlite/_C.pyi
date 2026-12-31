@@ -2226,22 +2226,30 @@ def matmul_mx(
 
     Operand dtype selects the route: fp8 e4m3 operands run the MXFP8 route (both
     sides fp8, Phase B1); uint8 operands run the MXFP4 route (packed fp4x2_e2m1
-    checkpoint bytes, two elements per byte, Phase A).
+    checkpoint bytes, two elements per byte, Phase A); fp8 activation x uint8
+    packed weight runs the W4A8 route (fused AIV expand + AIC MmadMx).
 
     Args:
         rt (Runtime): Native runtime handle.
         x (torch.Tensor): Left matrix. MXFP8: shape ``[m, k]``, fp8 e4m3. MXFP4:
-            shape ``[m, k/2]``, packed uint8 (low nibble = even element).
+            shape ``[m, k/2]``, packed uint8 (low nibble = even element). W4A8:
+            shape ``[m, k]``, fp8 e4m3 (npu_dynamic_mx_quant output).
         y (torch.Tensor): Right matrix/weight, shape ``[n, k]`` (ND or NZ) for
-            MXFP8, or ``[n, k/2]`` packed uint8 ND for MXFP4 (NZ weights are
-            rejected: the kernel nz branch is not unit-correct for packed fp4).
+            MXFP8, or ``[n, k/2]`` packed uint8 ND for MXFP4/W4A8 (NZ weights are
+            rejected: the w4a8 fused kernel loads ND only; the fp4 kernel's nz
+            branch is not unit-correct for packed fp4).
         z (torch.Tensor): Output matrix, shape ``[m, n]``, fp16.
         scale_a (torch.Tensor): Activation e8m0 scale bytes, shape ``[m, k/32]``, uint8;
-            ``k`` must be a multiple of 64 (pair-packed scale rows).
+            ``k`` must be a multiple of 64 (mx granularity floor).
         scale_b (torch.Tensor): Weight e8m0 scale bytes, shape ``[n, k/32]``, uint8.
+            W4A8 route: pre-compensated with ``+6`` per byte (``sb.add_(6)``) —
+            the kernel's W4 bit-splice expansion is exact ``e4m3(v * 2**-6)``
+            and the constant folds into the pure power-of-two e8m0 exponent;
+            raw bytes must stay ≤ 248 so the pre-added codes never reach the
+            e8m0 NaN code 255.
         bias (Optional[torch.Tensor]): Per-column fp32 bias, shape ``[n]``, or None.
         weight_nz (bool): Deprecated: ignored (nz is auto-detected); will be removed.
-        transpose (bool): Unsupported for fp8/fp4 (the transposed-B load rejects it).
+        transpose (bool): Unsupported for fp8/fp4/w4a8 (the transposed-B load rejects it).
 
     Returns:
         None: `z` is written in place.

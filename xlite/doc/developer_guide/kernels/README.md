@@ -50,6 +50,7 @@
 | 算子 | 文档 | 说明 |
 |---|---|---|
 | matmul | [matmul.md](matmul.md) | 矩阵乘(含 int8/int4 量化变体) |
+| matmul_mx_w4a8 | [matmul_mx_w4a8.md](matmul_mx_w4a8.md) | MXFP W4A8 融合矩阵乘(AIV Reg 展开 W4→W8 直写 L1 + AIC f8×f8 MmadMx,dav_3510 专属) |
 | fusion_operator_matmul_dequant_pipeline | [fusion_operator_matmul_dequant_pipeline.md](fusion_operator_matmul_dequant_pipeline.md) | W8A8 matmul+dequant 跨核流水融合(AIC 算 / AIV 反量化,单 MIX kernel) |
 | fused_quant_matmul_dequant | [fused_quant_matmul_dequant.md](fused_quant_matmul_dequant.md) | W8A8 三段融合(quant→matmul→dequant 单 launch,吸收上游量化) |
 | fused_group_matmul_dequant | [fused_group_matmul_dequant.md](fused_group_matmul_dequant.md) | W8A8 MoE 两段融合(group_matmul→dequant 单 launch,AIC per-expert matmul + AIV 锁步反量化,收益函数门控) |
