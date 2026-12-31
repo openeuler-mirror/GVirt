@@ -10,6 +10,42 @@
 #define PINGPONG 2
 #define MSD_MERGE_SCALE 16.0f
 
+#if defined(__DAV_C310_VEC__)
+// dav_c310 VF companion for the per-row chain below: c310 charges a membase UB round trip
+// per op (~9x c220 on vec pipe): widen -> merge -> bias -> scale -> narrow, register-resident.
+static constexpr Reg::CastTrait MSD_VF_WIDEN = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                                Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr Reg::CastTrait MSD_VF_NARROW = {Reg::RegLayout::ZERO, Reg::SatMode::SAT,
+                                                 Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+// dst = (widen(high) * 16 + widen(low) + bias) * tokenScale, narrowed to bf16.
+// Independent Muls/Add (no FMA contraction) so the fp32 op sequence matches c220 bit-for-bit.
+__simd_vf__ inline void MsdMergeDequantVF(__ubuf__ bfloat16_t *dstAddr, __ubuf__ half *lowAddr,
+                                          __ubuf__ half *highAddr, __ubuf__ float *biasAddr,
+                                          float tokenScale, uint16_t repeatTimes)
+{
+    constexpr uint32_t fRep = VECTOR_MAX_BYTESIZE / sizeof(float);
+    Reg::RegTensor<half> lowH, highH;
+    Reg::RegTensor<float> lowF, highF, biasF, merged;
+    Reg::RegTensor<bfloat16_t> dstB;
+    Reg::MaskReg maskAll = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    for (uint16_t i = 0; i < repeatTimes; ++i) {
+        Reg::LoadAlign<half, Reg::LoadDist::DIST_UNPACK_B16>(lowH, lowAddr + i * fRep);
+        Reg::LoadAlign<half, Reg::LoadDist::DIST_UNPACK_B16>(highH, highAddr + i * fRep);
+        Reg::Cast<float, half, MSD_VF_WIDEN>(lowF, lowH, maskAll);
+        Reg::Cast<float, half, MSD_VF_WIDEN>(highF, highH, maskAll);
+        Reg::LoadAlign<float>(biasF, biasAddr + i * fRep);
+        Reg::Muls(merged, highF, MSD_MERGE_SCALE, maskAll);
+        Reg::Add(merged, merged, lowF, maskAll);
+        Reg::Add(merged, merged, biasF, maskAll);
+        Reg::Muls(merged, merged, tokenScale, maskAll);
+        Reg::Cast<bfloat16_t, float, MSD_VF_NARROW>(dstB, merged, maskAll);
+        Reg::StoreAlign<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dstAddr + i * fRep, dstB,
+                                                                   maskAll);
+    }
+}
+#endif  // __DAV_C310_VEC__
+
 // MSD result merge, low-nibble bias compensation, and per-token dequantization.
 //
 // This AIV kernel performs Step 3 of the MSD W4A8 pipeline:
@@ -47,9 +83,11 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     SetAtomicNone();
     set_mask_norm();
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
+#if defined(__DAV_C220_VEC__)
     // Doc value of the entry-pinned full register for the Level-0
     // isSetMask=false calls below.
     uint64_t fullMask[2] = {(uint64_t)-1, (uint64_t)-1};
+#endif
 
     if (pnum_tokens) {
         uint32_t pnum_tokens_val = *((__gm__ uint32_t *)pnum_tokens);
@@ -78,8 +116,7 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     // UB layout: raw 0-based byte offsets, counts_buf 32B aligned; single
     // segments bind via the (TPosition, addr, size) ctor, ping-pong slots are
     // raw __ubuf__ arrays (a runtime-indexed LocalTensor array washes the
-    // position) rebound via UbView. low slots span [low | high] and
-    // low_fp32_buf spans [low_fp32_buf | merged_fp32], so one Cast does both.
+    // position) rebound via UbView. low slots span [low | high].
     uint64_t off = 0;
     __ubuf__ half *low_bufs[PINGPONG];
     low_bufs[0] = reinterpret_cast<__ubuf__ half *>(off);
@@ -91,10 +128,14 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
     off += n_pad * sizeof(half);
     high_bufs[1] = reinterpret_cast<__ubuf__ half *>(off);
     off += n_pad * sizeof(half);
+#if defined(__DAV_C220_VEC__)
+    // The widen fp32 pair below spans [low_fp32_buf | merged_fp32] so one Cast
+    // covers both rows; the c310 VF path keeps intermediates in registers.
     LocalTensor<float> low_fp32_buf(TPosition::VECCALC, (uint32_t)off, 2 * n_pad);
     off += n_pad * sizeof(float);
     LocalTensor<float> merged_fp32(TPosition::VECCALC, (uint32_t)off, n_pad);
     off += n_pad * sizeof(float);
+#endif
     LocalTensor<float> bias_buf(TPosition::VECCALC, (uint32_t)off, n_pad);
     off += n_pad * sizeof(float);
     __ubuf__ bfloat16_t *out_bufs[PINGPONG];
@@ -108,8 +149,8 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
                                      counts_pad / sizeof(uint32_t));
     off += counts_pad;
 
-    // Single-row layout: 24B/elem on n_pad + the counts slice; the host mirrors
-    // this as MSD_MERGE_DEQUANT_MAX_N (XliteOpMSDMergeDequant).
+    // Single-row layout: 24B/elem on n_pad for c220, 16B/elem on c310 (low/high 8B + bias
+    // 4B + out 4B) plus the counts slice; host cap MSD_MERGE_DEQUANT_MAX_N mirrors the 24B bound.
     assert(off <= UB_SIZE);
 
     int event_id = 0;
@@ -168,6 +209,7 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
 
+#if defined(__DAV_C220_VEC__)
         // cast(Y_low, Y_high) one row per ConvertInput — the Cast repeat is a uint8
         // field and the merged two-row repeat (fp32_rep * 2) wraps to zero once n_pad/32 > 255.
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
@@ -214,7 +256,28 @@ __aicore__ inline void msd_merge_dequant(GM_ADDR y_merged, GM_ADDR scaleBiasPtrs
         ConvertOutput(UbView(out_bufs[event_id], n_pad), merged_fp32, fp32_rep);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + event_id);
         PipeBarrier<PIPE_V>();
+#else
+        // scale_bias, GM -> UB. Same single-buffer reload contract as the c220
+        // chain above; the consuming pass is the fused VF call below.
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+        GlobalTensor<float> bias_row_gm;
+        bias_row_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
+            static_cast<uintptr_t>(biasPtrsGm.GetValue(startIdx + expert_id))));
+        CopyGmToUbufAligned(bias_buf, bias_row_gm, n * sizeof(float));
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + event_id);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0 + event_id);
+        // One register-resident pass replaces the six-op membase chain; in-order VF stores
+        // hand out_buf to the MTE3 copy below, and flags release low/high (row+2), bias (row+1).
+        asc_vf_call<MsdMergeDequantVF>(out_bufs[event_id], low_bufs[event_id], high_bufs[event_id],
+                                       reinterpret_cast<__ubuf__ float *>(bias_buf.GetPhyAddr()),
+                                       tokenScale, (uint16_t)fp32_rep);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + event_id);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0 + event_id);
+#endif
         // out_buf UB -> GM (output is [m, n]: write the merged result to row r).
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0 + event_id);
         CopyUbufToGmAligned(outGm[row * n], UbView(out_bufs[event_id], n_pad),
