@@ -175,11 +175,11 @@ host 对**所有 dtype** 共通校验 `nHeads` 为 16 的倍数且 ≤64、`bloc
 
 #### GLM prefill 得分批量搬出
 
-当输入为 BF16、32 heads、head_dim=128、compress_ratio=4、开启 packTail 或满足紧凑输出条件（topK=512 且 reluQk=0）、candidateMode=0，且当前 query 任务多于一行时，得分使用四行一组的批量 NZ→ND 搬出。每个 query 仍按原顺序完成 QK、BF16 转换和 head 加权 GEMM；每行的有效得分保存在独立的物理 `16×128` FP32 L0C 槽位中，仅首行有效。凑满四行或到达 query 任务尾部后，由一次 Fixpipe 按原 GM 行距写出这些独立矩阵，不合并不同请求或任务。
+当输入为 BF16 且当前 query 任务多于一行时，得分使用四行一组的批量 NZ→ND 搬出。门控是纯形状条件，不依赖 packTail/压缩比/topK/reluQk/candidate 等模型指纹——批量搬出只改 AIC 侧的 L0C→GM 写出方式，与这些输出/路由语义正交（candidate 预筛 mode 1/2 在 AIV 侧消费 GM 得分副本，AIC 打分路径对其无感知）。形状上界（heads≤64、headDim≤128 且 16 的倍数）由 host 校验兜底，kernel 门控不再重复。每个 query 仍按原顺序完成 QK、BF16 转换和 head 加权 GEMM；每行的有效得分保存在独立的物理 `16×128` FP32 L0C 槽位中，仅首行有效。凑满四行或到达 query 任务尾部后，由一次 Fixpipe 按原 GM 行距写出这些独立矩阵，不合并不同请求或任务。
 
-两组得分缓冲交替使用，共占 64 KiB L0C；QK 双缓冲占 32 KiB，合计 96 KiB。`FIX_M` 事件 4/5 保护得分缓冲从搬出到复用的整个过程，既有 QK/得分事件 0..3 继续服务原逐行路径。最后一个不足四行的组仅搬出有效矩阵；批量搬出后恢复单矩阵 NZ2ND 配置，所有得分完成后才发出原有 AIC→AIV 通知。GM 得分布局、workspace 和公开参数保持不变。
+两组得分缓冲交替使用，共占 64 KiB L0C（与 heads 无关）；QK 双缓冲为 `2×128×heads×4B`（heads=32 时 32 KiB）。`FIX_M` 事件 4/5 保护得分缓冲从搬出到复用的整个过程，既有 QK/得分事件 0..3 继续服务原逐行路径。最后一个不足四行的组仅搬出有效矩阵；批量搬出后恢复单矩阵 NZ2ND 配置，所有得分完成后才发出原有 AIC→AIV 通知。GM 得分布局、workspace 和公开参数保持不变。
 
-单 query 任务（包括 decode）、其他 dtype/head 维度以及 candidate 路径沿用原逐行搬出。没有新增服务环境变量。默认索引模板输出不经过得分计算，因此短上下文高并发的这部分开销不会由本优化解决。
+单 query 任务（包括 decode）与非 BF16 dtype 沿用原逐行搬出。没有新增服务环境变量。默认索引模板输出不经过得分计算，因此短上下文高并发的这部分开销不会由本优化解决。
 
 blueMc 910B4-1 实测（基线官方 master `c4ee939`，修改后本 PR head `ec0ee8c9`；同输入、同页表，`msprof kernel_details.csv` 中 `indexer_topk_bfloat16_t_7` 的设备 kernel Duration，每 shape 7 次取中位数）：GLM-5.3-Flash prefill 形状（B1、32 heads、head_dim=128、kpool=4、pool top-k=512、out_stride=2176、compress_ratio=4、relu_qk=0、pack_tail=1、kv_split=0，q_tile 按模型 `PickIndexerQTile` 取 22/17/24）下，B1/Q8192/prefix57344/block_size=128 由 17.362 ms 降到 9.329 ms（-8.033 ms，-46.3%，1.861×）；Q1024/2048/4096/8192（prefix 57344）分别降 47.6%/47.2%/47.6%/46.3%；prefix 32768/57344/131072（Q8192）分别降 52.2%/46.3%/29.2%；Q4096/prefix8192 降 82.6%（5.757×）；block_size=32 的 B1/Q8192/prefix57344 由 33.797 ms 降到 9.302 ms（-72.5%，3.633×）。公开绑定 `xlite._C.indexer_topk` 端到端（含 host 同步、workspace 获取与 seqPositions 缓存）趋势一致，B1/Q8192/prefix57344 由 17.786 ms 降到 9.582 ms（-46.1%，1.856×）；该端到端收益中的 seqPositions 缓存部分不计入设备 kernel 数据。上述数字只覆盖 `indexer_topk` 算子，不是模型 TTFT；XLite GLM 的 `relu_qk=0` 与原生固定 ReLU 存在计分语义差异。模型级 BF16->FP32 共享 cast、`XLITE_INDEXER_TP_SHARD` 的 TP query 分片、`indexer_expand_pool_topk` 与 `XLITE_INDEXER_QB_BF16` 的收益未计入本表。
 
@@ -350,7 +350,10 @@ dtype 记法(模板实参 `IndexerTopK<Dtype, MatDtype, WeightDtype, ScoreDtype>
 |---|---|---|---|---|---|---|
 | `qkl0cBuf` | `(blockSize, nHeads)` | MatDtype | 2(事件0/1) | `blockSize*nHeads*sizeof(MatDtype)` | 65536 | 65536 |
 | `l0cBuf` | `(16, blockSize)` | float | 2(事件2/3) | `MBLOCKSIZE*blockSize*sizeof(float)` | 16384 | 16384 |
-| **合计** | | | | | **81920** | **81920** |
+| `batchScoreBuf` | `(16, INDEXER_KV_CHUNK_ROWS)`×8 槽 | float | 2 bank×4 槽(事件4/5，仅批量搬出路径) | `4*MBLOCKSIZE*INDEXER_KV_CHUNK_ROWS*sizeof(float)` | 65536 | —(仅 BF16) |
+| **合计** | | | | | **131072**(两路径共用 CO1,取最大:批量+heads=64 上限形态;逐行 81920,批量@heads=32 为 98304) | **81920**(批量路径仅 BF16) |
+
+批量搬出（BF16）时 CO1 峰值 = `qkl0cBuf` 双缓冲 + `batchScoreBuf` banks：heads=32 为 98304B（余 32KB）；host 校验上限 heads=64 为 131072B（128KB 精确贴满，`heads≤64` 校验恰好落在该 L0C 数学边界上）。
 
 **AIV UB(预算 `UB_SIZE=192KB`,每 subblock 一份)**
 

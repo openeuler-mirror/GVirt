@@ -693,5 +693,122 @@ def test_mode1_c8_flat_layout(runtime, qlen):
     logging.info("mode1 c8 flat layout (qlen=%d): pass", qlen)
 
 
+def test_candidate_bf16_batch_scores(runtime):
+    """BF16 32-head candidate layers take the batched score path now that
+    batchScores no longer excludes candidate modes: the AIC score write is
+    candidate-unaware and modes 1/2 only consume the staged GM scores on the AIV,
+    so batching must not change any emitted row. Oracle: every multi-query row
+    (batched fixpipe) must match a one-query run (per-row path) bitwise, under the
+    V4.1 call geometry (relu_qk=1, pack_tail=0, compress_ratio=4)."""
+    total, prefix = 9, 20000  # 9 rows = 2 full score groups + tail; 2 KV chunks (relay merge)
+    pool_rows = (prefix + total) // 4 + 1
+    pages = (pool_rows + BLOCK_SIZE - 1) // BLOCK_SIZE
+    with torch.device("cpu"):
+        gen = torch.Generator().manual_seed(20261230)
+        q = torch.randn(total, 32, HEAD_DIM, dtype=torch.bfloat16, generator=gen) * 0.1
+        weight = torch.randn(total, 32, dtype=torch.bfloat16, generator=gen) * 0.1
+        cache = torch.randn(pages, BLOCK_SIZE, HEAD_DIM, dtype=torch.bfloat16, generator=gen) * 0.1
+        table = torch.randperm(pages, generator=gen).int().unsqueeze(0)
+    q, weight, cache, table = (x.npu() for x in (q, weight, cache, table))
+    starts = torch.tensor([0], dtype=torch.int32).npu()
+    lens = torch.tensor([total], dtype=torch.int32).npu()
+    cached = torch.tensor([prefix], dtype=torch.int32).npu()
+    torch.npu.synchronize()
+
+    def call(out, rows, cached_lens, cand, relay, mode, split):
+        single = rows is not None  # None = the full multi-query task
+        indexer_topk(
+            runtime,
+            q if not single else q[rows[0] : rows[0] + 1],
+            cache,
+            weight if not single else weight[rows[0] : rows[0] + 1],
+            out,
+            starts if not single else torch.tensor([0], dtype=torch.int32).npu(),
+            lens if not single else torch.tensor([1], dtype=torch.int32).npu(),
+            cached_lens,
+            table,
+            32,
+            HEAD_DIM,
+            BLOCK_SIZE,
+            1,
+            TOPK,
+            compress_ratio=4,
+            kv_split=split,
+            q_tile=24,
+            pack_tail=0,
+            relu_qk=1,
+            candidates=cand,
+            candidate_relay=relay,
+            candidate_mode=mode,
+            candidate_topk_blocks=CAND_TOPK_BLOCKS,
+            candidate_block_size=CAND_BLOCK_SIZE,
+        )
+
+    # ---- mode 1: multi-query (batched scores) vs one-query (per-row) bitwise ----
+    multi_out = torch.full((total, TOPK), -111, dtype=torch.int32).npu()
+    multi_cand = torch.full((total, CAND_TOPK_BLOCKS), -2, dtype=torch.int32).npu()
+    multi_relay = torch.empty(total, 2 * CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
+    call(multi_out, None, cached, multi_cand, multi_relay, 1, 0)
+    multi_out_cpu, multi_cand_cpu = multi_out.cpu(), multi_cand.cpu()
+    torch.npu.synchronize()
+
+    for row in range(total):
+        one_out = torch.full((1, TOPK), -111, dtype=torch.int32).npu()
+        one_cand = torch.full((1, CAND_TOPK_BLOCKS), -2, dtype=torch.int32).npu()
+        one_relay = torch.empty(1, 2 * CAND_TOPK_BLOCKS, dtype=torch.int32).npu()
+        call(
+            one_out,
+            [row],
+            torch.tensor([prefix + row], dtype=torch.int32).npu(),
+            one_cand,
+            one_relay,
+            1,
+            0,
+        )
+        assert torch.equal(multi_cand_cpu[row], one_cand.cpu()[0]), f"mode1 candidates row {row}"
+        assert torch.equal(multi_out_cpu[row], one_out.cpu()[0]), f"mode1 topk row {row}"
+        # passive regime (gTotal <= W): the emit row is exact — head pads then
+        # ascending group ids 0..gTotal-1; p0 follows MapPosToKv's completed-pool
+        # boundary ((pos+1)//cr - 1)
+        p0 = (prefix + row + 1) // 4 - 1
+        g_total = p0 // CAND_BLOCK_SIZE + 1
+        assert g_total <= CAND_TOPK_BLOCKS
+        expected = torch.cat(
+            [
+                torch.full((CAND_TOPK_BLOCKS - g_total,), -1, dtype=torch.int32, device="cpu"),
+                torch.arange(g_total, dtype=torch.int32, device="cpu"),
+            ]
+        )
+        assert torch.equal(multi_cand_cpu[row], expected), f"mode1 emit contract row {row}"
+
+    # ---- mode 2: mask non-candidates, fed mode 1's multi-query rows ----
+    for split in (0, 1):
+        multi_out2 = torch.full((total, TOPK), -111, dtype=torch.int32).npu()
+        call(multi_out2, None, cached, multi_cand, multi_relay, 2, split)
+        multi_out2_cpu = multi_out2.cpu()
+        torch.npu.synchronize()
+        for row in range(total):
+            one_out2 = torch.full((1, TOPK), -111, dtype=torch.int32).npu()
+            call(
+                one_out2,
+                [row],
+                torch.tensor([prefix + row], dtype=torch.int32).npu(),
+                multi_cand[row : row + 1],
+                multi_relay,
+                2,
+                split,
+            )
+            assert torch.equal(multi_out2_cpu[row], one_out2.cpu()[0]), f"mode2 split={split} topk row {row}"
+            # selected pools must sit inside the fed candidate groups
+            got = multi_out2_cpu[row].to(torch.int64)
+            got = got[got >= 0]
+            cand_ids = multi_cand_cpu[row].to(torch.int64)
+            cand_ids = cand_ids[cand_ids >= 0]
+            assert bool((got.diff() > 0).all()) and got.numel() > 0
+            assert bool(torch.isin(got // CAND_BLOCK_SIZE, cand_ids).all()), (
+                f"mode2 split={split} row {row}: selection outside candidates"
+            )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

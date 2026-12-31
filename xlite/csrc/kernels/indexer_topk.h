@@ -127,16 +127,16 @@ public:
         constexpr uint32_t wsm0 = MBLOCKSIZE;
         // QK staging covers one aggregated chunk of index-KV rows (see
         // INDEXER_KV_CHUNK_ROWS); blockSize-sized layouts are the blockSize == 128 case.
-        const uint64_t qkRows = MAX((uint64_t)blockSize, (uint64_t)INDEXER_KV_CHUNK_ROWS);
+        const uint64_t kvTile = MAX((uint64_t)blockSize, (uint64_t)INDEXER_KV_CHUNK_ROWS);
         uint64_t off = 0;
-        uint64_t kl1Size = qkRows * headDim * sizeof(Dtype);
+        uint64_t kl1Size = kvTile * headDim * sizeof(Dtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kl1Buf[i].address_.logicPos = static_cast<uint8_t>(TPosition::A1);
             kl1Buf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
             off += kl1Size;
         }
 
-        uint64_t kql1Size = qkRows * nHeads * sizeof(WeightDtype);
+        uint64_t kql1Size = kvTile * nHeads * sizeof(WeightDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kql1Buf[i].address_.logicPos = static_cast<uint8_t>(TPosition::A1);
             kql1Buf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -156,7 +156,7 @@ public:
 
         off = 0;
         // QK and weighted scores reuse the same L0A/L0B storage in sequential phases.
-        uint64_t kql0aSize = qkRows * headDim * sizeof(Dtype);
+        uint64_t kql0aSize = kvTile * headDim * sizeof(Dtype);
         l0aBuf.address_.logicPos = static_cast<uint8_t>(TPosition::A2);
         l0aBuf.address_.bufferAddr = reinterpret_cast<uint64_t>(off);
         off += kql0aSize;
@@ -176,7 +176,7 @@ public:
             off += kql0bSize;
         }
 
-        uint64_t wsl0bSize = qkRows * nHeads * sizeof(WeightDtype);
+        uint64_t wsl0bSize = kvTile * nHeads * sizeof(WeightDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             kql0bBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::B2);
             kql0bBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -184,13 +184,17 @@ public:
         }
 
         off = 0;
-        uint64_t qkl0cSize = qkRows * nHeads * sizeof(MatDtype);
+        uint64_t qkl0cSize = kvTile * nHeads * sizeof(MatDtype);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             qkl0cBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
             qkl0cBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
             off += qkl0cSize;
         }
-        uint64_t scoresSize = wsm0 * qkRows * sizeof(float);
+        // Batch score banks (2x4 slots of 16x128 fp32) overlap the ordinary score buffers,
+        // unused on this path; the two banks are guarded by FIX_M events 4/5 (QK/legacy keep 0..3).
+        batchScoreBuf =
+            LocalTensor<float>(TPosition::CO1, off, 8 * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS);
+        uint64_t scoresSize = wsm0 * kvTile * sizeof(float);
         for (int i = 0; i < PINGPONG_BUF_NUM; i++) {
             l0cBuf[i].address_.logicPos = static_cast<uint8_t>(TPosition::CO1);
             l0cBuf[i].address_.bufferAddr = reinterpret_cast<uint64_t>(off);
@@ -344,17 +348,11 @@ public:
         constexpr int weightBlockSize = 32 / sizeof(WeightDtype);
         int wkBlockNum = nHeads / weightBlockSize;
 
-        // Batch scores occupy 64 KiB after the 32 KiB QK double buffer.
-        // This overlaps the ordinary score buffers, which are unused on this path.
-        // Two 4-row banks use FIX_M events 4/5; QK and legacy scores retain 0..3.
-        LocalTensor<float> batchScoreBuf(TPosition::CO1,
-                                         2 * INDEXER_KV_CHUNK_ROWS * nHeads * sizeof(MatDtype),
-                                         8 * MBLOCKSIZE * INDEXER_KV_CHUNK_ROWS);
         constexpr int ScoreGroup = 4;
-        bool batchScores = std::is_same<Dtype, bfloat16_t>::value && nHeads == 32 &&
-                           headDim == 128 && compressRatio == 4 &&
-                           (packTail || (topK == 512 && !reluQk)) && candidateMode == 0 &&
-                           queryLen > 1;
+        // Pure shape gate: the batched fixpipe (F322BF16, per-query 16xN fp32 L0C slot) ignores
+        // packTail/topK/reluQk/compressRatio/candidate; shape caps (heads/headDim) are
+        // host-validated.
+        bool batchScores = std::is_same<Dtype, bfloat16_t>::value && queryLen > 1;
         if (batchScores) {
             SetFlag<HardEvent::FIX_M>(EVENT_ID4);
             SetFlag<HardEvent::FIX_M>(EVENT_ID5);
@@ -1902,6 +1900,7 @@ private:
     LocalTensor<WeightDtype> kql0bBuf[PINGPONG_BUF_NUM];  // event 2/3
     LocalTensor<MatDtype> qkl0cBuf[PINGPONG_BUF_NUM];     // event 0/1
     LocalTensor<float> l0cBuf[PINGPONG_BUF_NUM];          // event 2/3
+    LocalTensor<float> batchScoreBuf;                     // batch banks, events 4/5
 #elif defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     // Sort/scoring UB slots keep raw __ubuf__ pointers (a6d form): member LocalTensor
     // objects wash the position into a runtime load, keeping the annotated wrappers'
