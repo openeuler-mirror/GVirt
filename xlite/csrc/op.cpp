@@ -1325,6 +1325,7 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
 
     KERNEL_PTR_TYPE(matmul) *launchKernel = nullptr;
     bool mxKernel = false;
+    bool w4a8Kernel = false;
     XTensor *castedIn = nullptr;
     XTensor *castedBias = nullptr;
     XTensor *castedOut = nullptr;
@@ -1419,6 +1420,42 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         }
         mxKernel = true;
 #endif
+#ifndef XLITE_DISABLE_FP8_MATMUL
+        // MXFP W4A8 (issue #47 T5): fp8 e4m3 activation x packed fp4x2_e2m1
+        // weight; the fused MIX kernel's expansion factor 2^-6 folds into
+        // scaleB (caller pre-adds 6 to the e8m0 bytes — see _C.pyi). ND only,
+        // no transposed-B load — mirrors the other mx gates.
+    } else if (in.dtype == FP8_E4M3 && weight.dtype == UINT8 && out.dtype == FP16 && !transpose &&
+               !weightNZ && (bias.ptr == nullptr || bias.dtype == FP32) && scaleA.ptr != nullptr &&
+               scaleB.ptr != nullptr) {
+        if ((scaleA.dtype != E8M0 && scaleA.dtype != UINT8) ||
+            (scaleB.dtype != E8M0 && scaleB.dtype != UINT8)) {
+            std::string err_str = DBG_PREFIX + XT_STR(scaleA) + XT_STR(scaleB);
+            throw std::runtime_error(err_str + "mx scales must be 1-byte e8m0 codes!");
+        }
+        if (in.shape.size() != 2 || weight.shape.size() != 2 ||
+            weight.shape[1] != in.shape[1] / 2) {
+            std::string err_str = DBG_PREFIX + XT_STR(in) + XT_STR(weight);
+            throw std::runtime_error(
+                err_str + "w4a8 operand shapes must be [m, k] fp8 / [n, k/2] packed bytes!");
+        }
+        // The activation carries the real k; the shared derivation above saw
+        // the packed-B byte count (k/2), so re-derive it here like the fp4 path.
+        k = in.shape[1];
+        if (scaleA.shape.size() != 2 || scaleA.shape[0] != m || scaleA.shape[1] != k / 32 ||
+            scaleB.shape.size() != 2 || scaleB.shape[0] != n || scaleB.shape[1] != k / 32) {
+            std::string err_str =
+                DBG_PREFIX + XT_STR(in) + XT_STR(weight) + XT_STR(scaleA) + XT_STR(scaleB);
+            throw std::runtime_error(err_str +
+                                     "mx scale shape mismatch (expected [m, k/32] / [n, k/32])!");
+        }
+        if (k % 64 != 0) {
+            std::string err_str = DBG_PREFIX + XT_STR(in);
+            throw std::runtime_error(
+                err_str + "k must be a multiple of 64 for the w4a8 mx path (pair-packed scales)!");
+        }
+        w4a8Kernel = true;
+#endif
 #ifndef XLITE_DISABLE_INT4_MATMUL
         // A5 (dav_3510): LoadData 2dv2 rejects int4b_t, so the kernel TU is not compiled and
         // the aclrtlaunch symbol does not exist. Leave the branch out; INT4 requests hit the
@@ -1459,6 +1496,10 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     } else if (mxKernel && fp4Mx) {
         mmName = "matmul_mx_fp4x2_e2m1_t";
 #endif
+#ifndef XLITE_DISABLE_FP8_MATMUL
+    } else if (w4a8Kernel) {
+        mmName = "matmul_mx_w4a8_mxfp_t";
+#endif
     }
     const msprofshape::TensorDesc mmInputs[] = {{inPtr, inDtype, in.shape},
                                                 {weight.ptr, weight.dtype, weight.shape}};
@@ -1469,10 +1510,28 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
     // The mx path has no fixpipe dequant (scaleB is the e8m0 companion there), so the
     // deq staging clamp does not apply to it. fp4 rides UINT8: its per-element bit
     // width is 4, not the 8 the XDtype table reports for the packed byte view.
-    const bool hasDeqScale = !mxKernel && scaleB.ptr != nullptr;
-    const uint64_t operandBits = fp4Mx ? 4 : XDtypeBit(weight.dtype);
+    const bool hasDeqScale = !mxKernel && !w4a8Kernel && scaleB.ptr != nullptr;
+    // w4a8: the L1/L0 footprint is the EXPANDED fp8 (8-bit) even though the GM
+    // weight is 4-bit packed; tiling must use 8.
+    uint64_t operandBits = XDtypeBit(weight.dtype);
+    if (fp4Mx) {
+        operandBits = 4;
+    }
+    if (w4a8Kernel) {
+        operandBits = 8;
+    }
     PickMatmulTiling(rt.hw.aicNum, rt.hw.l0cBytes, rt.hw.biasBufBytes, rt.hw.deqBufBytes, m, n, k,
-                     operandBits, biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum, mxKernel);
+                     operandBits, biasPtr != nullptr, hasDeqScale, m0, n0, k0, aicNum,
+                     mxKernel || w4a8Kernel);
+    if (w4a8Kernel) {
+        // The AIV's UB windows (packed + expanded fp8, two ping-pong slots)
+        // need 3 * n0 * k4TileSize bytes; the shared resolver only models the
+        // L1/L0 footprint. Cap the tile at n0=256 / k0=64: 192KB of UB
+        // windows, inside the 248KB budget for every shape. The 16-rounding
+        // keeps the NZ row pitch inside the L1B tile for any caller.
+        n0 = ROUND_UP(std::min<uint64_t>(n0, 256u), 16u);
+        k0 = 64;
+    }
 #ifndef XLITE_DISABLE_FP8_MATMUL
     if (mxKernel && !fp4Mx) {
         // The mx entry takes one more GM pointer than KERNEL_PTR_TYPE(matmul), so it
@@ -1487,6 +1546,14 @@ void XliteOpMatmul(XRuntime &rt, XTensor &in, XTensor &weight, XTensor &out, con
         aclrtlaunch_matmul_mx_fp4x2_e2m1_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, m, n, k,
                                            weightNZ, transpose, m0, n0, k0, swizzle, biasPtr,
                                            scaleA.ptr, scaleB.ptr);
+    } else
+#endif
+#ifndef XLITE_DISABLE_FP8_MATMUL
+        if (w4a8Kernel) {
+        // The w4a8 fused MIX entry takes the scale pointers instead of the
+        // nz/transpose/swizzle controls (ND-only); k is the real k.
+        aclrtlaunch_matmul_mx_w4a8_mxfp_t(aicNum, rt.stream, inPtr, weight.ptr, outPtr, scaleA.ptr,
+                                          scaleB.ptr, biasPtr, m, n, k, m0, n0, k0);
     } else
 #endif
     {
