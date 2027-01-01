@@ -312,7 +312,15 @@ public:
                                               int rows, int columns, int rowStride)
     {
         DataCopyCO12DstParams params(columns, 1, rowStride, MBLOCKSIZE, F322BF16, 0, 0, 1);
+        // srcNdStride unit differs per arch: c220 counts in fractal_size
+        // (16*16*sizeof(float) = 1 KiB -> 8 slots = the 8 KiB bank pitch), while
+        // 3510 counts in one C0 row (16 * sizeof(float) = 64 B -> 8 KiB / 64 B).
+        // The L0C batchScoreBuf slots sit 8 KiB apart on both sides.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        SetFixpipeNz2ndFlag(rows, 128, rowStride);
+#else
         SetFixpipeNz2ndFlag(rows, 8, rowStride);
+#endif
         DataCopy(dst, src, params);
         // The setting is shared state also consumed by ordinary score copies.
         SetFixpipeNz2ndFlag(1, 1, 1);
