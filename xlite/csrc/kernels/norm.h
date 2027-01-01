@@ -780,18 +780,37 @@ __aicore__ inline void norm(GM_ADDR input, GM_ADDR addInOut, GM_ADDR weight, GM_
                 // exits with the mask in (norm, full) state.
                 uint64_t lane0Mask[2] = {0x1, 0x0};
                 set_vector_mask(lane0Mask[1], lane0Mask[0]);
-                // sum(x ^ 2) + eps
-                Adds<float, false>(
-                    UbView(calc1, calcElems), UbView(calc1, calcElems), norm_eps, lane0Mask,
-                    (uint8_t)cnt_per_token,
-                    UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
-                PipeBarrier<PIPE_V>();
+                // Cross-repeat rep stride and repeatTimes are uint8 fields: keep the repeat
+                // form while both fit, per-row addressing at nd >= 2041 or cnt >= 256 (issue #76).
+                if (repeat_stride <= 255 && cnt_per_token <= 255) {
+                    // sum(x ^ 2) + eps
+                    Adds<float, false>(
+                        UbView(calc1, calcElems), UbView(calc1, calcElems), norm_eps, lane0Mask,
+                        (uint8_t)cnt_per_token,
+                        UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+                    PipeBarrier<PIPE_V>();
 
-                // sqrt(sum(x ^ 2) + eps)
-                Sqrt<float, false>(
-                    UbView(calc1, calcElems), UbView(calc1, calcElems), lane0Mask,
-                    (uint8_t)cnt_per_token,
-                    UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+                    // sqrt(sum(x ^ 2) + eps)
+                    Sqrt<float, false>(
+                        UbView(calc1, calcElems), UbView(calc1, calcElems), lane0Mask,
+                        (uint8_t)cnt_per_token,
+                        UnaryRepeatParams(1, 1, (uint8_t)repeat_stride, (uint8_t)repeat_stride));
+                } else {
+                    for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
+                        // sum(x ^ 2) + eps
+                        Adds<float, false>(UbView(calc1, calcElems)[norm_idx * norm_dim],
+                                           UbView(calc1, calcElems)[norm_idx * norm_dim], norm_eps,
+                                           lane0Mask, 1, UnaryRepeatParams(1, 1, 8, 8));
+                    }
+                    PipeBarrier<PIPE_V>();
+
+                    for (uint32_t norm_idx = 0; norm_idx < cnt_per_token; norm_idx++) {
+                        // sqrt(sum(x ^ 2) + eps)
+                        Sqrt<float, false>(UbView(calc1, calcElems)[norm_idx * norm_dim],
+                                           UbView(calc1, calcElems)[norm_idx * norm_dim], lane0Mask,
+                                           1, UnaryRepeatParams(1, 1, 8, 8));
+                    }
+                }
                 PipeBarrier<PIPE_V>();
                 // Restore the full ambient mask for the isSetMask=false chain below;
                 // duplicate_item reads the register.

@@ -83,6 +83,52 @@ def test_rmsnorm(runtime, dtype, has_bias):
     torch.testing.assert_close(standard, y, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("norm_dim", [1024, 2048], ids=lambda x: f"nd{x}")
+@pytest.mark.parametrize("cnt", [2, 4], ids=lambda x: f"cnt{x}")
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda x: str(x).removeprefix("torch."))
+def test_rmsnorm_multi_segment(runtime, dtype, norm_dim, cnt):
+    # Contiguous norm_dim x cnt_per_token layout (the GDN per-head config). Wide
+    # norm_dim scales the lane-0 Adds/Sqrt rep stride: DIV_ROUND_UP(norm_dim * 4,
+    # 32) wraps the uint8 field at norm_dim >= 2041 and rows 1..cnt-1 reused row
+    # 0's denominator (issue #76); nd1024 exercises the unwrapped repeat form.
+    x = torch.randn(BATCH, norm_dim * cnt, dtype=dtype)
+    weight = torch.randn(norm_dim, dtype=dtype)
+    y = torch.empty(BATCH, norm_dim * cnt, dtype=dtype)
+
+    standard = stand_rmsnorm(x.reshape(-1, norm_dim), weight).reshape(BATCH, norm_dim * cnt)
+
+    torch.npu.synchronize()
+    run_xlite_rmsnorm(runtime, x, weight, None, y, norm_dim=norm_dim, cnt_per_token=cnt)
+    torch.npu.synchronize()
+
+    atol, rtol = ATOL_RTOL[dtype]
+    torch.testing.assert_close(standard, y, atol=atol, rtol=rtol)
+
+
+def test_rmsnorm_host_guard(runtime):
+    # Unsupported row shapes must fail fast on the host (issue #76): the membase
+    # repeat envelope is 64 fp32 lanes while the calc buffer pads to 32B only, so
+    # rows with norm_dim % 64 != 0 overflow calc1 into the weight slots silently.
+    x = torch.randn(BATCH, 8 * 4, dtype=torch.float16)
+    weight = torch.randn(8, dtype=torch.float16)
+    y = torch.empty_like(x)
+    with pytest.raises((RuntimeError, ValueError), match="unsupported norm_dim"):
+        run_xlite_rmsnorm(runtime, x, weight, None, y, norm_dim=96, cnt_per_token=2)
+    with pytest.raises((RuntimeError, ValueError), match="unsupported norm_dim"):
+        run_xlite_rmsnorm(runtime, x, weight, None, y, norm_dim=100, cnt_per_token=4)
+    with pytest.raises((RuntimeError, ValueError), match="unsupported norm_dim"):
+        run_xlite_rmsnorm(runtime, x, weight, None, y, norm_dim=32, cnt_per_token=4)
+    # nd=64 is the smallest legal row: must run and match the reference.
+    x64 = torch.randn(BATCH, 64, dtype=torch.float16)
+    w64 = torch.randn(64, dtype=torch.float16)
+    y64 = torch.empty_like(x64)
+    run_xlite_rmsnorm(runtime, x64, w64, None, y64, norm_dim=64, cnt_per_token=1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(
+        stand_rmsnorm(x64, w64), y64, atol=ATOL_RTOL[torch.float16][0], rtol=ATOL_RTOL[torch.float16][1]
+    )
+
+
 # Strided-case geometry for test_rmsnorm_strided; module scope because the
 # parametrize below evaluates at collection time.
 SEG_DIM = 128
